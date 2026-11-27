@@ -4,11 +4,15 @@ import pytest
 
 from liquid_mania.config import ProtocolConfig
 from liquid_mania.protocol import (
+    COND_DIM_V11,
+    COND_GROUPS,
     STATE_EMPTY,
     STATE_LN_HEAD,
     STATE_LN_TAIL,
     STATE_TAP,
+    apply_condition_dropout,
     beatmap_to_events,
+    build_condition_vector,
     events_to_beatmap,
     mirror_event_sequence,
     parse_osu_text,
@@ -93,7 +97,7 @@ def test_osu_parse_events_mirror_serialize_roundtrip(osu_fn, expected_k: int) ->
 
     seq, dense, cond = beatmap_to_events(bmap, num_frames=400, cfg=cfg)
     assert seq.keycount == expected_k
-    assert cond.vector.shape == (12,)
+    assert cond.vector.shape == (COND_DIM_V11,)
     assert dense.onset_target.shape == (400,)
     assert dense.sv_target.shape == (400,)
 
@@ -145,3 +149,32 @@ def test_corrupted_overlap_removed_and_tail_plus_tap_preserved() -> None:
     assert int(seq.lane_states[idx_1000, 1].item()) == STATE_LN_TAIL
     assert int(seq.lane_states[idx_1000, 2].item()) == STATE_TAP
     assert int(seq.lane_states[idx_1000, 3].item()) == STATE_EMPTY
+
+
+def test_optional_condition_vector_and_dropout() -> None:
+    empty_cond = build_condition_vector(keycount=4)
+    assert empty_cond.vector.shape == (COND_DIM_V11,)
+    assert float(empty_cond.vector.abs().sum().item()) == 0.0
+
+    full_cond = build_condition_vector(
+        keycount=4,
+        star_rating=5.5,
+        dan_numeric=7.2,
+        dan_is_ln=False,
+        ln_ratio=0.12,
+        mode_tag="RC",
+        core_patterns={"Stream": 0.4, "Chordstream": 0.6},
+        subtype_patterns={"Jumpstream": 0.7, "Handstream": 0.3},
+        sv_mode="none",
+        nps=12.0,
+        chord_density=0.25,
+        traits={"tournament": True},
+    )
+    for lo, hi in COND_GROUPS.values():
+        assert full_cond.vector[hi - 1].item() == 1.0
+
+    dropped_all = apply_condition_dropout(full_cond.vector, group_drop_prob=0.0, full_drop_prob=1.0)
+    assert float(dropped_all.abs().sum().item()) == 0.0
+
+    dropped_groups = apply_condition_dropout(full_cond.vector, group_drop_prob=1.0, full_drop_prob=0.0)
+    assert float(dropped_groups.abs().sum().item()) == 0.0

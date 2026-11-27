@@ -1,14 +1,32 @@
 """Protocol layer: .osu parser/serializer, state machine, events, and audio features."""
 
-from .audio_features import AudioFeatureExtractor
-from .events import beatmap_to_events, events_to_beatmap, mirror_event_sequence
+from .audio_features import (
+    AudioFeatureExtractor,
+    decode_audio_ffmpeg,
+    dequantize_audio_int8,
+    quantize_audio_int8,
+)
+from .events import (
+    apply_condition_dropout,
+    beatmap_to_events,
+    build_condition_vector,
+    events_to_beatmap,
+    mirror_event_sequence,
+)
 from .osu_parser import parse_osu_file, parse_osu_text, serialize_osu, write_osu_file
 from .schema import (
+    COND_DIM_V11,
+    COND_GROUPS,
+    CORE_PATTERN_NAMES,
+    MODE_TAG_NAMES,
     NUM_STATES,
     STATE_EMPTY,
     STATE_LN_HEAD,
     STATE_LN_TAIL,
     STATE_TAP,
+    SUBTYPE_PATTERN_NAMES,
+    SV_MODE_NAMES,
+    TRAIT_NAMES,
     ConditionVector,
     DenseTargets,
     EventSequence,
@@ -29,6 +47,13 @@ __all__ = [
     "STATE_LN_HEAD",
     "STATE_LN_TAIL",
     "NUM_STATES",
+    "COND_DIM_V11",
+    "COND_GROUPS",
+    "MODE_TAG_NAMES",
+    "CORE_PATTERN_NAMES",
+    "SUBTYPE_PATTERN_NAMES",
+    "SV_MODE_NAMES",
+    "TRAIT_NAMES",
     "TimingPoint",
     "ManiaNote",
     "ManiaBeatmap",
@@ -43,8 +68,13 @@ __all__ = [
     "apply_legality_mask",
     "step_ln_state",
     "validate_event_sequence",
+    "build_condition_vector",
+    "apply_condition_dropout",
     "beatmap_to_events",
     "events_to_beatmap",
     "mirror_event_sequence",
     "AudioFeatureExtractor",
+    "decode_audio_ffmpeg",
+    "quantize_audio_int8",
+    "dequantize_audio_int8",
 ]

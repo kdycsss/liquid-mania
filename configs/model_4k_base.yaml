@@ -6,7 +6,7 @@ protocol:
   n_chroma_bands: 24
   n_flux_bands: 24
   audio_dim: 128
-  cond_dim: 12
+  cond_dim: 57
   onset_sigma_frames: 1.5
   min_dt_sec: 0.005
   max_dt_sec: 4.0

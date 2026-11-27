@@ -78,6 +78,7 @@ class HybridLiquidManiaNet(nn.Module):
         active_ln_mask: torch.Tensor,
         ln_held_sec: torch.Tensor,
         event_mask: torch.Tensor | None = None,
+        scheduled_sampling_prob: float = 0.0,
     ) -> dict[str, torch.Tensor]:
         cond_emb = self.cond_encoder(cond_vec, keycount)
         enc_out = self.encoder(audio_feat, cond_emb, frame_mask=frame_mask)
@@ -93,6 +94,7 @@ class HybridLiquidManiaNet(nn.Module):
             active_ln_mask=active_ln_mask,
             ln_held_sec=ln_held_sec,
             event_mask=event_mask,
+            scheduled_sampling_prob=scheduled_sampling_prob,
         )
         return {
             **stage_a,

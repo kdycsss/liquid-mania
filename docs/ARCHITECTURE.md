@@ -19,7 +19,8 @@
 ## 2. 模块逐层设计与张量流
 
 ### 2.1 条件编码与 FiLM 零增量时间常数调制 (`conditioning.py`)
-* 输入：`cond_vec (B, 12)` + `keycount (B,)`。
+* 输入：`cond_vec (B, 57)`（含 7 组可留空条件及存在掩码）+ `keycount (B,)`。
+* 训练期启用 `Condition Dropout`（`p = 0.2`），使推理时任意条件留空均可退化为 `auto`。
 * `ConditionEncoder` 输出 `cond_emb (B, D_cond)`（默认 `D_cond = 128`）。
 * 在编码器的每一个 Conv Block 和 Onset Head 中，通过 **Zero-Initialized FiLM** 生成 $(\gamma, \beta)$ 并作用于特征：
   $$y = x \odot (1 + \gamma) + \beta$$

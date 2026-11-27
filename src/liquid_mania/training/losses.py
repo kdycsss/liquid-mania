@@ -1,4 +1,4 @@
-"""Multi-task losses and ergonomic diagnostics for Hybrid Liquid-ManiaNet."""
+"""Multi-task losses (focal, windowed onset density, legality-masked label-smoothed CE) and diagnostics."""
 
 from __future__ import annotations
 
@@ -7,8 +7,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from ..config import TrainConfig
-from ..protocol.schema import NUM_STATES, STATE_EMPTY, STATE_LN_HEAD, STATE_LN_TAIL, STATE_TAP
-from ..protocol.state_machine import apply_legality_mask
+from ..protocol.schema import NUM_STATES, STATE_LN_HEAD, STATE_TAP
+from ..protocol.state_machine import apply_legality_mask, compute_legality_mask
 
 
 def soft_binary_focal_loss(
@@ -30,14 +30,43 @@ def soft_binary_focal_loss(
     return focal.mean()
 
 
+def masked_label_smoothed_ce(
+    masked_logits: torch.Tensor,
+    targets: torch.Tensor,
+    legal_mask: torch.Tensor,
+    class_weights: torch.Tensor,
+    label_smoothing: float = 0.0,
+) -> torch.Tensor:
+    """Cross-entropy distributing label smoothing strictly across legal state-machine classes."""
+    if label_smoothing <= 0.0:
+        return F.cross_entropy(masked_logits, targets, weight=class_weights, reduction="mean")
+
+    log_probs = F.log_softmax(masked_logits, dim=-1)
+    n_legal = legal_mask.sum(dim=-1, keepdim=True).to(masked_logits.dtype).clamp(min=1.0)
+    smooth_val = label_smoothing / n_legal
+    smooth_dist = torch.where(legal_mask, smooth_val, torch.zeros_like(smooth_val))
+    one_hot = F.one_hot(targets, num_classes=NUM_STATES).to(masked_logits.dtype)
+    target_dist = (1.0 - label_smoothing) * one_hot + smooth_dist
+
+    safe_prod = torch.where(legal_mask, target_dist * log_probs, torch.zeros_like(log_probs))
+    per_sample = -safe_prod.sum(dim=-1)
+    sample_weights = class_weights[targets]
+    return (per_sample * sample_weights).sum() / sample_weights.sum().clamp(min=1e-6)
+
+
 class LiquidManiaLoss(nn.Module):
-    """Combined Stage A (onset/density/SV) + Stage B (masked lane CE) loss."""
+    """Combined Stage A (onset/count/density/SV) + Stage B (masked smoothed lane CE) loss."""
 
     def __init__(self, cfg: TrainConfig | None = None) -> None:
         super().__init__()
         self.cfg = cfg or TrainConfig()
         class_weights = torch.tensor(
-            [self.cfg.empty_class_weight, 1.0, 1.0, 1.0],
+            [
+                self.cfg.empty_class_weight,
+                1.0,
+                self.cfg.ln_head_class_weight,
+                self.cfg.ln_tail_class_weight,
+            ],
             dtype=torch.float32,
         )
         self.register_buffer("class_weights", class_weights, persistent=False)
@@ -52,12 +81,19 @@ class LiquidManiaLoss(nn.Module):
         f_mask_f = frame_mask.to(torch.float32)
         f_denom = f_mask_f.sum().clamp(min=1.0)
 
-        # Stage A losses
-        onset_loss = soft_binary_focal_loss(
-            outputs["onset_logits"].float(),
-            batch["onset_target"].float(),
-            mask=frame_mask,
-        )
+        # Stage A frame losses
+        onset_logits = outputs["onset_logits"].float()
+        onset_target = batch["onset_target"].float()
+        onset_loss = soft_binary_focal_loss(onset_logits, onset_target, mask=frame_mask)
+
+        # Stage A 2-second windowed onset density/count alignment
+        t_len = onset_logits.shape[1]
+        win = min(200, max(1, t_len))
+        stride = min(100, win)
+        pred_win = F.avg_pool1d((torch.sigmoid(onset_logits) * f_mask_f).unsqueeze(1), kernel_size=win, stride=stride)
+        tgt_win = F.avg_pool1d((onset_target * f_mask_f).unsqueeze(1), kernel_size=win, stride=stride)
+        onset_count_loss = F.smooth_l1_loss(pred_win, tgt_win, reduction="mean")
+
         density_loss = (
             F.smooth_l1_loss(
                 outputs["density_pred"].float(),
@@ -76,25 +112,28 @@ class LiquidManiaLoss(nn.Module):
         ).sum() / f_denom
 
         # Stage B lane classification loss (masked by state machine legality & active keycount)
-        lane_logits = outputs["lane_logits"].float()  # (B, N, K_max, 4)
+        lane_logits = outputs["lane_logits"].float()
         bsz, n_len, max_k, _ = lane_logits.shape
         masked_logits = apply_legality_mask(lane_logits, batch["active_ln_mask"])
+        legal_mask = compute_legality_mask(batch["active_ln_mask"])
 
-        lane_targets = batch["lane_states"]  # (B, N, K_max)
-        keycount = batch["keycount"]  # (B,)
+        lane_targets = batch["lane_states"]
+        keycount = batch["keycount"]
         lane_idx = torch.arange(max_k, device=lane_logits.device)[None, None, :]
         valid_lane = (lane_idx < keycount[:, None, None]) & event_mask.unsqueeze(-1)
 
         flat_logits = masked_logits.view(-1, NUM_STATES)
         flat_targets = lane_targets.view(-1)
+        flat_legal = legal_mask.view(-1, NUM_STATES)
         flat_valid = valid_lane.view(-1)
 
         if flat_valid.any():
-            ce_per = F.cross_entropy(
-                flat_logits[flat_valid],
-                flat_targets[flat_valid],
-                weight=self.class_weights.to(flat_logits.device),
-                reduction="mean",
+            ce_per = masked_label_smoothed_ce(
+                masked_logits=flat_logits[flat_valid],
+                targets=flat_targets[flat_valid],
+                legal_mask=flat_legal[flat_valid],
+                class_weights=self.class_weights.to(flat_logits.device),
+                label_smoothing=self.cfg.label_smoothing,
             )
         else:
             ce_per = lane_logits.sum() * 0.0
@@ -102,6 +141,7 @@ class LiquidManiaLoss(nn.Module):
         w = self.cfg.loss_weights
         total = (
             w.onset * onset_loss
+            + w.onset_count * onset_count_loss
             + w.density * density_loss
             + w.sv * sv_loss
             + w.lane * ce_per
@@ -133,6 +173,7 @@ class LiquidManiaLoss(nn.Module):
         metrics = {
             "loss_total": float(total.item()),
             "loss_onset": float(onset_loss.item()),
+            "loss_onset_count": float(onset_count_loss.item()),
             "loss_density": float(density_loss.item()),
             "loss_sv": float(sv_loss.item()),
             "loss_lane": float(ce_per.item()),

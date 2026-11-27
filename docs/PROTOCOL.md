@@ -1,4 +1,4 @@
-# Liquid-Mania Data, Feature, Event & Serialization Protocol v1.0
+# Liquid-Mania Data, Feature, Event & Serialization Protocol v1.1
 
 本协议定义了从原始 `osu!lazer` / `.osu (v14)` 谱面与音频到模型张量、分片存储以及推理导出 `.osu` 的全链路严格契约。所有编码、清洗、训练与推理代码必须严格遵守本协议，确保零格式漂移与 100% 谱面合法性。
 
@@ -6,14 +6,14 @@
 
 ## 1. 音频特征协议 (`AudioFeatureTensor`)
 
-为了避免在 Colab 训练时实时解码 MP3/OGG 产生严重的 Drive IO 与 CPU 瓶颈，所有音频必须在本地预提取为固定 **100.0 Hz**（`10.0 ms / frame`）的 `float16` 张量：
+为了避免在 Colab 训练时实时解码 MP3/OGG 产生严重的 Drive IO 与 CPU 瓶颈，所有音频必须在本地预提取为固定 **100.0 Hz**（`10.0 ms / frame`）的声学张量，并支持 **per-channel `int8` 量化存储**（体积减半、加载反量化误差 `< 1%`）或无损 `float16` 存储：
 
 | 参数 | 规范值 | 说明 |
 | :--- | :--- | :--- |
 | 采样率 `sample_rate` | `24000 Hz` | 单声道混音（多声道均值降维） |
 | 帧移 `hop_length` | `240` 采样点 | 精确对应 `240 / 24000 = 0.010 s`（`100.0 Hz`） |
 | 窗长 `n_fft` | `1024` | Hann 窗，中心填充 `center=True` |
-| 总通道数 `D_audio` | **`128`** | 存储格式 `torch.float16`，shape `(T, 128)` |
+| 总通道数 `D_audio` | **`128`** | 落盘支持 `int8` (`audio_feat_i8 + scale + zero`) 或 `float16` |
 
 128 维通道构成（全部基于纯 PyTorch + `torchaudio` 计算，不依赖 `librosa`）：
 1. **Channels `[0:80]` — Log-Mel 频谱（80 维）**：`f_min = 20 Hz`，`f_max = 11000 Hz`，取 $\log(\text{clamp}(\text{mel}, 10^{-5}))$，负责刻画感知响度与音色轮廓。
@@ -25,19 +25,19 @@
 
 ---
 
-## 2. 全局条件向量 (`ConditionVector`, `D_cond = 12`)
+## 2. 全局条件向量 (`ConditionVector`, `D_cond = 57`)
 
-每张谱面携带一个 `float32` 向量 `cond_vec (12,)`（用于 FiLM 动态调制网络时间常数）以及离散整数 `keycount`（用于独立 Embedding 查表）：
+Protocol v1.1 去除 MSD 与年代参数，将条件向量扩展为 **7 个可独立留空（`auto`）的条件组**，共 `57` 维（每组末尾均带 `has_*` 存在掩码位，训练期配合 Condition Dropout）：
 
-| 索引 | 字段 | 归一化方式 | 说明 |
-| :--- | :--- | :--- | :--- |
-| `0` | `keycount_norm` | `K / 10.0` | 键位数归一化（4K→0.4, 7K→0.7） |
-| `1` | `star_rating_norm` | `clamp(SR, 0, 15) / 10.0` | 目标或标注星级 |
-| `2` | `nps_norm` | `clamp(NPS, 0, 60) / 30.0` | 平均每秒物量（Notes Per Second） |
-| `3` | `ln_ratio` | `num_ln / max(total_notes, 1)` | 长条比例 $[0, 1]$ |
-| `4` | `chord_density` | `mean(notes_per_event - 1) / max(K - 1, 1)` | 多押密集度 $[0, 1]$ |
-| `5` | `bpm_log_norm` | `log2(clamp(main_bpm, 30, 480) / 120.0)` | 主 BPM 对数尺度 |
-| `6..11` | `style_6d` | 6 维概率/强度向量 $[0, 1]^6$ | `[stream, jumpstream, handstream, chordjack, technical, stamina]` |
+| 切片范围 | 条件组 | 维度构成 | 说明与数据源 |
+| :--- | :--- | :---: | :--- |
+| `[0:2]` | `sr` | `osu_sr / 10.0`, `has_sr` | 目标星级（`client.realm` 官方 `StarRating`） |
+| `[2:5]` | `dan` | `dan_numeric / 20.0`, `dan_is_ln`, `has_dan` | 连续段位滑条（`osumania_map_analyser` `runMixedEstimatorFromText`） |
+| `[5:11]` | `ln` | `ln_ratio`, `mode_4d (RC/HB/Mix/LN)`, `has_ln` | 长条比例与模式标签 |
+| `[11:46]` | `pattern` | `core_6d`, `subtype_28d (17 RC + 11 LN)`, `has_pattern` | 与 `osumania_map_analyser` `js/patterns/` 1:1 对齐的 6 大类与 28 细分键型 |
+| `[46:50]` | `sv` | `sv_mode_3d (none/subtle/dynamic)`, `has_sv` | 变速强度 |
+| `[50:53]` | `density` | `nps / 30.0`, `chord_density`, `has_density` | 平均每秒物量与多押密集度 |
+| `[53:57]` | `trait` | `trait_3d (tournament/ln_practice/vibro_or_sv)`, `has_trait` | 赛图、LN 专项练习与高特质标记 |
 
 ---
 

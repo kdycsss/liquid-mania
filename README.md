@@ -29,22 +29,28 @@ flowchart TD
 ```text
 liquid-mania/
 ├── configs/
-│   ├── model_4k_base.yaml       # ~15M 参数 4K 甜点配置 (适配 Colab L4 / 本地 CPU 秒生成)
+│   ├── model_4k_base.yaml       # ~11M 参数 4K 甜点配置 (128维混合音频, 57维v1.1条件)
+│   ├── model_4k_stems.yaml      # 可选 4-Stem 分音轨配置 (192维: 128混合 + 64分轨)
 │   ├── model_7k_base.yaml       # 7K 扩展配置
-│   └── train_colab_l4.yaml      # Colab Pro L4 bf16 训练与 200 CU 预算配置
+│   └── train_colab_l4.yaml      # Colab Pro L4 bf16/EMA/Scheduled-Sampling 训练配置
 ├── docs/
-│   ├── PROTOCOL.md              # 数据、声学特征、稀疏事件序列与 .osu 序列化完整协议 v1.0
+│   ├── PROTOCOL.md              # Protocol v1.1: 100Hz int8/fp16特征、57维可留空条件与合法性协议
 │   └── ARCHITECTURE.md          # Hybrid Liquid-ManiaNet v1.0 数学原理与张量维度规范
 ├── notebooks/
 │   └── train_colab_l4.ipynb     # Google Colab Pro L4 一键挂载/拷贝分片/bf16 训练笔记本
+├── scripts/
+│   └── clean_lazer_4k.py        # osu!lazer 4K 清洗、MMA打标与 int8 分片脚本
+├── tools/
+│   ├── lazer_index/             # .NET 8 只读 client.realm 索引器
+│   └── mma_bridge/              # Node.js 无头桥接 LeoBlackMT/osumania_map_analyser (段位+28键型)
 ├── src/liquid_mania/
 │   ├── config.py                # YAML & Dataclass 配置系统
-│   ├── protocol/                # .osu v14 解析/序列化、状态机 Mask、事件转换、100Hz 音频特征提取
-│   ├── data/                    # 按曲目分组的 .pt 分片读写与 DataLoader (含随机镜像增强)
+│   ├── protocol/                # .osu v14 解析/序列化、状态机 Mask、v1.1 条件向量、100Hz 音频/Stem 特征
+│   ├── data/                    # 按曲目分组的 int8/fp16 分片读写与时间拉伸/SpecAugment DataLoader
 │   ├── model/                   # FiLM、LFM2 风格编码器、Onset/SV 头、CfC 解码器与主模型
-│   ├── training/                # Focal/SmoothL1/Masked-CE 损失、手部人体工学指标、bf16 Trainer
-│   └── inference/               # CLI 推理脚本 (`liquid-mania-gen`)
-└── tests/                       # 协议往返、状态机、前反向梯度与端到端过拟合测试
+│   ├── training/                # 合法性掩码平滑CE、窗口计数对齐、EMA 与 Scheduled Sampling Trainer
+│   └── inference/               # CLI 推理脚本 (`liquid-mania-gen`, 所有风格/段位参数支持留空 auto)
+└── tests/                       # 协议往返、状态机、前反向梯度、清洗管线与 EMA/增强测试
 ```
 
 ---

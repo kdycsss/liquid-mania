@@ -1,18 +1,25 @@
-"""Conversions between ManiaBeatmap, sparse EventSequence, DenseTargets, and ConditionVector."""
+"""Conversions between ManiaBeatmap, sparse EventSequence, DenseTargets, and Protocol v1.1 ConditionVector."""
 
 from __future__ import annotations
 
 import math
+from typing import Any, Mapping
 
 import numpy as np
 import torch
 
 from ..config import ProtocolConfig
 from .schema import (
+    COND_DIM_V11,
+    COND_GROUPS,
+    CORE_PATTERN_NAMES,
+    MODE_TAG_NAMES,
     STATE_EMPTY,
     STATE_LN_HEAD,
     STATE_LN_TAIL,
     STATE_TAP,
+    SUBTYPE_PATTERN_NAMES,
+    SV_MODE_NAMES,
     ConditionVector,
     DenseTargets,
     EventSequence,
@@ -35,25 +42,6 @@ def _compute_bpm_at_times(timing_points: list[TimingPoint], timestamps_ms: np.nd
     return red_bpms[idx]
 
 
-def _estimate_main_bpm(timing_points: list[TimingPoint], duration_ms: int) -> float:
-    redlines = sorted(
-        [tp for tp in timing_points if tp.uninherited and tp.beat_length > 0],
-        key=lambda tp: tp.time_ms,
-    )
-    if not redlines:
-        return 120.0
-    if len(redlines) == 1:
-        return float(60000.0 / redlines[0].beat_length)
-
-    durations: dict[float, float] = {}
-    for i, tp in enumerate(redlines):
-        next_t = redlines[i + 1].time_ms if i + 1 < len(redlines) else float(duration_ms)
-        span = max(0.0, next_t - max(0.0, tp.time_ms))
-        bpm = round(60000.0 / tp.beat_length, 2)
-        durations[bpm] = durations.get(bpm, 0.0) + span
-    return float(max(durations.items(), key=lambda kv: kv[1])[0])
-
-
 def _compute_sv_curve(timing_points: list[TimingPoint], num_frames: int, fps: float) -> torch.Tensor:
     """Compute piecewise-constant log(sv_multiplier) curve at 100Hz."""
     sv_log = np.zeros(num_frames, dtype=np.float32)
@@ -61,7 +49,6 @@ def _compute_sv_curve(timing_points: list[TimingPoint], num_frames: int, fps: fl
     for tp in sorted_tps:
         frame = int(np.clip(round(tp.time_ms * fps / 1000.0), 0, max(0, num_frames - 1)))
         if tp.uninherited:
-            # Redline resets SV multiplier to 1.0 unless followed by a greenline at same timestamp.
             sv_log[frame:] = 0.0
         elif tp.beat_length < 0:
             sv_mult = max(0.1, min(10.0, -100.0 / tp.beat_length))
@@ -69,85 +56,178 @@ def _compute_sv_curve(timing_points: list[TimingPoint], num_frames: int, fps: fl
     return torch.from_numpy(sv_log)
 
 
-def _compute_heuristic_style_6d(
-    lane_states: torch.Tensor,
-    dt_sec: torch.Tensor,
-    keycount: int,
-) -> tuple[float, float, float, float, float, float]:
-    """Compute heuristic 6D style distribution [stream, jumpstream, handstream, chordjack, technical, stamina]."""
+def _infer_sv_mode(timing_points: list[TimingPoint], sv_target: torch.Tensor, sv_amount: float | None = None) -> str:
+    n_green = sum(1 for tp in timing_points if not tp.uninherited and tp.beat_length < 0)
+    sv_std = float(sv_target.std().item()) if sv_target.numel() > 1 else 0.0
+    if sv_amount is not None and sv_amount >= 2000.0:
+        return "dynamic"
+    if n_green == 0 or sv_std < 0.03:
+        return "none"
+    if sv_std >= 0.25 or n_green >= 80:
+        return "dynamic"
+    return "subtle"
+
+
+def _infer_mode_tag(beatmap: ManiaBeatmap, ln_ratio: float) -> str:
+    if ln_ratio <= 0.15:
+        return "RC"
+    if ln_ratio >= 0.90:
+        return "LN"
+    # Check HB rows (simultaneous LN start and normal tap)
+    by_time: dict[int, list[bool]] = {}
+    for n in beatmap.notes:
+        by_time.setdefault(n.start_time_ms, []).append(n.is_ln)
+    if by_time:
+        hb_rows = sum(1 for flags in by_time.values() if any(flags) and not all(flags))
+        if (hb_rows / len(by_time)) >= 0.10:
+            return "HB"
+    return "Mix"
+
+
+def _fallback_core_6d(lane_states: torch.Tensor, dt_sec: torch.Tensor) -> dict[str, float]:
+    """Lightweight fallback core_6d when osumania_map_analyser metrics are absent."""
     if lane_states.shape[0] == 0:
-        return (1.0, 0.0, 0.0, 0.0, 0.0, 0.0)
-
-    active_hits = ((lane_states == STATE_TAP) | (lane_states == STATE_LN_HEAD)).sum(dim=-1).float()
-    n_events = max(1, int((active_hits > 0).sum().item()))
-    singles = float((active_hits == 1).sum().item()) / n_events
-    jumps = float((active_hits == 2).sum().item()) / n_events
-    hands = float((active_hits >= 3).sum().item()) / n_events
-
-    # Consecutive same-lane hits indicate jacks/chordjacks.
+        return {name: 0.0 for name in CORE_PATTERN_NAMES}
     hit_mask = (lane_states == STATE_TAP) | (lane_states == STATE_LN_HEAD)
-    same_lane_next = (hit_mask[1:] & hit_mask[:-1]).any(dim=-1).float().mean().item() if len(hit_mask) > 1 else 0.0
-    dt_std = float(dt_sec.std().item()) if len(dt_sec) > 1 else 0.0
-    total_sec = float(dt_sec.sum().item())
+    hits_per_ev = hit_mask.sum(dim=-1).float()
+    n_ev = max(1, int((hits_per_ev > 0).sum().item()))
+    singles = float((hits_per_ev == 1).sum().item()) / n_ev
+    chords = float((hits_per_ev >= 2).sum().item()) / n_ev
+    same_next = (hit_mask[1:] & hit_mask[:-1]).any(dim=-1).float().mean().item() if len(hit_mask) > 1 else 0.0
+    ln_frac = float((lane_states == STATE_LN_HEAD).sum().item()) / max(1.0, float(hits_per_ev.sum().item()))
 
-    stream = singles * max(0.1, 1.0 - same_lane_next)
-    jumpstream = jumps * (1.0 - same_lane_next * 0.5)
-    handstream = hands * (1.0 - same_lane_next * 0.5)
-    chordjack = same_lane_next * (0.4 + 0.6 * min(1.0, (jumps + hands) * 1.5))
-    technical = min(1.0, dt_std * 2.5) * 0.6 + float((lane_states == STATE_LN_HEAD).sum().item()) / max(1.0, active_hits.sum().item()) * 0.4
-    stamina = min(1.0, total_sec / 180.0) * min(1.0, (n_events / max(1.0, total_sec)) / 10.0)
-
-    raw = np.array([stream, jumpstream, handstream, chordjack, technical, stamina], dtype=np.float32)
-    raw = np.clip(raw, 0.0, 1.0)
-    s = float(raw.sum())
-    if s > 1e-6:
-        raw = raw / s
-    else:
-        raw = np.array([1.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32)
-    return tuple(float(x) for x in raw)  # type: ignore[return-value]
+    vals = {
+        "Stream": singles * max(0.1, 1.0 - same_next),
+        "Chordstream": chords * max(0.1, 1.0 - same_next * 0.5),
+        "Jacks": same_next,
+        "Coordination": ln_frac * 0.5,
+        "Density": ln_frac * 0.5,
+        "Wildcard": min(1.0, float(dt_sec.std().item()) * 2.0) if len(dt_sec) > 1 else 0.0,
+    }
+    total = sum(vals.values())
+    if total > 1e-6:
+        return {k: v / total for k, v in vals.items()}
+    return {k: (1.0 if k == "Stream" else 0.0) for k in CORE_PATTERN_NAMES}
 
 
 def build_condition_vector(
     keycount: int,
-    star_rating: float,
-    nps: float,
-    ln_ratio: float,
-    chord_density: float,
-    main_bpm: float,
-    style_6d: tuple[float, float, float, float, float, float],
+    star_rating: float | None = None,
+    dan_numeric: float | None = None,
+    dan_is_ln: bool | None = None,
+    ln_ratio: float | None = None,
+    mode_tag: str | None = None,
+    core_patterns: Mapping[str, float] | None = None,
+    subtype_patterns: Mapping[str, float] | None = None,
+    sv_mode: str | None = None,
+    nps: float | None = None,
+    chord_density: float | None = None,
+    traits: Mapping[str, bool] | None = None,
 ) -> ConditionVector:
-    """Pack global chart controls into normalized 12-dim ConditionVector."""
-    bpm_clamped = max(30.0, min(480.0, float(main_bpm)))
-    vec = torch.tensor(
-        [
-            float(keycount) / 10.0,
-            max(0.0, min(15.0, float(star_rating))) / 10.0,
-            max(0.0, min(60.0, float(nps))) / 30.0,
-            max(0.0, min(1.0, float(ln_ratio))),
-            max(0.0, min(1.0, float(chord_density))),
-            math.log2(bpm_clamped / 120.0),
-            *[max(0.0, min(1.0, float(x))) for x in style_6d],
-        ],
-        dtype=torch.float32,
-    )
+    """Pack optional Protocol v1.1 controls into a 57-dim vector with per-group presence flags."""
+    vec = torch.zeros(COND_DIM_V11, dtype=torch.float32)
+
+    # 1. sr [0:2]
+    if star_rating is not None:
+        vec[0] = max(0.0, min(15.0, float(star_rating))) / 10.0
+        vec[1] = 1.0
+
+    # 2. dan [2:5]
+    if dan_numeric is not None:
+        vec[2] = max(0.0, min(30.0, float(dan_numeric))) / 20.0
+        vec[3] = 1.0 if dan_is_ln else 0.0
+        vec[4] = 1.0
+
+    # 3. ln & mode [5:11]
+    if ln_ratio is not None or mode_tag is not None:
+        lr = 0.0 if ln_ratio is None else max(0.0, min(1.0, float(ln_ratio)))
+        vec[5] = lr
+        if mode_tag is not None:
+            m_upper = mode_tag.strip().lower()
+            for idx, name in enumerate(MODE_TAG_NAMES):
+                if name.lower() == m_upper:
+                    vec[6 + idx] = 1.0
+        else:
+            # Infer mode from ln_ratio
+            if lr <= 0.15:
+                vec[6] = 1.0  # RC
+            elif lr >= 0.90:
+                vec[9] = 1.0  # LN
+            else:
+                vec[8] = 1.0  # Mix
+        vec[10] = 1.0
+
+    # 4. patterns [11:46] (6 core + 28 subtype + 1 flag)
+    if core_patterns is not None or subtype_patterns is not None:
+        if core_patterns:
+            for i, name in enumerate(CORE_PATTERN_NAMES):
+                vec[11 + i] = max(0.0, min(1.0, float(core_patterns.get(name, 0.0))))
+        if subtype_patterns:
+            for i, name in enumerate(SUBTYPE_PATTERN_NAMES):
+                vec[17 + i] = max(0.0, min(1.0, float(subtype_patterns.get(name, 0.0))))
+        vec[45] = 1.0
+
+    # 5. sv [46:50]
+    if sv_mode is not None:
+        s_low = sv_mode.strip().lower()
+        for i, name in enumerate(SV_MODE_NAMES):
+            if name == s_low:
+                vec[46 + i] = 1.0
+        vec[49] = 1.0
+
+    # 6. density [50:53]
+    if nps is not None or chord_density is not None:
+        vec[50] = max(0.0, min(60.0, float(nps or 0.0))) / 30.0
+        vec[51] = max(0.0, min(1.0, float(chord_density or 0.0)))
+        vec[52] = 1.0
+
+    # 7. traits [53:57]
+    if traits is not None:
+        vec[53] = 1.0 if traits.get("tournament", False) else 0.0
+        vec[54] = 1.0 if traits.get("ln_practice", False) else 0.0
+        vec[55] = 1.0 if traits.get("vibro_or_sv", False) else 0.0
+        vec[56] = 1.0
+
     return ConditionVector(
         keycount=keycount,
         vector=vec,
-        star_rating=float(star_rating),
-        nps=float(nps),
-        ln_ratio=float(ln_ratio),
-        chord_density=float(chord_density),
-        main_bpm=float(main_bpm),
-        style_6d=style_6d,
+        star_rating=star_rating,
+        dan_numeric=dan_numeric,
+        dan_is_ln=dan_is_ln,
+        ln_ratio=ln_ratio,
+        mode_tag=mode_tag,
+        sv_mode=sv_mode,
+        nps=nps,
+        chord_density=chord_density,
     )
+
+
+def apply_condition_dropout(
+    cond_vec: torch.Tensor,
+    group_drop_prob: float = 0.2,
+    full_drop_prob: float = 0.1,
+) -> torch.Tensor:
+    """Randomly mask optional condition groups (including presence flags) for auto-mode robustness."""
+    out = cond_vec.clone()
+    if full_drop_prob > 0.0 and torch.rand(1).item() < full_drop_prob:
+        out.zero_()
+        return out
+
+    if group_drop_prob > 0.0:
+        for lo, hi in COND_GROUPS.values():
+            if torch.rand(1).item() < group_drop_prob:
+                out[..., lo:hi] = 0.0
+    return out
 
 
 def beatmap_to_events(
     beatmap: ManiaBeatmap,
     num_frames: int,
     cfg: ProtocolConfig | None = None,
+    mma_metrics: Mapping[str, Any] | None = None,
+    traits: Mapping[str, bool] | None = None,
 ) -> tuple[EventSequence, DenseTargets, ConditionVector]:
-    """Convert a ManiaBeatmap into sparse EventSequence, Stage-A DenseTargets, and ConditionVector."""
+    """Convert ManiaBeatmap into sparse EventSequence, Stage-A DenseTargets, and v1.1 ConditionVector."""
     cfg = cfg or ProtocolConfig()
     k = beatmap.keycount
     fps = cfg.fps
@@ -175,7 +255,6 @@ def beatmap_to_events(
         else:
             lane_states_np[s_idx, n.lane] = STATE_TAP
 
-    # Compute dt_sec and dt_beats
     dt_sec_np = np.empty(n_events, dtype=np.float32)
     dt_sec_np[0] = float(np.clip(timestamps_np[0] / 1000.0, cfg.min_dt_sec, 2.0))
     if n_events > 1:
@@ -185,7 +264,6 @@ def beatmap_to_events(
     local_bpms = _compute_bpm_at_times(beatmap.timing_points, timestamps_np)
     dt_beats_np = dt_sec_np * (local_bpms / 60.0)
 
-    # Track entering active_ln_mask and ln_held_sec
     active_ln_np = np.zeros((n_events, k), dtype=np.float32)
     ln_held_np = np.zeros((n_events, k), dtype=np.float32)
     holding = np.zeros(k, dtype=bool)
@@ -207,7 +285,11 @@ def beatmap_to_events(
                 holding[lane] = False
                 held_start_ms[lane] = 0
 
-    frame_idx_np = np.clip(np.round(timestamps_np.astype(np.float32) * fps / 1000.0).astype(np.int32), 0, max(0, num_frames - 1))
+    frame_idx_np = np.clip(
+        np.round(timestamps_np.astype(np.float32) * fps / 1000.0).astype(np.int32),
+        0,
+        max(0, num_frames - 1),
+    )
 
     seq = EventSequence(
         keycount=k,
@@ -220,7 +302,7 @@ def beatmap_to_events(
         ln_held_sec=torch.from_numpy(ln_held_np),
     )
 
-    # Build Stage A DenseTargets (100Hz)
+    # Stage A DenseTargets (100Hz)
     onset_np = np.zeros(num_frames, dtype=np.float32)
     density_np = np.zeros(num_frames, dtype=np.float32)
     sigma = cfg.onset_sigma_frames
@@ -245,20 +327,63 @@ def beatmap_to_events(
         sv_target=sv_target,
     )
 
-    # Build ConditionVector
+    # Condition stats & MMA alignment
     total_notes = len(beatmap.notes)
     num_ln = sum(1 for n in beatmap.notes if n.is_ln)
     span_sec = max(1.0, float(timestamps_np[-1] - timestamps_np[0]) / 1000.0)
     nps = float(total_notes) / span_sec
-    ln_ratio = float(num_ln) / float(max(1, total_notes))
+    raw_ln_ratio = float(num_ln) / float(max(1, total_notes))
     hit_per_event = ((lane_states_np == STATE_TAP) | (lane_states_np == STATE_LN_HEAD)).sum(axis=1)
     hit_events = hit_per_event[hit_per_event > 0]
     chord_density = float(np.mean(hit_events - 1) / max(1, k - 1)) if len(hit_events) > 0 else 0.0
-    main_bpm = _estimate_main_bpm(beatmap.timing_points, int(num_frames * 1000.0 / fps))
-    sr = float(beatmap.star_rating) if beatmap.star_rating is not None else min(12.0, 0.45 * nps + 0.5)
-    style_6d = _compute_heuristic_style_6d(seq.lane_states, seq.dt_sec, k)
-    cond = build_condition_vector(k, sr, nps, ln_ratio, chord_density, main_bpm, style_6d)
 
+    sr = float(beatmap.star_rating) if beatmap.star_rating is not None else min(12.0, 0.45 * nps + 0.5)
+
+    if mma_metrics and mma_metrics.get("ok", True):
+        dan_num = mma_metrics.get("dan_numeric")
+        dan_numeric = float(dan_num) if dan_num is not None else None
+        dan_is_ln = bool(mma_metrics.get("dan_is_ln", raw_ln_ratio > 0.15))
+        ln_ratio = float(mma_metrics.get("ln_ratio", raw_ln_ratio))
+        mode_tag = str(mma_metrics.get("mode_tag", _infer_mode_tag(beatmap, ln_ratio)))
+        core_patterns = mma_metrics.get("core_6d") or _fallback_core_6d(seq.lane_states, seq.dt_sec)
+        subtype_patterns = mma_metrics.get("subtype_28d")
+        sv_amount = float(mma_metrics.get("sv_amount", 0.0))
+        is_vibro = bool(mma_metrics.get("is_vibro", False))
+    else:
+        dan_numeric = None
+        dan_is_ln = None
+        ln_ratio = raw_ln_ratio
+        mode_tag = _infer_mode_tag(beatmap, ln_ratio)
+        core_patterns = _fallback_core_6d(seq.lane_states, seq.dt_sec)
+        subtype_patterns = None
+        sv_amount = None
+        is_vibro = False
+
+    sv_mode = _infer_sv_mode(beatmap.timing_points, sv_target, sv_amount=sv_amount)
+    merged_traits = {
+        "tournament": bool(traits.get("tournament", False)) if traits else False,
+        "ln_practice": bool(traits.get("ln_practice", False)) if traits else False,
+        "vibro_or_sv": bool(
+            (traits.get("vibro_or_sv", False) if traits else False)
+            or is_vibro
+            or (sv_mode == "dynamic")
+        ),
+    }
+
+    cond = build_condition_vector(
+        keycount=k,
+        star_rating=sr,
+        dan_numeric=dan_numeric,
+        dan_is_ln=dan_is_ln,
+        ln_ratio=ln_ratio,
+        mode_tag=mode_tag,
+        core_patterns=core_patterns,
+        subtype_patterns=subtype_patterns,
+        sv_mode=sv_mode,
+        nps=nps,
+        chord_density=chord_density,
+        traits=merged_traits,
+    )
     return seq, dense, cond
 
 

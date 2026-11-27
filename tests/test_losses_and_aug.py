@@ -1,0 +1,203 @@
+from __future__ import annotations
+
+import math
+import wave
+import struct
+from pathlib import Path
+
+import pytest
+import torch
+
+from liquid_mania.config import ModelConfig, ProjectConfig, ProtocolConfig, TrainConfig, load_yaml_config
+from liquid_mania.data import LiquidManiaDataset, collate_mania_batch, write_song_shards
+from liquid_mania.model import HybridLiquidManiaNet
+from liquid_mania.protocol import (
+    AudioFeatureExtractor,
+    beatmap_to_events,
+    build_condition_vector,
+    compute_legality_mask,
+    parse_osu_text,
+)
+from liquid_mania.protocol.audio_features import STEM_NAMES
+from liquid_mania.training import ModelEMA, Trainer, masked_label_smoothed_ce
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_masked_label_smoothed_ce_zero_nans_and_legal_only(dtype: torch.dtype) -> None:
+    logits = torch.randn(8, 4, dtype=dtype, requires_grad=True)
+    active = torch.tensor([0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 1.0])
+    legal_mask = compute_legality_mask(active)
+    targets = torch.tensor([1, 2, 3, 0, 1, 3, 2, 0], dtype=torch.long)
+    weights = torch.tensor([0.35, 1.0, 1.15, 1.35], dtype=dtype)
+
+    from liquid_mania.protocol import apply_legality_mask
+
+    masked = apply_legality_mask(logits, active)
+    loss = masked_label_smoothed_ce(masked, targets, legal_mask, weights, label_smoothing=0.08)
+    assert torch.isfinite(loss)
+    loss.backward()
+    assert logits.grad is not None
+    assert torch.isfinite(logits.grad).all()
+    # Illegal positions must receive ~0 gradient
+    assert logits.grad[~legal_mask].abs().max().item() < 1e-4
+
+
+def test_dataset_augmentations_and_time_stretch_drops_dan(tmp_path: Path) -> None:
+    pcfg = ProtocolConfig()
+    extractor = AudioFeatureExtractor(pcfg)
+    sr = 24000
+    t = torch.linspace(0.0, 2.0, 2 * sr)
+    wav = 0.5 * torch.sin(2.0 * math.pi * 220.0 * t).unsqueeze(0)
+    feat = extractor.extract_from_tensor(wav, sr, as_fp16=True)
+
+    osu_text = """osu file format v14
+[General]
+AudioFilename: synth.wav
+Mode: 3
+[Metadata]
+Title:Aug
+Artist:Test
+Creator:Test
+Version:4K
+[Difficulty]
+HPDrainRate:8
+CircleSize:4
+OverallDifficulty:8
+[TimingPoints]
+0,500,4,0,0,100,1,0
+[HitObjects]
+64,192,250,1,0,0:0:0:0:
+192,192,500,128,0,750:0:0:0:0:
+320,192,1000,1,0,0:0:0:0:
+448,192,1250,1,0,0:0:0:0:
+"""
+    bmap = parse_osu_text(osu_text)
+    mma = {"ok": True, "dan_numeric": 7.5, "dan_is_ln": False, "ln_ratio": 0.25, "mode_tag": "Mix"}
+    seq, dense, cond = beatmap_to_events(bmap, num_frames=feat.shape[0], cfg=pcfg, mma_metrics=mma)
+    assert cond.vector[4].item() == 1.0  # has_dan == 1
+
+    songs = [
+        {
+            "song_id": "aug_song",
+            "audio_feat": feat,
+            "duration_ms": feat.shape[0] * 10,
+            "charts": [
+                {
+                    "beatmap_id": "aug_map",
+                    "keycount": 4,
+                    "tier": "core",
+                    "cond_vec": cond.vector,
+                    "timestamps_ms": seq.timestamps_ms,
+                    "frame_idx": seq.frame_idx,
+                    "dt_sec": seq.dt_sec,
+                    "dt_beats": seq.dt_beats,
+                    "lane_states": seq.lane_states,
+                    "active_ln_mask": seq.active_ln_mask,
+                    "ln_held_sec": seq.ln_held_sec,
+                    "onset_target": dense.onset_target,
+                    "density_target": dense.density_target,
+                    "sv_target": dense.sv_target,
+                }
+            ],
+        }
+    ]
+    shard_dir = tmp_path / "shards"
+    write_song_shards(songs, shard_dir, songs_per_shard=4)
+
+    ds = LiquidManiaDataset(
+        shard_dir,
+        keycount_filter=4,
+        frame_jitter_prob=1.0,
+        spec_augment_prob=1.0,
+        time_stretch_prob=1.0,
+    )
+    sample = ds[0]
+    assert torch.isfinite(sample["audio_feat"]).all()
+    assert sample["cond_vec"][4].item() == 0.0  # has_dan cleared after time-stretch
+
+
+def test_ema_scheduled_sampling_and_4stem_192d_model(tmp_path: Path) -> None:
+    root = Path(__file__).resolve().parents[1]
+    stems_cfg = load_yaml_config(root / "configs" / "model_4k_stems.yaml")
+    assert stems_cfg.protocol.use_stems is True
+    assert stems_cfg.protocol.audio_dim == 192
+
+    # Build synthetic wav and 4 synthetic stem waveforms
+    wav_path = tmp_path / "mix.wav"
+    sr = 24000
+    n_samples = int(1.5 * sr)
+    with wave.open(str(wav_path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        frames = b"".join(struct.pack("<h", int(8000 * math.sin(2 * math.pi * 220 * i / sr))) for i in range(n_samples))
+        wf.writeframes(frames)
+
+    stems = {name: torch.randn(1, n_samples) for name in STEM_NAMES}
+    extractor = AudioFeatureExtractor(stems_cfg.protocol)
+    feat_192 = extractor.extract_from_file(wav_path, as_fp16=False, stems=stems)
+    assert feat_192.shape[1] == 192
+    assert torch.isfinite(feat_192).all()
+
+    small_mcfg = ModelConfig(
+        d_cond=32,
+        d_model=64,
+        n_conv_layers=2,
+        conv_dilations=[1, 2],
+        downsample_factor=8,
+        n_gqa_layers=1,
+        n_heads=4,
+        n_kv_heads=2,
+        d_cfc=64,
+        cfc_layers=1,
+        lookahead_offsets=[0, 4],
+        motif_top_k=2,
+        motif_min_gap=2,
+        d_lane_ar=32,
+        dropout=0.0,
+    )
+    tcfg = TrainConfig(
+        epochs=2,
+        batch_size=2,
+        grad_accum_steps=1,
+        lr=2e-3,
+        warmup_steps=1,
+        amp_dtype="fp32",
+        ema_decay=0.95,
+        scheduled_sampling_prob=0.5,
+    )
+    proj_cfg = ProjectConfig(protocol=stems_cfg.protocol, model=small_mcfg, train=tcfg)
+    model = HybridLiquidManiaNet(stems_cfg.protocol, small_mcfg)
+
+    t_len = feat_192.shape[0]
+    n_ev = 8
+    cond = build_condition_vector(keycount=4, star_rating=5.0)
+    batch = {
+        "audio_feat": feat_192.unsqueeze(0).expand(2, -1, -1).clone(),
+        "frame_mask": torch.ones(2, t_len, dtype=torch.bool),
+        "onset_target": torch.rand(2, t_len),
+        "density_target": torch.rand(2, t_len),
+        "sv_target": torch.zeros(2, t_len),
+        "cond_vec": cond.vector.unsqueeze(0).expand(2, -1).clone(),
+        "keycount": torch.tensor([4, 4], dtype=torch.long),
+        "frame_idx": torch.linspace(5, t_len - 10, n_ev).long().unsqueeze(0).expand(2, -1),
+        "dt_sec": torch.full((2, n_ev), 0.1),
+        "dt_beats": torch.full((2, n_ev), 0.2),
+        "lane_states": torch.randint(0, 3, (2, n_ev, 4)),
+        "active_ln_mask": torch.zeros(2, n_ev, 4),
+        "ln_held_sec": torch.zeros(2, n_ev, 4),
+        "event_mask": torch.ones(2, n_ev, dtype=torch.bool),
+    }
+
+    trainer = Trainer(model, proj_cfg, output_dir=tmp_path / "ema_ckpts", device="cpu")
+    assert isinstance(trainer.ema, ModelEMA)
+    # Single-batch loader simulation
+    loader = [batch]
+    hist = trainer.fit(loader, val_loader=loader, epochs=2)
+    assert len(hist) == 2
+    assert "val_loss_onset_count" in hist[0]
+    ckpt_path = tmp_path / "ema_ckpts" / "last.pt"
+    assert ckpt_path.exists()
+    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    assert "ema_state" in ckpt
+    assert trainer.load_checkpoint(ckpt_path) == 2

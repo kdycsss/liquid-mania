@@ -17,8 +17,9 @@ class ProtocolConfig:
     n_mels: int = 80
     n_chroma_bands: int = 24
     n_flux_bands: int = 24
+    use_stems: bool = False
     audio_dim: int = 128
-    cond_dim: int = 12
+    cond_dim: int = 57
     onset_sigma_frames: float = 1.5
     min_dt_sec: float = 0.005
     max_dt_sec: float = 4.0
@@ -53,6 +54,7 @@ class ModelConfig:
 @dataclass
 class LossWeightsConfig:
     onset: float = 1.5
+    onset_count: float = 0.3
     density: float = 0.5
     sv: float = 0.25
     lane: float = 1.0
@@ -71,14 +73,22 @@ class TrainConfig:
     grad_clip: float = 1.0
     amp_dtype: str = "bf16"
     mirror_aug_prob: float = 0.5
+    cond_dropout_prob: float = 0.2
+    frame_jitter_prob: float = 0.5
+    spec_augment_prob: float = 0.3
+    time_stretch_prob: float = 0.25
     max_frames: int = 18000
     max_events: int = 2500
     num_workers: int = 2
     save_every_epochs: int = 2
     val_every_epochs: int = 1
-    scheduled_sampling_prob: float = 0.0
+    ema_decay: float = 0.999
+    scheduled_sampling_prob: float = 0.15
+    label_smoothing: float = 0.08
     loss_weights: LossWeightsConfig = field(default_factory=LossWeightsConfig)
     empty_class_weight: float = 0.35
+    ln_head_class_weight: float = 1.15
+    ln_tail_class_weight: float = 1.35
 
 
 @dataclass
@@ -92,7 +102,7 @@ def _merge_dataclass(cls: type[Any], data: dict[str, Any] | None) -> Any:
     if not data:
         return cls()
     kwargs: dict[str, Any] = {}
-    for field_name, field_obj in cls.__dataclass_fields__.items():
+    for field_name in cls.__dataclass_fields__:
         if field_name not in data:
             continue
         val = data[field_name]

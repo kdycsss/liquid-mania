@@ -10,15 +10,24 @@ train:
   grad_clip: 1.0
   amp_dtype: "bf16"
   mirror_aug_prob: 0.5
+  cond_dropout_prob: 0.2
+  frame_jitter_prob: 0.5
+  spec_augment_prob: 0.3
+  time_stretch_prob: 0.25
   max_frames: 18000
   max_events: 2500
   num_workers: 2
   save_every_epochs: 2
   val_every_epochs: 1
-  scheduled_sampling_prob: 0.0
+  ema_decay: 0.999
+  scheduled_sampling_prob: 0.15
+  label_smoothing: 0.08
   loss_weights:
     onset: 1.5
+    onset_count: 0.3
     density: 0.5
     sv: 0.25
     lane: 1.0
   empty_class_weight: 0.35
+  ln_head_class_weight: 1.15
+  ln_tail_class_weight: 1.35

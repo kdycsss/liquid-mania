@@ -1,4 +1,4 @@
-"""CLI inference script to generate playable .osu beatmaps from audio."""
+"""CLI inference script to generate playable .osu beatmaps with optional Protocol v1.1 controls."""
 
 from __future__ import annotations
 
@@ -12,20 +12,59 @@ from ..model.liquid_mania_net import HybridLiquidManiaNet
 from ..protocol.audio_features import AudioFeatureExtractor
 from ..protocol.events import build_condition_vector, events_to_beatmap
 from ..protocol.osu_parser import write_osu_file
-from ..protocol.schema import TimingPoint
+from ..protocol.schema import CORE_PATTERN_NAMES, SUBTYPE_PATTERN_NAMES, TimingPoint
+
+
+def _parse_patterns(items: list[str] | None) -> tuple[dict[str, float] | None, dict[str, float] | None]:
+    if not items:
+        return None, None
+    core: dict[str, float] = {}
+    sub: dict[str, float] = {}
+    core_map = {n.lower(): n for n in CORE_PATTERN_NAMES}
+    sub_map = {n.lower(): n for n in SUBTYPE_PATTERN_NAMES}
+    for raw in items:
+        if "=" in raw:
+            name, w_str = raw.split("=", 1)
+            weight = float(w_str)
+        else:
+            name, weight = raw, 1.0
+        key = name.strip().lower()
+        if key in core_map:
+            core[core_map[key]] = weight
+        elif key in sub_map:
+            sub[sub_map[key]] = weight
+    if core:
+        s = sum(core.values())
+        if s > 0:
+            core = {k: v / s for k, v in core.items()}
+    if sub:
+        s = sum(sub.values())
+        if s > 0:
+            sub = {k: v / s for k, v in sub.items()}
+    return (core or None), (sub or None)
 
 
 def build_argparser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Generate an osu!mania .osu beatmap with HybridLiquidManiaNet.")
     parser.add_argument("--audio", type=Path, required=True, help="Path to input audio file (.mp3/.ogg/.wav).")
-    parser.add_argument("--checkpoint", type=Path, default=None, help="Path to model checkpoint (.pt). Optional for dry-run.")
+    parser.add_argument("--checkpoint", type=Path, default=None, help="Path to model checkpoint (.pt).")
     parser.add_argument("--config", type=Path, default=None, help="Optional YAML model config path.")
     parser.add_argument("--output", type=Path, default=Path("generated.osu"), help="Output .osu path.")
     parser.add_argument("--keycount", type=int, default=4, help="Target keycount (e.g. 4 or 7).")
-    parser.add_argument("--star-rating", type=float, default=4.5, help="Target star rating.")
-    parser.add_argument("--nps", type=float, default=None, help="Target notes per second (auto-estimated if omitted).")
-    parser.add_argument("--ln-ratio", type=float, default=0.25, help="Target long note ratio in [0, 1].")
-    parser.add_argument("--chord-density", type=float, default=0.25, help="Target chord density in [0, 1].")
+
+    # All stylistic/difficulty parameters are optional (None => model infers from audio)
+    parser.add_argument("--star-rating", type=float, default=None, help="Optional target star rating.")
+    parser.add_argument("--dan", type=float, default=None, help="Optional Dan slider value (0=Intro1, 1-10=Reform, 11+=Alpha..; or LN 1-20).")
+    parser.add_argument("--dan-track", choices=["rc", "ln"], default=None, help="Optional Dan track type.")
+    parser.add_argument("--ln-ratio", type=float, default=None, help="Optional target LN ratio in [0, 1].")
+    parser.add_argument("--mode", choices=["rc", "hb", "mix", "ln"], default=None, help="Optional mode tag.")
+    parser.add_argument("--patterns", nargs="*", default=None, help="Optional pattern tags (e.g. Jumpstream=0.6 Chordjacks=0.4).")
+    parser.add_argument("--sv-mode", choices=["none", "subtle", "dynamic"], default=None, help="Optional SV mode.")
+    parser.add_argument("--nps", type=float, default=None, help="Optional target NPS.")
+    parser.add_argument("--chord-density", type=float, default=None, help="Optional chord density in [0, 1].")
+    parser.add_argument("--trait", nargs="*", choices=["tournament", "ln_practice", "vibro_or_sv"], default=None, help="Optional special style traits.")
+
+    # Sampling & timing post-process
     parser.add_argument("--bpm", type=float, default=140.0, help="Song BPM for grid snapping and timing point.")
     parser.add_argument("--offset-ms", type=float, default=0.0, help="First beat offset in ms.")
     parser.add_argument("--snap-divisor", type=int, default=4, help="Beat snap divisor (0 disables snapping).")
@@ -45,7 +84,7 @@ def main(argv: list[str] | None = None) -> Path:
     device = torch.device(device_str)
 
     extractor = AudioFeatureExtractor(cfg.protocol).to(device)
-    audio_feat = extractor.extract_from_file(args.audio, as_fp16=False).to(device)  # (T, 128)
+    audio_feat = extractor.extract_from_file(args.audio, as_fp16=False).to(device)
 
     model = HybridLiquidManiaNet(cfg.protocol, cfg.model).to(device)
     if args.checkpoint is not None:
@@ -54,15 +93,23 @@ def main(argv: list[str] | None = None) -> Path:
         model.load_state_dict(state)
     model.eval()
 
-    nps = args.nps if args.nps is not None else max(1.0, args.star_rating * 1.8)
+    core_p, sub_p = _parse_patterns(args.patterns)
+    traits = {t: True for t in args.trait} if args.trait else None
+    dan_is_ln = (args.dan_track == "ln") if args.dan_track is not None else ((args.ln_ratio or 0.0) > 0.15 if args.dan is not None else None)
+
     cond = build_condition_vector(
         keycount=args.keycount,
         star_rating=args.star_rating,
-        nps=nps,
+        dan_numeric=args.dan,
+        dan_is_ln=dan_is_ln,
         ln_ratio=args.ln_ratio,
+        mode_tag=args.mode,
+        core_patterns=core_p,
+        subtype_patterns=sub_p,
+        sv_mode=args.sv_mode,
+        nps=args.nps,
         chord_density=args.chord_density,
-        main_bpm=args.bpm,
-        style_6d=(0.35, 0.25, 0.1, 0.1, 0.1, 0.1),
+        traits=traits,
     )
 
     gen = model.generate_from_features(
@@ -77,6 +124,7 @@ def main(argv: list[str] | None = None) -> Path:
     )
 
     tps = [TimingPoint(time_ms=args.offset_ms, beat_length=60000.0 / max(1.0, args.bpm), uninherited=True)]
+    sr_label = f" {args.star_rating:.1f}*" if args.star_rating is not None else ""
     beatmap = events_to_beatmap(
         timestamps_ms=gen["timestamps_ms"],
         lane_states=gen["lane_states"],
@@ -87,7 +135,7 @@ def main(argv: list[str] | None = None) -> Path:
         audio_filename=args.audio.name,
         title=args.title or args.audio.stem,
         artist=args.artist,
-        version=f"{args.keycount}K AI {args.star_rating:.1f}*",
+        version=f"{args.keycount}K Liquid-Mania{sr_label}",
     )
     return write_osu_file(beatmap, args.output)
 

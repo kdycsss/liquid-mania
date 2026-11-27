@@ -1,7 +1,8 @@
-"""bf16/fp32 training loop with gradient accumulation and Colab Drive checkpointing."""
+"""bf16/fp32 training loop with EMA, scheduled sampling ramp, and Colab Drive checkpointing."""
 
 from __future__ import annotations
 
+import copy
 import math
 from pathlib import Path
 from typing import Any
@@ -12,6 +13,32 @@ from tqdm import tqdm
 
 from ..config import ProjectConfig, TrainConfig
 from .losses import LiquidManiaLoss
+
+
+class ModelEMA:
+    """Exponential Moving Average of model weights for smoother validation and inference."""
+
+    def __init__(self, model: torch.nn.Module, decay: float = 0.999) -> None:
+        self.decay = decay
+        self.module = copy.deepcopy(model).eval()
+        for p in self.module.parameters():
+            p.requires_grad_(False)
+
+    @torch.no_grad()
+    def update(self, model: torch.nn.Module) -> None:
+        for ema_p, cur_p in zip(self.module.parameters(), model.parameters()):
+            if ema_p.dtype.is_floating_point:
+                ema_p.lerp_(cur_p.detach(), 1.0 - self.decay)
+            else:
+                ema_p.copy_(cur_p.detach())
+        for ema_b, cur_b in zip(self.module.buffers(), model.buffers()):
+            ema_b.copy_(cur_b.detach())
+
+    def state_dict(self) -> dict[str, Any]:
+        return self.module.state_dict()
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        self.module.load_state_dict(state)
 
 
 class Trainer:
@@ -31,6 +58,8 @@ class Trainer:
         self.criterion = LiquidManiaLoss(self.tcfg).to(self.device)
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
+
+        self.ema = ModelEMA(self.model, decay=self.tcfg.ema_decay) if self.tcfg.ema_decay > 0.0 else None
 
         self.optimizer = torch.optim.AdamW(
             self.model.parameters(),
@@ -69,7 +98,23 @@ class Trainer:
             group["lr"] = lr
         return lr
 
-    def train_epoch(self, loader: DataLoader[Any], total_steps: int) -> dict[str, float]:
+    def _scheduled_sampling_for_epoch(self, epoch: int, total_epochs: int) -> float:
+        target = self.tcfg.scheduled_sampling_prob
+        if target <= 0.0 or total_epochs <= 1:
+            return target
+        ramp_start = int(0.4 * total_epochs)
+        if epoch < ramp_start:
+            return 0.0
+        denom = max(1, total_epochs - 1 - ramp_start)
+        frac = min(1.0, float(epoch - ramp_start + 1) / float(denom + 1))
+        return target * frac
+
+    def train_epoch(
+        self,
+        loader: DataLoader[Any],
+        total_steps: int,
+        scheduled_sampling_prob: float = 0.0,
+    ) -> dict[str, float]:
         self.model.train()
         accum = max(1, self.tcfg.grad_accum_steps)
         totals: dict[str, float] = {}
@@ -97,6 +142,7 @@ class Trainer:
                     active_ln_mask=batch["active_ln_mask"],
                     ln_held_sec=batch["ln_held_sec"],
                     event_mask=batch["event_mask"],
+                    scheduled_sampling_prob=scheduled_sampling_prob,
                 )
                 loss, metrics = self.criterion(outputs, batch)
                 scaled_loss = loss / float(accum)
@@ -118,6 +164,8 @@ class Trainer:
                     self.optimizer.step()
                 self.optimizer.zero_grad(set_to_none=True)
                 self.global_step += 1
+                if self.ema is not None:
+                    self.ema.update(self.model)
 
             for k, v in metrics.items():
                 totals[k] = totals.get(k, 0.0) + v
@@ -128,7 +176,8 @@ class Trainer:
 
     @torch.no_grad()
     def validate(self, loader: DataLoader[Any]) -> dict[str, float]:
-        self.model.eval()
+        eval_model = self.ema.module if self.ema is not None else self.model
+        eval_model.eval()
         totals: dict[str, float] = {}
         n_batches = 0
         for raw_batch in loader:
@@ -139,7 +188,7 @@ class Trainer:
                 dtype=self.amp_dtype or torch.float32,
                 enabled=use_amp,
             ):
-                outputs = self.model(
+                outputs = eval_model(
                     audio_feat=batch["audio_feat"],
                     frame_mask=batch["frame_mask"],
                     cond_vec=batch["cond_vec"],
@@ -161,7 +210,7 @@ class Trainer:
     def save_checkpoint(self, path: str | Path, epoch: int, extra: dict[str, Any] | None = None) -> Path:
         ckpt_path = Path(path)
         ckpt_path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {
+        payload: dict[str, Any] = {
             "epoch": epoch,
             "global_step": self.global_step,
             "best_val_loss": self.best_val_loss,
@@ -169,12 +218,16 @@ class Trainer:
             "optimizer_state": self.optimizer.state_dict(),
             "extra": extra or {},
         }
+        if self.ema is not None:
+            payload["ema_state"] = self.ema.state_dict()
         torch.save(payload, ckpt_path)
         return ckpt_path
 
     def load_checkpoint(self, path: str | Path) -> int:
         ckpt = torch.load(Path(path), map_location=self.device, weights_only=False)
         self.model.load_state_dict(ckpt["model_state"])
+        if self.ema is not None and "ema_state" in ckpt:
+            self.ema.load_state_dict(ckpt["ema_state"])
         if "optimizer_state" in ckpt:
             self.optimizer.load_state_dict(ckpt["optimizer_state"])
         self.global_step = int(ckpt.get("global_step", 0))
@@ -194,7 +247,8 @@ class Trainer:
         history: list[dict[str, float]] = []
 
         for epoch in range(start_epoch, n_epochs):
-            train_metrics = self.train_epoch(train_loader, total_steps)
+            ss_prob = self._scheduled_sampling_for_epoch(epoch, n_epochs)
+            train_metrics = self.train_epoch(train_loader, total_steps, scheduled_sampling_prob=ss_prob)
             record = {f"train_{k}": v for k, v in train_metrics.items()}
 
             if val_loader is not None and (epoch + 1) % self.tcfg.val_every_epochs == 0:

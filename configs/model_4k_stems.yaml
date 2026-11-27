@@ -1,0 +1,33 @@
+protocol:
+  sample_rate: 24000
+  hop_length: 240
+  n_fft: 1024
+  n_mels: 80
+  n_chroma_bands: 24
+  n_flux_bands: 24
+  use_stems: true
+  audio_dim: 192
+  cond_dim: 57
+  onset_sigma_frames: 1.5
+  min_dt_sec: 0.005
+  max_dt_sec: 4.0
+
+model:
+  max_keycount: 10
+  d_cond: 128
+  d_model: 288
+  n_conv_layers: 6
+  conv_dilations: [1, 2, 4, 8, 16, 32]
+  conv_kernel_size: 5
+  downsample_factor: 16
+  n_gqa_layers: 2
+  n_heads: 8
+  n_kv_heads: 2
+  d_cfc: 288
+  cfc_layers: 2
+  cfc_mixed_memory: true
+  lookahead_offsets: [0, 5, 15, 40]
+  motif_top_k: 8
+  motif_min_gap: 16
+  d_lane_ar: 64
+  dropout: 0.1

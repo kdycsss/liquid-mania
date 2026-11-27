@@ -3,14 +3,45 @@
 from __future__ import annotations
 
 import math
+import shutil
+import subprocess
 from pathlib import Path
+from typing import Mapping
 
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import torchaudio
 
 from ..config import ProtocolConfig
+
+STEM_NAMES: tuple[str, ...] = ("drums", "bass", "vocals", "other")
+
+
+def decode_audio_ffmpeg(path: str | Path, target_sr: int = 24000) -> torch.Tensor:
+    """Decode any audio file (including extension-less osu!lazer blobs) to (1, S) float32 via ffmpeg."""
+    cmd = [
+        "ffmpeg",
+        "-nostdin",
+        "-v",
+        "error",
+        "-i",
+        str(path),
+        "-vn",
+        "-ac",
+        "1",
+        "-ar",
+        str(target_sr),
+        "-f",
+        "f32le",
+        "pipe:1",
+    ]
+    proc = subprocess.run(cmd, capture_output=True, check=True)
+    if not proc.stdout:
+        raise RuntimeError(f"ffmpeg produced empty audio stream for {path}")
+    arr = np.frombuffer(proc.stdout, dtype=np.float32).copy()
+    return torch.from_numpy(arr).unsqueeze(0)
 
 
 def _build_semitone_filterbank(
@@ -136,7 +167,119 @@ class AudioFeatureExtractor(nn.Module):
         return feat.to(torch.float16) if as_fp16 else feat
 
     @torch.no_grad()
-    def extract_from_file(self, path: str | Path, as_fp16: bool = True) -> torch.Tensor:
-        """Load audio file and extract (T, 128) float16 features."""
-        waveform, sr = torchaudio.load(str(path))
-        return self.extract_from_tensor(waveform, sr, as_fp16=as_fp16)
+    def extract_from_file(
+        self,
+        path: str | Path,
+        as_fp16: bool = True,
+        stems: Mapping[str, torch.Tensor] | None = None,
+    ) -> torch.Tensor:
+        """Load audio file via ffmpeg (fallback torchaudio.load) and extract (T, 128 or 192) features."""
+        if shutil.which("ffmpeg") is not None:
+            waveform = decode_audio_ffmpeg(path, target_sr=self.cfg.sample_rate)
+            sr = self.cfg.sample_rate
+        else:
+            waveform, sr = torchaudio.load(str(path))
+        mix_feat = self.extract_from_tensor(waveform, sr, as_fp16=False)  # (T, 128)
+        if not self.cfg.use_stems:
+            return mix_feat.to(torch.float16) if as_fp16 else mix_feat
+
+        if stems is None:
+            stems_dict, stem_sr = separate_stems_demucs(path)
+        else:
+            stems_dict, stem_sr = stems, sr
+        stem_feat = self.extract_compact_stem_features(stems_dict, stem_sr, target_frames=mix_feat.shape[0])
+        combined = torch.cat([mix_feat, stem_feat.to(mix_feat.device)], dim=-1)  # (T, 192)
+        return combined.to(torch.float16) if as_fp16 else combined
+
+    @torch.no_grad()
+    def extract_compact_stem_features(
+        self,
+        stems: Mapping[str, torch.Tensor],
+        orig_sample_rate: int,
+        target_frames: int,
+    ) -> torch.Tensor:
+        """Extract compact 64-dim stem features: 4 stems x (8 Log-Mel + 8 positive flux)."""
+        stem_mel_tfm = torchaudio.transforms.MelSpectrogram(
+            sample_rate=self.cfg.sample_rate,
+            n_fft=self.cfg.n_fft,
+            hop_length=self.cfg.hop_length,
+            n_mels=8,
+            f_min=20.0,
+            f_max=11000.0,
+            power=2.0,
+            center=True,
+        ).to(self.stft_window.device)
+
+        chunks: list[torch.Tensor] = []
+        for stem_name in STEM_NAMES:
+            wav = stems.get(stem_name)
+            if wav is None:
+                chunks.append(torch.zeros(target_frames, 16, device=self.stft_window.device, dtype=torch.float32))
+                continue
+            if wav.ndim == 1:
+                wav = wav.unsqueeze(0)
+            if wav.shape[0] > 1:
+                wav = wav.mean(dim=0, keepdim=True)
+            wav = wav.to(device=self.stft_window.device, dtype=torch.float32)
+            if orig_sample_rate != self.cfg.sample_rate:
+                resampler = torchaudio.transforms.Resample(orig_sample_rate, self.cfg.sample_rate).to(wav.device)
+                wav = resampler(wav)
+            log_m = torch.log(torch.clamp(stem_mel_tfm(wav), min=1e-5)).squeeze(0).transpose(0, 1)  # (T', 8)
+            if log_m.shape[0] != target_frames:
+                log_m = F.interpolate(
+                    log_m.transpose(0, 1).unsqueeze(0),
+                    size=target_frames,
+                    mode="linear",
+                    align_corners=False,
+                ).squeeze(0).transpose(0, 1)
+            flux = torch.zeros_like(log_m)
+            if target_frames > 1:
+                flux[1:] = F.relu(log_m[1:] - log_m[:-1])
+            m_mean = log_m.mean(dim=0, keepdim=True)
+            m_std = log_m.std(dim=0, keepdim=True).clamp(min=1e-3)
+            log_m = (log_m - m_mean) / m_std
+            chunks.append(torch.cat([log_m, flux], dim=-1))
+
+        return torch.cat(chunks, dim=-1)  # (T, 64)
+
+
+def separate_stems_demucs(path: str | Path, device: str = "auto") -> tuple[dict[str, torch.Tensor], int]:
+    """Optional Demucs htdemucs 4-stem separator (lazy import)."""
+    try:
+        from demucs.apply import apply_model
+        from demucs.pretrained import get_model
+    except ImportError as exc:
+        raise ImportError(
+            "4-stem separation requires 'demucs'. Install it in your venv (e.g. `uv pip install demucs`) "
+            "or run without --with-stems to use the 128-dim mix features."
+        ) from exc
+
+    model = get_model("htdemucs")
+    eff_dev = ("cuda" if torch.cuda.is_available() else "cpu") if device == "auto" else device
+    model.to(eff_dev).eval()
+    wav = decode_audio_ffmpeg(path, target_sr=model.samplerate)
+    wav_stereo = wav.repeat(2, 1).unsqueeze(0).to(eff_dev)  # (1, 2, S)
+    with torch.no_grad():
+        sources = apply_model(model, wav_stereo, shifts=0, progress=False)[0].cpu()
+    stem_dict = {name: sources[idx] for idx, name in enumerate(model.sources) if name in STEM_NAMES}
+    return stem_dict, int(model.samplerate)
+
+
+def quantize_audio_int8(feat: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Quantize (T, D) acoustic features into per-channel int8 + fp16 (scale, zero_point)."""
+    f32 = feat.to(torch.float32)
+    f_min = f32.min(dim=0).values
+    f_max = f32.max(dim=0).values
+    scale = ((f_max - f_min) / 254.0).clamp(min=1e-6)
+    zero = (f_max + f_min) * 0.5
+    q = torch.round((f32 - zero.unsqueeze(0)) / scale.unsqueeze(0)).clamp(-127, 127).to(torch.int8)
+    return q, scale.to(torch.float16), zero.to(torch.float16)
+
+
+def dequantize_audio_int8(
+    q_i8: torch.Tensor,
+    scale_fp16: torch.Tensor,
+    zero_fp16: torch.Tensor,
+) -> torch.Tensor:
+    """Dequantize per-channel int8 acoustic features back to float32."""
+    return q_i8.to(torch.float32) * scale_fp16.to(torch.float32).unsqueeze(0) + zero_fp16.to(torch.float32).unsqueeze(0)

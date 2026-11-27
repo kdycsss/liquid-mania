@@ -7,9 +7,9 @@ import torch.nn as nn
 
 
 class ConditionEncoder(nn.Module):
-    """Encode continuous 12-dim chart controls + discrete keycount into cond_emb."""
+    """Encode continuous 57-dim chart controls + discrete keycount into cond_emb."""
 
-    def __init__(self, cond_dim: int = 12, max_keycount: int = 10, d_cond: int = 128) -> None:
+    def __init__(self, cond_dim: int = 57, max_keycount: int = 10, d_cond: int = 128) -> None:
         super().__init__()
         self.max_keycount = max_keycount
         self.keycount_emb = nn.Embedding(max_keycount + 1, d_cond // 2)

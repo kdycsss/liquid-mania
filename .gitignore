@@ -7,6 +7,9 @@ __pycache__/
 *.egg-info/
 dist/
 build/
+tools/lazer_index/bin/
+tools/lazer_index/obj/
+tools/lazer_index/FodyWeavers.xml
 .pytest_cache/
 .pytest_tmp/
 

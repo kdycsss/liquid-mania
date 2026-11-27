@@ -1,8 +1,8 @@
-"""Core schema definitions and constants for Liquid-Mania Protocol v1.0."""
+"""Core schema definitions and constants for Liquid-Mania Protocol v1.1."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import torch
 
 STATE_EMPTY: int = 0
@@ -11,14 +11,70 @@ STATE_LN_HEAD: int = 2
 STATE_LN_TAIL: int = 3
 NUM_STATES: int = 4
 
-STYLE_NAMES: tuple[str, ...] = (
-    "stream",
-    "jumpstream",
-    "handstream",
-    "chordjack",
-    "technical",
-    "stamina",
+MODE_TAG_NAMES: tuple[str, ...] = ("RC", "HB", "Mix", "LN")
+
+CORE_PATTERN_NAMES: tuple[str, ...] = (
+    "Stream",
+    "Chordstream",
+    "Jacks",
+    "Coordination",
+    "Density",
+    "Wildcard",
 )
+
+# Exact 28 subtypes from osumania_map_analyser (17 RC + 11 LN)
+SUBTYPE_PATTERN_NAMES: tuple[str, ...] = (
+    "Rolls",
+    "Trills",
+    "Minitrills",
+    "Handstream",
+    "Split Trill",
+    "Jumptrill",
+    "Jumpstream",
+    "Brackets",
+    "Double Stream",
+    "Dense Chordstream",
+    "Light Chordstream",
+    "Chord Rolls",
+    "Longjacks",
+    "Quadstream",
+    "Gluts",
+    "Chordjacks",
+    "Minijacks",
+    "Column Lock",
+    "Release",
+    "Shield",
+    "JS Density",
+    "HS Density",
+    "DS Density",
+    "LCS Density",
+    "DCS Density",
+    "Inverse",
+    "Jacky WC",
+    "Speedy WC",
+)
+
+SV_MODE_NAMES: tuple[str, ...] = ("none", "subtle", "dynamic")
+TRAIT_NAMES: tuple[str, ...] = ("tournament", "ln_practice", "vibro_or_sv")
+
+# 7 optional condition groups totaling 57 floats:
+#   sr:      [0:2]   -> [osu_sr/10, has_sr]
+#   dan:     [2:5]   -> [dan_numeric/20, dan_is_ln, has_dan]
+#   ln:      [5:11]  -> [ln_ratio, mode_4d(RC,HB,Mix,LN), has_ln]
+#   pattern: [11:46] -> [core_6d, subtype_28d, has_pattern]
+#   sv:      [46:50] -> [sv_mode_3d(none,subtle,dynamic), has_sv]
+#   density: [50:53] -> [nps/30, chord_density, has_density]
+#   trait:   [53:57] -> [trait_3d(tournament,ln_practice,vibro_or_sv), has_trait]
+COND_DIM_V11: int = 57
+COND_GROUPS: dict[str, tuple[int, int]] = {
+    "sr": (0, 2),
+    "dan": (2, 5),
+    "ln": (5, 11),
+    "pattern": (11, 46),
+    "sv": (46, 50),
+    "density": (50, 53),
+    "trait": (53, 57),
+}
 
 
 @dataclass
@@ -61,8 +117,8 @@ class ManiaNote:
 @dataclass
 class ManiaBeatmap:
     keycount: int
-    notes: list[ManiaNote] = field(default_factory=list)
-    timing_points: list[TimingPoint] = field(default_factory=list)
+    notes: list[ManiaNote]
+    timing_points: list[TimingPoint]
     audio_filename: str = "audio.mp3"
     title: str = "Unknown"
     artist: str = "Unknown"
@@ -97,10 +153,12 @@ class DenseTargets:
 @dataclass
 class ConditionVector:
     keycount: int
-    vector: torch.Tensor          # (12,) float32
-    star_rating: float
-    nps: float
-    ln_ratio: float
-    chord_density: float
-    main_bpm: float
-    style_6d: tuple[float, float, float, float, float, float]
+    vector: torch.Tensor          # (57,) float32
+    star_rating: float | None = None
+    dan_numeric: float | None = None
+    dan_is_ln: bool | None = None
+    ln_ratio: float | None = None
+    mode_tag: str | None = None
+    sv_mode: str | None = None
+    nps: float | None = None
+    chord_density: float | None = None

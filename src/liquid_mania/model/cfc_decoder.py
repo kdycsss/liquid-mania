@@ -348,27 +348,20 @@ class EventCfCDecoder(nn.Module):
         x = torch.cat([audio_ctx, prev_e, ln_e, dt_b_e, cond_exp], dim=-1)
         return self.in_film(self.step_in_proj(x), cond_emb)
 
-    def forward_train(
+    def _forward_teacher_forced(
         self,
-        enc_out: torch.Tensor,
+        enc_out_dtype: torch.dtype,
+        audio_ctx: torch.Tensor,
         cond_emb: torch.Tensor,
         keycount: torch.Tensor,
-        frame_idx: torch.Tensor,
         dt_sec: torch.Tensor,
         dt_beats: torch.Tensor,
+        prev_lanes: torch.Tensor,
         lane_states: torch.Tensor,
         active_ln_mask: torch.Tensor,
         ln_held_sec: torch.Tensor,
         event_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Parallel teacher-forced forward pass returning lane_logits (B, N, K_max, 4)."""
-        bsz, n_len, _ = lane_states.shape
-        audio_ctx = self._gather_audio_context(enc_out, frame_idx)
-
-        prev_lanes = torch.zeros_like(lane_states)
-        if n_len > 1:
-            prev_lanes[:, 1:] = lane_states[:, :-1]
-
         h = self._build_step_features(
             audio_ctx=audio_ctx,
             prev_lanes=prev_lanes,
@@ -387,7 +380,7 @@ class EventCfCDecoder(nn.Module):
             out, _ = cfc(h_cfc, timespans=ts_f)
             h_cfc = norm(h_cfc + out)
 
-        h_out = h_cfc.to(enc_out.dtype)
+        h_out = h_cfc.to(enc_out_dtype)
         h_out = self.motif_attn(audio_ctx, h_out, event_mask=event_mask)
 
         return self.lane_head.forward_train(
@@ -396,6 +389,62 @@ class EventCfCDecoder(nn.Module):
             active_ln_mask=active_ln_mask,
             ln_held_sec=ln_held_sec,
             keycount=keycount,
+        )
+
+    def forward_train(
+        self,
+        enc_out: torch.Tensor,
+        cond_emb: torch.Tensor,
+        keycount: torch.Tensor,
+        frame_idx: torch.Tensor,
+        dt_sec: torch.Tensor,
+        dt_beats: torch.Tensor,
+        lane_states: torch.Tensor,
+        active_ln_mask: torch.Tensor,
+        ln_held_sec: torch.Tensor,
+        event_mask: torch.Tensor | None = None,
+        scheduled_sampling_prob: float = 0.0,
+    ) -> torch.Tensor:
+        """Parallel teacher-forced forward pass (with optional scheduled sampling) -> (B, N, K_max, 4)."""
+        bsz, n_len, _ = lane_states.shape
+        audio_ctx = self._gather_audio_context(enc_out, frame_idx)
+
+        prev_lanes = torch.zeros_like(lane_states)
+        if n_len > 1:
+            prev_lanes[:, 1:] = lane_states[:, :-1]
+
+        if self.training and scheduled_sampling_prob > 0.0 and n_len > 1:
+            with torch.no_grad():
+                ss_logits = self._forward_teacher_forced(
+                    enc_out_dtype=enc_out.dtype,
+                    audio_ctx=audio_ctx,
+                    cond_emb=cond_emb,
+                    keycount=keycount,
+                    dt_sec=dt_sec,
+                    dt_beats=dt_beats,
+                    prev_lanes=prev_lanes,
+                    lane_states=lane_states,
+                    active_ln_mask=active_ln_mask,
+                    ln_held_sec=ln_held_sec,
+                    event_mask=event_mask,
+                )
+                pred_lanes = apply_legality_mask(ss_logits, active_ln_mask).argmax(dim=-1)
+            mix_mask = (torch.rand(bsz, n_len - 1, device=lane_states.device) < scheduled_sampling_prob).unsqueeze(-1)
+            prev_lanes = prev_lanes.clone()
+            prev_lanes[:, 1:] = torch.where(mix_mask, pred_lanes[:, :-1], lane_states[:, :-1])
+
+        return self._forward_teacher_forced(
+            enc_out_dtype=enc_out.dtype,
+            audio_ctx=audio_ctx,
+            cond_emb=cond_emb,
+            keycount=keycount,
+            dt_sec=dt_sec,
+            dt_beats=dt_beats,
+            prev_lanes=prev_lanes,
+            lane_states=lane_states,
+            active_ln_mask=active_ln_mask,
+            ln_held_sec=ln_held_sec,
+            event_mask=event_mask,
         )
 
     @torch.no_grad()
