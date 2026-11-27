@@ -12,16 +12,126 @@ from ncps.torch import CfC
 from ..protocol.schema import NUM_STATES, STATE_EMPTY
 from ..protocol.state_machine import apply_legality_mask, step_ln_state
 from .conditioning import FiLM
-from .encoder import RMSNorm
+from .encoder import RMSNorm, SwiGLU, _apply_rope
+
+
+class CausalEventGQABlock(nn.Module):
+    """Causal RoPE Grouped-Query Attention + SwiGLU over sparse event sequence with KV-Cache."""
+
+    def __init__(
+        self,
+        d_model: int,
+        d_cond: int,
+        n_heads: int = 8,
+        n_kv_heads: int = 2,
+        dropout: float = 0.1,
+    ) -> None:
+        super().__init__()
+        if d_model % n_heads != 0:
+            raise ValueError(f"d_model ({d_model}) must be divisible by n_heads ({n_heads})")
+        if n_heads % n_kv_heads != 0:
+            raise ValueError(f"n_heads ({n_heads}) must be divisible by n_kv_heads ({n_kv_heads})")
+
+        self.n_heads = n_heads
+        self.n_kv_heads = n_kv_heads
+        self.head_dim = d_model // n_heads
+        self.n_rep = n_heads // n_kv_heads
+
+        self.norm1 = RMSNorm(d_model)
+        self.film = FiLM(d_cond, d_model)
+        self.q_proj = nn.Linear(d_model, n_heads * self.head_dim, bias=False)
+        self.k_proj = nn.Linear(d_model, n_kv_heads * self.head_dim, bias=False)
+        self.v_proj = nn.Linear(d_model, n_kv_heads * self.head_dim, bias=False)
+        self.o_proj = nn.Linear(d_model, d_model, bias=False)
+        self.drop = nn.Dropout(dropout)
+
+        self.norm2 = RMSNorm(d_model)
+        self.mlp = SwiGLU(d_model, dropout=dropout)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        cond_emb: torch.Tensor,
+        event_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        bsz, seq_len, _ = x.shape
+        if seq_len == 0:
+            return x
+        h = self.film(self.norm1(x), cond_emb)
+        q = self.q_proj(h).view(bsz, seq_len, self.n_heads, self.head_dim).transpose(1, 2)
+        k = self.k_proj(h).view(bsz, seq_len, self.n_kv_heads, self.head_dim).transpose(1, 2)
+        v = self.v_proj(h).view(bsz, seq_len, self.n_kv_heads, self.head_dim).transpose(1, 2)
+
+        q, k = _apply_rope(q, k, pos_offset=0)
+        if self.n_rep > 1:
+            k = k.repeat_interleave(self.n_rep, dim=1)
+            v = v.repeat_interleave(self.n_rep, dim=1)
+
+        drop_p = self.drop.p if self.training else 0.0
+        if event_mask is None:
+            out = F.scaled_dot_product_attention(q, k, v, attn_mask=None, dropout_p=drop_p, is_causal=True)
+        else:
+            tril = torch.tril(torch.ones(seq_len, seq_len, device=x.device, dtype=torch.bool))
+            eye = torch.eye(seq_len, device=x.device, dtype=torch.bool)
+            allowed = (tril[None, None, :, :] & event_mask[:, None, None, :]) | eye[None, None, :, :]
+            out = F.scaled_dot_product_attention(q, k, v, attn_mask=allowed, dropout_p=drop_p, is_causal=False)
+
+        out = out.transpose(1, 2).contiguous().view(bsz, seq_len, -1)
+        x = x + self.drop(self.o_proj(out))
+        x = x + self.drop(self.mlp(self.norm2(x)))
+        if event_mask is not None:
+            x = x * event_mask.unsqueeze(-1).to(x.dtype)
+        return x
+
+    def step(
+        self,
+        x_i: torch.Tensor,
+        cond_emb: torch.Tensor,
+        kv_cache: tuple[torch.Tensor, torch.Tensor] | None,
+        pos_offset: int,
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+        """Incremental single-step causal attention with KV-Cache for x_i (B, 1, D)."""
+        bsz = x_i.shape[0]
+        h = self.film(self.norm1(x_i), cond_emb)
+        q_i = self.q_proj(h).view(bsz, 1, self.n_heads, self.head_dim).transpose(1, 2)
+        k_i = self.k_proj(h).view(bsz, 1, self.n_kv_heads, self.head_dim).transpose(1, 2)
+        v_i = self.v_proj(h).view(bsz, 1, self.n_kv_heads, self.head_dim).transpose(1, 2)
+
+        q_i, k_i = _apply_rope(q_i, k_i, pos_offset=pos_offset)
+        if kv_cache is None:
+            k_all, v_all = k_i, v_i
+        else:
+            k_all = torch.cat([kv_cache[0], k_i], dim=2)
+            v_all = torch.cat([kv_cache[1], v_i], dim=2)
+
+        k_att = k_all.repeat_interleave(self.n_rep, dim=1) if self.n_rep > 1 else k_all
+        v_att = v_all.repeat_interleave(self.n_rep, dim=1) if self.n_rep > 1 else v_all
+        out = F.scaled_dot_product_attention(q_i, k_att, v_att, attn_mask=None, dropout_p=0.0, is_causal=False)
+        out = out.transpose(1, 2).contiguous().view(bsz, 1, -1)
+
+        x_out = x_i + self.drop(self.o_proj(out))
+        x_out = x_out + self.drop(self.mlp(self.norm2(x_out)))
+        return x_out, (k_all, v_all)
 
 
 class CausalMotifAttention(nn.Module):
-    """Retrieve Top-k acoustically similar past events (j <= i - min_gap) to reinforce chorus motifs."""
+    """Multi-head causal retrieval of Top-k acoustically similar past events (j <= i - min_gap)."""
 
-    def __init__(self, d_model: int, top_k: int = 8, min_gap: int = 16, dropout: float = 0.1) -> None:
+    def __init__(
+        self,
+        d_model: int,
+        top_k: int = 8,
+        min_gap: int = 16,
+        n_heads: int = 4,
+        dropout: float = 0.1,
+    ) -> None:
         super().__init__()
+        if d_model % n_heads != 0:
+            raise ValueError(f"d_model ({d_model}) must be divisible by n_heads ({n_heads})")
         self.top_k = top_k
         self.min_gap = min_gap
+        self.n_heads = n_heads
+        self.head_dim = d_model // n_heads
         self.q_proj = nn.Linear(d_model, d_model, bias=False)
         self.k_proj = nn.Linear(d_model, d_model, bias=False)
         self.v_proj = nn.Linear(d_model, d_model, bias=False)
@@ -37,31 +147,37 @@ class CausalMotifAttention(nn.Module):
     ) -> torch.Tensor:
         bsz, n_len, dim = hidden.shape
         if n_len <= self.min_gap:
-            return hidden
+            return self.norm(hidden)
 
-        q = F.normalize(self.q_proj(audio_ctx), dim=-1)  # (B, N, D)
-        k = F.normalize(self.k_proj(audio_ctx), dim=-1)  # (B, N, D)
-        v = self.v_proj(hidden)  # (B, N, D)
+        q = F.normalize(
+            self.q_proj(audio_ctx).view(bsz, n_len, self.n_heads, self.head_dim).transpose(1, 2),
+            dim=-1,
+        )  # (B, H, N, Dh)
+        k = F.normalize(
+            self.k_proj(audio_ctx).view(bsz, n_len, self.n_heads, self.head_dim).transpose(1, 2),
+            dim=-1,
+        )  # (B, H, N, Dh)
+        v = self.v_proj(hidden).view(bsz, n_len, self.n_heads, self.head_dim).transpose(1, 2)  # (B, H, N, Dh)
 
-        scores = torch.bmm(q, k.transpose(1, 2)) * math.sqrt(dim) * 0.25  # (B, N, N)
+        scores = torch.matmul(q, k.transpose(-2, -1)) * math.sqrt(self.head_dim) * 0.25  # (B, H, N, N)
         idx = torch.arange(n_len, device=hidden.device)
-        # Allow key j iff j <= i - min_gap
-        causal_allowed = (idx[None, :] <= idx[:, None] - self.min_gap)  # (N, N)
+        causal_allowed = idx[None, :] <= idx[:, None] - self.min_gap  # (N, N)
         valid_mask = causal_allowed.unsqueeze(0).expand(bsz, -1, -1)
         if event_mask is not None:
             valid_mask = valid_mask & event_mask.unsqueeze(1)
 
         mask_val = -1e4 if scores.dtype == torch.float16 else -1e9
-        scores = scores.masked_fill(~valid_mask, mask_val)
+        scores = scores.masked_fill(~valid_mask.unsqueeze(1), mask_val)
 
         k_sel = min(self.top_k, n_len)
-        top_vals, top_idx = scores.topk(k_sel, dim=-1)  # (B, N, k_sel)
-        attn = F.softmax(top_vals, dim=-1)  # (B, N, k_sel)
+        top_vals, top_idx = scores.topk(k_sel, dim=-1)  # (B, H, N, k_sel)
+        attn = F.softmax(top_vals, dim=-1)  # (B, H, N, k_sel)
 
-        # Gather v at top_idx: v_exp (B, N, k_sel, D)
-        flat_idx = top_idx.reshape(bsz, n_len * k_sel).unsqueeze(-1).expand(-1, -1, dim)
-        gathered_v = torch.gather(v, dim=1, index=flat_idx).view(bsz, n_len, k_sel, dim)
-        retrieved = (attn.unsqueeze(-1) * gathered_v).sum(dim=2)  # (B, N, D)
+        v_bh = v.reshape(bsz * self.n_heads, n_len, self.head_dim)
+        flat_idx = top_idx.reshape(bsz * self.n_heads, n_len * k_sel).unsqueeze(-1).expand(-1, -1, self.head_dim)
+        gathered_v = torch.gather(v_bh, dim=1, index=flat_idx).view(bsz, self.n_heads, n_len, k_sel, self.head_dim)
+        retrieved = (attn.unsqueeze(-1) * gathered_v).sum(dim=3)  # (B, H, N, Dh)
+        retrieved = retrieved.transpose(1, 2).contiguous().view(bsz, n_len, dim)
 
         has_past = valid_mask.any(dim=-1, keepdim=True).to(retrieved.dtype)
         return self.norm(hidden + self.drop(self.out_proj(retrieved * has_past)))
@@ -73,35 +189,33 @@ class CausalMotifAttention(nn.Module):
         past_audio_ctx: torch.Tensor,
         past_hidden: torch.Tensor,
     ) -> torch.Tensor:
-        """Single-step causal motif retrieval during autoregressive decoding.
-
-        Args:
-            audio_ctx_i: (B, D)
-            hidden_i: (B, D)
-            past_audio_ctx: (B, M, D) where M = i (past steps before step i)
-            past_hidden: (B, M, D)
-        """
-        m_len = past_audio_ctx.shape[1]
+        """Single-step multi-head causal motif retrieval during autoregressive decoding."""
+        bsz, m_len, _ = past_audio_ctx.shape
         if m_len < self.min_gap:
-            return hidden_i
+            return self.norm(hidden_i)
 
-        # Only keys up to m_len - min_gap + 1 (since j <= i - min_gap and M == i)
         usable = m_len - self.min_gap + 1
-        k_past = F.normalize(self.k_proj(past_audio_ctx[:, :usable]), dim=-1)  # (B, U, D)
-        v_past = self.v_proj(past_hidden[:, :usable])  # (B, U, D)
-        q = F.normalize(self.q_proj(audio_ctx_i), dim=-1).unsqueeze(1)  # (B, 1, D)
+        q = F.normalize(
+            self.q_proj(audio_ctx_i).view(bsz, self.n_heads, 1, self.head_dim),
+            dim=-1,
+        )  # (B, H, 1, Dh)
+        k_past = F.normalize(
+            self.k_proj(past_audio_ctx[:, :usable]).view(bsz, usable, self.n_heads, self.head_dim).transpose(1, 2),
+            dim=-1,
+        )  # (B, H, U, Dh)
+        v_past = self.v_proj(past_hidden[:, :usable]).view(bsz, usable, self.n_heads, self.head_dim).transpose(1, 2)
 
-        scores = torch.bmm(q, k_past.transpose(1, 2)).squeeze(1) * math.sqrt(audio_ctx_i.shape[-1]) * 0.25
+        scores = torch.matmul(q, k_past.transpose(-2, -1)).squeeze(2) * math.sqrt(self.head_dim) * 0.25  # (B, H, U)
         k_sel = min(self.top_k, usable)
-        top_vals, top_idx = scores.topk(k_sel, dim=-1)  # (B, k_sel)
-        attn = F.softmax(top_vals, dim=-1)  # (B, k_sel)
+        top_vals, top_idx = scores.topk(k_sel, dim=-1)  # (B, H, k_sel)
+        attn = F.softmax(top_vals, dim=-1)  # (B, H, k_sel)
         gathered_v = torch.gather(
             v_past,
-            dim=1,
-            index=top_idx.unsqueeze(-1).expand(-1, -1, hidden_i.shape[-1]),
-        )
-        retrieved = (attn.unsqueeze(-1) * gathered_v).sum(dim=1)
-        return self.norm(hidden_i + self.out_proj(retrieved))
+            dim=2,
+            index=top_idx.unsqueeze(-1).expand(-1, -1, -1, self.head_dim),
+        )  # (B, H, k_sel, Dh)
+        retrieved = (attn.unsqueeze(-1) * gathered_v).sum(dim=2).reshape(bsz, -1)
+        return self.norm(hidden_i + self.drop(self.out_proj(retrieved)))
 
 
 class IntraStepLaneARHead(nn.Module):
@@ -251,8 +365,12 @@ class EventCfCDecoder(nn.Module):
         cfc_mixed_memory: bool = True,
         max_keycount: int = 10,
         lookahead_offsets: list[int] | None = None,
+        event_gqa_layers: int = 1,
+        event_gqa_heads: int = 8,
+        event_gqa_kv_heads: int = 2,
         motif_top_k: int = 8,
         motif_min_gap: int = 16,
+        motif_heads: int = 4,
         d_lane_ar: int = 64,
         dropout: float = 0.1,
     ) -> None:
@@ -295,10 +413,29 @@ class EventCfCDecoder(nn.Module):
             ]
         )
         self.cfc_norms = nn.ModuleList([RMSNorm(d_cfc) for _ in range(cfc_layers)])
+        self.event_gqa_blocks = nn.ModuleList(
+            [
+                CausalEventGQABlock(
+                    d_model=d_cfc,
+                    d_cond=d_cond,
+                    n_heads=event_gqa_heads,
+                    n_kv_heads=event_gqa_kv_heads,
+                    dropout=dropout,
+                )
+                for _ in range(event_gqa_layers)
+            ]
+        )
+        self._gqa_after_cfc: dict[int, list[int]] = {}
+        if cfc_layers > 0 and event_gqa_layers > 0:
+            for g in range(event_gqa_layers):
+                idx = max(0, min(cfc_layers - 1, ((g + 1) * cfc_layers) // (event_gqa_layers + 1) - 1))
+                self._gqa_after_cfc.setdefault(idx, []).append(g)
+
         self.motif_attn = CausalMotifAttention(
             d_model=d_cfc,
             top_k=motif_top_k,
             min_gap=motif_min_gap,
+            n_heads=motif_heads,
             dropout=dropout,
         )
         self.lane_head = IntraStepLaneARHead(
@@ -376,9 +513,14 @@ class EventCfCDecoder(nn.Module):
         # Run CfC stack in float32 for numerical ODE-like stability under bf16 autocast
         h_cfc = h.float()
         ts_f = ts.float()
-        for cfc, norm in zip(self.cfc_stack, self.cfc_norms):
+        for layer_idx, (cfc, norm) in enumerate(zip(self.cfc_stack, self.cfc_norms)):
             out, _ = cfc(h_cfc, timespans=ts_f)
             h_cfc = norm(h_cfc + out)
+            if layer_idx in self._gqa_after_cfc:
+                h_gqa = h_cfc.to(enc_out_dtype)
+                for g_idx in self._gqa_after_cfc[layer_idx]:
+                    h_gqa = self.event_gqa_blocks[g_idx](h_gqa, cond_emb, event_mask=event_mask)
+                h_cfc = h_gqa.float() if (layer_idx + 1) < len(self.cfc_stack) else h_gqa
 
         h_out = h_cfc.to(enc_out_dtype)
         h_out = self.motif_attn(audio_ctx, h_out, event_mask=event_mask)
@@ -479,6 +621,7 @@ class EventCfCDecoder(nn.Module):
         ln_held = torch.zeros(bsz, keycount, device=device, dtype=torch.float32)
 
         hx_list: list[object | None] = [None] * len(self.cfc_stack)
+        kv_caches: list[tuple[torch.Tensor, torch.Tensor] | None] = [None] * len(self.event_gqa_blocks)
         out_actions: list[torch.Tensor] = []
         out_masks: list[torch.Tensor] = []
         past_audio: list[torch.Tensor] = []
@@ -503,6 +646,13 @@ class EventCfCDecoder(nn.Module):
                 out_i, new_hx = cfc(h_cfc, hx=hx_list[layer_idx], timespans=ts_f)
                 hx_list[layer_idx] = new_hx
                 h_cfc = norm(h_cfc + out_i)
+                if layer_idx in self._gqa_after_cfc:
+                    h_gqa = h_cfc.to(enc_out.dtype)
+                    for g_idx in self._gqa_after_cfc[layer_idx]:
+                        h_gqa, kv_caches[g_idx] = self.event_gqa_blocks[g_idx].step(
+                            h_gqa, cond_emb, kv_caches[g_idx], pos_offset=i
+                        )
+                    h_cfc = h_gqa.float() if (layer_idx + 1) < len(self.cfc_stack) else h_gqa
 
             h_i = h_cfc.squeeze(1).to(enc_out.dtype)  # (B, d_cfc)
             if past_audio:
@@ -512,6 +662,8 @@ class EventCfCDecoder(nn.Module):
                     past_audio_ctx=torch.stack(past_audio, dim=1),
                     past_hidden=torch.stack(past_hidden, dim=1),
                 )
+            else:
+                h_i = self.motif_attn.norm(h_i)
 
             past_audio.append(audio_i.squeeze(1))
             past_hidden.append(h_i)

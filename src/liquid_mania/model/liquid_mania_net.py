@@ -60,8 +60,12 @@ class HybridLiquidManiaNet(nn.Module):
             cfc_mixed_memory=self.mcfg.cfc_mixed_memory,
             max_keycount=self.mcfg.max_keycount,
             lookahead_offsets=self.mcfg.lookahead_offsets,
+            event_gqa_layers=self.mcfg.event_gqa_layers,
+            event_gqa_heads=self.mcfg.event_gqa_heads,
+            event_gqa_kv_heads=self.mcfg.event_gqa_kv_heads,
             motif_top_k=self.mcfg.motif_top_k,
             motif_min_gap=self.mcfg.motif_min_gap,
+            motif_heads=self.mcfg.motif_heads,
             d_lane_ar=self.mcfg.d_lane_ar,
             dropout=self.mcfg.dropout,
         )

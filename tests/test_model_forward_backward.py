@@ -28,8 +28,12 @@ def _small_model_cfg() -> ModelConfig:
         cfc_layers=2,
         cfc_mixed_memory=True,
         lookahead_offsets=[0, 4, 8],
+        event_gqa_layers=1,
+        event_gqa_heads=4,
+        event_gqa_kv_heads=2,
         motif_top_k=4,
         motif_min_gap=4,
+        motif_heads=4,
         d_lane_ar=32,
         dropout=0.0,
     )
@@ -194,3 +198,38 @@ def test_bf16_autocast_forward_backward() -> None:
         loss, _ = criterion(out, batch)
     assert torch.isfinite(loss)
     loss.backward()
+
+
+def test_causal_event_gqa_and_motif_kv_cache_equivalence() -> None:
+    from liquid_mania.model.cfc_decoder import CausalEventGQABlock, CausalMotifAttention
+
+    torch.manual_seed(13)
+    bsz, n_len, d_model, d_cond = 2, 20, 64, 32
+
+    gqa = CausalEventGQABlock(d_model=d_model, d_cond=d_cond, n_heads=4, n_kv_heads=2, dropout=0.0).eval()
+    motif = CausalMotifAttention(d_model=d_model, top_k=4, min_gap=4, n_heads=4, dropout=0.0).eval()
+
+    x = torch.randn(bsz, n_len, d_model)
+    audio_ctx = torch.randn(bsz, n_len, d_model)
+    cond_emb = torch.randn(bsz, d_cond)
+
+    with torch.no_grad():
+        gqa_full = gqa(x, cond_emb, event_mask=None)
+        kv_cache = None
+        gqa_steps: list[torch.Tensor] = []
+        for i in range(n_len):
+            y_i, kv_cache = gqa.step(x[:, i : i + 1, :], cond_emb, kv_cache, pos_offset=i)
+            gqa_steps.append(y_i)
+        gqa_inc = torch.cat(gqa_steps, dim=1)
+        assert torch.allclose(gqa_full, gqa_inc, atol=1e-4, rtol=1e-4)
+
+        motif_full = motif(audio_ctx, gqa_full, event_mask=None)
+        motif_steps: list[torch.Tensor] = []
+        for i in range(n_len):
+            if i == 0:
+                m_i = motif.step(audio_ctx[:, 0], gqa_full[:, 0], audio_ctx[:, :0], gqa_full[:, :0])
+            else:
+                m_i = motif.step(audio_ctx[:, i], gqa_full[:, i], audio_ctx[:, :i], gqa_full[:, :i])
+            motif_steps.append(m_i)
+        motif_inc = torch.stack(motif_steps, dim=1)
+        assert torch.allclose(motif_full, motif_inc, atol=1e-4, rtol=1e-4)

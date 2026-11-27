@@ -35,13 +35,13 @@ class SwiGLU(nn.Module):
         return self.w_down(self.drop(F.silu(gate) * up))
 
 
-def _apply_rope(q: torch.Tensor, k: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+def _apply_rope(q: torch.Tensor, k: torch.Tensor, pos_offset: int = 0) -> tuple[torch.Tensor, torch.Tensor]:
     """Apply rotary position embeddings to q (B, Hq, L, Dh) and k (B, Hkv, L, Dh)."""
     seq_len = q.shape[-2]
     head_dim = q.shape[-1]
     half = head_dim // 2
     inv_freq = 1.0 / (10000.0 ** (torch.arange(0, half, device=q.device, dtype=torch.float32) / max(1, half)))
-    pos = torch.arange(seq_len, device=q.device, dtype=torch.float32)
+    pos = torch.arange(pos_offset, pos_offset + seq_len, device=q.device, dtype=torch.float32)
     freqs = torch.outer(pos, inv_freq)  # (L, half)
     cos = freqs.cos().to(q.dtype)[None, None, :, :]
     sin = freqs.sin().to(q.dtype)[None, None, :, :]

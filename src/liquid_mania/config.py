@@ -45,8 +45,12 @@ class ModelConfig:
     cfc_layers: int = 2
     cfc_mixed_memory: bool = True
     lookahead_offsets: list[int] = field(default_factory=lambda: [0, 5, 15, 40])
+    event_gqa_layers: int = 1
+    event_gqa_heads: int = 8
+    event_gqa_kv_heads: int = 2
     motif_top_k: int = 8
     motif_min_gap: int = 16
+    motif_heads: int = 4
     d_lane_ar: int = 64
     dropout: float = 0.1
 

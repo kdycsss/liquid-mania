@@ -51,14 +51,14 @@
 #### (1) 多尺度前瞻声学抽取
 在每个事件时间点 $t_i$（对应帧 `frame_idx[i]`），从 `enc_out` 抽取 4 个偏移量 `[0, +5, +15, +40]` 帧（即当前时刻 + 50ms + 150ms + 400ms 前瞻）的声学表示并投影融合，使解码器排键时“未雨绸缪”。
 
-#### (2) 闭式连续时间主干 (`ncps.torch.CfC`)
-* 输入特征拼接：`[audio_ctx, prev_lane_emb, active_ln_mask, ln_held_sec, dt_beats_emb, cond_emb]`，投影到 `D_cfc = 256`；
-* **堆叠 2 层 `ncps.torch.CfC`**：设置 `mixed_memory=True`、`return_sequences=True`、`batch_first=True`；
-* **核心物理输入**：`timespans=dt_sec.unsqueeze(-1)`（shape `(B, N, 1)`）。CfC 内部按实际时间间隔 $\Delta t_i$ 连续衰减隐状态，天然适配变速和非常规连音。
+#### (2) 闭式连续时间与交错因果 Attention 主干 (`CfC -> CausalEventGQA -> CfC`)
+* 输入特征拼接：`[audio_ctx, prev_lane_emb, active_ln_mask, ln_held_sec, dt_beats_emb, cond_emb]`，投影到 `D_cfc = 288`；
+* **Jamba / LFM2 式交错混合架构**：`CfC_0 (mixed_memory=True)` → **1 层 `CausalEventGQABlock`（RoPE + SwiGLU + KV-Cache）** → `CfC_1`；
+* **核心物理输入**：`timespans=dt_sec.unsqueeze(-1)` 让 `CfC` 按物理时间衰减/恢复手部状态，而中间交错的 `CausalEventGQA` 在最近 `1～32+` 步内显式对齐小节对称阶梯、折返与长条呼应。
 
-#### (3) 因果母题检索 Cross-Attention (`CausalMotifAttention`)
-* 目的：弥补固定维隐状态遗忘数十秒前副歌排键模板的短板。
-* 做法：用当前事件的声学上下文作为 Query，在历史已生成事件（严格因果掩码 $j \le i - \text{min\_gap}$，默认跳过最近 16 步）中，按声学特征余弦/点积相似度检索 Top-$k$（默认 `k=8`）最相似的历史事件，融合那些历史步的 `(audio + 实际排键特征)` 作为残差增强。
+#### (3) 多头因果母题检索 Cross-Attention (`CausalMotifAttention`)
+* 在交错主干之后运行 **多头 (`n_heads=4`) Top-$k$**（`k=8`, `min_gap=16`）因果母题检索；
+* 用不同注意力头从历史段落同时检索相似乐句与结构呼应，推理时与 `CausalEventGQA` 的 KV-Cache 一同以 $O(N)$ 增量方式前推。
 
 #### (4) 跨键数泛化的列分解 AR 头 + 硬状态机 Mask (`IntraStepLaneARHead`)
 * 对每个事件步 $i$，内部按列 $k = 0 \dots K-1$ 顺序生成（同一事件步内左键与右键协同配合，避免随机多押撞手）：
