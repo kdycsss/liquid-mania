@@ -286,7 +286,7 @@ async function main() {
     items.push(JSON.parse(trimmed));
   }
 
-  const defaultWorkers = Math.max(1, Math.min(os.cpus().length, 8));
+  const defaultWorkers = Math.max(1, Math.min(Math.max(1, os.cpus().length - 2), 24));
   const numWorkers = args.workers ?? defaultWorkers;
   const results = await runPool(items, mmaRoot, numWorkers);
 

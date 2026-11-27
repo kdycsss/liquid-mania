@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import random
 import tarfile
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -57,11 +59,12 @@ def _write_tar_pack(
     pack_path: Path,
     files_dir: Path,
 ) -> int:
-    """Write one uncompressed .tar pack containing pack_manifest.json, raw audio, and .osu files."""
+    """Write one uncompressed .tar pack atomically (via .part rename) for safe streaming upload."""
     manifest_bytes = json.dumps({"songs": songs_chunk}, ensure_ascii=False).encode("utf-8")
     added_osu: set[str] = set()
+    tmp_path = pack_path.with_name(f"{pack_path.name}.part")
 
-    with tarfile.open(pack_path, "w") as tar:
+    with tarfile.open(tmp_path, "w") as tar:
         info = tarfile.TarInfo(name="pack_manifest.json")
         info.size = len(manifest_bytes)
         tar.addfile(info, io.BytesIO(manifest_bytes))
@@ -75,6 +78,7 @@ def _write_tar_pack(
                     tar.add(files_dir / chart["osu_rel_path"], arcname=arc)
                     added_osu.add(arc)
 
+    os.replace(tmp_path, pack_path)
     return pack_path.stat().st_size
 
 
@@ -98,6 +102,7 @@ def pack_lazer_for_colab(
     skip_reasons: dict[str, int] = defaultdict(int)
     grouped_songs: dict[str, list[dict[str, Any]]] = defaultdict(list)
 
+    candidates: list[dict[str, Any]] = []
     for entry in raw_charts:
         if not entry.get("files_exist", False):
             skip_reasons["missing_files"] += 1
@@ -135,30 +140,38 @@ def pack_lazer_for_colab(
             skip_reasons["empty_audio_hash"] += 1
             continue
 
-        # Validate .osu upfront so dead high-SR non-LN or corrupted charts aren't uploaded
-        osu_path = files_dir / entry["osu_rel_path"]
-        try:
-            bmap = parse_osu_file(osu_path, require_mania=True)
-        except Exception:
-            skip_reasons["osu_parse_error"] += 1
-            continue
-        if bmap.keycount != cfg.keycount:
-            skip_reasons["osu_wrong_keycount"] += 1
-            continue
-        if len(bmap.notes) < cfg.min_notes:
-            skip_reasons["too_few_notes"] += 1
-            continue
-
-        actual_ln_ratio = sum(1 for n in bmap.notes if n.is_ln) / float(max(1, len(bmap.notes)))
-        if sr > cfg.max_star_rating and actual_ln_ratio <= cfg.high_ln_threshold:
-            skip_reasons["filtered_high_sr_non_ln"] += 1
-            continue
-
         enriched = dict(entry)
         enriched["_status_norm"] = status_str
         enriched["_is_beajek_ln"] = is_beajek_ln_pack(title, version, creator)
         enriched["_is_tournament"] = detect_tournament_trait(title, version, creator)
-        grouped_songs[audio_hash].append(enriched)
+        candidates.append(enriched)
+
+    def _validate_candidate(entry: dict[str, Any]) -> tuple[str | None, dict[str, Any] | None]:
+        osu_path = files_dir / entry["osu_rel_path"]
+        try:
+            bmap = parse_osu_file(osu_path, require_mania=True)
+        except Exception:
+            return "osu_parse_error", None
+        if bmap.keycount != cfg.keycount:
+            return "osu_wrong_keycount", None
+        if len(bmap.notes) < cfg.min_notes:
+            return "too_few_notes", None
+
+        sr_val = float(entry.get("star_rating", 0.0))
+        actual_ln_ratio = sum(1 for n in bmap.notes if n.is_ln) / float(max(1, len(bmap.notes)))
+        if sr_val > cfg.max_star_rating and actual_ln_ratio <= cfg.high_ln_threshold:
+            return "filtered_high_sr_non_ln", None
+        return None, entry
+
+    if candidates:
+        n_val_workers = min(16, max(1, os.cpu_count() or 4))
+        with ThreadPoolExecutor(max_workers=n_val_workers) as pool:
+            val_results = list(pool.map(_validate_candidate, candidates))
+        for err_key, ok_entry in val_results:
+            if err_key is not None or ok_entry is None:
+                skip_reasons[err_key or "osu_parse_error"] += 1
+            else:
+                grouped_songs[str(ok_entry["audio_hash"])].append(ok_entry)
 
     song_hashes = sorted(grouped_songs.keys())
     if cfg.limit_songs is not None and cfg.limit_songs > 0:
@@ -261,44 +274,41 @@ def pack_lazer_for_colab(
             if bid in mma_metrics_map:
                 ch["mma_metrics"] = mma_metrics_map[bid]
 
-    packs_meta: list[dict[str, Any]] = []
+    chunks: list[tuple[int, list[dict[str, Any]]]] = []
     cur_chunk: list[dict[str, Any]] = []
     cur_bytes = 0
     pack_idx = 0
 
-    for song in tqdm(song_records, desc="Packing .tar bundles"):
+    for song in song_records:
         s_bytes = song["est_bytes"]
         if cur_chunk and (cur_bytes + s_bytes) > max_pack_bytes:
-            pack_name = f"pack_{pack_idx:03d}.tar"
-            written_bytes = _write_tar_pack(cur_chunk, cfg.out_dir / pack_name, files_dir)
-            packs_meta.append(
-                {
-                    "pack": pack_name,
-                    "songs": len(cur_chunk),
-                    "charts": sum(len(x["charts"]) for x in cur_chunk),
-                    "core_songs": sum(1 for x in cur_chunk if x["tier"] == "core"),
-                    "size_mb": round(written_bytes / (1024 ** 2), 2),
-                }
-            )
+            chunks.append((pack_idx, cur_chunk))
             pack_idx += 1
             cur_chunk = []
             cur_bytes = 0
-
         cur_chunk.append(song)
         cur_bytes += s_bytes
 
     if cur_chunk:
-        pack_name = f"pack_{pack_idx:03d}.tar"
-        written_bytes = _write_tar_pack(cur_chunk, cfg.out_dir / pack_name, files_dir)
-        packs_meta.append(
-            {
-                "pack": pack_name,
-                "songs": len(cur_chunk),
-                "charts": sum(len(x["charts"]) for x in cur_chunk),
-                "core_songs": sum(1 for x in cur_chunk if x["tier"] == "core"),
-                "size_mb": round(written_bytes / (1024 ** 2), 2),
-            }
-        )
+        chunks.append((pack_idx, cur_chunk))
+
+    def _pack_chunk(item: tuple[int, list[dict[str, Any]]]) -> dict[str, Any]:
+        idx, chunk = item
+        pack_name = f"pack_{idx:03d}.tar"
+        written_bytes = _write_tar_pack(chunk, cfg.out_dir / pack_name, files_dir)
+        return {
+            "pack": pack_name,
+            "songs": len(chunk),
+            "charts": sum(len(x["charts"]) for x in chunk),
+            "core_songs": sum(1 for x in chunk if x["tier"] == "core"),
+            "size_mb": round(written_bytes / (1024 ** 2), 2),
+        }
+
+    packs_meta: list[dict[str, Any]] = []
+    if chunks:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            for meta in tqdm(pool.map(_pack_chunk, chunks), total=len(chunks), desc="Packing .tar bundles"):
+                packs_meta.append(meta)
 
     summary = {
         "dry_run": False,
