@@ -1,7 +1,6 @@
 # Liquid-Mania: Hybrid Liquid Neural Network osu!mania Beatmap Generator
 
-基于 **混合液态神经网络 (Hybrid Liquid Neural Network)** 的端到端 **osu!mania** 谱面生成器，针对 **本地数据清洗 + Google Colab Pro L4 (24GB, 200 CU/月)** 工作流深度优化。
-
+基于 **混合液态神经网络 (Hybrid Liquid Neural Network)** 的端到端 **osu!mania** 谱面生成器
 ## 核心架构 (`Hybrid Liquid-ManiaNet`)
 
 ```mermaid
