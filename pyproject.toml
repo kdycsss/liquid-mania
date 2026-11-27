@@ -7,7 +7,7 @@ name = "liquid-mania"
 version = "0.1.0"
 description = "Hybrid Liquid Neural Network (Gated Short Conv + Sparse GQA + Event-Driven CfC) osu!mania beatmap generator"
 readme = "README.md"
-requires-python = ">=3.10,<3.13"
+requires-python = ">=3.10"
 license = {text = "MIT"}
 dependencies = [
     "torch>=2.2.0",
