@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import math
+import os
 from pathlib import Path
 from typing import Any
 
@@ -220,7 +221,9 @@ class Trainer:
         }
         if self.ema is not None:
             payload["ema_state"] = self.ema.state_dict()
-        torch.save(payload, ckpt_path)
+        tmp_path = ckpt_path.with_name(f"{ckpt_path.name}.tmp")
+        torch.save(payload, tmp_path)
+        os.replace(tmp_path, ckpt_path)
         return ckpt_path
 
     def load_checkpoint(self, path: str | Path) -> int:

@@ -9,7 +9,7 @@ import pytest
 import torch
 
 from liquid_mania.config import ModelConfig, ProjectConfig, ProtocolConfig, TrainConfig, load_yaml_config
-from liquid_mania.data import LiquidManiaDataset, collate_mania_batch, write_song_shards
+from liquid_mania.data import LengthBucketBatchSampler, LiquidManiaDataset, collate_mania_batch, write_song_shards
 from liquid_mania.model import HybridLiquidManiaNet
 from liquid_mania.protocol import (
     AudioFeatureExtractor,
@@ -207,3 +207,41 @@ def test_ema_scheduled_sampling_and_4stem_192d_model(tmp_path: Path) -> None:
     ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     assert "ema_state" in ckpt
     assert trainer.load_checkpoint(ckpt_path) == 2
+
+
+def test_length_bucket_batch_sampler_coverage_and_padding_reduction() -> None:
+    from torch.utils.data import DataLoader, Subset
+
+    class _DummyEntriesDS:
+        def __init__(self, lengths: list[int]) -> None:
+            self.entries = [{"num_events": n} for n in lengths]
+
+        def __len__(self) -> int:
+            return len(self.entries)
+
+        def __getitem__(self, idx: int) -> int:
+            return int(self.entries[idx]["num_events"])
+
+    lengths = [80 + (i * 53) % 2400 for i in range(95)]
+    base_ds = _DummyEntriesDS(lengths)
+    sub_ds = Subset(base_ds, list(range(10, 90)))
+
+    sampler = LengthBucketBatchSampler.from_dataset(sub_ds, batch_size=8, shuffle=True, noise_ratio=0.15, seed=7)
+    ep1 = list(sampler)
+    ep2 = list(sampler)
+
+    flat1 = [i for b in ep1 for i in b]
+    flat2 = [i for b in ep2 for i in b]
+    assert sorted(flat1) == list(range(len(sub_ds)))
+    assert sorted(flat2) == list(range(len(sub_ds)))
+    assert ep1 != ep2  # batch composition & order vary across epochs
+
+    # Verify padding cost is substantially smaller than max length * total items
+    sub_lengths = [lengths[i] for i in sub_ds.indices]
+    bucketed_padded = sum(max(sub_lengths[i] for i in b) * len(b) for b in ep1)
+    naive_max_padded = max(sub_lengths) * len(sub_ds)
+    assert bucketed_padded < 0.72 * naive_max_padded
+
+    loader = DataLoader(sub_ds, batch_sampler=sampler, collate_fn=lambda xs: xs)
+    loaded = [v for batch in loader for v in batch]
+    assert len(loaded) == len(sub_ds)

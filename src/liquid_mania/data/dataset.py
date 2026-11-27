@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from collections.abc import Iterator, Sequence
 from pathlib import Path
+import random
 from typing import Any
 
 import torch
 import torch.nn.functional as F
-from torch.utils.data import Dataset
+from torch.utils.data import Dataset, Sampler, Subset
 
 from ..protocol.audio_features import dequantize_audio_int8
 from ..protocol.events import apply_condition_dropout
@@ -336,3 +338,90 @@ def collate_mania_batch(batch: list[dict[str, Any]]) -> dict[str, Any]:
         "ln_held_sec": ln_held_sec,
         "event_mask": event_mask,
     }
+
+
+class LengthBucketBatchSampler(Sampler[list[int]]):
+    """Noisy length-bucketed batch sampler that cuts padding overhead while shuffling batches."""
+
+    def __init__(
+        self,
+        lengths: Sequence[int | float],
+        batch_size: int,
+        shuffle: bool = True,
+        noise_ratio: float = 0.15,
+        drop_last: bool = False,
+        seed: int = 42,
+    ) -> None:
+        if batch_size < 1:
+            raise ValueError(f"batch_size must be >= 1, got {batch_size}")
+        self.lengths = [float(x) for x in lengths]
+        self.batch_size = int(batch_size)
+        self.shuffle = bool(shuffle)
+        self.noise_ratio = max(0.0, min(0.5, float(noise_ratio)))
+        self.drop_last = bool(drop_last)
+        self.seed = int(seed)
+        self._epoch = 0
+
+    @classmethod
+    def from_dataset(
+        cls,
+        dataset: Any,
+        batch_size: int,
+        shuffle: bool = True,
+        noise_ratio: float = 0.15,
+        drop_last: bool = False,
+        seed: int = 42,
+    ) -> LengthBucketBatchSampler:
+        if isinstance(dataset, Subset) and hasattr(dataset.dataset, "entries"):
+            entries = [dataset.dataset.entries[i] for i in dataset.indices]
+        elif hasattr(dataset, "entries"):
+            entries = dataset.entries
+        else:
+            entries = None
+
+        if entries is not None:
+            lengths = [float(e.get("num_events") or e.get("num_frames") or 1.0) for e in entries]
+        else:
+            lengths = [1.0] * len(dataset)
+
+        return cls(
+            lengths=lengths,
+            batch_size=batch_size,
+            shuffle=shuffle,
+            noise_ratio=noise_ratio,
+            drop_last=drop_last,
+            seed=seed,
+        )
+
+    def __iter__(self) -> Iterator[list[int]]:
+        n = len(self.lengths)
+        if n == 0:
+            return
+        rng = random.Random(self.seed + self._epoch)
+        self._epoch += 1
+
+        indices = list(range(n))
+        if self.shuffle:
+            indices.sort(key=lambda i: self.lengths[i] * rng.uniform(1.0 - self.noise_ratio, 1.0 + self.noise_ratio))
+        else:
+            indices.sort(key=lambda i: self.lengths[i])
+
+        batches: list[list[int]] = []
+        for start in range(0, n, self.batch_size):
+            batch = indices[start : start + self.batch_size]
+            if self.drop_last and len(batch) < self.batch_size:
+                continue
+            batches.append(batch)
+
+        if self.shuffle:
+            rng.shuffle(batches)
+
+        yield from batches
+
+    def __len__(self) -> int:
+        n = len(self.lengths)
+        if n == 0:
+            return 0
+        if self.drop_last:
+            return n // self.batch_size
+        return (n + self.batch_size - 1) // self.batch_size
