@@ -6,6 +6,8 @@ import json
 import os
 import shutil
 import tarfile
+import time
+import traceback
 from collections import defaultdict
 from pathlib import Path
 from typing import Any, Callable
@@ -93,30 +95,52 @@ def build_shards_from_packs(
     extractor = AudioFeatureExtractor(pcfg).to(eff_device).eval()
 
     if use_stems and custom_stems_fn is None and stem_separator is None and pending_packs:
+        print(f"[Stage 1] Loading Demucs htdemucs onto {eff_device}...", flush=True)
         stem_separator = DemucsStemSeparator(device=eff_device)
+
+    print(
+        f"[Stage 1] Found {len(pack_files)} packs ({len(pending_packs)} pending) | "
+        f"device={eff_device} | use_stems={use_stems} | storage={audio_storage}",
+        flush=True,
+    )
 
     skip_reasons: dict[str, int] = defaultdict(int)
     packs_processed_now = 0
     songs_processed_now = 0
     charts_processed_now = 0
+    printed_errors = 0
 
     for pack_path in pending_packs:
         pack_work = work_root / pack_path.stem
+        local_tar = work_root / pack_path.name
         if pack_work.exists():
             shutil.rmtree(pack_work, ignore_errors=True)
+        if local_tar.exists():
+            local_tar.unlink(missing_ok=True)
+        work_root.mkdir(parents=True, exist_ok=True)
         pack_work.mkdir(parents=True, exist_ok=True)
 
         try:
-            with tarfile.open(pack_path, "r") as tar:
+            t_copy = time.monotonic()
+            shutil.copy2(pack_path, local_tar)
+            with tarfile.open(local_tar, "r") as tar:
                 tar.extractall(pack_work, filter="data")
+            local_tar.unlink(missing_ok=True)
 
             manifest = json.loads((pack_work / "pack_manifest.json").read_text(encoding="utf-8"))
             songs = manifest.get("songs", [])
+            print(
+                f"[{pack_path.name}] Unpacked {len(songs)} songs in {time.monotonic() - t_copy:.1f}s",
+                flush=True,
+            )
 
             train_buf: list[dict[str, Any]] = []
             val_buf: list[dict[str, Any]] = []
+            t_pack = time.monotonic()
+            pack_ok_songs = 0
+            consecutive_audio_errors = 0
 
-            for song_entry in tqdm(songs, desc=f"{pack_path.name}", leave=False):
+            for idx, song_entry in enumerate(tqdm(songs, desc=f"{pack_path.name}", leave=False), start=1):
                 audio_path = pack_work / song_entry["audio_arcname"]
                 try:
                     if use_stems and custom_stems_fn is not None:
@@ -132,9 +156,33 @@ def build_shards_from_packs(
                             as_fp16=True,
                             stem_separator=stem_separator,
                         ).cpu()
-                except Exception:
-                    skip_reasons["audio_or_stem_error"] += len(song_entry.get("charts", []))
+                except Exception as exc:
+                    n_ch = len(song_entry.get("charts", []))
+                    skip_reasons["audio_or_stem_error"] += n_ch
+                    consecutive_audio_errors += 1
+                    if printed_errors < 5:
+                        print(
+                            f"[ERROR] song={song_entry.get('song_id')}: {exc}\n{traceback.format_exc()}",
+                            flush=True,
+                        )
+                        printed_errors += 1
+                    if pack_ok_songs == 0 and consecutive_audio_errors >= 10:
+                        raise RuntimeError(
+                            f"Aborting: first {consecutive_audio_errors} consecutive songs failed "
+                            f"audio/stem extraction. Last error: {exc}"
+                        ) from exc
                     continue
+
+                consecutive_audio_errors = 0
+                pack_ok_songs += 1
+                if idx == 1 or idx % 10 == 0 or idx == len(songs):
+                    elapsed = max(1e-3, time.monotonic() - t_pack)
+                    rate = idx / elapsed
+                    print(
+                        f"[{pack_path.name}] {idx}/{len(songs)} songs | ok={pack_ok_songs} | "
+                        f"{rate:.2f} songs/s | elapsed={elapsed:.1f}s",
+                        flush=True,
+                    )
 
                 num_frames = int(audio_fp16.shape[0])
                 chart_records: list[dict[str, Any]] = []
@@ -224,17 +272,21 @@ def build_shards_from_packs(
                     val_buf.append(song_record)
                     if len(val_buf) >= songs_per_shard:
                         val_shard_idx = _flush_split_shards(val_buf, out_root / "val", val_shard_idx, val_manifest)
+                        print(f"[FLUSH] split=val total_charts={len(val_manifest)} next_shard={val_shard_idx}", flush=True)
                         val_buf.clear()
                 else:
                     train_buf.append(song_record)
                     if len(train_buf) >= songs_per_shard:
                         train_shard_idx = _flush_split_shards(train_buf, out_root / "train", train_shard_idx, train_manifest)
+                        print(f"[FLUSH] split=train total_charts={len(train_manifest)} next_shard={train_shard_idx}", flush=True)
                         train_buf.clear()
 
             if train_buf:
                 train_shard_idx = _flush_split_shards(train_buf, out_root / "train", train_shard_idx, train_manifest)
+                print(f"[FLUSH] split=train total_charts={len(train_manifest)} next_shard={train_shard_idx}", flush=True)
             if val_buf:
                 val_shard_idx = _flush_split_shards(val_buf, out_root / "val", val_shard_idx, val_manifest)
+                print(f"[FLUSH] split=val total_charts={len(val_manifest)} next_shard={val_shard_idx}", flush=True)
 
             # Atomically commit pack completion & manifests so disconnect never loses progress
             _atomic_write_json(train_idx_path, train_manifest)
@@ -242,7 +294,9 @@ def build_shards_from_packs(
             completed_packs.append(pack_path.name)
             _atomic_write_json(state_path, completed_packs)
             packs_processed_now += 1
+            print(f"[DONE] {pack_path.name} committed ({len(completed_packs)}/{len(pack_files)} packs done)", flush=True)
         finally:
+            local_tar.unlink(missing_ok=True)
             shutil.rmtree(pack_work, ignore_errors=True)
 
     return {
