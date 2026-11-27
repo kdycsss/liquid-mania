@@ -288,6 +288,9 @@ def build_shards_from_packs(
                 val_shard_idx = _flush_split_shards(val_buf, out_root / "val", val_shard_idx, val_manifest)
                 print(f"[FLUSH] split=val total_charts={len(val_manifest)} next_shard={val_shard_idx}", flush=True)
 
+            if songs and pack_ok_songs == 0:
+                raise RuntimeError(f"Aborting: 0/{len(songs)} songs succeeded in {pack_path.name}")
+
             # Atomically commit pack completion & manifests so disconnect never loses progress
             _atomic_write_json(train_idx_path, train_manifest)
             _atomic_write_json(val_idx_path, val_manifest)

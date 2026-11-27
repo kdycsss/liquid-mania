@@ -95,6 +95,16 @@ class AudioFeatureExtractor(nn.Module):
             power=2.0,
             center=True,
         )
+        self.stem_mel_tfm = torchaudio.transforms.MelSpectrogram(
+            sample_rate=self.cfg.sample_rate,
+            n_fft=self.cfg.n_fft,
+            hop_length=self.cfg.hop_length,
+            n_mels=8,
+            f_min=20.0,
+            f_max=11000.0,
+            power=2.0,
+            center=True,
+        )
         self.register_buffer(
             "semitone_fb",
             _build_semitone_filterbank(
@@ -119,7 +129,7 @@ class AudioFeatureExtractor(nn.Module):
             waveform = waveform.unsqueeze(0)
         if waveform.shape[0] > 1:
             waveform = waveform.mean(dim=0, keepdim=True)
-        waveform = waveform.to(torch.float32)
+        waveform = waveform.to(device=self.stft_window.device, dtype=torch.float32)
 
         if orig_sample_rate != self.cfg.sample_rate:
             resampler = torchaudio.transforms.Resample(
@@ -203,16 +213,7 @@ class AudioFeatureExtractor(nn.Module):
         target_frames: int,
     ) -> torch.Tensor:
         """Extract compact 64-dim stem features: 4 stems x (8 Log-Mel + 8 positive flux)."""
-        stem_mel_tfm = torchaudio.transforms.MelSpectrogram(
-            sample_rate=self.cfg.sample_rate,
-            n_fft=self.cfg.n_fft,
-            hop_length=self.cfg.hop_length,
-            n_mels=8,
-            f_min=20.0,
-            f_max=11000.0,
-            power=2.0,
-            center=True,
-        ).to(self.stft_window.device)
+        stem_mel_tfm = self.stem_mel_tfm.to(self.stft_window.device)
 
         chunks: list[torch.Tensor] = []
         for stem_name in STEM_NAMES:
