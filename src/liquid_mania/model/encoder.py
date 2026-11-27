@@ -1,0 +1,280 @@
+"""Hybrid Liquid Audio Encoder: LFM2-style Gated Short Conv + 16x Downsampled Sparse RoPE-GQA."""
+
+from __future__ import annotations
+
+import math
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from .conditioning import FiLM
+
+
+class RMSNorm(nn.Module):
+    def __init__(self, dim: int, eps: float = 1e-6) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(dim))
+        self.eps = eps
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        rms = x.pow(2).mean(dim=-1, keepdim=True).add(self.eps).rsqrt()
+        return x * rms * self.weight
+
+
+class SwiGLU(nn.Module):
+    def __init__(self, dim: int, hidden_dim: int | None = None, dropout: float = 0.0) -> None:
+        super().__init__()
+        h = hidden_dim or int(dim * 8 / 3)
+        self.w_gate_up = nn.Linear(dim, h * 2, bias=False)
+        self.w_down = nn.Linear(h, dim, bias=False)
+        self.drop = nn.Dropout(dropout)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        gate, up = self.w_gate_up(x).chunk(2, dim=-1)
+        return self.w_down(self.drop(F.silu(gate) * up))
+
+
+def _apply_rope(q: torch.Tensor, k: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Apply rotary position embeddings to q (B, Hq, L, Dh) and k (B, Hkv, L, Dh)."""
+    seq_len = q.shape[-2]
+    head_dim = q.shape[-1]
+    half = head_dim // 2
+    inv_freq = 1.0 / (10000.0 ** (torch.arange(0, half, device=q.device, dtype=torch.float32) / max(1, half)))
+    pos = torch.arange(seq_len, device=q.device, dtype=torch.float32)
+    freqs = torch.outer(pos, inv_freq)  # (L, half)
+    cos = freqs.cos().to(q.dtype)[None, None, :, :]
+    sin = freqs.sin().to(q.dtype)[None, None, :, :]
+
+    def rotate(t: torch.Tensor) -> torch.Tensor:
+        t1 = t[..., :half]
+        t2 = t[..., half : half * 2]
+        rot = torch.cat([t1 * cos - t2 * sin, t1 * sin + t2 * cos], dim=-1)
+        if head_dim > half * 2:
+            rot = torch.cat([rot, t[..., half * 2 :]], dim=-1)
+        return rot
+
+    return rotate(q), rotate(k)
+
+
+class GatedShortConvBlock(nn.Module):
+    """LFM2-style bidirectional gated depthwise Conv1d + FiLM + SwiGLU block."""
+
+    def __init__(
+        self,
+        d_model: int,
+        d_cond: int,
+        kernel_size: int = 5,
+        dilation: int = 1,
+        dropout: float = 0.1,
+    ) -> None:
+        super().__init__()
+        self.norm1 = RMSNorm(d_model)
+        self.film = FiLM(d_cond, d_model)
+        self.in_proj = nn.Linear(d_model, d_model * 2, bias=False)
+        padding = (kernel_size - 1) * dilation // 2
+        self.dw_conv = nn.Conv1d(
+            d_model,
+            d_model,
+            kernel_size=kernel_size,
+            padding=padding,
+            dilation=dilation,
+            groups=d_model,
+            bias=False,
+        )
+        self.out_proj = nn.Linear(d_model, d_model, bias=False)
+        self.drop = nn.Dropout(dropout)
+
+        self.norm2 = RMSNorm(d_model)
+        self.mlp = SwiGLU(d_model, dropout=dropout)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        cond_emb: torch.Tensor,
+        frame_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        h = self.film(self.norm1(x), cond_emb)
+        gate, val = self.in_proj(h).chunk(2, dim=-1)
+        conv_in = (F.silu(gate) * val).transpose(1, 2)
+        conv_out = self.dw_conv(conv_in).transpose(1, 2)
+        if conv_out.shape[1] > x.shape[1]:
+            conv_out = conv_out[:, : x.shape[1], :]
+        x = x + self.drop(self.out_proj(conv_out))
+        x = x + self.drop(self.mlp(self.norm2(x)))
+        if frame_mask is not None:
+            x = x * frame_mask.unsqueeze(-1).to(x.dtype)
+        return x
+
+
+class SparseGQABlock(nn.Module):
+    """Bidirectional Grouped-Query Attention with RoPE on downsampled song-level tokens."""
+
+    def __init__(
+        self,
+        d_model: int,
+        n_heads: int = 8,
+        n_kv_heads: int = 2,
+        dropout: float = 0.1,
+    ) -> None:
+        super().__init__()
+        if d_model % n_heads != 0:
+            raise ValueError(f"d_model ({d_model}) must be divisible by n_heads ({n_heads})")
+        if n_heads % n_kv_heads != 0:
+            raise ValueError(f"n_heads ({n_heads}) must be divisible by n_kv_heads ({n_kv_heads})")
+
+        self.n_heads = n_heads
+        self.n_kv_heads = n_kv_heads
+        self.head_dim = d_model // n_heads
+        self.n_rep = n_heads // n_kv_heads
+
+        self.norm1 = RMSNorm(d_model)
+        self.q_proj = nn.Linear(d_model, n_heads * self.head_dim, bias=False)
+        self.k_proj = nn.Linear(d_model, n_kv_heads * self.head_dim, bias=False)
+        self.v_proj = nn.Linear(d_model, n_kv_heads * self.head_dim, bias=False)
+        self.o_proj = nn.Linear(d_model, d_model, bias=False)
+        self.drop = nn.Dropout(dropout)
+
+        self.norm2 = RMSNorm(d_model)
+        self.mlp = SwiGLU(d_model, dropout=dropout)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        token_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        bsz, seq_len, _ = x.shape
+        h = self.norm1(x)
+        q = self.q_proj(h).view(bsz, seq_len, self.n_heads, self.head_dim).transpose(1, 2)
+        k = self.k_proj(h).view(bsz, seq_len, self.n_kv_heads, self.head_dim).transpose(1, 2)
+        v = self.v_proj(h).view(bsz, seq_len, self.n_kv_heads, self.head_dim).transpose(1, 2)
+
+        q, k = _apply_rope(q, k)
+        if self.n_rep > 1:
+            k = k.repeat_interleave(self.n_rep, dim=1)
+            v = v.repeat_interleave(self.n_rep, dim=1)
+
+        attn_mask = None
+        if token_mask is not None:
+            # token_mask: (B, L) -> (B, 1, 1, L) additive mask, safe when all false avoided
+            key_valid = token_mask[:, None, None, :]
+            attn_mask = torch.zeros(bsz, 1, 1, seq_len, device=x.device, dtype=x.dtype)
+            mask_val = -1e4 if x.dtype == torch.float16 else -1e9
+            attn_mask = attn_mask.masked_fill(~key_valid, mask_val)
+
+        attn_out = F.scaled_dot_product_attention(
+            q,
+            k,
+            v,
+            attn_mask=attn_mask,
+            dropout_p=self.drop.p if self.training else 0.0,
+            is_causal=False,
+        )
+        attn_out = attn_out.transpose(1, 2).contiguous().view(bsz, seq_len, -1)
+        x = x + self.drop(self.o_proj(attn_out))
+        x = x + self.drop(self.mlp(self.norm2(x)))
+        if token_mask is not None:
+            x = x * token_mask.unsqueeze(-1).to(x.dtype)
+        return x
+
+
+class HybridLiquidEncoder(nn.Module):
+    """Bidirectional LFM2-style Conv Backbone + 16x Downsampled Sparse RoPE-GQA."""
+
+    def __init__(
+        self,
+        audio_dim: int = 128,
+        d_cond: int = 128,
+        d_model: int = 256,
+        n_conv_layers: int = 6,
+        conv_dilations: list[int] | None = None,
+        conv_kernel_size: int = 5,
+        downsample_factor: int = 16,
+        n_gqa_layers: int = 2,
+        n_heads: int = 8,
+        n_kv_heads: int = 2,
+        dropout: float = 0.1,
+    ) -> None:
+        super().__init__()
+        self.downsample_factor = downsample_factor
+        dilations = conv_dilations or [2**i for i in range(n_conv_layers)]
+
+        self.stem_proj = nn.Linear(audio_dim, d_model)
+        self.stem_conv = nn.Conv1d(d_model, d_model, kernel_size=5, padding=2, groups=d_model)
+        self.stem_norm = RMSNorm(d_model)
+
+        self.conv_blocks = nn.ModuleList(
+            [
+                GatedShortConvBlock(
+                    d_model=d_model,
+                    d_cond=d_cond,
+                    kernel_size=conv_kernel_size,
+                    dilation=dilations[i % len(dilations)],
+                    dropout=dropout,
+                )
+                for i in range(n_conv_layers)
+            ]
+        )
+
+        self.gqa_blocks = nn.ModuleList(
+            [
+                SparseGQABlock(
+                    d_model=d_model,
+                    n_heads=n_heads,
+                    n_kv_heads=n_kv_heads,
+                    dropout=dropout,
+                )
+                for _ in range(n_gqa_layers)
+            ]
+        )
+
+        self.fusion_gate = nn.Linear(d_model * 2, d_model)
+        self.out_norm = RMSNorm(d_model)
+
+    def forward(
+        self,
+        audio_feat: torch.Tensor,
+        cond_emb: torch.Tensor,
+        frame_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        bsz, seq_len, _ = audio_feat.shape
+        x = self.stem_proj(audio_feat)
+        x = x + self.stem_conv(x.transpose(1, 2)).transpose(1, 2)
+        x = self.stem_norm(x)
+        if frame_mask is not None:
+            x = x * frame_mask.unsqueeze(-1).to(x.dtype)
+
+        local_feat = x
+        for block in self.conv_blocks:
+            local_feat = block(local_feat, cond_emb, frame_mask)
+
+        # Downsample for global structure GQA
+        ds = self.downsample_factor
+        if seq_len >= ds:
+            pad_len = (ds - (seq_len % ds)) % ds
+            pooled_in = F.pad(local_feat, (0, 0, 0, pad_len)) if pad_len > 0 else local_feat
+            global_feat = F.avg_pool1d(pooled_in.transpose(1, 2), kernel_size=ds, stride=ds).transpose(1, 2)
+            if frame_mask is not None:
+                m_pad = F.pad(frame_mask.float(), (0, pad_len)) if pad_len > 0 else frame_mask.float()
+                ds_mask = F.max_pool1d(m_pad.unsqueeze(1), kernel_size=ds, stride=ds).squeeze(1) > 0.5
+            else:
+                ds_mask = None
+        else:
+            global_feat = local_feat.mean(dim=1, keepdim=True)
+            ds_mask = torch.ones(bsz, 1, device=audio_feat.device, dtype=torch.bool)
+
+        for gqa in self.gqa_blocks:
+            global_feat = gqa(global_feat, ds_mask)
+
+        upsampled = F.interpolate(
+            global_feat.transpose(1, 2),
+            size=seq_len,
+            mode="linear",
+            align_corners=False,
+        ).transpose(1, 2)
+
+        gate = torch.sigmoid(self.fusion_gate(torch.cat([local_feat, upsampled], dim=-1)))
+        out = self.out_norm(local_feat + gate * upsampled)
+        if frame_mask is not None:
+            out = out * frame_mask.unsqueeze(-1).to(out.dtype)
+        return out

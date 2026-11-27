@@ -1,0 +1,36 @@
+# Python / environments
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.pytest_tmp/
+
+# Data, shards, checkpoints, and generated beatmaps
+data/
+shards/
+checkpoints/
+runs/
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.tar
+*.npz
+*.npy
+*.osu
+*.osz
+*.mp3
+*.ogg
+*.wav
+*.flac
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

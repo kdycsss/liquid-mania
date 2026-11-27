@@ -1,0 +1,484 @@
+"""Stage B Event-Driven CfC Decoder, Causal Motif Retrieval, and Column-AR Head."""
+
+from __future__ import annotations
+
+import math
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from ncps.torch import CfC
+
+from ..protocol.schema import NUM_STATES, STATE_EMPTY
+from ..protocol.state_machine import apply_legality_mask, step_ln_state
+from .conditioning import FiLM
+from .encoder import RMSNorm
+
+
+class CausalMotifAttention(nn.Module):
+    """Retrieve Top-k acoustically similar past events (j <= i - min_gap) to reinforce chorus motifs."""
+
+    def __init__(self, d_model: int, top_k: int = 8, min_gap: int = 16, dropout: float = 0.1) -> None:
+        super().__init__()
+        self.top_k = top_k
+        self.min_gap = min_gap
+        self.q_proj = nn.Linear(d_model, d_model, bias=False)
+        self.k_proj = nn.Linear(d_model, d_model, bias=False)
+        self.v_proj = nn.Linear(d_model, d_model, bias=False)
+        self.out_proj = nn.Linear(d_model, d_model, bias=False)
+        self.norm = RMSNorm(d_model)
+        self.drop = nn.Dropout(dropout)
+
+    def forward(
+        self,
+        audio_ctx: torch.Tensor,
+        hidden: torch.Tensor,
+        event_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        bsz, n_len, dim = hidden.shape
+        if n_len <= self.min_gap:
+            return hidden
+
+        q = F.normalize(self.q_proj(audio_ctx), dim=-1)  # (B, N, D)
+        k = F.normalize(self.k_proj(audio_ctx), dim=-1)  # (B, N, D)
+        v = self.v_proj(hidden)  # (B, N, D)
+
+        scores = torch.bmm(q, k.transpose(1, 2)) * math.sqrt(dim) * 0.25  # (B, N, N)
+        idx = torch.arange(n_len, device=hidden.device)
+        # Allow key j iff j <= i - min_gap
+        causal_allowed = (idx[None, :] <= idx[:, None] - self.min_gap)  # (N, N)
+        valid_mask = causal_allowed.unsqueeze(0).expand(bsz, -1, -1)
+        if event_mask is not None:
+            valid_mask = valid_mask & event_mask.unsqueeze(1)
+
+        mask_val = -1e4 if scores.dtype == torch.float16 else -1e9
+        scores = scores.masked_fill(~valid_mask, mask_val)
+
+        k_sel = min(self.top_k, n_len)
+        top_vals, top_idx = scores.topk(k_sel, dim=-1)  # (B, N, k_sel)
+        attn = F.softmax(top_vals, dim=-1)  # (B, N, k_sel)
+
+        # Gather v at top_idx: v_exp (B, N, k_sel, D)
+        flat_idx = top_idx.reshape(bsz, n_len * k_sel).unsqueeze(-1).expand(-1, -1, dim)
+        gathered_v = torch.gather(v, dim=1, index=flat_idx).view(bsz, n_len, k_sel, dim)
+        retrieved = (attn.unsqueeze(-1) * gathered_v).sum(dim=2)  # (B, N, D)
+
+        has_past = valid_mask.any(dim=-1, keepdim=True).to(retrieved.dtype)
+        return self.norm(hidden + self.drop(self.out_proj(retrieved * has_past)))
+
+    def step(
+        self,
+        audio_ctx_i: torch.Tensor,
+        hidden_i: torch.Tensor,
+        past_audio_ctx: torch.Tensor,
+        past_hidden: torch.Tensor,
+    ) -> torch.Tensor:
+        """Single-step causal motif retrieval during autoregressive decoding.
+
+        Args:
+            audio_ctx_i: (B, D)
+            hidden_i: (B, D)
+            past_audio_ctx: (B, M, D) where M = i (past steps before step i)
+            past_hidden: (B, M, D)
+        """
+        m_len = past_audio_ctx.shape[1]
+        if m_len < self.min_gap:
+            return hidden_i
+
+        # Only keys up to m_len - min_gap + 1 (since j <= i - min_gap and M == i)
+        usable = m_len - self.min_gap + 1
+        k_past = F.normalize(self.k_proj(past_audio_ctx[:, :usable]), dim=-1)  # (B, U, D)
+        v_past = self.v_proj(past_hidden[:, :usable])  # (B, U, D)
+        q = F.normalize(self.q_proj(audio_ctx_i), dim=-1).unsqueeze(1)  # (B, 1, D)
+
+        scores = torch.bmm(q, k_past.transpose(1, 2)).squeeze(1) * math.sqrt(audio_ctx_i.shape[-1]) * 0.25
+        k_sel = min(self.top_k, usable)
+        top_vals, top_idx = scores.topk(k_sel, dim=-1)  # (B, k_sel)
+        attn = F.softmax(top_vals, dim=-1)  # (B, k_sel)
+        gathered_v = torch.gather(
+            v_past,
+            dim=1,
+            index=top_idx.unsqueeze(-1).expand(-1, -1, hidden_i.shape[-1]),
+        )
+        retrieved = (attn.unsqueeze(-1) * gathered_v).sum(dim=1)
+        return self.norm(hidden_i + self.out_proj(retrieved))
+
+
+class IntraStepLaneARHead(nn.Module):
+    """Arbitrary-keycount intra-step column-autoregressive output head with state-machine masking."""
+
+    def __init__(self, d_hidden: int, max_keycount: int = 10, d_lane_ar: int = 64) -> None:
+        super().__init__()
+        self.max_keycount = max_keycount
+        self.d_lane_ar = d_lane_ar
+        self.init_proj = nn.Linear(d_hidden, d_lane_ar)
+        self.lane_id_emb = nn.Embedding(max_keycount, d_lane_ar)
+        self.rel_pos_proj = nn.Linear(1, d_lane_ar)
+        self.action_emb = nn.Embedding(NUM_STATES + 1, d_lane_ar)  # +1 for BOS token (index 4)
+        self.bos_token = NUM_STATES
+        self.gru_cell = nn.GRUCell(d_lane_ar * 2 + 2, d_lane_ar)
+        self.out_proj = nn.Linear(d_lane_ar, NUM_STATES)
+
+    def _lane_pos_feat(
+        self,
+        lane_idx: int,
+        keycount: torch.Tensor,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
+        k_clamped = keycount.clamp(min=1).to(dtype)
+        rel = torch.clamp(torch.full_like(k_clamped, float(lane_idx)) / (k_clamped - 1.0).clamp(min=1.0), 0.0, 1.0)
+        id_e = self.lane_id_emb(torch.tensor(min(lane_idx, self.max_keycount - 1), device=device))
+        rel_e = self.rel_pos_proj(rel.unsqueeze(-1))
+        return id_e.unsqueeze(0) + rel_e  # (B, d_lane_ar)
+
+    def forward_train(
+        self,
+        hidden: torch.Tensor,
+        lane_states: torch.Tensor,
+        active_ln_mask: torch.Tensor,
+        ln_held_sec: torch.Tensor,
+        keycount: torch.Tensor,
+    ) -> torch.Tensor:
+        """Teacher-forced intra-step column AR over K_max lanes.
+
+        Args:
+            hidden: (B, N, D_hidden)
+            lane_states: (B, N, K_max)
+            active_ln_mask: (B, N, K_max)
+            ln_held_sec: (B, N, K_max)
+            keycount: (B,)
+        Returns:
+            logits: (B, N, K_max, 4)
+        """
+        bsz, n_len, max_k = lane_states.shape
+        h_lane = torch.tanh(self.init_proj(hidden)).reshape(bsz * n_len, self.d_lane_ar)
+        logits_per_lane: list[torch.Tensor] = []
+
+        for k in range(max_k):
+            pos_b = self._lane_pos_feat(k, keycount, hidden.device, hidden.dtype)  # (B, d_lane_ar)
+            pos_bn = pos_b.unsqueeze(1).expand(bsz, n_len, -1).reshape(bsz * n_len, self.d_lane_ar)
+
+            if k == 0:
+                prev_act = torch.full((bsz * n_len,), self.bos_token, device=hidden.device, dtype=torch.long)
+            else:
+                prev_act = lane_states[:, :, k - 1].reshape(bsz * n_len).clamp(0, NUM_STATES - 1)
+            act_e = self.action_emb(prev_act)
+
+            ln_feat = torch.stack(
+                [active_ln_mask[:, :, k], ln_held_sec[:, :, k]],
+                dim=-1,
+            ).reshape(bsz * n_len, 2).to(hidden.dtype)
+
+            gru_in = torch.cat([pos_bn, act_e, ln_feat], dim=-1)
+            h_lane = self.gru_cell(gru_in, h_lane)
+            logits_k = self.out_proj(h_lane).view(bsz, n_len, NUM_STATES)
+            logits_per_lane.append(logits_k)
+
+        return torch.stack(logits_per_lane, dim=2)  # (B, N, K_max, 4)
+
+    @torch.no_grad()
+    def sample_step(
+        self,
+        hidden_i: torch.Tensor,
+        active_ln_i: torch.Tensor,
+        ln_held_i: torch.Tensor,
+        keycount: int,
+        temperature: float = 0.9,
+        enforce_non_empty: bool = True,
+    ) -> torch.Tensor:
+        """Autoregressively sample legal lane actions for all K lanes at one event step.
+
+        Args:
+            hidden_i: (B, D_hidden)
+            active_ln_i: (B, K)
+            ln_held_i: (B, K)
+        Returns:
+            actions_i: (B, K) int64
+        """
+        bsz = hidden_i.shape[0]
+        h_lane = torch.tanh(self.init_proj(hidden_i))
+        k_tensor = torch.full((bsz,), keycount, device=hidden_i.device, dtype=torch.long)
+
+        chosen_list: list[torch.Tensor] = []
+        masked_logits_list: list[torch.Tensor] = []
+        prev_act = torch.full((bsz,), self.bos_token, device=hidden_i.device, dtype=torch.long)
+
+        for k in range(keycount):
+            pos_b = self._lane_pos_feat(k, k_tensor, hidden_i.device, hidden_i.dtype)
+            act_e = self.action_emb(prev_act)
+            ln_feat = torch.stack([active_ln_i[:, k], ln_held_i[:, k]], dim=-1).to(hidden_i.dtype)
+            h_lane = self.gru_cell(torch.cat([pos_b, act_e, ln_feat], dim=-1), h_lane)
+
+            raw_logits = self.out_proj(h_lane)  # (B, 4)
+            masked_logits = apply_legality_mask(raw_logits, active_ln_i[:, k])
+            masked_logits_list.append(masked_logits)
+
+            if temperature <= 0.0:
+                act_k = masked_logits.argmax(dim=-1)
+            else:
+                probs = F.softmax(masked_logits.float() / temperature, dim=-1)
+                act_k = torch.multinomial(probs, num_samples=1).squeeze(-1)
+
+            chosen_list.append(act_k)
+            prev_act = act_k
+
+        actions = torch.stack(chosen_list, dim=-1)  # (B, K)
+        if enforce_non_empty:
+            all_empty = (actions == STATE_EMPTY).all(dim=-1)
+            if all_empty.any():
+                # Pick highest-scoring legal non-empty (lane, action) for any empty step
+                stacked = torch.stack(masked_logits_list, dim=1)  # (B, K, 4)
+                non_empty_scores = stacked[:, :, 1:]  # (B, K, 3) for TAP, LN_HEAD, LN_TAIL
+                for b in range(bsz):
+                    if all_empty[b]:
+                        best_flat = int(non_empty_scores[b].reshape(-1).argmax().item())
+                        best_k = best_flat // 3
+                        best_act = (best_flat % 3) + 1
+                        actions[b, best_k] = best_act
+        return actions
+
+
+class EventCfCDecoder(nn.Module):
+    """Event-driven Closed-form Continuous-time (CfC) decoder with explicit physical timespans."""
+
+    def __init__(
+        self,
+        d_model: int = 256,
+        d_cond: int = 128,
+        d_cfc: int = 256,
+        cfc_layers: int = 2,
+        cfc_mixed_memory: bool = True,
+        max_keycount: int = 10,
+        lookahead_offsets: list[int] | None = None,
+        motif_top_k: int = 8,
+        motif_min_gap: int = 16,
+        d_lane_ar: int = 64,
+        dropout: float = 0.1,
+    ) -> None:
+        super().__init__()
+        self.d_model = d_model
+        self.d_cfc = d_cfc
+        self.max_keycount = max_keycount
+        self.lookahead_offsets = lookahead_offsets or [0, 5, 15, 40]
+
+        n_look = len(self.lookahead_offsets)
+        self.audio_ctx_proj = nn.Sequential(
+            nn.Linear(d_model * n_look, d_cfc),
+            nn.SiLU(),
+            nn.Linear(d_cfc, d_cfc),
+        )
+        self.prev_lane_emb = nn.Embedding(NUM_STATES, 16)
+        self.prev_pattern_proj = nn.Linear(max_keycount * 16, 64)
+        self.ln_state_proj = nn.Linear(max_keycount * 2, 32)
+        self.dt_beat_proj = nn.Sequential(nn.Linear(1, 32), nn.SiLU())
+
+        step_in_dim = d_cfc + 64 + 32 + 32 + d_cond
+        self.step_in_proj = nn.Sequential(
+            nn.Linear(step_in_dim, d_cfc),
+            RMSNorm(d_cfc),
+            nn.SiLU(),
+            nn.Dropout(dropout),
+        )
+        self.in_film = FiLM(d_cond, d_cfc)
+
+        self.cfc_stack = nn.ModuleList(
+            [
+                CfC(
+                    input_size=d_cfc,
+                    units=d_cfc,
+                    return_sequences=True,
+                    batch_first=True,
+                    mixed_memory=cfc_mixed_memory,
+                )
+                for _ in range(cfc_layers)
+            ]
+        )
+        self.cfc_norms = nn.ModuleList([RMSNorm(d_cfc) for _ in range(cfc_layers)])
+        self.motif_attn = CausalMotifAttention(
+            d_model=d_cfc,
+            top_k=motif_top_k,
+            min_gap=motif_min_gap,
+            dropout=dropout,
+        )
+        self.lane_head = IntraStepLaneARHead(
+            d_hidden=d_cfc,
+            max_keycount=max_keycount,
+            d_lane_ar=d_lane_ar,
+        )
+
+    def _gather_audio_context(self, enc_out: torch.Tensor, frame_idx: torch.Tensor) -> torch.Tensor:
+        """Gather multi-offset lookahead encoder states for event frame indices (B, N)."""
+        bsz, t_len, dim = enc_out.shape
+        gathered: list[torch.Tensor] = []
+        for off in self.lookahead_offsets:
+            idx = (frame_idx.long() + off).clamp(0, max(0, t_len - 1))
+            feat = torch.gather(enc_out, dim=1, index=idx.unsqueeze(-1).expand(-1, -1, dim))
+            gathered.append(feat)
+        return self.audio_ctx_proj(torch.cat(gathered, dim=-1))
+
+    def _pad_to_max_k(self, t: torch.Tensor, pad_val: float = 0.0) -> torch.Tensor:
+        cur_k = t.shape[-1]
+        if cur_k >= self.max_keycount:
+            return t[..., : self.max_keycount]
+        pad_shape = list(t.shape[:-1]) + [self.max_keycount - cur_k]
+        pad = torch.full(pad_shape, pad_val, device=t.device, dtype=t.dtype)
+        return torch.cat([t, pad], dim=-1)
+
+    def _build_step_features(
+        self,
+        audio_ctx: torch.Tensor,
+        prev_lanes: torch.Tensor,
+        active_ln_mask: torch.Tensor,
+        ln_held_sec: torch.Tensor,
+        dt_beats: torch.Tensor,
+        cond_emb: torch.Tensor,
+    ) -> torch.Tensor:
+        bsz, n_len, _ = audio_ctx.shape
+        prev_pad = self._pad_to_max_k(prev_lanes, pad_val=STATE_EMPTY).long()
+        prev_e = self.prev_pattern_proj(self.prev_lane_emb(prev_pad).reshape(bsz, n_len, -1))
+
+        ln_pad = self._pad_to_max_k(active_ln_mask, pad_val=0.0).float()
+        held_pad = self._pad_to_max_k(ln_held_sec, pad_val=0.0).float()
+        ln_e = self.ln_state_proj(torch.cat([ln_pad, held_pad], dim=-1).to(audio_ctx.dtype))
+
+        dt_b_e = self.dt_beat_proj(torch.log1p(dt_beats.clamp(min=0.0)).unsqueeze(-1).to(audio_ctx.dtype))
+        cond_exp = cond_emb.unsqueeze(1).expand(bsz, n_len, -1).to(audio_ctx.dtype)
+
+        x = torch.cat([audio_ctx, prev_e, ln_e, dt_b_e, cond_exp], dim=-1)
+        return self.in_film(self.step_in_proj(x), cond_emb)
+
+    def forward_train(
+        self,
+        enc_out: torch.Tensor,
+        cond_emb: torch.Tensor,
+        keycount: torch.Tensor,
+        frame_idx: torch.Tensor,
+        dt_sec: torch.Tensor,
+        dt_beats: torch.Tensor,
+        lane_states: torch.Tensor,
+        active_ln_mask: torch.Tensor,
+        ln_held_sec: torch.Tensor,
+        event_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Parallel teacher-forced forward pass returning lane_logits (B, N, K_max, 4)."""
+        bsz, n_len, _ = lane_states.shape
+        audio_ctx = self._gather_audio_context(enc_out, frame_idx)
+
+        prev_lanes = torch.zeros_like(lane_states)
+        if n_len > 1:
+            prev_lanes[:, 1:] = lane_states[:, :-1]
+
+        h = self._build_step_features(
+            audio_ctx=audio_ctx,
+            prev_lanes=prev_lanes,
+            active_ln_mask=active_ln_mask,
+            ln_held_sec=ln_held_sec,
+            dt_beats=dt_beats,
+            cond_emb=cond_emb,
+        )
+
+        # ncps==1.0.1 squeezes timespans[:, t], so expand to (B, N, d_cfc) to keep broadcasting safe for all B
+        ts = dt_sec.clamp(min=1e-3, max=4.0).unsqueeze(-1).expand(-1, -1, self.d_cfc)
+        # Run CfC stack in float32 for numerical ODE-like stability under bf16 autocast
+        h_cfc = h.float()
+        ts_f = ts.float()
+        for cfc, norm in zip(self.cfc_stack, self.cfc_norms):
+            out, _ = cfc(h_cfc, timespans=ts_f)
+            h_cfc = norm(h_cfc + out)
+
+        h_out = h_cfc.to(enc_out.dtype)
+        h_out = self.motif_attn(audio_ctx, h_out, event_mask=event_mask)
+
+        return self.lane_head.forward_train(
+            hidden=h_out,
+            lane_states=lane_states,
+            active_ln_mask=active_ln_mask,
+            ln_held_sec=ln_held_sec,
+            keycount=keycount,
+        )
+
+    @torch.no_grad()
+    def autoregressive_decode(
+        self,
+        enc_out: torch.Tensor,
+        cond_emb: torch.Tensor,
+        keycount: int,
+        frame_idx: torch.Tensor,
+        dt_sec: torch.Tensor,
+        dt_beats: torch.Tensor,
+        temperature: float = 0.9,
+        enforce_non_empty: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Step-by-step stateful CfC decoding guaranteeing 100% state-machine legality.
+
+        Returns:
+            lane_states: (B, N, K) int64
+            active_ln_history: (B, N, K) float32
+        """
+        bsz, n_len = frame_idx.shape
+        device = enc_out.device
+        if n_len == 0:
+            return (
+                torch.zeros(bsz, 0, keycount, device=device, dtype=torch.long),
+                torch.zeros(bsz, 0, keycount, device=device, dtype=torch.float32),
+            )
+
+        audio_ctx_all = self._gather_audio_context(enc_out, frame_idx)  # (B, N, d_cfc)
+        prev_actions = torch.zeros(bsz, keycount, device=device, dtype=torch.long)
+        active_ln = torch.zeros(bsz, keycount, device=device, dtype=torch.float32)
+        ln_held = torch.zeros(bsz, keycount, device=device, dtype=torch.float32)
+
+        hx_list: list[object | None] = [None] * len(self.cfc_stack)
+        out_actions: list[torch.Tensor] = []
+        out_masks: list[torch.Tensor] = []
+        past_audio: list[torch.Tensor] = []
+        past_hidden: list[torch.Tensor] = []
+
+        for i in range(n_len):
+            out_masks.append(active_ln.clone())
+            audio_i = audio_ctx_all[:, i : i + 1, :]
+            step_in = self._build_step_features(
+                audio_ctx=audio_i,
+                prev_lanes=prev_actions.unsqueeze(1),
+                active_ln_mask=active_ln.unsqueeze(1),
+                ln_held_sec=ln_held.unsqueeze(1),
+                dt_beats=dt_beats[:, i : i + 1],
+                cond_emb=cond_emb,
+            )
+
+            ts_i = dt_sec[:, i : i + 1].clamp(min=1e-3, max=4.0).unsqueeze(-1).expand(-1, 1, self.d_cfc)
+            h_cfc = step_in.float()
+            ts_f = ts_i.float()
+            for layer_idx, (cfc, norm) in enumerate(zip(self.cfc_stack, self.cfc_norms)):
+                out_i, new_hx = cfc(h_cfc, hx=hx_list[layer_idx], timespans=ts_f)
+                hx_list[layer_idx] = new_hx
+                h_cfc = norm(h_cfc + out_i)
+
+            h_i = h_cfc.squeeze(1).to(enc_out.dtype)  # (B, d_cfc)
+            if past_audio:
+                h_i = self.motif_attn.step(
+                    audio_ctx_i=audio_i.squeeze(1),
+                    hidden_i=h_i,
+                    past_audio_ctx=torch.stack(past_audio, dim=1),
+                    past_hidden=torch.stack(past_hidden, dim=1),
+                )
+
+            past_audio.append(audio_i.squeeze(1))
+            past_hidden.append(h_i)
+
+            actions_i = self.lane_head.sample_step(
+                hidden_i=h_i,
+                active_ln_i=active_ln,
+                ln_held_i=ln_held,
+                keycount=keycount,
+                temperature=temperature,
+                enforce_non_empty=enforce_non_empty,
+            )
+            out_actions.append(actions_i)
+            prev_actions = actions_i
+
+            dt_next = dt_sec[:, i + 1] if (i + 1) < n_len else torch.full((bsz,), 0.1, device=device)
+            active_ln, ln_held = step_ln_state(active_ln, ln_held, actions_i, dt_next)
+
+        return torch.stack(out_actions, dim=1), torch.stack(out_masks, dim=1)

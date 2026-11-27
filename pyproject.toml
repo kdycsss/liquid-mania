@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "liquid-mania"
+version = "0.1.0"
+description = "Hybrid Liquid Neural Network (Gated Short Conv + Sparse GQA + Event-Driven CfC) osu!mania beatmap generator"
+readme = "README.md"
+requires-python = ">=3.10,<3.13"
+license = {text = "MIT"}
+dependencies = [
+    "torch>=2.2.0",
+    "torchaudio>=2.2.0",
+    "ncps>=1.0.1",
+    "numpy>=1.26.0,<3.0",
+    "pyyaml>=6.0",
+    "tqdm>=4.66.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+liquid-mania-gen = "liquid_mania.inference.generate:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "--basetemp=.pytest_tmp"

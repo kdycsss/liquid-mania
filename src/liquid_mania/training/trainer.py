@@ -1,0 +1,211 @@
+"""bf16/fp32 training loop with gradient accumulation and Colab Drive checkpointing."""
+
+from __future__ import annotations
+
+import math
+from pathlib import Path
+from typing import Any
+
+import torch
+from torch.utils.data import DataLoader
+from tqdm import tqdm
+
+from ..config import ProjectConfig, TrainConfig
+from .losses import LiquidManiaLoss
+
+
+class Trainer:
+    """Lightweight, Colab L4-friendly trainer for HybridLiquidManiaNet."""
+
+    def __init__(
+        self,
+        model: torch.nn.Module,
+        cfg: ProjectConfig,
+        output_dir: str | Path = "checkpoints",
+        device: str | torch.device | None = None,
+    ) -> None:
+        self.cfg = cfg
+        self.tcfg: TrainConfig = cfg.train
+        self.device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
+        self.model = model.to(self.device)
+        self.criterion = LiquidManiaLoss(self.tcfg).to(self.device)
+        self.output_dir = Path(output_dir)
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+
+        self.optimizer = torch.optim.AdamW(
+            self.model.parameters(),
+            lr=self.tcfg.lr,
+            weight_decay=self.tcfg.weight_decay,
+            betas=(0.9, 0.95),
+        )
+        self.global_step = 0
+        self.best_val_loss = float("inf")
+
+        if self.device.type == "cuda" and self.tcfg.amp_dtype == "bf16" and torch.cuda.is_bf16_supported():
+            self.amp_dtype: torch.dtype | None = torch.bfloat16
+        elif self.device.type == "cuda" and self.tcfg.amp_dtype == "fp16":
+            self.amp_dtype = torch.float16
+        else:
+            self.amp_dtype = None
+
+        self.scaler = torch.amp.GradScaler("cuda", enabled=(self.amp_dtype == torch.float16))
+
+    def _move_batch(self, batch: dict[str, Any]) -> dict[str, Any]:
+        return {
+            k: (v.to(self.device, non_blocking=True) if isinstance(v, torch.Tensor) else v)
+            for k, v in batch.items()
+        }
+
+    def _update_lr(self, total_steps: int) -> float:
+        warmup = max(1, self.tcfg.warmup_steps)
+        if self.global_step < warmup:
+            scale = float(self.global_step + 1) / float(warmup)
+            lr = self.tcfg.lr * scale
+        else:
+            progress = min(1.0, float(self.global_step - warmup) / float(max(1, total_steps - warmup)))
+            cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+            lr = self.tcfg.min_lr + (self.tcfg.lr - self.tcfg.min_lr) * cosine
+        for group in self.optimizer.param_groups:
+            group["lr"] = lr
+        return lr
+
+    def train_epoch(self, loader: DataLoader[Any], total_steps: int) -> dict[str, float]:
+        self.model.train()
+        accum = max(1, self.tcfg.grad_accum_steps)
+        totals: dict[str, float] = {}
+        n_batches = 0
+
+        self.optimizer.zero_grad(set_to_none=True)
+        pbar = tqdm(loader, desc="Train", leave=False)
+        for step, raw_batch in enumerate(pbar):
+            batch = self._move_batch(raw_batch)
+            use_amp = self.amp_dtype is not None
+            with torch.amp.autocast(
+                device_type=self.device.type,
+                dtype=self.amp_dtype or torch.float32,
+                enabled=use_amp,
+            ):
+                outputs = self.model(
+                    audio_feat=batch["audio_feat"],
+                    frame_mask=batch["frame_mask"],
+                    cond_vec=batch["cond_vec"],
+                    keycount=batch["keycount"],
+                    frame_idx=batch["frame_idx"],
+                    dt_sec=batch["dt_sec"],
+                    dt_beats=batch["dt_beats"],
+                    lane_states=batch["lane_states"],
+                    active_ln_mask=batch["active_ln_mask"],
+                    ln_held_sec=batch["ln_held_sec"],
+                    event_mask=batch["event_mask"],
+                )
+                loss, metrics = self.criterion(outputs, batch)
+                scaled_loss = loss / float(accum)
+
+            if self.scaler.is_enabled():
+                self.scaler.scale(scaled_loss).backward()
+            else:
+                scaled_loss.backward()
+
+            if (step + 1) % accum == 0 or (step + 1) == len(loader):
+                if self.scaler.is_enabled():
+                    self.scaler.unscale_(self.optimizer)
+                torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.tcfg.grad_clip)
+                self._update_lr(total_steps)
+                if self.scaler.is_enabled():
+                    self.scaler.step(self.optimizer)
+                    self.scaler.update()
+                else:
+                    self.optimizer.step()
+                self.optimizer.zero_grad(set_to_none=True)
+                self.global_step += 1
+
+            for k, v in metrics.items():
+                totals[k] = totals.get(k, 0.0) + v
+            n_batches += 1
+            pbar.set_postfix(loss=f"{metrics['loss_total']:.4f}", acc=f"{metrics['lane_acc']:.3f}")
+
+        return {k: v / max(1, n_batches) for k, v in totals.items()}
+
+    @torch.no_grad()
+    def validate(self, loader: DataLoader[Any]) -> dict[str, float]:
+        self.model.eval()
+        totals: dict[str, float] = {}
+        n_batches = 0
+        for raw_batch in loader:
+            batch = self._move_batch(raw_batch)
+            use_amp = self.amp_dtype is not None
+            with torch.amp.autocast(
+                device_type=self.device.type,
+                dtype=self.amp_dtype or torch.float32,
+                enabled=use_amp,
+            ):
+                outputs = self.model(
+                    audio_feat=batch["audio_feat"],
+                    frame_mask=batch["frame_mask"],
+                    cond_vec=batch["cond_vec"],
+                    keycount=batch["keycount"],
+                    frame_idx=batch["frame_idx"],
+                    dt_sec=batch["dt_sec"],
+                    dt_beats=batch["dt_beats"],
+                    lane_states=batch["lane_states"],
+                    active_ln_mask=batch["active_ln_mask"],
+                    ln_held_sec=batch["ln_held_sec"],
+                    event_mask=batch["event_mask"],
+                )
+                _, metrics = self.criterion(outputs, batch)
+            for k, v in metrics.items():
+                totals[k] = totals.get(k, 0.0) + v
+            n_batches += 1
+        return {k: v / max(1, n_batches) for k, v in totals.items()}
+
+    def save_checkpoint(self, path: str | Path, epoch: int, extra: dict[str, Any] | None = None) -> Path:
+        ckpt_path = Path(path)
+        ckpt_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "epoch": epoch,
+            "global_step": self.global_step,
+            "best_val_loss": self.best_val_loss,
+            "model_state": self.model.state_dict(),
+            "optimizer_state": self.optimizer.state_dict(),
+            "extra": extra or {},
+        }
+        torch.save(payload, ckpt_path)
+        return ckpt_path
+
+    def load_checkpoint(self, path: str | Path) -> int:
+        ckpt = torch.load(Path(path), map_location=self.device, weights_only=False)
+        self.model.load_state_dict(ckpt["model_state"])
+        if "optimizer_state" in ckpt:
+            self.optimizer.load_state_dict(ckpt["optimizer_state"])
+        self.global_step = int(ckpt.get("global_step", 0))
+        self.best_val_loss = float(ckpt.get("best_val_loss", float("inf")))
+        return int(ckpt.get("epoch", 0))
+
+    def fit(
+        self,
+        train_loader: DataLoader[Any],
+        val_loader: DataLoader[Any] | None = None,
+        epochs: int | None = None,
+        start_epoch: int = 0,
+    ) -> list[dict[str, float]]:
+        n_epochs = epochs or self.tcfg.epochs
+        steps_per_epoch = max(1, math.ceil(len(train_loader) / max(1, self.tcfg.grad_accum_steps)))
+        total_steps = n_epochs * steps_per_epoch
+        history: list[dict[str, float]] = []
+
+        for epoch in range(start_epoch, n_epochs):
+            train_metrics = self.train_epoch(train_loader, total_steps)
+            record = {f"train_{k}": v for k, v in train_metrics.items()}
+
+            if val_loader is not None and (epoch + 1) % self.tcfg.val_every_epochs == 0:
+                val_metrics = self.validate(val_loader)
+                record.update({f"val_{k}": v for k, v in val_metrics.items()})
+                if val_metrics["loss_total"] < self.best_val_loss:
+                    self.best_val_loss = val_metrics["loss_total"]
+                    self.save_checkpoint(self.output_dir / "best.pt", epoch + 1, record)
+
+            if (epoch + 1) % self.tcfg.save_every_epochs == 0 or (epoch + 1) == n_epochs:
+                self.save_checkpoint(self.output_dir / "last.pt", epoch + 1, record)
+
+            history.append(record)
+        return history

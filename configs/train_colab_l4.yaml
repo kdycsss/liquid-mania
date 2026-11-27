@@ -1,0 +1,24 @@
+train:
+  seed: 42
+  epochs: 40
+  batch_size: 8
+  grad_accum_steps: 2
+  lr: 0.0003
+  min_lr: 0.00001
+  weight_decay: 0.01
+  warmup_steps: 500
+  grad_clip: 1.0
+  amp_dtype: "bf16"
+  mirror_aug_prob: 0.5
+  max_frames: 18000
+  max_events: 2500
+  num_workers: 2
+  save_every_epochs: 2
+  val_every_epochs: 1
+  scheduled_sampling_prob: 0.0
+  loss_weights:
+    onset: 1.5
+    density: 0.5
+    sv: 0.25
+    lane: 1.0
+  empty_class_weight: 0.35
