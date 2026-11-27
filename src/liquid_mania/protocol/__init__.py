@@ -2,6 +2,7 @@
 
 from .audio_features import (
     AudioFeatureExtractor,
+    DemucsStemSeparator,
     decode_audio_ffmpeg,
     dequantize_audio_int8,
     quantize_audio_int8,
@@ -74,6 +75,7 @@ __all__ = [
     "events_to_beatmap",
     "mirror_event_sequence",
     "AudioFeatureExtractor",
+    "DemucsStemSeparator",
     "decode_audio_ffmpeg",
     "quantize_audio_int8",
     "dequantize_audio_int8",

@@ -37,9 +37,12 @@ liquid-mania/
 │   ├── PROTOCOL.md              # Protocol v1.1: 100Hz int8/fp16特征、57维可留空条件与合法性协议
 │   └── ARCHITECTURE.md          # Hybrid Liquid-ManiaNet v1.0 数学原理与张量维度规范
 ├── notebooks/
-│   └── train_colab_l4.ipynb     # Google Colab Pro L4 一键挂载/拷贝分片/bf16 训练笔记本
+│   ├── preprocess_stems_colab_l4.ipynb  # Colab Pro L4 断线续传 4-Stem 分音轨提特征笔记本
+│   └── train_colab_l4.ipynb             # Google Colab Pro L4 一键挂载/拷贝分片/bf16 训练笔记本
 ├── scripts/
-│   └── clean_lazer_4k.py        # osu!lazer 4K 清洗、MMA打标与 int8 分片脚本
+│   ├── pack_for_colab.py        # 本地筛选、MMA打标并打包成 core 优先的 ~2GB .tar 上传包
+│   ├── build_shards_colab.py    # Colab 端断线续传解包 + Demucs 4-Stem + int8 分片生成脚本
+│   └── clean_lazer_4k.py        # 本地直接清洗打包 4K int8/fp16 分片脚本
 ├── tools/
 │   ├── lazer_index/             # .NET 8 只读 client.realm 索引器
 │   └── mma_bridge/              # Node.js 无头桥接 LeoBlackMT/osumania_map_analyser (段位+28键型)
@@ -84,6 +87,6 @@ liquid-mania-gen \
 
 ## 开发路线图
 
-- [x] **Phase 1：协议与模型架构定稿 + 单元测试通过**（当前阶段）
-- [ ] **Phase 2：本地 80GB osu!lazer 谱库清洗与 `fp16` 分片打包**（0 CU 消耗）
-- [ ] **Phase 3：Google Colab Pro L4 预训练 + 手感评估对齐微调**（控制在 200 CU/月预算内）
+- [x] **Phase 1：Protocol v1.1 与 Hybrid Liquid-ManiaNet 架构定稿 + 单元测试通过**
+- [x] **Phase 2：本地 `pack_for_colab.py`（核心筛选 + MMA 打标 + 2GB `.tar` 打包）与 Colab L4 断线续传 4-Stem 管线就绪**
+- [ ] **Phase 3：上传 `.tar` 至 Google Drive → Colab L4 运行 `preprocess_stems_colab_l4.ipynb` → `train_colab_l4.ipynb` 预训练**

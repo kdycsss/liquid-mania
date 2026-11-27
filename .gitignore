@@ -14,10 +14,10 @@ tools/lazer_index/FodyWeavers.xml
 .pytest_tmp/
 
 # Data, shards, checkpoints, and generated beatmaps
-data/
-shards/
-checkpoints/
-runs/
+/data/
+/shards/
+/checkpoints/
+/runs/
 *.pt
 *.pth
 *.ckpt

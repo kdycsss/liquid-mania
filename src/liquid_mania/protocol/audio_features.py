@@ -172,6 +172,7 @@ class AudioFeatureExtractor(nn.Module):
         path: str | Path,
         as_fp16: bool = True,
         stems: Mapping[str, torch.Tensor] | None = None,
+        stem_separator: DemucsStemSeparator | None = None,
     ) -> torch.Tensor:
         """Load audio file via ffmpeg (fallback torchaudio.load) and extract (T, 128 or 192) features."""
         if shutil.which("ffmpeg") is not None:
@@ -184,7 +185,10 @@ class AudioFeatureExtractor(nn.Module):
             return mix_feat.to(torch.float16) if as_fp16 else mix_feat
 
         if stems is None:
-            stems_dict, stem_sr = separate_stems_demucs(path)
+            if stem_separator is not None:
+                stems_dict, stem_sr = stem_separator.separate_file(path)
+            else:
+                stems_dict, stem_sr = separate_stems_demucs(path)
         else:
             stems_dict, stem_sr = stems, sr
         stem_feat = self.extract_compact_stem_features(stems_dict, stem_sr, target_frames=mix_feat.shape[0])
@@ -243,26 +247,54 @@ class AudioFeatureExtractor(nn.Module):
         return torch.cat(chunks, dim=-1)  # (T, 64)
 
 
-def separate_stems_demucs(path: str | Path, device: str = "auto") -> tuple[dict[str, torch.Tensor], int]:
-    """Optional Demucs htdemucs 4-stem separator (lazy import)."""
-    try:
-        from demucs.apply import apply_model
-        from demucs.pretrained import get_model
-    except ImportError as exc:
-        raise ImportError(
-            "4-stem separation requires 'demucs'. Install it in your venv (e.g. `uv pip install demucs`) "
-            "or run without --with-stems to use the 128-dim mix features."
-        ) from exc
+class DemucsStemSeparator:
+    """Reusable Demucs htdemucs 4-stem separator loaded once onto GPU/CPU."""
 
-    model = get_model("htdemucs")
-    eff_dev = ("cuda" if torch.cuda.is_available() else "cpu") if device == "auto" else device
-    model.to(eff_dev).eval()
-    wav = decode_audio_ffmpeg(path, target_sr=model.samplerate)
-    wav_stereo = wav.repeat(2, 1).unsqueeze(0).to(eff_dev)  # (1, 2, S)
-    with torch.no_grad():
-        sources = apply_model(model, wav_stereo, shifts=0, progress=False)[0].cpu()
-    stem_dict = {name: sources[idx] for idx, name in enumerate(model.sources) if name in STEM_NAMES}
-    return stem_dict, int(model.samplerate)
+    def __init__(self, model_name: str = "htdemucs", device: str = "auto") -> None:
+        try:
+            from demucs.apply import apply_model
+            from demucs.pretrained import get_model
+        except ImportError as exc:
+            raise ImportError(
+                "4-stem separation requires 'demucs'. Install it in your venv (e.g. `pip install demucs`) "
+                "or run without --with-stems to use the 128-dim mix features."
+            ) from exc
+
+        self._apply_model = apply_model
+        self.device = torch.device(("cuda" if torch.cuda.is_available() else "cpu") if device == "auto" else device)
+        self.model = get_model(model_name).to(self.device).eval()
+        self.sample_rate = int(self.model.samplerate)
+        self.sources = list(self.model.sources)
+
+    @torch.no_grad()
+    def separate_file(self, path: str | Path) -> tuple[dict[str, torch.Tensor], int]:
+        """Separate an audio file into CPU stereo tensors keyed by stem name."""
+        wav = decode_audio_ffmpeg(path, target_sr=self.sample_rate)
+        wav_stereo = wav.repeat(2, 1).unsqueeze(0).to(self.device)  # (1, 2, S)
+        use_amp = self.device.type == "cuda"
+        amp_dtype = torch.bfloat16 if (use_amp and torch.cuda.is_bf16_supported()) else torch.float16
+        with torch.amp.autocast(device_type=self.device.type, dtype=amp_dtype, enabled=use_amp):
+            sources = self._apply_model(
+                self.model,
+                wav_stereo,
+                shifts=0,
+                split=True,
+                overlap=0.25,
+                progress=False,
+            )[0]
+        sources_cpu = sources.float().cpu()
+        stem_dict = {
+            name: sources_cpu[idx]
+            for idx, name in enumerate(self.sources)
+            if name in STEM_NAMES
+        }
+        return stem_dict, self.sample_rate
+
+
+def separate_stems_demucs(path: str | Path, device: str = "auto") -> tuple[dict[str, torch.Tensor], int]:
+    """Convenience single-file Demucs htdemucs 4-stem separator."""
+    sep = DemucsStemSeparator(device=device)
+    return sep.separate_file(path)
 
 
 def quantize_audio_int8(feat: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:

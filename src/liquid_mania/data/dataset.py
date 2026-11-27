@@ -1,0 +1,278 @@
+"""PyTorch Dataset and padding collator with time-stretch, frame jitter, and SpecAugment."""
+
+from __future__ import annotations
+
+from collections import OrderedDict
+from pathlib import Path
+from typing import Any
+
+import torch
+import torch.nn.functional as F
+from torch.utils.data import Dataset
+
+from ..protocol.audio_features import dequantize_audio_int8
+from ..protocol.events import apply_condition_dropout
+from .shard_io import load_shard_index, read_shard
+
+
+class LiquidManiaDataset(Dataset[dict[str, Any]]):
+    """Dataset reading song-grouped .pt shards (supports int8 quantized and fp16 audio)."""
+
+    def __init__(
+        self,
+        shard_dir: str | Path,
+        keycount_filter: int | None = None,
+        tier_filter: str | None = None,
+        mirror_prob: float = 0.0,
+        cond_dropout_prob: float = 0.0,
+        frame_jitter_prob: float = 0.0,
+        spec_augment_prob: float = 0.0,
+        time_stretch_prob: float = 0.0,
+        max_frames: int = 18000,
+        max_events: int = 2500,
+        cache_shards: int = 16,
+    ) -> None:
+        self.shard_dir = Path(shard_dir)
+        self.mirror_prob = mirror_prob
+        self.cond_dropout_prob = cond_dropout_prob
+        self.frame_jitter_prob = frame_jitter_prob
+        self.spec_augment_prob = spec_augment_prob
+        self.time_stretch_prob = time_stretch_prob
+        self.max_frames = max_frames
+        self.max_events = max_events
+        self.cache_shards = cache_shards
+        self._cache: OrderedDict[str, list[dict[str, Any]]] = OrderedDict()
+
+        entries = load_shard_index(self.shard_dir)
+        if keycount_filter is not None:
+            entries = [e for e in entries if int(e["keycount"]) == int(keycount_filter)]
+        if tier_filter is not None:
+            entries = [e for e in entries if e.get("tier", "core") == tier_filter]
+        self.entries = entries
+
+    def __len__(self) -> int:
+        return len(self.entries)
+
+    def _get_shard(self, shard_name: str) -> list[dict[str, Any]]:
+        if shard_name in self._cache:
+            self._cache.move_to_end(shard_name)
+            return self._cache[shard_name]
+        data = read_shard(self.shard_dir / shard_name)
+        self._cache[shard_name] = data
+        while len(self._cache) > self.cache_shards:
+            self._cache.popitem(last=False)
+        return data
+
+    def _apply_time_stretch(
+        self,
+        audio_feat: torch.Tensor,
+        onset_target: torch.Tensor,
+        density_target: torch.Tensor,
+        sv_target: torch.Tensor,
+        frame_idx: torch.Tensor,
+        dt_sec: torch.Tensor,
+        ln_held_sec: torch.Tensor,
+        cond_vec: torch.Tensor,
+    ) -> tuple[torch.Tensor, ...]:
+        rate = float(torch.empty(1).uniform_(0.90, 1.15).item())
+        old_t = audio_feat.shape[0]
+        new_t = max(16, min(self.max_frames, int(round(old_t / rate))))
+        if new_t == old_t:
+            return audio_feat, onset_target, density_target, sv_target, frame_idx, dt_sec, ln_held_sec, cond_vec
+
+        # Resample 100Hz acoustic features and dense targets linearly
+        audio_rs = F.interpolate(
+            audio_feat.transpose(0, 1).unsqueeze(0),
+            size=new_t,
+            mode="linear",
+            align_corners=False,
+        ).squeeze(0).transpose(0, 1)
+
+        def _interp_1d(t: torch.Tensor) -> torch.Tensor:
+            return F.interpolate(t.view(1, 1, -1), size=new_t, mode="linear", align_corners=False).view(-1)
+
+        onset_rs = _interp_1d(onset_target).clamp(0.0, 1.0)
+        density_rs = _interp_1d(density_target).clamp(0.0, 1.0)
+        sv_rs = _interp_1d(sv_target)
+
+        frame_rs = torch.round(frame_idx.float() / rate).long().clamp(0, new_t - 1)
+        dt_sec_rs = (dt_sec / rate).clamp(0.005, 4.0)
+        ln_held_rs = (ln_held_sec / rate).clamp(0.0, 4.0)
+
+        cond_rs = cond_vec.clone()
+        if cond_rs.shape[-1] >= 57:
+            # Update SR and NPS when present; drop Dan since Dan is non-linear under rate scaling
+            if cond_rs[1] > 0.5:
+                cond_rs[0] = (cond_rs[0] * (rate ** 0.65)).clamp(0.0, 1.5)
+            cond_rs[2:5] = 0.0
+            if cond_rs[52] > 0.5:
+                cond_rs[50] = (cond_rs[50] * rate).clamp(0.0, 2.0)
+
+        return audio_rs, onset_rs, density_rs, sv_rs, frame_rs, dt_sec_rs, ln_held_rs, cond_rs
+
+    def _apply_spec_augment(self, audio_feat: torch.Tensor) -> torch.Tensor:
+        out = audio_feat.clone()
+        n_masks = int(torch.randint(1, 3, (1,)).item())
+        for _ in range(n_masks):
+            width = int(torch.randint(4, 11, (1,)).item())
+            start = int(torch.randint(0, max(1, 80 - width), (1,)).item())
+            out[:, start : start + width] = 0.0
+        return out
+
+    def __getitem__(self, idx: int) -> dict[str, Any]:
+        meta = self.entries[idx]
+        shard = self._get_shard(meta["shard"])
+        song = shard[meta["song_offset"]]
+        chart = song["charts"][meta["chart_offset"]]
+
+        if "audio_feat_i8" in song:
+            audio_feat = dequantize_audio_int8(
+                song["audio_feat_i8"],
+                song["audio_scale"],
+                song["audio_zero"],
+            )
+        else:
+            audio_feat = song["audio_feat"].to(torch.float32)
+
+        onset_target = chart["onset_target"].to(torch.float32)
+        density_target = chart["density_target"].to(torch.float32)
+        sv_target = chart["sv_target"].to(torch.float32)
+
+        t_len = min(audio_feat.shape[0], self.max_frames)
+        audio_feat = audio_feat[:t_len]
+        onset_target = onset_target[:t_len]
+        density_target = density_target[:t_len]
+        sv_target = sv_target[:t_len]
+
+        frame_idx = chart["frame_idx"].to(torch.long)
+        valid_ev = (frame_idx < t_len).nonzero(as_tuple=False).squeeze(-1)
+        if len(valid_ev) > self.max_events:
+            valid_ev = valid_ev[: self.max_events]
+
+        frame_idx = frame_idx[valid_ev]
+        dt_sec = chart["dt_sec"][valid_ev].to(torch.float32)
+        dt_beats = chart["dt_beats"][valid_ev].to(torch.float32)
+        lane_states = chart["lane_states"][valid_ev].to(torch.long)
+        active_ln_mask = chart["active_ln_mask"][valid_ev].to(torch.float32)
+        ln_held_sec = chart["ln_held_sec"][valid_ev].to(torch.float32)
+        cond_vec = chart["cond_vec"].to(torch.float32)
+
+        if self.time_stretch_prob > 0.0 and torch.rand(1).item() < self.time_stretch_prob and len(frame_idx) > 0:
+            (
+                audio_feat,
+                onset_target,
+                density_target,
+                sv_target,
+                frame_idx,
+                dt_sec,
+                ln_held_sec,
+                cond_vec,
+            ) = self._apply_time_stretch(
+                audio_feat,
+                onset_target,
+                density_target,
+                sv_target,
+                frame_idx,
+                dt_sec,
+                ln_held_sec,
+                cond_vec,
+            )
+
+        if self.frame_jitter_prob > 0.0 and torch.rand(1).item() < self.frame_jitter_prob and len(frame_idx) > 0:
+            jitter = torch.randint(-1, 2, frame_idx.shape, dtype=torch.long)
+            frame_idx = (frame_idx + jitter).clamp(0, max(0, audio_feat.shape[0] - 1))
+
+        if self.spec_augment_prob > 0.0 and torch.rand(1).item() < self.spec_augment_prob:
+            audio_feat = self._apply_spec_augment(audio_feat)
+
+        if self.mirror_prob > 0.0 and torch.rand(1).item() < self.mirror_prob:
+            lane_states = torch.flip(lane_states, dims=[-1])
+            active_ln_mask = torch.flip(active_ln_mask, dims=[-1])
+            ln_held_sec = torch.flip(ln_held_sec, dims=[-1])
+
+        if self.cond_dropout_prob > 0.0:
+            cond_vec = apply_condition_dropout(cond_vec, group_drop_prob=self.cond_dropout_prob)
+
+        return {
+            "song_id": song["song_id"],
+            "beatmap_id": chart.get("beatmap_id", ""),
+            "keycount": int(chart["keycount"]),
+            "cond_vec": cond_vec,
+            "audio_feat": audio_feat,
+            "onset_target": onset_target,
+            "density_target": density_target,
+            "sv_target": sv_target,
+            "frame_idx": frame_idx,
+            "dt_sec": dt_sec,
+            "dt_beats": dt_beats,
+            "lane_states": lane_states,
+            "active_ln_mask": active_ln_mask,
+            "ln_held_sec": ln_held_sec,
+        }
+
+
+def collate_mania_batch(batch: list[dict[str, Any]]) -> dict[str, Any]:
+    """Pad variable-length frame and event sequences into a uniform batch."""
+    bsz = len(batch)
+    max_t = max(item["audio_feat"].shape[0] for item in batch)
+    max_n = max(max(1, item["frame_idx"].shape[0]) for item in batch)
+    max_k = max(item["keycount"] for item in batch)
+    d_audio = batch[0]["audio_feat"].shape[-1]
+    d_cond = batch[0]["cond_vec"].shape[-1]
+
+    audio_feat = torch.zeros(bsz, max_t, d_audio, dtype=torch.float32)
+    onset_target = torch.zeros(bsz, max_t, dtype=torch.float32)
+    density_target = torch.zeros(bsz, max_t, dtype=torch.float32)
+    sv_target = torch.zeros(bsz, max_t, dtype=torch.float32)
+    frame_mask = torch.zeros(bsz, max_t, dtype=torch.bool)
+
+    cond_vec = torch.zeros(bsz, d_cond, dtype=torch.float32)
+    keycount = torch.zeros(bsz, dtype=torch.long)
+
+    frame_idx = torch.zeros(bsz, max_n, dtype=torch.long)
+    dt_sec = torch.full((bsz, max_n), 0.1, dtype=torch.float32)
+    dt_beats = torch.full((bsz, max_n), 0.2, dtype=torch.float32)
+    lane_states = torch.zeros(bsz, max_n, max_k, dtype=torch.long)
+    active_ln_mask = torch.zeros(bsz, max_n, max_k, dtype=torch.float32)
+    ln_held_sec = torch.zeros(bsz, max_n, max_k, dtype=torch.float32)
+    event_mask = torch.zeros(bsz, max_n, dtype=torch.bool)
+
+    for b, item in enumerate(batch):
+        t_len = item["audio_feat"].shape[0]
+        n_len = item["frame_idx"].shape[0]
+        k = item["keycount"]
+
+        audio_feat[b, :t_len] = item["audio_feat"]
+        onset_target[b, :t_len] = item["onset_target"]
+        density_target[b, :t_len] = item["density_target"]
+        sv_target[b, :t_len] = item["sv_target"]
+        frame_mask[b, :t_len] = True
+
+        cond_vec[b] = item["cond_vec"]
+        keycount[b] = k
+
+        if n_len > 0:
+            frame_idx[b, :n_len] = item["frame_idx"]
+            dt_sec[b, :n_len] = item["dt_sec"]
+            dt_beats[b, :n_len] = item["dt_beats"]
+            lane_states[b, :n_len, :k] = item["lane_states"]
+            active_ln_mask[b, :n_len, :k] = item["active_ln_mask"]
+            ln_held_sec[b, :n_len, :k] = item["ln_held_sec"]
+            event_mask[b, :n_len] = True
+
+    return {
+        "audio_feat": audio_feat,
+        "frame_mask": frame_mask,
+        "onset_target": onset_target,
+        "density_target": density_target,
+        "sv_target": sv_target,
+        "cond_vec": cond_vec,
+        "keycount": keycount,
+        "frame_idx": frame_idx,
+        "dt_sec": dt_sec,
+        "dt_beats": dt_beats,
+        "lane_states": lane_states,
+        "active_ln_mask": active_ln_mask,
+        "ln_held_sec": ln_held_sec,
+        "event_mask": event_mask,
+    }
