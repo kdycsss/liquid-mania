@@ -97,6 +97,9 @@ OverallDifficulty:8
                     "onset_target": dense.onset_target,
                     "density_target": dense.density_target,
                     "sv_target": dense.sv_target,
+                    "beat_target": dense.beat_target,
+                    "downbeat_target": dense.downbeat_target,
+                    "local_diff_target": dense.local_diff_target,
                 }
             ],
         }
@@ -178,6 +181,9 @@ def test_ema_scheduled_sampling_and_4stem_192d_model(tmp_path: Path) -> None:
         "onset_target": torch.rand(2, t_len),
         "density_target": torch.rand(2, t_len),
         "sv_target": torch.zeros(2, t_len),
+        "beat_target": torch.rand(2, t_len),
+        "downbeat_target": torch.rand(2, t_len),
+        "local_diff_target": torch.rand(2, t_len),
         "cond_vec": cond.vector.unsqueeze(0).expand(2, -1).clone(),
         "keycount": torch.tensor([4, 4], dtype=torch.long),
         "frame_idx": torch.linspace(5, t_len - 10, n_ev).long().unsqueeze(0).expand(2, -1),

@@ -145,9 +145,12 @@ class EventSequence:
 
 @dataclass
 class DenseTargets:
-    onset_target: torch.Tensor    # (T,) float32
-    density_target: torch.Tensor  # (T,) float32
-    sv_target: torch.Tensor       # (T,) float32
+    onset_target: torch.Tensor       # (T,) float32 [0, 1]
+    density_target: torch.Tensor     # (T,) float32 [0, 1]
+    sv_target: torch.Tensor          # (T,) float32 log SV
+    beat_target: torch.Tensor        # (T,) float32 [0, 1] 100Hz soft beat curve
+    downbeat_target: torch.Tensor    # (T,) float32 [0, 1] 100Hz soft downbeat (bar start) curve
+    local_diff_target: torch.Tensor  # (T,) float32 normalized MMA-aligned local diff (diff / 20.0)
 
 
 @dataclass

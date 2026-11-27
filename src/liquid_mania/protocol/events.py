@@ -56,6 +56,103 @@ def _compute_sv_curve(timing_points: list[TimingPoint], num_frames: int, fps: fl
     return torch.from_numpy(sv_log)
 
 
+def _splat_gaussian_peaks(frame_positions: list[int], num_frames: int, sigma_frames: float) -> np.ndarray:
+    """Render soft Gaussian peaks at discrete frame positions."""
+    arr = np.zeros(num_frames, dtype=np.float32)
+    if num_frames <= 0 or not frame_positions:
+        return arr
+    radius = int(math.ceil(3.0 * sigma_frames))
+    offsets = np.arange(-radius, radius + 1, dtype=np.float32)
+    kernel = np.exp(-0.5 * (offsets / sigma_frames) ** 2).astype(np.float32)
+    for f_c in frame_positions:
+        lo = max(0, f_c - radius)
+        hi = min(num_frames, f_c + radius + 1)
+        k_lo = lo - (f_c - radius)
+        k_hi = k_lo + (hi - lo)
+        if hi > lo:
+            arr[lo:hi] = np.maximum(arr[lo:hi], kernel[k_lo:k_hi])
+    return arr
+
+
+def _compute_beat_targets(
+    timing_points: list[TimingPoint],
+    num_frames: int,
+    fps: float,
+    sigma_frames: float = 2.5,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute 100Hz soft Gaussian beat and downbeat (bar-start) targets from uninherited redlines."""
+    if num_frames <= 0:
+        z = torch.zeros(0, dtype=torch.float32)
+        return z, z.clone()
+
+    redlines = sorted(
+        (tp for tp in timing_points if tp.uninherited and tp.beat_length > 0),
+        key=lambda tp: tp.time_ms,
+    )
+    if not redlines:
+        redlines = [TimingPoint(time_ms=0.0, beat_length=500.0, meter=4, uninherited=True)]
+
+    max_ms = num_frames * 1000.0 / fps
+    beat_frames: list[int] = []
+    downbeat_frames: list[int] = []
+
+    for idx, tp in enumerate(redlines):
+        beat_len = max(10.0, float(tp.beat_length))
+        meter = max(1, int(tp.meter))
+        seg_start = float(tp.time_ms)
+        seg_end = min(max_ms + beat_len * 0.5, float(redlines[idx + 1].time_ms) - 1e-3) if idx + 1 < len(redlines) else max_ms
+        if seg_end < 0.0:
+            continue
+
+        start_k = max(0, math.ceil((0.0 - seg_start) / beat_len)) if seg_start < 0.0 else 0
+        k_max = start_k + 50_000
+        k = start_k
+        while k < k_max:
+            t_ms = seg_start + k * beat_len
+            if t_ms > seg_end:
+                break
+            if 0.0 <= t_ms <= max_ms:
+                f_idx = int(round(t_ms * fps / 1000.0))
+                if 0 <= f_idx < num_frames:
+                    beat_frames.append(f_idx)
+                    if k % meter == 0:
+                        downbeat_frames.append(f_idx)
+            k += 1
+
+    beat_np = _splat_gaussian_peaks(beat_frames, num_frames, sigma_frames)
+    downbeat_np = _splat_gaussian_peaks(downbeat_frames, num_frames, sigma_frames)
+    return torch.from_numpy(beat_np), torch.from_numpy(downbeat_np)
+
+
+def _interpolate_local_diff(
+    mma_metrics: Mapping[str, Any] | None,
+    density_np: np.ndarray,
+    star_rating: float,
+    num_frames: int,
+    fps: float,
+) -> torch.Tensor:
+    """Interpolate MMA 1Hz difficulty curve to 100Hz normalized Dan units (diff / 20.0)."""
+    if num_frames <= 0:
+        return torch.zeros(0, dtype=torch.float32)
+
+    raw_curve = mma_metrics.get("diff_curve_1hz") if (mma_metrics and mma_metrics.get("ok", True)) else None
+    if isinstance(raw_curve, (list, tuple)) and len(raw_curve) > 0:
+        curve_np = np.asarray([max(0.0, float(v)) for v in raw_curve], dtype=np.float32)
+        t_sec = np.arange(num_frames, dtype=np.float32) / float(fps)
+        x_sec = np.arange(len(curve_np), dtype=np.float32)
+        interp = np.interp(t_sec, x_sec, curve_np).astype(np.float32)
+        return torch.from_numpy(np.clip(interp / 20.0, 0.0, 1.5))
+
+    # Fallback when MMA curve is absent: 1s moving-averaged density scaled toward MMA Dan range
+    win = min(len(density_np), max(1, int(round(fps))))
+    kernel = np.ones(win, dtype=np.float32) / float(win)
+    smoothed = np.convolve(density_np.astype(np.float32), kernel, mode="same")
+    peak = max(1e-4, float(smoothed.max())) if len(smoothed) > 0 else 1.0
+    dan_scale = max(1.0, float(star_rating) * 1.5)
+    est = (smoothed / peak) * dan_scale
+    return torch.from_numpy(np.clip(est / 20.0, 0.0, 1.5).astype(np.float32))
+
+
 def _infer_sv_mode(timing_points: list[TimingPoint], sv_target: torch.Tensor, sv_amount: float | None = None) -> str:
     n_green = sum(1 for tp in timing_points if not tp.uninherited and tp.beat_length < 0)
     sv_std = float(sv_target.std().item()) if sv_target.numel() > 1 else 0.0
@@ -321,11 +418,7 @@ def beatmap_to_events(
             density_np[lo:hi] = np.maximum(density_np[lo:hi], kernel[k_lo:k_hi] * float(dens))
 
     sv_target = _compute_sv_curve(beatmap.timing_points, num_frames, fps)
-    dense = DenseTargets(
-        onset_target=torch.from_numpy(onset_np),
-        density_target=torch.from_numpy(density_np),
-        sv_target=sv_target,
-    )
+    beat_target, downbeat_target = _compute_beat_targets(beatmap.timing_points, num_frames, fps)
 
     # Condition stats & MMA alignment
     total_notes = len(beatmap.notes)
@@ -338,6 +431,16 @@ def beatmap_to_events(
     chord_density = float(np.mean(hit_events - 1) / max(1, k - 1)) if len(hit_events) > 0 else 0.0
 
     sr = float(beatmap.star_rating) if beatmap.star_rating is not None else min(12.0, 0.45 * nps + 0.5)
+    local_diff_target = _interpolate_local_diff(mma_metrics, density_np, sr, num_frames, fps)
+
+    dense = DenseTargets(
+        onset_target=torch.from_numpy(onset_np),
+        density_target=torch.from_numpy(density_np),
+        sv_target=sv_target,
+        beat_target=beat_target,
+        downbeat_target=downbeat_target,
+        local_diff_target=local_diff_target,
+    )
 
     if mma_metrics and mma_metrics.get("ok", True):
         dan_num = mma_metrics.get("dan_numeric")

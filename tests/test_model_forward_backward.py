@@ -71,6 +71,9 @@ def test_forward_backward_and_generation(keycount: int) -> None:
         "onset_target": torch.rand(bsz, t_len),
         "density_target": torch.rand(bsz, t_len),
         "sv_target": torch.zeros(bsz, t_len),
+        "beat_target": torch.rand(bsz, t_len),
+        "downbeat_target": torch.rand(bsz, t_len),
+        "local_diff_target": torch.rand(bsz, t_len),
         "cond_vec": cond_vec,
         "keycount": kc_tensor,
         "frame_idx": frame_idx,
@@ -96,9 +99,15 @@ def test_forward_backward_and_generation(keycount: int) -> None:
         event_mask=event_mask,
     )
     assert outputs["onset_logits"].shape == (bsz, t_len)
+    assert outputs["beat_logits"].shape == (bsz, t_len)
+    assert outputs["downbeat_logits"].shape == (bsz, t_len)
+    assert outputs["local_diff_pred"].shape == (bsz, t_len)
     assert outputs["lane_logits"].shape == (bsz, n_ev, keycount, 4)
 
     loss, metrics = criterion(outputs, batch)
+    assert "loss_beat" in metrics
+    assert "loss_downbeat" in metrics
+    assert "loss_local_diff" in metrics
     assert torch.isfinite(loss)
     loss.backward()
 
@@ -154,6 +163,9 @@ def test_bf16_autocast_forward_backward() -> None:
         "onset_target": torch.rand(bsz, t_len),
         "density_target": torch.rand(bsz, t_len),
         "sv_target": torch.zeros(bsz, t_len),
+        "beat_target": torch.rand(bsz, t_len),
+        "downbeat_target": torch.rand(bsz, t_len),
+        "local_diff_target": torch.rand(bsz, t_len),
         "cond_vec": torch.randn(bsz, pcfg.cond_dim),
         "keycount": torch.full((bsz,), k, dtype=torch.long),
         "frame_idx": torch.linspace(4, t_len - 5, n_ev).long().unsqueeze(0).expand(bsz, -1),

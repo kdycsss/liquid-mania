@@ -27,6 +27,9 @@ train:
     onset_count: 0.3
     density: 0.5
     sv: 0.25
+    beat: 0.5
+    downbeat: 0.5
+    local_diff: 0.3
     lane: 1.0
   empty_class_weight: 0.35
   ln_head_class_weight: 1.15

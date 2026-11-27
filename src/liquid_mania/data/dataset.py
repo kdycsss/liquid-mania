@@ -69,6 +69,9 @@ class LiquidManiaDataset(Dataset[dict[str, Any]]):
         onset_target: torch.Tensor,
         density_target: torch.Tensor,
         sv_target: torch.Tensor,
+        beat_target: torch.Tensor,
+        downbeat_target: torch.Tensor,
+        local_diff_target: torch.Tensor,
         frame_idx: torch.Tensor,
         dt_sec: torch.Tensor,
         ln_held_sec: torch.Tensor,
@@ -78,7 +81,19 @@ class LiquidManiaDataset(Dataset[dict[str, Any]]):
         old_t = audio_feat.shape[0]
         new_t = max(16, min(self.max_frames, int(round(old_t / rate))))
         if new_t == old_t:
-            return audio_feat, onset_target, density_target, sv_target, frame_idx, dt_sec, ln_held_sec, cond_vec
+            return (
+                audio_feat,
+                onset_target,
+                density_target,
+                sv_target,
+                beat_target,
+                downbeat_target,
+                local_diff_target,
+                frame_idx,
+                dt_sec,
+                ln_held_sec,
+                cond_vec,
+            )
 
         # Resample 100Hz acoustic features and dense targets linearly
         audio_rs = F.interpolate(
@@ -94,6 +109,9 @@ class LiquidManiaDataset(Dataset[dict[str, Any]]):
         onset_rs = _interp_1d(onset_target).clamp(0.0, 1.0)
         density_rs = _interp_1d(density_target).clamp(0.0, 1.0)
         sv_rs = _interp_1d(sv_target)
+        beat_rs = _interp_1d(beat_target).clamp(0.0, 1.0)
+        downbeat_rs = _interp_1d(downbeat_target).clamp(0.0, 1.0)
+        local_diff_rs = (_interp_1d(local_diff_target) * (rate ** 0.65)).clamp(0.0, 1.5)
 
         frame_rs = torch.round(frame_idx.float() / rate).long().clamp(0, new_t - 1)
         dt_sec_rs = (dt_sec / rate).clamp(0.005, 4.0)
@@ -108,7 +126,19 @@ class LiquidManiaDataset(Dataset[dict[str, Any]]):
             if cond_rs[52] > 0.5:
                 cond_rs[50] = (cond_rs[50] * rate).clamp(0.0, 2.0)
 
-        return audio_rs, onset_rs, density_rs, sv_rs, frame_rs, dt_sec_rs, ln_held_rs, cond_rs
+        return (
+            audio_rs,
+            onset_rs,
+            density_rs,
+            sv_rs,
+            beat_rs,
+            downbeat_rs,
+            local_diff_rs,
+            frame_rs,
+            dt_sec_rs,
+            ln_held_rs,
+            cond_rs,
+        )
 
     def _apply_spec_augment(self, audio_feat: torch.Tensor) -> torch.Tensor:
         out = audio_feat.clone()
@@ -137,12 +167,21 @@ class LiquidManiaDataset(Dataset[dict[str, Any]]):
         onset_target = chart["onset_target"].to(torch.float32)
         density_target = chart["density_target"].to(torch.float32)
         sv_target = chart["sv_target"].to(torch.float32)
+        beat_t = chart.get("beat_target")
+        beat_target = beat_t.to(torch.float32) if beat_t is not None else torch.zeros_like(onset_target)
+        downbeat_t = chart.get("downbeat_target")
+        downbeat_target = downbeat_t.to(torch.float32) if downbeat_t is not None else torch.zeros_like(onset_target)
+        local_diff_t = chart.get("local_diff_target")
+        local_diff_target = local_diff_t.to(torch.float32) if local_diff_t is not None else torch.zeros_like(onset_target)
 
         t_len = min(audio_feat.shape[0], self.max_frames)
         audio_feat = audio_feat[:t_len]
         onset_target = onset_target[:t_len]
         density_target = density_target[:t_len]
         sv_target = sv_target[:t_len]
+        beat_target = beat_target[:t_len]
+        downbeat_target = downbeat_target[:t_len]
+        local_diff_target = local_diff_target[:t_len]
 
         frame_idx = chart["frame_idx"].to(torch.long)
         valid_ev = (frame_idx < t_len).nonzero(as_tuple=False).squeeze(-1)
@@ -163,6 +202,9 @@ class LiquidManiaDataset(Dataset[dict[str, Any]]):
                 onset_target,
                 density_target,
                 sv_target,
+                beat_target,
+                downbeat_target,
+                local_diff_target,
                 frame_idx,
                 dt_sec,
                 ln_held_sec,
@@ -172,6 +214,9 @@ class LiquidManiaDataset(Dataset[dict[str, Any]]):
                 onset_target,
                 density_target,
                 sv_target,
+                beat_target,
+                downbeat_target,
+                local_diff_target,
                 frame_idx,
                 dt_sec,
                 ln_held_sec,
@@ -202,6 +247,9 @@ class LiquidManiaDataset(Dataset[dict[str, Any]]):
             "onset_target": onset_target,
             "density_target": density_target,
             "sv_target": sv_target,
+            "beat_target": beat_target,
+            "downbeat_target": downbeat_target,
+            "local_diff_target": local_diff_target,
             "frame_idx": frame_idx,
             "dt_sec": dt_sec,
             "dt_beats": dt_beats,
@@ -224,6 +272,9 @@ def collate_mania_batch(batch: list[dict[str, Any]]) -> dict[str, Any]:
     onset_target = torch.zeros(bsz, max_t, dtype=torch.float32)
     density_target = torch.zeros(bsz, max_t, dtype=torch.float32)
     sv_target = torch.zeros(bsz, max_t, dtype=torch.float32)
+    beat_target = torch.zeros(bsz, max_t, dtype=torch.float32)
+    downbeat_target = torch.zeros(bsz, max_t, dtype=torch.float32)
+    local_diff_target = torch.zeros(bsz, max_t, dtype=torch.float32)
     frame_mask = torch.zeros(bsz, max_t, dtype=torch.bool)
 
     cond_vec = torch.zeros(bsz, d_cond, dtype=torch.float32)
@@ -246,6 +297,12 @@ def collate_mania_batch(batch: list[dict[str, Any]]) -> dict[str, Any]:
         onset_target[b, :t_len] = item["onset_target"]
         density_target[b, :t_len] = item["density_target"]
         sv_target[b, :t_len] = item["sv_target"]
+        if "beat_target" in item:
+            beat_target[b, :t_len] = item["beat_target"]
+        if "downbeat_target" in item:
+            downbeat_target[b, :t_len] = item["downbeat_target"]
+        if "local_diff_target" in item:
+            local_diff_target[b, :t_len] = item["local_diff_target"]
         frame_mask[b, :t_len] = True
 
         cond_vec[b] = item["cond_vec"]
@@ -266,6 +323,9 @@ def collate_mania_batch(batch: list[dict[str, Any]]) -> dict[str, Any]:
         "onset_target": onset_target,
         "density_target": density_target,
         "sv_target": sv_target,
+        "beat_target": beat_target,
+        "downbeat_target": downbeat_target,
+        "local_diff_target": local_diff_target,
         "cond_vec": cond_vec,
         "keycount": keycount,
         "frame_idx": frame_idx,

@@ -38,11 +38,13 @@
    * 经过 2 层带 **RoPE（旋转位置编码）** 的 Grouped-Query Attention（`heads=8, kv_heads=2`）；
    * 线性插值上采样回 `(B, T, D_model)`，通过可学习门控与局部特征融合：`enc_out (B, T, D_model)`。
 
-### 2.3 Stage A 密集踩点与连续 SV 头 (`onset_head.py`)
+### 2.3 Stage A 密集踩点、节拍对齐、局部难度与连续 SV 头 (`onset_head.py`)
 基于 `enc_out (B, T, D_model)` + FiLM 条件：
 * `onset_logits (B, T)`：100Hz 踩点对数概率；
 * `density_pred (B, T)`：100Hz 预期同时按键密度；
-* `sv_pred (B, T)`：100Hz 连续对数变速曲线 $\log(\text{SV})$（发挥连续信号回归优势，无需离散 SV Token）。
+* `sv_pred (B, T)`：100Hz 连续对数变速曲线 $\log(\text{SV})$（发挥连续信号回归优势，无需离散 SV Token）；
+* `beat_logits / downbeat_logits (B, T)`：100Hz 原生节拍 / 小节重拍对齐预测，推理时作为 Beat This! 的免外挂原生 Timing 兜底；
+* `local_diff_pred (B, T)`：100Hz 局部难度曲线，与 `osumania_map_analyser` 逐秒难度图谱统一。
 
 ### 2.4 Stage B 事件驱动 CfC 排键解码器 (`cfc_decoder.py`)
 
@@ -78,8 +80,8 @@
 ## 4. 训练损失与数据增强
 
 1. **多任务联合损失**：
-   $$\mathcal{L} = \lambda_{\text{onset}} \mathcal{L}_{\text{Focal}}(\text{onset}) + \lambda_{\text{dens}} \mathcal{L}_{\text{SmoothL1}}(\text{density}) + \lambda_{\text{sv}} \mathcal{L}_{\text{SmoothL1}}(\text{sv}) + \lambda_{\text{lane}} \mathcal{L}_{\text{CE}}^{\text{masked}}(\text{lane\_states})$$
-   * `onset` 采用软标签 Binary Focal Loss（$\gamma = 2.0, \alpha = 0.75$），解决 100Hz 序列正负样本极度不平衡问题。
+   $$\mathcal{L} = \lambda_{\text{onset}} \mathcal{L}_{\text{Focal}}(\text{onset}) + \lambda_{\text{cnt}} \mathcal{L}_{\text{SmoothL1}}(\text{win\_cnt}) + \lambda_{\text{dens}} \mathcal{L}_{\text{SmoothL1}}(\text{density}) + \lambda_{\text{sv}} \mathcal{L}_{\text{SmoothL1}}(\text{sv}) + \lambda_{\text{beat}} \mathcal{L}_{\text{Focal}}(\text{beat}) + \lambda_{\text{db}} \mathcal{L}_{\text{Focal}}(\text{downbeat}) + \lambda_{\text{diff}} \mathcal{L}_{\text{SmoothL1}}(\text{local\_diff}) + \lambda_{\text{lane}} \mathcal{L}_{\text{CE}}^{\text{masked}}(\text{lane\_states})$$
+   * `onset` / `beat` / `downbeat` 采用软标签 Binary Focal Loss（$\gamma = 2.0, \alpha = 0.75$），解决 100Hz 序列正负样本极度不平衡问题。
    * `lane_states` 在合法动作掩码后计算加权 CrossEntropy（`EMPTY` 权重可略降如 `0.35`，`TAP / LN_HEAD / LN_TAIL` 为 `1.0`），防止多押稀疏时模型偷懒全猜 `EMPTY`。
 2. **零成本镜像增强（Mirror Augmentation）**：
    训练期对每条样本以 $p = 0.5$ 概率翻转列序 $k \mapsto K - 1 - k$（同步翻转 `lane_states`, `active_ln_mask`, `ln_held_sec`），直接将有效训练样本翻倍并消除左右手惯用偏置。

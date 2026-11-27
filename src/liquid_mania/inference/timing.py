@@ -1,0 +1,67 @@
+"""Automatic timing (BPM/offset/redline) estimation and beat-grid snapping for osu!mania inference."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from ..protocol.schema import TimingPoint
+from ..protocol.timing import (
+    beats_to_timing_points,
+    compute_dt_beats,
+    estimate_timing_from_logits,
+    snap_timestamps_to_timing_points,
+)
+
+
+def estimate_timing_beat_this(
+    audio_path: str | Path,
+    device: str = "cpu",
+    checkpoint_path: str = "final0",
+) -> list[TimingPoint]:
+    """Estimate high-precision timing redlines via Beat This! (`beat_this.inference.File2Beats`)."""
+    try:
+        from beat_this.inference import File2Beats  # type: ignore[import-not-found]
+    except ImportError as exc:
+        raise RuntimeError(
+            "beat_this is not installed. Install with `pip install git+https://github.com/CPJKU/beat_this` "
+            "or use --timing-mode native / --bpm."
+        ) from exc
+
+    predictor = File2Beats(checkpoint_path=checkpoint_path, device=device)
+    beats, downbeats = predictor(str(audio_path))
+    return beats_to_timing_points(beat_times_sec=beats, downbeat_times_sec=downbeats)
+
+
+def resolve_timing_points(
+    audio_path: str | Path,
+    timing_mode: str = "auto",
+    bpm: float | None = None,
+    offset_ms: float = 0.0,
+    device: str = "cpu",
+) -> list[TimingPoint] | None:
+    """Resolve explicit or Beat-This! timing points before generation; returns None for native inference."""
+    mode = timing_mode.strip().lower()
+    if bpm is not None and bpm > 0:
+        return [TimingPoint(time_ms=float(offset_ms), beat_length=60000.0 / float(bpm), meter=4, uninherited=True)]
+    if mode == "manual":
+        return [TimingPoint(time_ms=float(offset_ms), beat_length=60000.0 / 140.0, meter=4, uninherited=True)]
+    if mode == "native":
+        return None
+    if mode == "beat_this":
+        return estimate_timing_beat_this(audio_path, device=device)
+    if mode == "auto":
+        try:
+            return estimate_timing_beat_this(audio_path, device=device)
+        except Exception:
+            return None
+    raise ValueError(f"Unsupported timing_mode: {timing_mode!r}")
+
+
+__all__ = [
+    "beats_to_timing_points",
+    "compute_dt_beats",
+    "estimate_timing_beat_this",
+    "estimate_timing_from_logits",
+    "resolve_timing_points",
+    "snap_timestamps_to_timing_points",
+]

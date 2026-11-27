@@ -111,6 +111,29 @@ class LiquidManiaLoss(nn.Module):
             * f_mask_f
         ).sum() / f_denom
 
+        zero_scalar = onset_loss * 0.0
+        if "beat_logits" in outputs and "beat_target" in batch:
+            beat_loss = soft_binary_focal_loss(outputs["beat_logits"].float(), batch["beat_target"].float(), mask=frame_mask)
+        else:
+            beat_loss = zero_scalar
+
+        if "downbeat_logits" in outputs and "downbeat_target" in batch:
+            downbeat_loss = soft_binary_focal_loss(outputs["downbeat_logits"].float(), batch["downbeat_target"].float(), mask=frame_mask)
+        else:
+            downbeat_loss = zero_scalar
+
+        if "local_diff_pred" in outputs and "local_diff_target" in batch:
+            local_diff_loss = (
+                F.smooth_l1_loss(
+                    outputs["local_diff_pred"].float(),
+                    batch["local_diff_target"].float(),
+                    reduction="none",
+                )
+                * f_mask_f
+            ).sum() / f_denom
+        else:
+            local_diff_loss = zero_scalar
+
         # Stage B lane classification loss (masked by state machine legality & active keycount)
         lane_logits = outputs["lane_logits"].float()
         bsz, n_len, max_k, _ = lane_logits.shape
@@ -144,6 +167,9 @@ class LiquidManiaLoss(nn.Module):
             + w.onset_count * onset_count_loss
             + w.density * density_loss
             + w.sv * sv_loss
+            + w.beat * beat_loss
+            + w.downbeat * downbeat_loss
+            + w.local_diff * local_diff_loss
             + w.lane * ce_per
         )
 
@@ -176,6 +202,9 @@ class LiquidManiaLoss(nn.Module):
             "loss_onset_count": float(onset_count_loss.item()),
             "loss_density": float(density_loss.item()),
             "loss_sv": float(sv_loss.item()),
+            "loss_beat": float(beat_loss.item()),
+            "loss_downbeat": float(downbeat_loss.item()),
+            "loss_local_diff": float(local_diff_loss.item()),
             "loss_lane": float(ce_per.item()),
             "lane_acc": acc,
             "chord_mae": chord_err,

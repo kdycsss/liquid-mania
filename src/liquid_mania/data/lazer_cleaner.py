@@ -474,6 +474,9 @@ def clean_and_shard_4k(
                     "onset_target": dense.onset_target,
                     "density_target": dense.density_target,
                     "sv_target": dense.sv_target,
+                    "beat_target": dense.beat_target,
+                    "downbeat_target": dense.downbeat_target,
+                    "local_diff_target": dense.local_diff_target,
                 }
             )
 

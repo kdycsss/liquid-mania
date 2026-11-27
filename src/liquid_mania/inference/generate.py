@@ -12,7 +12,8 @@ from ..model.liquid_mania_net import HybridLiquidManiaNet
 from ..protocol.audio_features import AudioFeatureExtractor
 from ..protocol.events import build_condition_vector, events_to_beatmap
 from ..protocol.osu_parser import write_osu_file
-from ..protocol.schema import CORE_PATTERN_NAMES, SUBTYPE_PATTERN_NAMES, TimingPoint
+from ..protocol.schema import CORE_PATTERN_NAMES, SUBTYPE_PATTERN_NAMES
+from .timing import resolve_timing_points
 
 
 def _parse_patterns(items: list[str] | None) -> tuple[dict[str, float] | None, dict[str, float] | None]:
@@ -65,8 +66,9 @@ def build_argparser() -> argparse.ArgumentParser:
     parser.add_argument("--trait", nargs="*", choices=["tournament", "ln_practice", "vibro_or_sv"], default=None, help="Optional special style traits.")
 
     # Sampling & timing post-process
-    parser.add_argument("--bpm", type=float, default=140.0, help="Song BPM for grid snapping and timing point.")
-    parser.add_argument("--offset-ms", type=float, default=0.0, help="First beat offset in ms.")
+    parser.add_argument("--timing-mode", choices=["auto", "beat_this", "native", "manual"], default="auto", help="Timing estimation strategy (auto tries Beat This!, falls back to native Stage A head).")
+    parser.add_argument("--bpm", type=float, default=None, help="Optional manual song BPM override (implies manual timing).")
+    parser.add_argument("--offset-ms", type=float, default=0.0, help="Manual first beat offset in ms (used with --bpm or manual mode).")
     parser.add_argument("--snap-divisor", type=int, default=4, help="Beat snap divisor (0 disables snapping).")
     parser.add_argument("--onset-threshold", type=float, default=0.35, help="Stage A onset threshold.")
     parser.add_argument("--temperature", type=float, default=0.9, help="Sampling temperature (0 for greedy).")
@@ -112,6 +114,14 @@ def main(argv: list[str] | None = None) -> Path:
         traits=traits,
     )
 
+    tps_in = resolve_timing_points(
+        audio_path=args.audio,
+        timing_mode=args.timing_mode,
+        bpm=args.bpm,
+        offset_ms=args.offset_ms,
+        device=device_str,
+    )
+
     gen = model.generate_from_features(
         audio_feat=audio_feat,
         cond_vec=cond.vector.to(device),
@@ -121,9 +131,10 @@ def main(argv: list[str] | None = None) -> Path:
         bpm=args.bpm,
         offset_ms=args.offset_ms,
         snap_divisor=args.snap_divisor,
+        timing_points=tps_in,
     )
 
-    tps = [TimingPoint(time_ms=args.offset_ms, beat_length=60000.0 / max(1.0, args.bpm), uninherited=True)]
+    tps = gen["timing_points"]
     sr_label = f" {args.star_rating:.1f}*" if args.star_rating is not None else ""
     beatmap = events_to_beatmap(
         timestamps_ms=gen["timestamps_ms"],

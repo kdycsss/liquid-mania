@@ -1,0 +1,248 @@
+"""Core timing conversion, BPM segmentation, and multi-redline grid snapping utilities."""
+
+from __future__ import annotations
+
+from typing import Sequence
+
+import numpy as np
+import torch
+
+from .schema import TimingPoint
+
+
+def _extract_1d_peaks(
+    probs: np.ndarray,
+    threshold: float,
+    min_gap_frames: int,
+) -> list[int]:
+    """Greedy NMS local maxima extraction on a 1D probability curve."""
+    t_len = len(probs)
+    if t_len == 0:
+        return []
+    candidates: list[tuple[float, int]] = []
+    for f in range(t_len):
+        p = float(probs[f])
+        if p < threshold:
+            continue
+        left = float(probs[f - 1]) if f > 0 else -1.0
+        right = float(probs[f + 1]) if f + 1 < t_len else -1.0
+        if p >= left and p >= right:
+            candidates.append((p, f))
+    candidates.sort(key=lambda x: x[0], reverse=True)
+    selected: list[int] = []
+    for _, f in candidates:
+        if all(abs(f - prev) >= min_gap_frames for prev in selected):
+            selected.append(f)
+    selected.sort()
+    return selected
+
+
+def _estimate_meter(
+    beat_times_ms: np.ndarray,
+    downbeat_times_ms: np.ndarray | None,
+) -> int:
+    if downbeat_times_ms is None or len(downbeat_times_ms) < 2 or len(beat_times_ms) < 2:
+        return 4
+    db_indices = np.searchsorted(beat_times_ms, downbeat_times_ms, side="left")
+    diffs = np.diff(db_indices)
+    valid = diffs[(diffs >= 2) & (diffs <= 7)]
+    if len(valid) == 0:
+        return 4
+    return int(np.clip(round(float(np.median(valid))), 2, 7))
+
+
+def beats_to_timing_points(
+    beat_times_sec: Sequence[float] | np.ndarray,
+    downbeat_times_sec: Sequence[float] | np.ndarray | None = None,
+    default_bpm: float = 120.0,
+    bpm_change_threshold: float = 1.5,
+    min_bpm: float = 40.0,
+    max_bpm: float = 360.0,
+) -> list[TimingPoint]:
+    """Convert raw beat & downbeat timestamps (sec) into osu! uninherited redlines."""
+    beats_ms = np.unique(np.round(np.asarray(beat_times_sec, dtype=np.float64) * 1000.0, 2))
+    beats_ms = beats_ms[beats_ms >= 0.0]
+
+    if len(beats_ms) < 2:
+        offset_ms = float(beats_ms[0]) if len(beats_ms) == 1 else 0.0
+        return [TimingPoint(time_ms=round(offset_ms, 2), beat_length=60000.0 / max(1.0, default_bpm), meter=4, uninherited=True)]
+
+    db_ms = (
+        np.unique(np.round(np.asarray(downbeat_times_sec, dtype=np.float64) * 1000.0, 2))
+        if downbeat_times_sec is not None and len(downbeat_times_sec) > 0
+        else None
+    )
+    meter = _estimate_meter(beats_ms, db_ms)
+
+    ibis = np.diff(beats_ms)
+    valid_mask = (ibis >= 60000.0 / max_bpm) & (ibis <= 60000.0 / min_bpm)
+    if not np.any(valid_mask):
+        return [TimingPoint(time_ms=round(float(beats_ms[0]), 2), beat_length=60000.0 / max(1.0, default_bpm), meter=meter, uninherited=True)]
+
+    bpms = np.where(valid_mask, 60000.0 / np.maximum(ibis, 1.0), np.nan)
+    redlines: list[TimingPoint] = []
+    n_ibi = len(bpms)
+
+    def _window_median(start: int, count: int = 8) -> float | None:
+        sub = bpms[start : min(n_ibi, start + count)]
+        sub = sub[np.isfinite(sub)]
+        return float(np.median(sub)) if len(sub) > 0 else None
+
+    seg_start_idx = 0
+    cur_bpm = _window_median(0, 8)
+    if cur_bpm is None:
+        finite = bpms[np.isfinite(bpms)]
+        cur_bpm = float(np.median(finite)) if len(finite) > 0 else default_bpm
+
+    init_offset = float(beats_ms[0])
+    if db_ms is not None and len(db_ms) > 0:
+        nearest_db = float(db_ms[np.argmin(np.abs(db_ms - init_offset))])
+        if abs(nearest_db - init_offset) <= 25.0:
+            init_offset = max(0.0, nearest_db)
+
+    i = 1
+    while i < n_ibi:
+        local_med = _window_median(i, 4)
+        if local_med is not None and abs(local_med - cur_bpm) >= bpm_change_threshold:
+            ahead = bpms[i : min(n_ibi, i + 4)]
+            ahead = ahead[np.isfinite(ahead)]
+            if len(ahead) >= 3 and np.all(np.abs(ahead - cur_bpm) >= bpm_change_threshold * 0.8):
+                new_bpm = float(np.median(ahead))
+                if abs(new_bpm - cur_bpm) >= bpm_change_threshold:
+                    start_t = init_offset if len(redlines) == 0 and seg_start_idx == 0 else float(beats_ms[seg_start_idx])
+                    redlines.append(
+                        TimingPoint(
+                            time_ms=round(start_t, 2),
+                            beat_length=round(60000.0 / cur_bpm, 6),
+                            meter=meter,
+                            uninherited=True,
+                        )
+                    )
+                    seg_start_idx = i
+                    cur_bpm = new_bpm
+                    i += 3
+                    continue
+        i += 1
+
+    last_t = init_offset if len(redlines) == 0 and seg_start_idx == 0 else float(beats_ms[seg_start_idx])
+    redlines.append(
+        TimingPoint(
+            time_ms=round(last_t, 2),
+            beat_length=round(60000.0 / cur_bpm, 6),
+            meter=meter,
+            uninherited=True,
+        )
+    )
+    return redlines
+
+
+def snap_timestamps_to_timing_points(
+    timestamps_ms: np.ndarray | Sequence[int],
+    timing_points: Sequence[TimingPoint] | None,
+    snap_divisor: int = 4,
+) -> np.ndarray:
+    """Snap timestamps to active uninherited redline beat grids (supporting dynamic BPM changes)."""
+    ts_in = np.unique(np.asarray(timestamps_ms, dtype=np.int32))
+    if len(ts_in) == 0 or snap_divisor <= 0 or not timing_points:
+        return ts_in
+
+    redlines = sorted(
+        (tp for tp in timing_points if tp.uninherited and tp.beat_length > 0),
+        key=lambda tp: tp.time_ms,
+    )
+    if not redlines:
+        return ts_in
+
+    red_times = np.array([tp.time_ms for tp in redlines], dtype=np.float64)
+    snapped: list[int] = []
+    for t_val in ts_in:
+        t_f = float(t_val)
+        idx = max(0, int(np.searchsorted(red_times, t_f, side="right")) - 1)
+        tp = redlines[idx]
+        grid_ms = float(tp.beat_length) / float(snap_divisor)
+        if grid_ms <= 0.0:
+            t_snap = int(t_val)
+        else:
+            n_grid = round((t_f - tp.time_ms) / grid_ms)
+            t_snap = max(0, int(round(tp.time_ms + n_grid * grid_ms)))
+            if idx + 1 < len(redlines) and t_snap >= redlines[idx + 1].time_ms:
+                next_tp = redlines[idx + 1]
+                next_grid = float(next_tp.beat_length) / float(snap_divisor)
+                n_next = max(0, round((t_f - next_tp.time_ms) / next_grid))
+                t_snap = max(0, int(round(next_tp.time_ms + n_next * next_grid)))
+
+        if not snapped or t_snap > snapped[-1]:
+            snapped.append(t_snap)
+
+    return np.unique(np.array(snapped, dtype=np.int32))
+
+
+def compute_dt_beats(
+    timestamps_ms: np.ndarray,
+    timing_points: Sequence[TimingPoint] | None,
+    fallback_bpm: float = 120.0,
+    min_dt_sec: float = 0.005,
+    max_dt_sec: float = 4.0,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute per-event dt_sec and multi-redline dt_beats from timestamps and timing points."""
+    n = len(timestamps_ms)
+    if n == 0:
+        return np.zeros(0, dtype=np.float32), np.zeros(0, dtype=np.float32)
+
+    dt_sec = np.empty(n, dtype=np.float32)
+    dt_sec[0] = float(np.clip(timestamps_ms[0] / 1000.0, min_dt_sec, 2.0))
+    if n > 1:
+        dt_sec[1:] = np.clip((timestamps_ms[1:] - timestamps_ms[:-1]).astype(np.float32) / 1000.0, min_dt_sec, max_dt_sec)
+
+    redlines = sorted(
+        (tp for tp in (timing_points or []) if tp.uninherited and tp.beat_length > 0),
+        key=lambda tp: tp.time_ms,
+    )
+    if not redlines:
+        local_bpms = np.full(n, max(1.0, float(fallback_bpm)), dtype=np.float32)
+    else:
+        red_times = np.array([tp.time_ms for tp in redlines], dtype=np.float64)
+        red_bpms = np.array([60000.0 / tp.beat_length for tp in redlines], dtype=np.float32)
+        idx = np.clip(np.searchsorted(red_times, timestamps_ms.astype(np.float64), side="right") - 1, 0, len(red_bpms) - 1)
+        local_bpms = red_bpms[idx]
+
+    dt_beats = dt_sec * (local_bpms / 60.0)
+    return dt_sec, dt_beats
+
+
+def estimate_timing_from_logits(
+    beat_logits: torch.Tensor | np.ndarray,
+    downbeat_logits: torch.Tensor | None = None,
+    fps: float = 100.0,
+    beat_threshold: float = 0.35,
+    downbeat_threshold: float = 0.35,
+    min_bpm: float = 40.0,
+    max_bpm: float = 360.0,
+) -> list[TimingPoint]:
+    """Estimate TimingPoints directly from Stage A beat_logits and downbeat_logits."""
+    b_probs = (
+        torch.sigmoid(beat_logits.float()).detach().cpu().numpy()
+        if isinstance(beat_logits, torch.Tensor)
+        else 1.0 / (1.0 + np.exp(-np.asarray(beat_logits, dtype=np.float32)))
+    )
+    min_gap = max(1, int(round(fps * 60.0 / max_bpm * 0.85)))
+    beat_frames = _extract_1d_peaks(b_probs, threshold=beat_threshold, min_gap_frames=min_gap)
+    beat_sec = np.array(beat_frames, dtype=np.float64) / float(fps)
+
+    downbeat_sec: np.ndarray | None = None
+    if downbeat_logits is not None:
+        db_probs = (
+            torch.sigmoid(downbeat_logits.float()).detach().cpu().numpy()
+            if isinstance(downbeat_logits, torch.Tensor)
+            else 1.0 / (1.0 + np.exp(-np.asarray(downbeat_logits, dtype=np.float32)))
+        )
+        db_gap = max(1, int(round(fps * 0.6)))
+        db_frames = _extract_1d_peaks(db_probs, threshold=downbeat_threshold, min_gap_frames=db_gap)
+        downbeat_sec = np.array(db_frames, dtype=np.float64) / float(fps)
+
+    return beats_to_timing_points(
+        beat_times_sec=beat_sec,
+        downbeat_times_sec=downbeat_sec,
+        min_bpm=min_bpm,
+        max_bpm=max_bpm,
+    )

@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import numpy as np
 import torch
 import torch.nn as nn
 
 from ..config import ModelConfig, ProtocolConfig
+from ..protocol.schema import TimingPoint
+from ..protocol.timing import compute_dt_beats, estimate_timing_from_logits, snap_timestamps_to_timing_points
 from .cfc_decoder import EventCfCDecoder
 from .conditioning import ConditionEncoder
 from .encoder import HybridLiquidEncoder
@@ -110,12 +114,13 @@ class HybridLiquidManiaNet(nn.Module):
         onset_threshold: float = 0.35,
         min_gap_frames: int = 3,
         temperature: float = 0.9,
-        bpm: float | None = 140.0,
+        bpm: float | None = None,
         offset_ms: float = 0.0,
         snap_divisor: int = 4,
+        timing_points: list[TimingPoint] | None = None,
         enforce_non_empty: bool = True,
-    ) -> dict[str, torch.Tensor]:
-        """Run two-stage inference from a single song's (T, 128) or (1, T, 128) feature tensor."""
+    ) -> dict[str, Any]:
+        """Run two-stage inference from a single song's (T, D) or (1, T, D) feature tensor."""
         was_training = self.training
         self.eval()
         try:
@@ -134,15 +139,36 @@ class HybridLiquidManiaNet(nn.Module):
             enc_out = self.encoder(audio_in.float(), cond_emb, frame_mask=None)
             stage_a = self.onset_head(enc_out, cond_emb)
 
+            if timing_points is not None:
+                resolved_tps = list(timing_points)
+            elif bpm is not None and bpm > 0:
+                resolved_tps = [TimingPoint(time_ms=float(offset_ms), beat_length=60000.0 / float(bpm), meter=4, uninherited=True)]
+            else:
+                resolved_tps = estimate_timing_from_logits(
+                    beat_logits=stage_a["beat_logits"][0],
+                    downbeat_logits=stage_a["downbeat_logits"][0],
+                    fps=self.pcfg.fps,
+                )
+
             onset_probs = torch.sigmoid(stage_a["onset_logits"][0])
-            ts_np, frame_np = extract_onset_peaks(
+            ts_raw_np, _ = extract_onset_peaks(
                 onset_probs=onset_probs,
                 threshold=onset_threshold,
                 min_gap_frames=min_gap_frames,
                 fps=self.pcfg.fps,
-                bpm=bpm,
-                offset_ms=offset_ms,
-                snap_divisor=snap_divisor,
+                bpm=None,
+                snap_divisor=0,
+            )
+            ts_np = (
+                snap_timestamps_to_timing_points(ts_raw_np, resolved_tps, snap_divisor=snap_divisor)
+                if snap_divisor > 0 and len(ts_raw_np) > 0
+                else ts_raw_np
+            )
+            t_len = int(onset_probs.shape[0])
+            frame_np = (
+                np.clip(np.round(ts_np.astype(np.float32) * self.pcfg.fps / 1000.0).astype(np.int32), 0, max(0, t_len - 1))
+                if len(ts_np) > 0
+                else np.zeros(0, dtype=np.int32)
             )
 
             n_events = len(ts_np)
@@ -153,14 +179,17 @@ class HybridLiquidManiaNet(nn.Module):
                     "active_ln_mask": torch.zeros(0, keycount, dtype=torch.float32),
                     "sv_pred": stage_a["sv_pred"][0].cpu(),
                     "onset_probs": onset_probs.cpu(),
+                    "local_diff_pred": stage_a["local_diff_pred"][0].cpu(),
+                    "timing_points": resolved_tps,
                 }
 
-            dt_sec_np = np.empty(n_events, dtype=np.float32)
-            dt_sec_np[0] = float(np.clip(ts_np[0] / 1000.0, self.pcfg.min_dt_sec, 2.0))
-            if n_events > 1:
-                dt_sec_np[1:] = np.clip((ts_np[1:] - ts_np[:-1]) / 1000.0, self.pcfg.min_dt_sec, self.pcfg.max_dt_sec)
-            eff_bpm = bpm if (bpm is not None and bpm > 0) else 120.0
-            dt_beats_np = dt_sec_np * (eff_bpm / 60.0)
+            dt_sec_np, dt_beats_np = compute_dt_beats(
+                timestamps_ms=ts_np,
+                timing_points=resolved_tps,
+                fallback_bpm=bpm or 120.0,
+                min_dt_sec=self.pcfg.min_dt_sec,
+                max_dt_sec=self.pcfg.max_dt_sec,
+            )
 
             frame_t = torch.from_numpy(frame_np).to(device=device, dtype=torch.long).unsqueeze(0)
             dt_sec_t = torch.from_numpy(dt_sec_np).to(device=device, dtype=torch.float32).unsqueeze(0)
@@ -183,6 +212,8 @@ class HybridLiquidManiaNet(nn.Module):
                 "active_ln_mask": active_ln_mask[0].cpu(),
                 "sv_pred": stage_a["sv_pred"][0].cpu(),
                 "onset_probs": onset_probs.cpu(),
+                "local_diff_pred": stage_a["local_diff_pred"][0].cpu(),
+                "timing_points": resolved_tps,
             }
         finally:
             if was_training:

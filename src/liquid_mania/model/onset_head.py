@@ -5,13 +5,14 @@ from __future__ import annotations
 import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from .conditioning import FiLM
 from .encoder import RMSNorm
 
 
 class OnsetSVHead(nn.Module):
-    """Predict 100Hz onset logits, note density, and continuous log-SV curve."""
+    """Predict 100Hz onset/beat/downbeat logits, note density, continuous log-SV, and local difficulty."""
 
     def __init__(self, d_model: int, d_cond: int, dropout: float = 0.1) -> None:
         super().__init__()
@@ -25,6 +26,9 @@ class OnsetSVHead(nn.Module):
         self.onset_proj = nn.Linear(d_model // 2, 1)
         self.density_proj = nn.Linear(d_model // 2, 1)
         self.sv_proj = nn.Linear(d_model // 2, 1)
+        self.beat_proj = nn.Linear(d_model // 2, 1)
+        self.downbeat_proj = nn.Linear(d_model // 2, 1)
+        self.local_diff_proj = nn.Linear(d_model // 2, 1)
 
     def forward(self, enc_out: torch.Tensor, cond_emb: torch.Tensor) -> dict[str, torch.Tensor]:
         h = self.film(self.norm(enc_out), cond_emb)
@@ -33,6 +37,9 @@ class OnsetSVHead(nn.Module):
             "onset_logits": self.onset_proj(h).squeeze(-1),
             "density_pred": torch.sigmoid(self.density_proj(h).squeeze(-1)),
             "sv_pred": self.sv_proj(h).squeeze(-1),
+            "beat_logits": self.beat_proj(h).squeeze(-1),
+            "downbeat_logits": self.downbeat_proj(h).squeeze(-1),
+            "local_diff_pred": F.softplus(self.local_diff_proj(h).squeeze(-1)),
         }
 
 

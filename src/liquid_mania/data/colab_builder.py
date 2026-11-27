@@ -194,6 +194,9 @@ def build_shards_from_packs(
                             "onset_target": dense.onset_target,
                             "density_target": dense.density_target,
                             "sv_target": dense.sv_target,
+                            "beat_target": dense.beat_target,
+                            "downbeat_target": dense.downbeat_target,
+                            "local_diff_target": dense.local_diff_target,
                         }
                     )
 

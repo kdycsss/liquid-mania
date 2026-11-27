@@ -57,6 +57,9 @@ class LossWeightsConfig:
     onset_count: float = 0.3
     density: float = 0.5
     sv: float = 0.25
+    beat: float = 0.5
+    downbeat: float = 0.5
+    local_diff: float = 0.3
     lane: float = 1.0
 
 

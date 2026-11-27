@@ -86,6 +86,9 @@ Stage B（事件驱动 `CfC` 解码器）不在 100Hz 密集帧上空转，而�
 | `onset_target` | `float32` | `(T,)` | 对每个事件帧 $f_i$ 施加高斯软核 $\exp\bigl(-\frac{(t - f_i)^2}{2 \sigma^2}\bigr)$（$\sigma = 1.5$ 帧 = 15ms），多峰取逐元素 `max`，值域 $[0, 1]$ |
 | `density_target` | `float32` | `(T,)` | 事件帧上的同时按键占比 $\frac{\text{count}(s \in \{1,2,3\})}{K}$，高斯平滑后用于辅助预测密度 |
 | `sv_target` | `float32` | `(T,)` | 基于 `.osu` 绿线（inherited timing points）构造的分段常数对数变速曲线 $\log(\text{clamp}(\text{sv\_mult}, 0.1, 10.0))$，无绿线时全 `0.0` |
+| `beat_target` | `float32` | `(T,)` | 基于 `.osu` 红线提取的所有节拍点，在 100Hz 渲染 $\sigma = 2.5$ 帧的高斯软核峰值 |
+| `downbeat_target` | `float32` | `(T,)` | 基于 `.osu` 红线 `meter`（如 `k % 4 == 0`）提取的小节重拍点，$\sigma = 2.5$ 帧高斯软核 |
+| `local_diff_target` | `float32` | `(T,)` | 与 `osumania_map_analyser` Mixed 算法对齐的 1Hz 难度曲线线性插值到 100Hz 并除以 `20.0` |
 
 ---
 
@@ -102,7 +105,7 @@ song_record = {
         {
             "beatmap_id": str,
             "keycount": int,       # K (4, 7, ...)
-            "cond_vec": FloatTensor,       # (12,)
+            "cond_vec": FloatTensor,       # (57,)
             "timestamps_ms": IntTensor,    # (N,)
             "frame_idx": IntTensor,        # (N,)
             "dt_sec": FloatTensor,         # (N,)
@@ -113,6 +116,9 @@ song_record = {
             "onset_target": FloatTensor,   # (T,)
             "density_target": FloatTensor, # (T,)
             "sv_target": FloatTensor,      # (T,)
+            "beat_target": FloatTensor,    # (T,)
+            "downbeat_target": FloatTensor,# (T,)
+            "local_diff_target": FloatTensor, # (T,)
         },
         ...
     ]
