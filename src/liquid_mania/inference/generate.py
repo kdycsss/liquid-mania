@@ -74,6 +74,7 @@ def build_argparser() -> argparse.ArgumentParser:
     parser.add_argument("--temperature", type=float, default=0.9, help="Sampling temperature (0 for greedy).")
     parser.add_argument("--title", type=str, default=None, help="Beatmap title metadata.")
     parser.add_argument("--artist", type=str, default="Unknown", help="Beatmap artist metadata.")
+    parser.add_argument("--no-ema", action="store_true", help="Load raw model_state instead of ema_state from checkpoint.")
     parser.add_argument("--device", type=str, default="auto", help="cpu, cuda, or auto.")
     return parser
 
@@ -91,7 +92,10 @@ def main(argv: list[str] | None = None) -> Path:
     model = HybridLiquidManiaNet(cfg.protocol, cfg.model).to(device)
     if args.checkpoint is not None:
         ckpt = torch.load(args.checkpoint, map_location=device, weights_only=False)
-        state = ckpt["model_state"] if "model_state" in ckpt else ckpt
+        if isinstance(ckpt, dict) and ("ema_state" in ckpt or "model_state" in ckpt):
+            state = ckpt["model_state"] if (args.no_ema or "ema_state" not in ckpt) else ckpt["ema_state"]
+        else:
+            state = ckpt
         model.load_state_dict(state)
     model.eval()
 

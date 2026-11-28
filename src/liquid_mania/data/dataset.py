@@ -97,6 +97,8 @@ class LiquidManiaDataset(Dataset[dict[str, Any]]):
                 cond_vec,
             )
 
+        eff_rate = float(old_t) / float(new_t)
+
         # Resample 100Hz acoustic features and dense targets linearly
         audio_rs = F.interpolate(
             audio_feat.transpose(0, 1).unsqueeze(0),
@@ -113,20 +115,20 @@ class LiquidManiaDataset(Dataset[dict[str, Any]]):
         sv_rs = _interp_1d(sv_target)
         beat_rs = _interp_1d(beat_target).clamp(0.0, 1.0)
         downbeat_rs = _interp_1d(downbeat_target).clamp(0.0, 1.0)
-        local_diff_rs = (_interp_1d(local_diff_target) * (rate ** 0.65)).clamp(0.0, 1.5)
+        local_diff_rs = (_interp_1d(local_diff_target) * (eff_rate ** 0.65)).clamp(0.0, 1.5)
 
-        frame_rs = torch.round(frame_idx.float() / rate).long().clamp(0, new_t - 1)
-        dt_sec_rs = (dt_sec / rate).clamp(0.005, 4.0)
-        ln_held_rs = (ln_held_sec / rate).clamp(0.0, 4.0)
+        frame_rs = torch.round(frame_idx.float() / eff_rate).long().clamp(0, new_t - 1)
+        dt_sec_rs = (dt_sec / eff_rate).clamp(0.005, 4.0)
+        ln_held_rs = (ln_held_sec / eff_rate).clamp(0.0, 4.0)
 
         cond_rs = cond_vec.clone()
         if cond_rs.shape[-1] >= 57:
             # Update SR and NPS when present; drop Dan since Dan is non-linear under rate scaling
             if cond_rs[1] > 0.5:
-                cond_rs[0] = (cond_rs[0] * (rate ** 0.65)).clamp(0.0, 1.5)
+                cond_rs[0] = (cond_rs[0] * (eff_rate ** 0.65)).clamp(0.0, 1.5)
             cond_rs[2:5] = 0.0
             if cond_rs[52] > 0.5:
-                cond_rs[50] = (cond_rs[50] * rate).clamp(0.0, 2.0)
+                cond_rs[50] = (cond_rs[50] * eff_rate).clamp(0.0, 2.0)
 
         return (
             audio_rs,

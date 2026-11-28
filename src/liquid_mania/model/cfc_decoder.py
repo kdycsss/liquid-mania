@@ -514,8 +514,9 @@ class EventCfCDecoder(nn.Module):
         h_cfc = h.float()
         ts_f = ts.float()
         for layer_idx, (cfc, norm) in enumerate(zip(self.cfc_stack, self.cfc_norms)):
-            out, _ = cfc(h_cfc, timespans=ts_f)
-            h_cfc = norm(h_cfc + out)
+            with torch.amp.autocast(device_type=h_cfc.device.type, enabled=False):
+                out, _ = cfc(h_cfc, timespans=ts_f)
+                h_cfc = norm(h_cfc + out)
             if layer_idx in self._gqa_after_cfc:
                 h_gqa = h_cfc.to(enc_out_dtype)
                 for g_idx in self._gqa_after_cfc[layer_idx]:
@@ -643,9 +644,10 @@ class EventCfCDecoder(nn.Module):
             h_cfc = step_in.float()
             ts_f = ts_i.float()
             for layer_idx, (cfc, norm) in enumerate(zip(self.cfc_stack, self.cfc_norms)):
-                out_i, new_hx = cfc(h_cfc, hx=hx_list[layer_idx], timespans=ts_f)
-                hx_list[layer_idx] = new_hx
-                h_cfc = norm(h_cfc + out_i)
+                with torch.amp.autocast(device_type=h_cfc.device.type, enabled=False):
+                    out_i, new_hx = cfc(h_cfc, hx=hx_list[layer_idx], timespans=ts_f)
+                    hx_list[layer_idx] = new_hx
+                    h_cfc = norm(h_cfc + out_i)
                 if layer_idx in self._gqa_after_cfc:
                     h_gqa = h_cfc.to(enc_out.dtype)
                     for g_idx in self._gqa_after_cfc[layer_idx]:
@@ -654,19 +656,19 @@ class EventCfCDecoder(nn.Module):
                         )
                     h_cfc = h_gqa.float() if (layer_idx + 1) < len(self.cfc_stack) else h_gqa
 
-            h_i = h_cfc.squeeze(1).to(enc_out.dtype)  # (B, d_cfc)
+            h_pre_motif = h_cfc.squeeze(1).to(enc_out.dtype)  # (B, d_cfc)
             if past_audio:
                 h_i = self.motif_attn.step(
                     audio_ctx_i=audio_i.squeeze(1),
-                    hidden_i=h_i,
+                    hidden_i=h_pre_motif,
                     past_audio_ctx=torch.stack(past_audio, dim=1),
                     past_hidden=torch.stack(past_hidden, dim=1),
                 )
             else:
-                h_i = self.motif_attn.norm(h_i)
+                h_i = self.motif_attn.norm(h_pre_motif)
 
             past_audio.append(audio_i.squeeze(1))
-            past_hidden.append(h_i)
+            past_hidden.append(h_pre_motif)
 
             actions_i = self.lane_head.sample_step(
                 hidden_i=h_i,

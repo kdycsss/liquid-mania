@@ -270,9 +270,11 @@ def pack_lazer_for_colab(
 
     for s in song_records:
         for ch in s["charts"]:
+            osu_h = ch.get("osu_hash", "")
             bid = ch["beatmap_id"]
-            if bid in mma_metrics_map:
-                ch["mma_metrics"] = mma_metrics_map[bid]
+            mma = (mma_metrics_map.get(osu_h) if osu_h else None) or mma_metrics_map.get(bid)
+            if mma is not None:
+                ch["mma_metrics"] = mma
 
     chunks: list[tuple[int, list[dict[str, Any]]]] = []
     cur_chunk: list[dict[str, Any]] = []

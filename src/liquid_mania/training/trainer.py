@@ -253,6 +253,7 @@ class Trainer:
             ss_prob = self._scheduled_sampling_for_epoch(epoch, n_epochs)
             train_metrics = self.train_epoch(train_loader, total_steps, scheduled_sampling_prob=ss_prob)
             record = {f"train_{k}": v for k, v in train_metrics.items()}
+            is_best = False
 
             if val_loader is not None and (epoch + 1) % self.tcfg.val_every_epochs == 0:
                 val_metrics = self.validate(val_loader)
@@ -260,9 +261,23 @@ class Trainer:
                 if val_metrics["loss_total"] < self.best_val_loss:
                     self.best_val_loss = val_metrics["loss_total"]
                     self.save_checkpoint(self.output_dir / "best.pt", epoch + 1, record)
+                    is_best = True
 
             if (epoch + 1) % self.tcfg.save_every_epochs == 0 or (epoch + 1) == n_epochs:
                 self.save_checkpoint(self.output_dir / "last.pt", epoch + 1, record)
+
+            summary_parts = [
+                f"[Epoch {epoch + 1}/{n_epochs}]",
+                f"train_loss={train_metrics.get('loss_total', 0.0):.4f}",
+                f"train_acc={train_metrics.get('lane_acc', 0.0):.3f}",
+            ]
+            if "val_loss_total" in record:
+                summary_parts.append(f"val_loss={record['val_loss_total']:.4f}")
+                summary_parts.append(f"val_acc={record['val_lane_acc']:.3f}")
+            summary_parts.append(f"ss_prob={ss_prob:.3f}")
+            if is_best:
+                summary_parts.append("[BEST]")
+            print(" | ".join(summary_parts), flush=True)
 
             history.append(record)
         return history

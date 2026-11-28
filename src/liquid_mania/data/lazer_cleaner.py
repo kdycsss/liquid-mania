@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import random
 import re
 import subprocess
@@ -161,6 +162,7 @@ def run_mma_batch(
                 json.dumps(
                     {
                         "beatmap_id": str(e.get("beatmap_id", "")),
+                        "osu_hash": str(e.get("osu_hash", "")),
                         "osu_path": str(files_dir / e["osu_rel_path"]),
                     },
                     ensure_ascii=False,
@@ -189,7 +191,12 @@ def run_mma_batch(
             if not line:
                 continue
             rec = json.loads(line)
-            results[str(rec.get("beatmap_id", ""))] = rec
+            osu_hash = str(rec.get("osu_hash", ""))
+            bid = str(rec.get("beatmap_id", ""))
+            if osu_hash:
+                results[osu_hash] = rec
+            if bid and bid not in results:
+                results[bid] = rec
     return results
 
 
@@ -208,12 +215,15 @@ def _flush_split_shards(
     shard_counter: int,
     manifest: list[dict[str, Any]],
 ) -> int:
-    """Write a batch of songs to one shard file and append entries to manifest."""
+    """Write a batch of songs to one shard file atomically and append entries to manifest."""
     if not songs_buf:
         return shard_counter
     split_dir.mkdir(parents=True, exist_ok=True)
     shard_name = f"shard_{shard_counter:04d}.pt"
-    torch.save(songs_buf, split_dir / shard_name)
+    shard_path = split_dir / shard_name
+    tmp_path = split_dir / f"{shard_name}.tmp"
+    torch.save(songs_buf, tmp_path)
+    os.replace(tmp_path, shard_path)
     for song_offset, song in enumerate(songs_buf):
         for chart_offset, chart in enumerate(song["charts"]):
             manifest.append(
@@ -416,7 +426,8 @@ def clean_and_shard_4k(
 
             bmap.star_rating = sr
             bid = str(entry.get("beatmap_id", ""))
-            mma_m = mma_metrics_map.get(bid)
+            osu_h = str(entry.get("osu_hash", ""))
+            mma_m = (mma_metrics_map.get(osu_h) if osu_h else None) or mma_metrics_map.get(bid)
             traits = {
                 "tournament": bool(entry.get("_is_tournament", False)),
                 "ln_practice": bool(entry.get("_is_beajek_ln", False)),

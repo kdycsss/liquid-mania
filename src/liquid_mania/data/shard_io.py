@@ -29,6 +29,11 @@ def write_song_shards(
         shard_paths.append(shard_file)
 
         for song_offset, song in enumerate(chunk):
+            n_frames = int(
+                song["audio_feat_i8"].shape[0]
+                if "audio_feat_i8" in song
+                else song["audio_feat"].shape[0]
+            )
             for chart_offset, chart in enumerate(song["charts"]):
                 manifest.append(
                     {
@@ -38,7 +43,8 @@ def write_song_shards(
                         "song_id": song["song_id"],
                         "beatmap_id": chart.get("beatmap_id", ""),
                         "keycount": int(chart["keycount"]),
-                        "num_frames": int(song["audio_feat"].shape[0]),
+                        "tier": chart.get("tier", "core"),
+                        "num_frames": n_frames,
                         "num_events": int(chart["timestamps_ms"].shape[0]),
                     }
                 )
@@ -63,6 +69,11 @@ def load_shard_index(shard_dir: str | Path) -> list[dict[str, Any]]:
     for shard_file in sorted(base.glob("*.pt")):
         songs = read_shard(shard_file)
         for song_offset, song in enumerate(songs):
+            n_frames = int(
+                song["audio_feat_i8"].shape[0]
+                if "audio_feat_i8" in song
+                else song["audio_feat"].shape[0]
+            )
             for chart_offset, chart in enumerate(song["charts"]):
                 manifest.append(
                     {
@@ -72,7 +83,8 @@ def load_shard_index(shard_dir: str | Path) -> list[dict[str, Any]]:
                         "song_id": song["song_id"],
                         "beatmap_id": chart.get("beatmap_id", ""),
                         "keycount": int(chart["keycount"]),
-                        "num_frames": int(song["audio_feat"].shape[0]),
+                        "tier": chart.get("tier", "core"),
+                        "num_frames": n_frames,
                         "num_events": int(chart["timestamps_ms"].shape[0]),
                     }
                 )

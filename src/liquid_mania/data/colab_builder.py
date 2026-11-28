@@ -87,22 +87,9 @@ def build_shards_from_packs(
     train_shard_idx = _next_shard_idx(train_manifest)
     val_shard_idx = _next_shard_idx(val_manifest)
 
-    pack_files = sorted(packs_root.glob("pack_*.tar"))
-    pending_packs = [p for p in pack_files if p.name not in completed_set]
-
     pcfg = ProtocolConfig(use_stems=use_stems, audio_dim=(192 if use_stems else 128))
     eff_device = ("cuda" if torch.cuda.is_available() else "cpu") if device == "auto" else device
     extractor = AudioFeatureExtractor(pcfg).to(eff_device).eval()
-
-    if use_stems and custom_stems_fn is None and stem_separator is None and pending_packs:
-        print(f"[Stage 1] Loading Demucs htdemucs onto {eff_device}...", flush=True)
-        stem_separator = DemucsStemSeparator(device=eff_device)
-
-    print(
-        f"[Stage 1] Found {len(pack_files)} packs ({len(pending_packs)} pending) | "
-        f"device={eff_device} | use_stems={use_stems} | storage={audio_storage}",
-        flush=True,
-    )
 
     skip_reasons: dict[str, int] = defaultdict(int)
     packs_processed_now = 0
@@ -110,7 +97,25 @@ def build_shards_from_packs(
     charts_processed_now = 0
     printed_errors = 0
 
-    for pack_path in pending_packs:
+    initial_packs = sorted(packs_root.glob("pack_*.tar"))
+    initial_pending = [p for p in initial_packs if p.name not in completed_set]
+    print(
+        f"[Stage 1] Found {len(initial_packs)} packs ({len(initial_pending)} pending) | "
+        f"device={eff_device} | use_stems={use_stems} | storage={audio_storage}",
+        flush=True,
+    )
+
+    while True:
+        pack_files = sorted(packs_root.glob("pack_*.tar"))
+        pending_packs = [p for p in pack_files if p.name not in completed_set]
+        if not pending_packs:
+            break
+
+        if use_stems and custom_stems_fn is None and stem_separator is None:
+            print(f"[Stage 1] Loading Demucs htdemucs onto {eff_device}...", flush=True)
+            stem_separator = DemucsStemSeparator(device=eff_device)
+
+        pack_path = pending_packs[0]
         pack_work = work_root / pack_path.stem
         local_tar = work_root / pack_path.name
         if pack_work.exists():
@@ -295,6 +300,7 @@ def build_shards_from_packs(
             _atomic_write_json(train_idx_path, train_manifest)
             _atomic_write_json(val_idx_path, val_manifest)
             completed_packs.append(pack_path.name)
+            completed_set.add(pack_path.name)
             _atomic_write_json(state_path, completed_packs)
             packs_processed_now += 1
             print(f"[DONE] {pack_path.name} committed ({len(completed_packs)}/{len(pack_files)} packs done)", flush=True)

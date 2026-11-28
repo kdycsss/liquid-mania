@@ -143,6 +143,7 @@ async function loadMmaModules(mmaRoot) {
 
 function analyzeSingleItem(mods, item) {
   const beatmapId = String(item.beatmap_id ?? "");
+  const osuHash = String(item.osu_hash ?? "");
   const osuPath = String(item.osu_path ?? "");
   try {
     const osuText = fs.readFileSync(osuPath, "utf8");
@@ -168,6 +169,7 @@ function analyzeSingleItem(mods, item) {
 
     return JSON.stringify({
       beatmap_id: beatmapId,
+      osu_hash: osuHash,
       ok: true,
       dan_label: String(mixRes?.estDiff ?? ""),
       dan_numeric: Number.isFinite(danNumeric) ? danNumeric : null,
@@ -185,6 +187,7 @@ function analyzeSingleItem(mods, item) {
   } catch (err) {
     return JSON.stringify({
       beatmap_id: beatmapId,
+      osu_hash: osuHash,
       ok: false,
       error: String(err?.message ?? err),
     });

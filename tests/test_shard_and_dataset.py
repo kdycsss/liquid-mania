@@ -124,3 +124,93 @@ OverallDifficulty:8
     assert history[-1]["train_loss_total"] < history[0]["train_loss_total"]
     assert (tmp_path / "ckpts" / "best.pt").exists()
     assert (tmp_path / "ckpts" / "last.pt").exists()
+
+
+def test_time_stretch_clamped_max_frames_alignment(tmp_path: Path, monkeypatch) -> None:
+    ds = LiquidManiaDataset.__new__(LiquidManiaDataset)
+    ds.max_frames = 1800
+
+    old_t = 1700
+    audio_feat = torch.randn(old_t, 128)
+    onset_target = torch.zeros(old_t)
+    peak_src = 1500
+    onset_target[peak_src - 2 : peak_src + 3] = torch.tensor([0.2, 0.7, 1.0, 0.7, 0.2])
+    density_target = onset_target.clone()
+    sv_target = torch.zeros(old_t)
+    beat_target = torch.zeros(old_t)
+    downbeat_target = torch.zeros(old_t)
+    local_diff_target = torch.ones(old_t) * 0.5
+    frame_idx = torch.tensor([peak_src], dtype=torch.long)
+    dt_sec = torch.tensor([0.2], dtype=torch.float32)
+    ln_held_sec = torch.tensor([[0.1, 0.0, 0.0, 0.0]], dtype=torch.float32)
+    cond_vec = torch.zeros(57, dtype=torch.float32)
+    cond_vec[0] = 0.6
+    cond_vec[1] = 1.0
+    cond_vec[50] = 0.5
+    cond_vec[52] = 1.0
+
+    # Force rate=0.90 so round(1700 / 0.90)=1889 clamps to max_frames=1800
+    monkeypatch.setattr(torch.Tensor, "uniform_", lambda self, a, b: self.fill_(0.90))
+    (
+        audio_rs,
+        onset_rs,
+        _,
+        _,
+        _,
+        _,
+        _,
+        frame_rs,
+        dt_sec_rs,
+        _,
+        cond_rs,
+    ) = ds._apply_time_stretch(
+        audio_feat=audio_feat,
+        onset_target=onset_target,
+        density_target=density_target,
+        sv_target=sv_target,
+        beat_target=beat_target,
+        downbeat_target=downbeat_target,
+        local_diff_target=local_diff_target,
+        frame_idx=frame_idx,
+        dt_sec=dt_sec,
+        ln_held_sec=ln_held_sec,
+        cond_vec=cond_vec,
+    )
+
+    assert audio_rs.shape[0] == 1800
+    eff_rate = 1700.0 / 1800.0
+    expected_frame = int(round(peak_src / eff_rate))  # 1588, NOT 1667
+    assert int(frame_rs[0].item()) == expected_frame
+    onset_peak_frame = int(onset_rs.argmax().item())
+    assert abs(onset_peak_frame - int(frame_rs[0].item())) <= 1
+    assert abs(float(dt_sec_rs[0].item()) - (0.2 / eff_rate)) < 1e-4
+    assert abs(float(cond_rs[50].item()) - (0.5 * eff_rate)) < 1e-4
+
+
+def test_load_shard_index_int8_without_index_json(tmp_path: Path) -> None:
+    from liquid_mania.data.shard_io import load_shard_index
+    from liquid_mania.protocol.audio_features import quantize_audio_int8
+
+    feat = torch.randn(200, 192, dtype=torch.float16)
+    q_i8, scale_fp16, zero_fp16 = quantize_audio_int8(feat)
+    shard_data = [
+        {
+            "song_id": "s0",
+            "audio_feat_i8": q_i8,
+            "audio_scale": scale_fp16,
+            "audio_zero": zero_fp16,
+            "charts": [
+                {
+                    "beatmap_id": "m0",
+                    "keycount": 4,
+                    "tier": "extended",
+                    "timestamps_ms": torch.tensor([100, 200], dtype=torch.int32),
+                }
+            ],
+        }
+    ]
+    torch.save(shard_data, tmp_path / "shard_0000.pt")
+    manifest = load_shard_index(tmp_path)
+    assert len(manifest) == 1
+    assert manifest[0]["num_frames"] == 200
+    assert manifest[0]["tier"] == "extended"

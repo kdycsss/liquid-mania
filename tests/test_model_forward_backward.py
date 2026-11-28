@@ -233,3 +233,72 @@ def test_causal_event_gqa_and_motif_kv_cache_equivalence() -> None:
             motif_steps.append(m_i)
         motif_inc = torch.stack(motif_steps, dim=1)
         assert torch.allclose(motif_full, motif_inc, atol=1e-4, rtol=1e-4)
+
+
+def test_event_cfc_decoder_train_vs_decode_motif_alignment() -> None:
+    from liquid_mania.model.cfc_decoder import EventCfCDecoder
+    from liquid_mania.protocol.state_machine import apply_legality_mask, step_ln_state
+
+    torch.manual_seed(21)
+    bsz, n_ev, t_len, k = 1, 12, 160, 4
+    d_model, d_cond = 64, 32
+
+    decoder = EventCfCDecoder(
+        d_model=d_model,
+        d_cond=d_cond,
+        d_cfc=64,
+        cfc_layers=2,
+        cfc_mixed_memory=True,
+        max_keycount=10,
+        lookahead_offsets=[0, 4],
+        event_gqa_layers=1,
+        event_gqa_heads=4,
+        event_gqa_kv_heads=2,
+        motif_top_k=4,
+        motif_min_gap=4,
+        motif_heads=4,
+        d_lane_ar=32,
+        dropout=0.0,
+    ).eval()
+
+    enc_out = torch.randn(bsz, t_len, d_model)
+    cond_emb = torch.randn(bsz, d_cond)
+    frame_idx = torch.linspace(5, t_len - 10, n_ev).long().unsqueeze(0)
+    dt_sec = torch.full((bsz, n_ev), 0.1)
+    dt_beats = torch.full((bsz, n_ev), 0.2)
+
+    with torch.no_grad():
+        dec_lanes, dec_active_ln = decoder.autoregressive_decode(
+            enc_out=enc_out,
+            cond_emb=cond_emb,
+            keycount=k,
+            frame_idx=frame_idx,
+            dt_sec=dt_sec,
+            dt_beats=dt_beats,
+            temperature=0.0,
+            enforce_non_empty=False,
+        )
+
+        # Reconstruct exact ln_held_sec trajectory matching autoregressive_decode
+        held_hist: list[torch.Tensor] = []
+        cur_active = torch.zeros(bsz, k, dtype=torch.float32)
+        cur_held = torch.zeros(bsz, k, dtype=torch.float32)
+        for i in range(n_ev):
+            held_hist.append(cur_held.clone())
+            dt_next = dt_sec[:, i + 1] if (i + 1) < n_ev else torch.full((bsz,), 0.1)
+            cur_active, cur_held = step_ln_state(cur_active, cur_held, dec_lanes[:, i], dt_next)
+        ln_held_sec = torch.stack(held_hist, dim=1)
+
+        tf_logits = decoder.forward_train(
+            enc_out=enc_out,
+            cond_emb=cond_emb,
+            keycount=torch.tensor([k], dtype=torch.long),
+            frame_idx=frame_idx,
+            dt_sec=dt_sec,
+            dt_beats=dt_beats,
+            lane_states=dec_lanes,
+            active_ln_mask=dec_active_ln,
+            ln_held_sec=ln_held_sec,
+        )
+        tf_preds = apply_legality_mask(tf_logits, dec_active_ln).argmax(dim=-1)
+        assert torch.equal(tf_preds, dec_lanes)
