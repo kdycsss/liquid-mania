@@ -245,3 +245,53 @@ def test_length_bucket_batch_sampler_coverage_and_padding_reduction() -> None:
     loader = DataLoader(sub_ds, batch_sampler=sampler, collate_fn=lambda xs: xs)
     loaded = [v for batch in loader for v in batch]
     assert len(loaded) == len(sub_ds)
+
+
+def test_loss_forward_tensors_matches_forward_and_vectorized_ema() -> None:
+    from liquid_mania.training import LiquidManiaLoss
+
+    torch.manual_seed(99)
+    bsz, t_len, n_ev, k = 2, 48, 8, 4
+    criterion = LiquidManiaLoss(TrainConfig())
+    outputs = {
+        "onset_logits": torch.randn(bsz, t_len, requires_grad=True),
+        "density_pred": torch.rand(bsz, t_len, requires_grad=True),
+        "sv_pred": torch.randn(bsz, t_len, requires_grad=True),
+        "beat_logits": torch.randn(bsz, t_len, requires_grad=True),
+        "downbeat_logits": torch.randn(bsz, t_len, requires_grad=True),
+        "local_diff_pred": torch.rand(bsz, t_len, requires_grad=True),
+        "lane_logits": torch.randn(bsz, n_ev, k, 4, requires_grad=True),
+    }
+    batch = {
+        "frame_mask": torch.ones(bsz, t_len, dtype=torch.bool),
+        "event_mask": torch.ones(bsz, n_ev, dtype=torch.bool),
+        "onset_target": torch.rand(bsz, t_len),
+        "density_target": torch.rand(bsz, t_len),
+        "sv_target": torch.zeros(bsz, t_len),
+        "beat_target": torch.rand(bsz, t_len),
+        "downbeat_target": torch.rand(bsz, t_len),
+        "local_diff_target": torch.rand(bsz, t_len),
+        "lane_states": torch.randint(0, 3, (bsz, n_ev, k)),
+        "active_ln_mask": torch.zeros(bsz, n_ev, k),
+        "dt_sec": torch.full((bsz, n_ev), 0.06),
+        "keycount": torch.full((bsz,), k, dtype=torch.long),
+    }
+
+    loss_t, metrics_t = criterion.forward_tensors(outputs, batch)
+    loss_f, metrics_f = criterion(outputs, batch)
+    assert torch.allclose(loss_t, loss_f, atol=1e-6)
+    assert set(metrics_t.keys()) == set(metrics_f.keys())
+    for key in metrics_f:
+        assert abs(float(metrics_t[key].item()) - metrics_f[key]) < 1e-6
+    loss_t.backward()
+    assert outputs["onset_logits"].grad is not None and torch.isfinite(outputs["onset_logits"].grad).all()
+
+    # Verify vectorized ModelEMA update equals decay * ema + (1 - decay) * cur
+    m = torch.nn.Linear(4, 3)
+    ema = ModelEMA(m, decay=0.9)
+    prev_w = ema.module.weight.clone()
+    with torch.no_grad():
+        m.weight.add_(1.0)
+    ema.update(m)
+    expected_w = prev_w * 0.9 + m.weight.detach() * 0.1
+    assert torch.allclose(ema.module.weight, expected_w, atol=1e-6)

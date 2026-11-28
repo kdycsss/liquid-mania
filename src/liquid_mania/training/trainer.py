@@ -27,13 +27,35 @@ class ModelEMA:
 
     @torch.no_grad()
     def update(self, model: torch.nn.Module) -> None:
+        ema_fp: list[torch.Tensor] = []
+        cur_fp: list[torch.Tensor] = []
+        ema_nonfp: list[torch.Tensor] = []
+        cur_nonfp: list[torch.Tensor] = []
+
         for ema_p, cur_p in zip(self.module.parameters(), model.parameters()):
-            if ema_p.dtype.is_floating_point:
-                ema_p.lerp_(cur_p.detach(), 1.0 - self.decay)
+            if ema_p.dtype.is_floating_point and ema_p.dtype == cur_p.dtype:
+                ema_fp.append(ema_p)
+                cur_fp.append(cur_p.detach())
             else:
-                ema_p.copy_(cur_p.detach())
-        for ema_b, cur_b in zip(self.module.buffers(), model.buffers()):
-            ema_b.copy_(cur_b.detach())
+                ema_nonfp.append(ema_p)
+                cur_nonfp.append(cur_p.detach())
+
+        ema_bufs = list(self.module.buffers())
+        cur_bufs = [b.detach() for b in model.buffers()]
+
+        if hasattr(torch, "_foreach_lerp_") and ema_fp:
+            torch._foreach_lerp_(ema_fp, cur_fp, 1.0 - self.decay)
+        else:
+            for e_t, c_t in zip(ema_fp, cur_fp):
+                e_t.lerp_(c_t, 1.0 - self.decay)
+
+        copy_dst = ema_nonfp + ema_bufs
+        copy_src = cur_nonfp + cur_bufs
+        if hasattr(torch, "_foreach_copy_") and copy_dst:
+            torch._foreach_copy_(copy_dst, copy_src)
+        else:
+            for e_t, c_t in zip(copy_dst, copy_src):
+                e_t.copy_(c_t)
 
     def state_dict(self) -> dict[str, Any]:
         return self.module.state_dict()
@@ -55,6 +77,9 @@ class Trainer:
         self.cfg = cfg
         self.tcfg: TrainConfig = cfg.train
         self.device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
+        if self.device.type == "cuda":
+            torch.backends.cuda.matmul.allow_tf32 = True
+            torch.backends.cudnn.allow_tf32 = True
         self.model = model.to(self.device)
         self.criterion = LiquidManiaLoss(self.tcfg).to(self.device)
         self.output_dir = Path(output_dir)
@@ -62,12 +87,18 @@ class Trainer:
 
         self.ema = ModelEMA(self.model, decay=self.tcfg.ema_decay) if self.tcfg.ema_decay > 0.0 else None
 
-        self.optimizer = torch.optim.AdamW(
-            self.model.parameters(),
-            lr=self.tcfg.lr,
-            weight_decay=self.tcfg.weight_decay,
-            betas=(0.9, 0.95),
-        )
+        adamw_kwargs: dict[str, Any] = {
+            "lr": self.tcfg.lr,
+            "weight_decay": self.tcfg.weight_decay,
+            "betas": (0.9, 0.95),
+        }
+        if self.device.type == "cuda":
+            try:
+                self.optimizer = torch.optim.AdamW(self.model.parameters(), fused=True, **adamw_kwargs)
+            except (TypeError, RuntimeError):
+                self.optimizer = torch.optim.AdamW(self.model.parameters(), **adamw_kwargs)
+        else:
+            self.optimizer = torch.optim.AdamW(self.model.parameters(), **adamw_kwargs)
         self.global_step = 0
         self.best_val_loss = float("inf")
 
@@ -110,6 +141,27 @@ class Trainer:
         frac = min(1.0, float(epoch - ramp_start + 1) / float(denom + 1))
         return target * frac
 
+    def _compute_loss_tensors(
+        self,
+        outputs: dict[str, torch.Tensor],
+        batch: dict[str, Any],
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        if hasattr(self.criterion, "forward_tensors"):
+            return self.criterion.forward_tensors(outputs, batch)
+        loss, metrics = self.criterion(outputs, batch)
+        return loss, {
+            k: torch.tensor(v, device=loss.device, dtype=torch.float32)
+            for k, v in metrics.items()
+        }
+
+    @staticmethod
+    def _reduce_epoch_tensors(totals_t: dict[str, torch.Tensor], n_batches: int) -> dict[str, float]:
+        if not totals_t or n_batches <= 0:
+            return {}
+        keys = list(totals_t.keys())
+        vals = (torch.stack([totals_t[k] for k in keys]) / float(n_batches)).detach().cpu().tolist()
+        return {k: float(v) for k, v in zip(keys, vals)}
+
     def train_epoch(
         self,
         loader: DataLoader[Any],
@@ -118,8 +170,9 @@ class Trainer:
     ) -> dict[str, float]:
         self.model.train()
         accum = max(1, self.tcfg.grad_accum_steps)
-        totals: dict[str, float] = {}
+        totals_t: dict[str, torch.Tensor] = {}
         n_batches = 0
+        total_loader_steps = len(loader)
 
         self.optimizer.zero_grad(set_to_none=True)
         pbar = tqdm(loader, desc="Train", leave=False)
@@ -145,7 +198,7 @@ class Trainer:
                     event_mask=batch["event_mask"],
                     scheduled_sampling_prob=scheduled_sampling_prob,
                 )
-                loss, metrics = self.criterion(outputs, batch)
+                loss, step_tensors = self._compute_loss_tensors(outputs, batch)
                 scaled_loss = loss / float(accum)
 
             if self.scaler.is_enabled():
@@ -153,7 +206,7 @@ class Trainer:
             else:
                 scaled_loss.backward()
 
-            if (step + 1) % accum == 0 or (step + 1) == len(loader):
+            if (step + 1) % accum == 0 or (step + 1) == total_loader_steps:
                 if self.scaler.is_enabled():
                     self.scaler.unscale_(self.optimizer)
                 torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.tcfg.grad_clip)
@@ -168,18 +221,28 @@ class Trainer:
                 if self.ema is not None:
                     self.ema.update(self.model)
 
-            for k, v in metrics.items():
-                totals[k] = totals.get(k, 0.0) + v
+            for k, v in step_tensors.items():
+                val = v.detach().float()
+                totals_t[k] = val if k not in totals_t else (totals_t[k] + val)
             n_batches += 1
-            pbar.set_postfix(loss=f"{metrics['loss_total']:.4f}", acc=f"{metrics['lane_acc']:.3f}")
 
-        return {k: v / max(1, n_batches) for k, v in totals.items()}
+            if step == 0 or (step + 1) % 25 == 0 or (step + 1) == total_loader_steps:
+                loss_v, acc_v = (
+                    torch.stack([step_tensors["loss_total"], step_tensors["lane_acc"]])
+                    .detach()
+                    .float()
+                    .cpu()
+                    .tolist()
+                )
+                pbar.set_postfix(loss=f"{loss_v:.4f}", acc=f"{acc_v:.3f}")
+
+        return self._reduce_epoch_tensors(totals_t, n_batches)
 
     @torch.no_grad()
     def validate(self, loader: DataLoader[Any]) -> dict[str, float]:
         eval_model = self.ema.module if self.ema is not None else self.model
         eval_model.eval()
-        totals: dict[str, float] = {}
+        totals_t: dict[str, torch.Tensor] = {}
         n_batches = 0
         for raw_batch in loader:
             batch = self._move_batch(raw_batch)
@@ -202,11 +265,12 @@ class Trainer:
                     ln_held_sec=batch["ln_held_sec"],
                     event_mask=batch["event_mask"],
                 )
-                _, metrics = self.criterion(outputs, batch)
-            for k, v in metrics.items():
-                totals[k] = totals.get(k, 0.0) + v
+                _, step_tensors = self._compute_loss_tensors(outputs, batch)
+            for k, v in step_tensors.items():
+                val = v.detach().float()
+                totals_t[k] = val if k not in totals_t else (totals_t[k] + val)
             n_batches += 1
-        return {k: v / max(1, n_batches) for k, v in totals.items()}
+        return self._reduce_epoch_tensors(totals_t, n_batches)
 
     def save_checkpoint(self, path: str | Path, epoch: int, extra: dict[str, Any] | None = None) -> Path:
         ckpt_path = Path(path)

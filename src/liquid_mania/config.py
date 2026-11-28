@@ -87,6 +87,7 @@ class TrainConfig:
     max_frames: int = 18000
     max_events: int = 2500
     num_workers: int = 2
+    cache_shards: int = 48
     save_every_epochs: int = 2
     val_every_epochs: int = 1
     ema_decay: float = 0.999

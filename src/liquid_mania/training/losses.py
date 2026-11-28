@@ -71,11 +71,12 @@ class LiquidManiaLoss(nn.Module):
         )
         self.register_buffer("class_weights", class_weights, persistent=False)
 
-    def forward(
+    def forward_tensors(
         self,
         outputs: dict[str, torch.Tensor],
         batch: dict[str, torch.Tensor],
-    ) -> tuple[torch.Tensor, dict[str, float]]:
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        """Compute total loss and detached 0-d metric tensors without CPU/GPU synchronization."""
         frame_mask = batch["frame_mask"]
         event_mask = batch["event_mask"]
         f_mask_f = frame_mask.to(torch.float32)
@@ -173,41 +174,45 @@ class LiquidManiaLoss(nn.Module):
             + w.lane * ce_per
         )
 
-        # Non-differentiable diagnostics
+        # Non-differentiable diagnostics kept as 0-d tensors to avoid per-step GPU sync stalls
         with torch.no_grad():
+            zero_t = torch.zeros((), device=lane_logits.device, dtype=torch.float32)
             preds = masked_logits.argmax(dim=-1)
-            acc = (
-                (preds[valid_lane] == lane_targets[valid_lane]).float().mean().item()
-                if valid_lane.any()
-                else 0.0
-            )
+            acc = (preds[valid_lane] == lane_targets[valid_lane]).float().mean() if valid_lane.any() else zero_t
             hit_pred = (preds == STATE_TAP) | (preds == STATE_LN_HEAD)
             hit_tgt = (lane_targets == STATE_TAP) | (lane_targets == STATE_LN_HEAD)
             pred_chord = (hit_pred & valid_lane).sum(dim=-1).float()
             tgt_chord = (hit_tgt & valid_lane).sum(dim=-1).float()
-            chord_err = (
-                (pred_chord - tgt_chord).abs()[event_mask].mean().item()
-                if event_mask.any()
-                else 0.0
-            )
+            chord_err = (pred_chord - tgt_chord).abs()[event_mask].mean() if event_mask.any() else zero_t
             fast_dt = (batch["dt_sec"] < 0.075).unsqueeze(-1)
             if n_len > 1:
-                same_jack = (hit_pred[:, 1:] & hit_pred[:, :-1] & fast_dt[:, 1:] & valid_lane[:, 1:]).float().mean().item()
+                same_jack = (hit_pred[:, 1:] & hit_pred[:, :-1] & fast_dt[:, 1:] & valid_lane[:, 1:]).float().mean()
             else:
-                same_jack = 0.0
+                same_jack = zero_t
 
-        metrics = {
-            "loss_total": float(total.item()),
-            "loss_onset": float(onset_loss.item()),
-            "loss_onset_count": float(onset_count_loss.item()),
-            "loss_density": float(density_loss.item()),
-            "loss_sv": float(sv_loss.item()),
-            "loss_beat": float(beat_loss.item()),
-            "loss_downbeat": float(downbeat_loss.item()),
-            "loss_local_diff": float(local_diff_loss.item()),
-            "loss_lane": float(ce_per.item()),
+        tensor_metrics = {
+            "loss_total": total.detach(),
+            "loss_onset": onset_loss.detach(),
+            "loss_onset_count": onset_count_loss.detach(),
+            "loss_density": density_loss.detach(),
+            "loss_sv": sv_loss.detach(),
+            "loss_beat": beat_loss.detach(),
+            "loss_downbeat": downbeat_loss.detach(),
+            "loss_local_diff": local_diff_loss.detach(),
+            "loss_lane": ce_per.detach(),
             "lane_acc": acc,
             "chord_mae": chord_err,
             "fast_jack_rate": same_jack,
         }
+        return total, tensor_metrics
+
+    def forward(
+        self,
+        outputs: dict[str, torch.Tensor],
+        batch: dict[str, torch.Tensor],
+    ) -> tuple[torch.Tensor, dict[str, float]]:
+        total, tensor_metrics = self.forward_tensors(outputs, batch)
+        keys = list(tensor_metrics.keys())
+        vals = torch.stack([tensor_metrics[k].detach().float() for k in keys]).cpu().tolist()
+        metrics = {k: float(v) for k, v in zip(keys, vals)}
         return total, metrics
