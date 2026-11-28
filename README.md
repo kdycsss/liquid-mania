@@ -208,9 +208,17 @@ liquid-mania/
 └── tests/                               # 协议、状态机、前反向、KV-Cache等价性、分桶与Timing单测 (27项)
 ```
 
-## 参考与致谢
+## 参考、集成与借鉴
 
-- [ncps](https://github.com/mlech26l/ncps) — Closed-form Continuous-time Neural Networks (`CfC`)
-- [LeoBlackMT/osumania_map_analyser](https://github.com/LeoBlackMT/osumania_map_analyser) — 4K 段位估计、28 细分键型分析与难度曲线算法
+### 直接集成与桥接项目
+- [mlech26l/ncps](https://github.com/mlech26l/ncps) — Closed-form Continuous-time Neural Networks (`CfC`)
+- [LeoBlackMT/osumania_map_analyser](https://github.com/LeoBlackMT/osumania_map_analyser) — 4K 段位估计（Mixed 算法）、6+28 细分键型分布与 1Hz 难度图谱
 - [facebookresearch/demucs](https://github.com/facebookresearch/demucs) — `htdemucs` 4 音轨音频分离
-- [CPJKU/beat_this](https://github.com/CPJKU/beat_this) — 高精度音乐节拍与重拍跟踪模型
+- [CPJKU/beat_this](https://github.com/CPJKU/beat_this) — 高精度音乐节拍与重拍跟踪（自动动态红线生成）
+
+### 架构与训练设计借鉴
+- **Liquid AI `LFM2`** — 双向门控短卷积 + 稀疏 RoPE-GQA 的混合线性序列编码主干设计
+- [OliBomby/Mapperatorinator](https://github.com/OliBomby/Mapperatorinator) & [gyataro/osuT5](https://github.com/gyataro/osuT5) — 独立 Timing 预测/吸附联动、可留空条件 Dropout 与速率拉伸增强思路
+- [Keytoyze/Mug-Diffusion](https://github.com/Keytoyze/Mug-Diffusion) & [OliBomby/osu-diffusion](https://github.com/OliBomby/osu-diffusion) — Mania 连续时间/多轨表征与窗口密度对齐参考
+- [chrisdonahue/ddc](https://github.com/chrisdonahue/ddc) — 两阶段 Onset 检测与排键解耦，以及高斯软核 Onset 监督范式
+- [ppy/osu](https://github.com/ppy/osu) — `.osu v14` 谱面标准及 `osu!lazer` `client.realm` 只读数据模型规范
