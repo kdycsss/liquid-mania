@@ -13,6 +13,7 @@ from ..protocol.schema import NUM_STATES, STATE_EMPTY
 from ..protocol.state_machine import apply_legality_mask, step_ln_state
 from .conditioning import FiLM
 from .encoder import RMSNorm, SwiGLU, _apply_rope
+from .fast_cfc import can_use_fast_cfc, fast_cfc_forward
 
 
 class CausalEventGQABlock(nn.Module):
@@ -534,7 +535,10 @@ class EventCfCDecoder(nn.Module):
         ts_f = ts.float()
         for layer_idx, (cfc, norm) in enumerate(zip(self.cfc_stack, self.cfc_norms)):
             with torch.amp.autocast(device_type=h_cfc.device.type, enabled=False):
-                out, _ = cfc(h_cfc, timespans=ts_f)
+                if can_use_fast_cfc(cfc):
+                    out, _ = fast_cfc_forward(cfc, h_cfc, timespans=ts_f)
+                else:
+                    out, _ = cfc(h_cfc, timespans=ts_f)
                 h_cfc = norm(h_cfc + out)
             if layer_idx in self._gqa_after_cfc:
                 h_gqa = h_cfc.to(enc_out_dtype)

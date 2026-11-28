@@ -448,3 +448,50 @@ def test_causal_event_gqa_right_padded_fast_path() -> None:
         assert p1.grad is not None and p2.grad is not None, f"Missing grad for {n1}"
         assert torch.allclose(p1.grad, p2.grad, atol=1e-5, rtol=1e-5), f"Grad mismatch for {n1}"
 
+
+def test_fast_cfc_torchscript_matches_ncps_forward_and_backward() -> None:
+    import copy
+    from ncps.torch import CfC
+    from liquid_mania.model.fast_cfc import _get_cfc_mixed_scan, can_use_fast_cfc, fast_cfc_forward
+
+    torch.manual_seed(77)
+    bsz, d_cfc = 3, 48
+    cfc_ref = CfC(input_size=d_cfc, units=d_cfc, return_sequences=True, batch_first=True, mixed_memory=True)
+    assert can_use_fast_cfc(cfc_ref)
+    scan_fn = _get_cfc_mixed_scan()
+    assert isinstance(scan_fn, torch.jit.ScriptFunction)
+
+    for n_len in (25, 0):
+        x_base = torch.randn(bsz, n_len, d_cfc)
+        ts_2d = torch.rand(bsz, n_len).clamp(0.01, 2.0)
+        ts_3d = ts_2d.unsqueeze(-1).expand(-1, -1, d_cfc)
+
+        for ts_in in (ts_3d, ts_2d):
+            if n_len == 0:
+                m_fast = copy.deepcopy(cfc_ref)
+                o_fast, (h_fast, c_fast) = fast_cfc_forward(m_fast, x_base, timespans=ts_in)
+                assert o_fast.shape == (bsz, 0, d_cfc)
+                assert h_fast.shape == (bsz, d_cfc) and c_fast.shape == (bsz, d_cfc)
+                continue
+
+            m1 = copy.deepcopy(cfc_ref)
+            m2 = copy.deepcopy(cfc_ref)
+            x1 = x_base.clone().requires_grad_(True)
+            x2 = x_base.clone().requires_grad_(True)
+
+            ts_ncps = ts_in.unsqueeze(-1).expand(-1, -1, d_cfc) if ts_in.ndim == 2 else ts_in
+            o1, (h1, c1) = m1(x1, timespans=ts_ncps)
+            (o1.pow(2).mean() + h1.pow(2).mean() * 0.1).backward()
+
+            o2, (h2, c2) = fast_cfc_forward(m2, x2, timespans=ts_in)
+            (o2.pow(2).mean() + h2.pow(2).mean() * 0.1).backward()
+
+            assert torch.allclose(o1, o2, atol=1e-5, rtol=1e-5)
+            assert torch.allclose(h1, h2, atol=1e-5, rtol=1e-5)
+            assert torch.allclose(c1, c2, atol=1e-5, rtol=1e-5)
+            assert torch.allclose(x1.grad, x2.grad, atol=1e-5, rtol=1e-5)
+            for (n1, p1), (_, p2) in zip(m1.named_parameters(), m2.named_parameters()):
+                assert p1.grad is not None and p2.grad is not None, f"Missing grad for {n1}"
+                assert torch.allclose(p1.grad, p2.grad, atol=1e-5, rtol=1e-5), f"Grad mismatch for {n1}"
+
+

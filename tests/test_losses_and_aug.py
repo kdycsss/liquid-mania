@@ -295,3 +295,45 @@ def test_loss_forward_tensors_matches_forward_and_vectorized_ema() -> None:
     ema.update(m)
     expected_w = prev_w * 0.9 + m.weight.detach() * 0.1
     assert torch.allclose(ema.module.weight, expected_w, atol=1e-6)
+
+
+def test_length_bucket_batch_sampler_shard_windowing() -> None:
+    class _DummyShardDS:
+        def __init__(self, n_items: int = 600, n_shards: int = 60) -> None:
+            self.entries = [
+                {
+                    "shard": f"shard_{i % n_shards:04d}.pt",
+                    "num_events": 100 + ((i * 73) % 2400),
+                }
+                for i in range(n_items)
+            ]
+
+        def __len__(self) -> int:
+            return len(self.entries)
+
+    ds = _DummyShardDS(n_items=600, n_shards=60)
+    sampler = LengthBucketBatchSampler.from_dataset(
+        ds,
+        batch_size=16,
+        shuffle=True,
+        noise_ratio=0.15,
+        seed=123,
+        shard_window_size=12,
+    )
+    batches = list(sampler)
+    assert len(batches) == len(sampler)
+    flat = [idx for b in batches for idx in b]
+    assert sorted(flat) == list(range(len(ds)))
+
+    # Each shard should only appear in a localized window (max span much smaller than all batches)
+    shard_steps: dict[str, list[int]] = {}
+    for step_idx, b in enumerate(batches):
+        for idx in b:
+            sid = ds.entries[idx]["shard"]
+            shard_steps.setdefault(sid, []).append(step_idx)
+
+    # Window size 12 of 60 shards is 20% of the epoch; allow carry-over across 1 adjacent window
+    max_allowed_span = int(0.35 * len(batches))
+    spans = [max(steps) - min(steps) for steps in shard_steps.values()]
+    assert max(spans) <= max_allowed_span
+

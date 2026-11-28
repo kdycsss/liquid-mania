@@ -343,7 +343,7 @@ def collate_mania_batch(batch: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 class LengthBucketBatchSampler(Sampler[list[int]]):
-    """Noisy length-bucketed batch sampler that cuts padding overhead while shuffling batches."""
+    """Noisy length-bucketed batch sampler with optional shard-windowing to limit shard cache thrashing."""
 
     def __init__(
         self,
@@ -353,6 +353,8 @@ class LengthBucketBatchSampler(Sampler[list[int]]):
         noise_ratio: float = 0.15,
         drop_last: bool = False,
         seed: int = 42,
+        shard_ids: Sequence[str] | None = None,
+        shard_window_size: int = 24,
     ) -> None:
         if batch_size < 1:
             raise ValueError(f"batch_size must be >= 1, got {batch_size}")
@@ -362,6 +364,8 @@ class LengthBucketBatchSampler(Sampler[list[int]]):
         self.noise_ratio = max(0.0, min(0.5, float(noise_ratio)))
         self.drop_last = bool(drop_last)
         self.seed = int(seed)
+        self.shard_ids = [str(s) for s in shard_ids] if shard_ids is not None else None
+        self.shard_window_size = int(shard_window_size)
         self._epoch = 0
 
     @classmethod
@@ -373,6 +377,7 @@ class LengthBucketBatchSampler(Sampler[list[int]]):
         noise_ratio: float = 0.15,
         drop_last: bool = False,
         seed: int = 42,
+        shard_window_size: int = 24,
     ) -> LengthBucketBatchSampler:
         if isinstance(dataset, Subset) and hasattr(dataset.dataset, "entries"):
             entries = [dataset.dataset.entries[i] for i in dataset.indices]
@@ -383,8 +388,10 @@ class LengthBucketBatchSampler(Sampler[list[int]]):
 
         if entries is not None:
             lengths = [float(e.get("num_events") or e.get("num_frames") or 1.0) for e in entries]
+            shard_ids = [str(e.get("shard", "")) for e in entries] if any(e.get("shard") for e in entries) else None
         else:
             lengths = [1.0] * len(dataset)
+            shard_ids = None
 
         return cls(
             lengths=lengths,
@@ -393,6 +400,8 @@ class LengthBucketBatchSampler(Sampler[list[int]]):
             noise_ratio=noise_ratio,
             drop_last=drop_last,
             seed=seed,
+            shard_ids=shard_ids,
+            shard_window_size=shard_window_size,
         )
 
     def __iter__(self) -> Iterator[list[int]]:
@@ -401,6 +410,39 @@ class LengthBucketBatchSampler(Sampler[list[int]]):
             return
         rng = random.Random(self.seed + self._epoch)
         self._epoch += 1
+
+        if self.shard_ids is not None and len(self.shard_ids) == n and self.shard_window_size > 0:
+            shard_groups: dict[str, list[int]] = {}
+            for idx, sid in enumerate(self.shard_ids):
+                shard_groups.setdefault(sid, []).append(idx)
+            unique_shards = sorted(shard_groups.keys())
+            if len(unique_shards) > self.shard_window_size:
+                if self.shuffle:
+                    rng.shuffle(unique_shards)
+                carry: list[int] = []
+                for w_start in range(0, len(unique_shards), self.shard_window_size):
+                    win_shards = unique_shards[w_start : w_start + self.shard_window_size]
+                    win_indices = carry + [i for s in win_shards for i in shard_groups[s]]
+                    if self.shuffle:
+                        win_indices.sort(
+                            key=lambda i: self.lengths[i] * rng.uniform(1.0 - self.noise_ratio, 1.0 + self.noise_ratio)
+                        )
+                    else:
+                        win_indices.sort(key=lambda i: self.lengths[i])
+
+                    full_end = (len(win_indices) // self.batch_size) * self.batch_size
+                    win_batches = [
+                        win_indices[pos : pos + self.batch_size]
+                        for pos in range(0, full_end, self.batch_size)
+                    ]
+                    carry = win_indices[full_end:]
+                    if self.shuffle:
+                        rng.shuffle(win_batches)
+                    yield from win_batches
+
+                if carry and not self.drop_last:
+                    yield carry
+                return
 
         indices = list(range(n))
         if self.shuffle:
