@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from typing import Any
 
 import torch
 import torch.nn as nn
@@ -205,6 +206,7 @@ class HybridLiquidEncoder(nn.Module):
         self.downsample_factor = downsample_factor
         self.grad_checkpoint = bool(grad_checkpoint)
         self.grad_checkpoint_layers = grad_checkpoint_layers
+        self._compiled_conv_blocks: Any = None
         dilations = conv_dilations or [2**i for i in range(n_conv_layers)]
 
         self.stem_proj = nn.Linear(audio_dim, d_model)
@@ -239,6 +241,27 @@ class HybridLiquidEncoder(nn.Module):
         self.fusion_gate = nn.Linear(d_model * 2, d_model)
         self.out_norm = RMSNorm(d_model)
 
+    def _forward_conv_blocks(
+        self,
+        local_feat: torch.Tensor,
+        cond_emb: torch.Tensor,
+        frame_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        use_ckpt = self.grad_checkpoint and self.training and torch.is_grad_enabled()
+        ckpt_limit = (
+            len(self.conv_blocks) if self.grad_checkpoint_layers is None else int(self.grad_checkpoint_layers)
+        )
+        for idx, block in enumerate(self.conv_blocks):
+            if use_ckpt and idx < ckpt_limit:
+                local_feat = grad_checkpoint(block, local_feat, cond_emb, frame_mask, use_reentrant=False)
+            else:
+                local_feat = block(local_feat, cond_emb, frame_mask)
+        return local_feat
+
+    def compile_conv_blocks(self, **compile_kwargs: Any) -> None:
+        """Compile the full conv_blocks stack as one graph with checkpointing inside."""
+        self._compiled_conv_blocks = torch.compile(self._forward_conv_blocks, **compile_kwargs)
+
     def forward(
         self,
         audio_feat: torch.Tensor,
@@ -252,16 +275,10 @@ class HybridLiquidEncoder(nn.Module):
         if frame_mask is not None:
             x = x * frame_mask.unsqueeze(-1).to(x.dtype)
 
-        local_feat = x
-        use_ckpt = self.grad_checkpoint and self.training and torch.is_grad_enabled()
-        ckpt_limit = (
-            len(self.conv_blocks) if self.grad_checkpoint_layers is None else int(self.grad_checkpoint_layers)
-        )
-        for idx, block in enumerate(self.conv_blocks):
-            if use_ckpt and idx < ckpt_limit:
-                local_feat = grad_checkpoint(block, local_feat, cond_emb, frame_mask, use_reentrant=False)
-            else:
-                local_feat = block(local_feat, cond_emb, frame_mask)
+        if self._compiled_conv_blocks is not None:
+            local_feat = self._compiled_conv_blocks(x, cond_emb, frame_mask)
+        else:
+            local_feat = self._forward_conv_blocks(x, cond_emb, frame_mask)
 
         # Downsample for global structure GQA
         ds = self.downsample_factor

@@ -93,13 +93,12 @@ class Trainer:
             self.device.type == "cuda"
             and self.tcfg.compile_encoder
             and hasattr(self.model, "encoder")
-            and hasattr(self.model.encoder, "conv_blocks")
+            and hasattr(self.model.encoder, "compile_conv_blocks")
         ):
             try:
-                for blk in self.model.encoder.conv_blocks:
-                    blk.compile(dynamic=True)
+                self.model.encoder.compile_conv_blocks(dynamic=True)
             except Exception as exc:
-                print(f"[WARN] torch.compile(encoder.conv_blocks) failed ({exc}); continuing eager.", flush=True)
+                print(f"[WARN] torch.compile(encoder._forward_conv_blocks) failed ({exc}); continuing eager.", flush=True)
 
         adamw_kwargs: dict[str, Any] = {
             "lr": self.tcfg.lr,
