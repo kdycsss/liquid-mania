@@ -295,22 +295,27 @@ class DemucsStemSeparator:
         self.sources = list(self.model.sources)
 
     @torch.no_grad()
-    def separate_file(self, path: str | Path) -> tuple[dict[str, torch.Tensor], int]:
-        """Separate an audio file into CPU stereo tensors keyed by stem name."""
-        wav = decode_audio_ffmpeg(path, target_sr=self.sample_rate)
-        wav_stereo = wav.repeat(2, 1).unsqueeze(0).to(self.device)  # (1, 2, S)
+    def _run_apply_model(self, batch_stereo_cpu: torch.Tensor) -> torch.Tensor:
+        """Keep full-track buffers in CPU RAM while executing 7.8s Demucs chunks on GPU."""
         use_amp = self.device.type == "cuda"
         amp_dtype = torch.bfloat16 if (use_amp and torch.cuda.is_bf16_supported()) else torch.float16
         with torch.amp.autocast(device_type=self.device.type, dtype=amp_dtype, enabled=use_amp):
-            sources = self._apply_model(
+            sources_batch = self._apply_model(
                 self.model,
-                wav_stereo,
+                batch_stereo_cpu,
                 shifts=0,
                 split=True,
                 overlap=0.25,
                 progress=False,
-            )[0]
-        sources_cpu = sources.float().cpu()
+                device=self.device,
+            )  # (B, n_sources, 2, max_len) on CPU
+        return sources_batch.float().cpu()
+
+    @torch.no_grad()
+    def separate_file(self, path: str | Path) -> tuple[dict[str, torch.Tensor], int]:
+        """Separate an audio file into CPU stereo tensors keyed by stem name."""
+        wav = decode_audio_ffmpeg(path, target_sr=self.sample_rate)
+        sources_cpu = self._run_apply_model(wav.repeat(2, 1).unsqueeze(0))[0]
         stem_dict = {
             name: sources_cpu[idx]
             for idx, name in enumerate(self.sources)
@@ -325,19 +330,7 @@ class DemucsStemSeparator:
             return []
         if len(paths) == 1:
             wav = decode_audio_ffmpeg(paths[0], target_sr=self.sample_rate)
-            wav_stereo = wav.repeat(2, 1).unsqueeze(0).to(self.device)
-            use_amp = self.device.type == "cuda"
-            amp_dtype = torch.bfloat16 if (use_amp and torch.cuda.is_bf16_supported()) else torch.float16
-            with torch.amp.autocast(device_type=self.device.type, dtype=amp_dtype, enabled=use_amp):
-                sources = self._apply_model(
-                    self.model,
-                    wav_stereo,
-                    shifts=0,
-                    split=True,
-                    overlap=0.25,
-                    progress=False,
-                )[0]
-            sources_cpu = sources.float().cpu()
+            sources_cpu = self._run_apply_model(wav.repeat(2, 1).unsqueeze(0))[0]
             stem_dict = {name: sources_cpu[idx] for idx, name in enumerate(self.sources) if name in STEM_NAMES}
             return [(wav, stem_dict, self.sample_rate)]
 
@@ -347,25 +340,12 @@ class DemucsStemSeparator:
 
         lengths = [int(w.shape[-1]) for w in wavs]
         max_len = max(lengths)
-        batch_stereo = torch.zeros(len(wavs), 2, max_len, dtype=torch.float32)
+        batch_stereo_cpu = torch.zeros(len(wavs), 2, max_len, dtype=torch.float32)
         for i, wav in enumerate(wavs):
             cur_len = lengths[i]
-            batch_stereo[i, :, :cur_len] = wav.repeat(2, 1)
+            batch_stereo_cpu[i, :, :cur_len] = wav.repeat(2, 1)
 
-        wav_dev = batch_stereo.to(self.device)
-        use_amp = self.device.type == "cuda"
-        amp_dtype = torch.bfloat16 if (use_amp and torch.cuda.is_bf16_supported()) else torch.float16
-        with torch.amp.autocast(device_type=self.device.type, dtype=amp_dtype, enabled=use_amp):
-            sources_batch = self._apply_model(
-                self.model,
-                wav_dev,
-                shifts=0,
-                split=True,
-                overlap=0.25,
-                progress=False,
-            )  # (B, n_sources, 2, max_len)
-
-        sources_cpu = sources_batch.float().cpu()
+        sources_cpu = self._run_apply_model(batch_stereo_cpu)
         results: list[tuple[torch.Tensor, dict[str, torch.Tensor], int]] = []
         for i, cur_len in enumerate(lengths):
             stem_dict = {
