@@ -9,6 +9,7 @@ train:
   warmup_steps: 500
   grad_clip: 1.0
   amp_dtype: "bf16"
+  grad_checkpoint_encoder: true
   mirror_aug_prob: 0.5
   cond_dropout_prob: 0.2
   frame_jitter_prob: 0.5

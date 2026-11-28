@@ -53,6 +53,7 @@ class CausalEventGQABlock(nn.Module):
         x: torch.Tensor,
         cond_emb: torch.Tensor,
         event_mask: torch.Tensor | None = None,
+        right_padded: bool = True,
     ) -> torch.Tensor:
         bsz, seq_len, _ = x.shape
         if seq_len == 0:
@@ -68,7 +69,7 @@ class CausalEventGQABlock(nn.Module):
             v = v.repeat_interleave(self.n_rep, dim=1)
 
         drop_p = self.drop.p if self.training else 0.0
-        if event_mask is None:
+        if event_mask is None or right_padded:
             out = F.scaled_dot_product_attention(q, k, v, attn_mask=None, dropout_p=drop_p, is_causal=True)
         else:
             tril = torch.tril(torch.ones(seq_len, seq_len, device=x.device, dtype=torch.bool))
@@ -124,6 +125,7 @@ class CausalMotifAttention(nn.Module):
         min_gap: int = 16,
         n_heads: int = 4,
         dropout: float = 0.1,
+        q_chunk_size: int = 128,
     ) -> None:
         super().__init__()
         if d_model % n_heads != 0:
@@ -132,6 +134,7 @@ class CausalMotifAttention(nn.Module):
         self.min_gap = min_gap
         self.n_heads = n_heads
         self.head_dim = d_model // n_heads
+        self.q_chunk_size = max(1, int(q_chunk_size))
         self.q_proj = nn.Linear(d_model, d_model, bias=False)
         self.k_proj = nn.Linear(d_model, d_model, bias=False)
         self.v_proj = nn.Linear(d_model, d_model, bias=False)
@@ -159,28 +162,44 @@ class CausalMotifAttention(nn.Module):
         )  # (B, H, N, Dh)
         v = self.v_proj(hidden).view(bsz, n_len, self.n_heads, self.head_dim).transpose(1, 2)  # (B, H, N, Dh)
 
-        scores = torch.matmul(q, k.transpose(-2, -1)) * math.sqrt(self.head_dim) * 0.25  # (B, H, N, N)
-        idx = torch.arange(n_len, device=hidden.device)
-        causal_allowed = idx[None, :] <= idx[:, None] - self.min_gap  # (N, N)
-        valid_mask = causal_allowed.unsqueeze(0).expand(bsz, -1, -1)
-        if event_mask is not None:
-            valid_mask = valid_mask & event_mask.unsqueeze(1)
+        scale = math.sqrt(self.head_dim) * 0.25
+        mask_val = -1e4 if q.dtype == torch.float16 else -1e9
+        ret_chunks: list[torch.Tensor] = [
+            torch.zeros(bsz, self.min_gap, dim, device=hidden.device, dtype=v.dtype)
+        ]
 
-        mask_val = -1e4 if scores.dtype == torch.float16 else -1e9
-        scores = scores.masked_fill(~valid_mask.unsqueeze(1), mask_val)
+        for start in range(self.min_gap, n_len, self.q_chunk_size):
+            end = min(n_len, start + self.q_chunk_size)
+            c_len = end - start
+            max_k = end - self.min_gap
 
-        k_sel = min(self.top_k, n_len)
-        top_vals, top_idx = scores.topk(k_sel, dim=-1)  # (B, H, N, k_sel)
-        attn = F.softmax(top_vals, dim=-1)  # (B, H, N, k_sel)
+            q_c = q[:, :, start:end, :]  # (B, H, c_len, Dh)
+            k_c = k[:, :, :max_k, :]  # (B, H, max_k, Dh)
+            v_c = v[:, :, :max_k, :]  # (B, H, max_k, Dh)
 
-        v_bh = v.reshape(bsz * self.n_heads, n_len, self.head_dim)
-        flat_idx = top_idx.reshape(bsz * self.n_heads, n_len * k_sel).unsqueeze(-1).expand(-1, -1, self.head_dim)
-        gathered_v = torch.gather(v_bh, dim=1, index=flat_idx).view(bsz, self.n_heads, n_len, k_sel, self.head_dim)
-        retrieved = (attn.unsqueeze(-1) * gathered_v).sum(dim=3)  # (B, H, N, Dh)
-        retrieved = retrieved.transpose(1, 2).contiguous().view(bsz, n_len, dim)
+            scores_c = torch.matmul(q_c, k_c.transpose(-2, -1)) * scale  # (B, H, c_len, max_k)
+            q_idx = torch.arange(start, end, device=hidden.device)
+            k_idx = torch.arange(max_k, device=hidden.device)
+            causal_c = k_idx[None, :] <= q_idx[:, None] - self.min_gap  # (c_len, max_k)
+            valid_c = causal_c.unsqueeze(0).expand(bsz, -1, -1)
+            if event_mask is not None:
+                valid_c = valid_c & event_mask[:, :max_k].unsqueeze(1)
 
-        has_past = valid_mask.any(dim=-1, keepdim=True).to(retrieved.dtype)
-        return self.norm(hidden + self.drop(self.out_proj(retrieved * has_past)))
+            scores_c = scores_c.masked_fill(~valid_c.unsqueeze(1), mask_val)
+            k_sel = min(self.top_k, max_k)
+            top_vals, top_idx = scores_c.topk(k_sel, dim=-1)  # (B, H, c_len, k_sel)
+            attn = F.softmax(top_vals, dim=-1)  # (B, H, c_len, k_sel)
+
+            v_bh = v_c.reshape(bsz * self.n_heads, max_k, self.head_dim)
+            flat_idx = top_idx.reshape(bsz * self.n_heads, c_len * k_sel).unsqueeze(-1).expand(-1, -1, self.head_dim)
+            gathered_v = torch.gather(v_bh, dim=1, index=flat_idx).view(bsz, self.n_heads, c_len, k_sel, self.head_dim)
+            ret_c = (attn.unsqueeze(-1) * gathered_v).sum(dim=3).transpose(1, 2).contiguous().view(bsz, c_len, dim)
+
+            has_past_c = valid_c.any(dim=-1, keepdim=True).to(ret_c.dtype)
+            ret_chunks.append(ret_c * has_past_c)
+
+        retrieved = torch.cat(ret_chunks, dim=1)
+        return self.norm(hidden + self.drop(self.out_proj(retrieved)))
 
     def step(
         self,

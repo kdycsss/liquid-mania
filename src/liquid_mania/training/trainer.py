@@ -86,6 +86,8 @@ class Trainer:
         self.output_dir.mkdir(parents=True, exist_ok=True)
 
         self.ema = ModelEMA(self.model, decay=self.tcfg.ema_decay) if self.tcfg.ema_decay > 0.0 else None
+        if self.tcfg.grad_checkpoint_encoder and hasattr(self.model, "encoder"):
+            self.model.encoder.grad_checkpoint = True
 
         adamw_kwargs: dict[str, Any] = {
             "lr": self.tcfg.lr,

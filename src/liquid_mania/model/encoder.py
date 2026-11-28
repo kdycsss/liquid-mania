@@ -7,6 +7,7 @@ import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint as grad_checkpoint
 
 from .conditioning import FiLM
 
@@ -18,6 +19,9 @@ class RMSNorm(nn.Module):
         self.eps = eps
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if hasattr(F, "rms_norm"):
+            weight = self.weight if self.weight.dtype == x.dtype else self.weight.to(x.dtype)
+            return F.rms_norm(x, (self.weight.shape[0],), weight, self.eps)
         rms = x.pow(2).mean(dim=-1, keepdim=True).add(self.eps).rsqrt()
         return x * rms * self.weight
 
@@ -194,9 +198,11 @@ class HybridLiquidEncoder(nn.Module):
         n_heads: int = 8,
         n_kv_heads: int = 2,
         dropout: float = 0.1,
+        grad_checkpoint: bool = False,
     ) -> None:
         super().__init__()
         self.downsample_factor = downsample_factor
+        self.grad_checkpoint = bool(grad_checkpoint)
         dilations = conv_dilations or [2**i for i in range(n_conv_layers)]
 
         self.stem_proj = nn.Linear(audio_dim, d_model)
@@ -245,8 +251,12 @@ class HybridLiquidEncoder(nn.Module):
             x = x * frame_mask.unsqueeze(-1).to(x.dtype)
 
         local_feat = x
+        use_ckpt = self.grad_checkpoint and self.training and torch.is_grad_enabled()
         for block in self.conv_blocks:
-            local_feat = block(local_feat, cond_emb, frame_mask)
+            if use_ckpt:
+                local_feat = grad_checkpoint(block, local_feat, cond_emb, frame_mask, use_reentrant=False)
+            else:
+                local_feat = block(local_feat, cond_emb, frame_mask)
 
         # Downsample for global structure GQA
         ds = self.downsample_factor

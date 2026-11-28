@@ -302,3 +302,149 @@ def test_event_cfc_decoder_train_vs_decode_motif_alignment() -> None:
         )
         tf_preds = apply_legality_mask(tf_logits, dec_active_ln).argmax(dim=-1)
         assert torch.equal(tf_preds, dec_lanes)
+
+
+def test_encoder_grad_checkpoint_equivalence() -> None:
+    import copy
+    from liquid_mania.model.encoder import HybridLiquidEncoder
+
+    torch.manual_seed(31)
+    bsz, t_len, audio_dim, d_cond, d_model = 2, 72, 16, 16, 32
+
+    enc_ref = HybridLiquidEncoder(
+        audio_dim=audio_dim,
+        d_cond=d_cond,
+        d_model=d_model,
+        n_conv_layers=3,
+        conv_dilations=[1, 2, 4],
+        downsample_factor=8,
+        n_gqa_layers=1,
+        n_heads=4,
+        n_kv_heads=2,
+        dropout=0.0,
+        grad_checkpoint=False,
+    ).train()
+
+    audio_base = torch.randn(bsz, t_len, audio_dim)
+    cond_base = torch.randn(bsz, d_cond)
+    mask_pad = torch.ones(bsz, t_len, dtype=torch.bool)
+    mask_pad[0, 51:] = False
+    mask_pad[1, 63:] = False
+
+    for frame_mask in (None, mask_pad):
+        m_ref = copy.deepcopy(enc_ref).train()
+        m_ckpt = copy.deepcopy(enc_ref).train()
+        m_ckpt.grad_checkpoint = True
+
+        a_ref = audio_base.clone().requires_grad_(True)
+        c_ref = cond_base.clone().requires_grad_(True)
+        out_ref = m_ref(a_ref, c_ref, frame_mask=frame_mask)
+        (out_ref.pow(2).mean()).backward()
+
+        a_ckpt = audio_base.clone().requires_grad_(True)
+        c_ckpt = cond_base.clone().requires_grad_(True)
+        out_ckpt = m_ckpt(a_ckpt, c_ckpt, frame_mask=frame_mask)
+        (out_ckpt.pow(2).mean()).backward()
+
+        assert torch.allclose(out_ref, out_ckpt, atol=1e-5, rtol=1e-5)
+        assert torch.allclose(a_ref.grad, a_ckpt.grad, atol=1e-5, rtol=1e-5)
+        assert torch.allclose(c_ref.grad, c_ckpt.grad, atol=1e-5, rtol=1e-5)
+        for (n1, p1), (_, p2) in zip(m_ref.named_parameters(), m_ckpt.named_parameters()):
+            assert p1.grad is not None and p2.grad is not None, f"Missing grad for {n1}"
+            assert torch.allclose(p1.grad, p2.grad, atol=1e-5, rtol=1e-5), f"Grad mismatch for {n1}"
+
+    # Verify finite loss and grads under bf16 autocast with grad_checkpoint=True
+    m_bf16 = copy.deepcopy(enc_ref).train()
+    m_bf16.grad_checkpoint = True
+    a_bf = audio_base.clone().requires_grad_(True)
+    c_bf = cond_base.clone().requires_grad_(True)
+    with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16):
+        out_bf = m_bf16(a_bf, c_bf, frame_mask=mask_pad)
+        loss_bf = out_bf.float().pow(2).mean()
+    assert torch.isfinite(loss_bf)
+    loss_bf.backward()
+    assert torch.isfinite(a_bf.grad).all() and torch.isfinite(c_bf.grad).all()
+    for n, p in m_bf16.named_parameters():
+        assert p.grad is not None and torch.isfinite(p.grad).all(), f"Non-finite bf16 grad for {n}"
+
+
+def test_causal_motif_attention_chunked_equivalence() -> None:
+    import copy
+    from liquid_mania.model.cfc_decoder import CausalMotifAttention
+
+    torch.manual_seed(42)
+    bsz, d_model, top_k, min_gap, n_heads = 2, 32, 6, 4, 4
+    base = CausalMotifAttention(
+        d_model=d_model,
+        top_k=top_k,
+        min_gap=min_gap,
+        n_heads=n_heads,
+        dropout=0.0,
+        q_chunk_size=1024,
+    ).train()
+
+    for n_len in (7, 23):  # n_len=7 exercises n_len - min_gap < top_k; n_len=23 exercises n_len > min_gap + top_k
+        audio_base = torch.randn(bsz, n_len, d_model)
+        hid_base = torch.randn(bsz, n_len, d_model)
+        mask_pad = torch.ones(bsz, n_len, dtype=torch.bool)
+        mask_pad[0, max(1, n_len - 2) :] = False
+        mask_pad[1, max(1, n_len - 4) :] = False
+
+        for event_mask in (None, mask_pad):
+            m_full = copy.deepcopy(base).train()
+            m_full.q_chunk_size = 1024
+            m_chunk = copy.deepcopy(base).train()
+            m_chunk.q_chunk_size = 5
+
+            a1 = audio_base.clone().requires_grad_(True)
+            h1 = hid_base.clone().requires_grad_(True)
+            o1 = m_full(a1, h1, event_mask=event_mask)
+            o1.pow(2).mean().backward()
+
+            a2 = audio_base.clone().requires_grad_(True)
+            h2 = hid_base.clone().requires_grad_(True)
+            o2 = m_chunk(a2, h2, event_mask=event_mask)
+            o2.pow(2).mean().backward()
+
+            assert torch.allclose(o1, o2, atol=1e-5, rtol=1e-5)
+            assert torch.allclose(a1.grad, a2.grad, atol=1e-5, rtol=1e-5)
+            assert torch.allclose(h1.grad, h2.grad, atol=1e-5, rtol=1e-5)
+            for (n1, p1), (_, p2) in zip(m_full.named_parameters(), m_chunk.named_parameters()):
+                assert p1.grad is not None and p2.grad is not None, f"Missing grad for {n1}"
+                assert torch.allclose(p1.grad, p2.grad, atol=1e-5, rtol=1e-5), f"Grad mismatch for {n1}"
+
+
+def test_causal_event_gqa_right_padded_fast_path() -> None:
+    import copy
+    from liquid_mania.model.cfc_decoder import CausalEventGQABlock
+
+    torch.manual_seed(55)
+    bsz, n_len, d_model, d_cond = 2, 19, 32, 16
+    base = CausalEventGQABlock(d_model=d_model, d_cond=d_cond, n_heads=4, n_kv_heads=2, dropout=0.0).train()
+
+    x_base = torch.randn(bsz, n_len, d_model)
+    cond_base = torch.randn(bsz, d_cond)
+    event_mask = torch.ones(bsz, n_len, dtype=torch.bool)
+    event_mask[0, 12:] = False
+    event_mask[1, 16:] = False
+
+    m_fast = copy.deepcopy(base).train()
+    m_mask = copy.deepcopy(base).train()
+
+    x1 = x_base.clone().requires_grad_(True)
+    c1 = cond_base.clone().requires_grad_(True)
+    o1 = m_fast(x1, c1, event_mask=event_mask, right_padded=True)
+    o1.pow(2).mean().backward()
+
+    x2 = x_base.clone().requires_grad_(True)
+    c2 = cond_base.clone().requires_grad_(True)
+    o2 = m_mask(x2, c2, event_mask=event_mask, right_padded=False)
+    o2.pow(2).mean().backward()
+
+    assert torch.allclose(o1, o2, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(x1.grad, x2.grad, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(c1.grad, c2.grad, atol=1e-5, rtol=1e-5)
+    for (n1, p1), (_, p2) in zip(m_fast.named_parameters(), m_mask.named_parameters()):
+        assert p1.grad is not None and p2.grad is not None, f"Missing grad for {n1}"
+        assert torch.allclose(p1.grad, p2.grad, atol=1e-5, rtol=1e-5), f"Grad mismatch for {n1}"
+
