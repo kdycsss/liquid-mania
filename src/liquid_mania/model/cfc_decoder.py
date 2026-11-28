@@ -156,10 +156,12 @@ class CausalMotifAttention(nn.Module):
         q = F.normalize(
             self.q_proj(audio_ctx).view(bsz, n_len, self.n_heads, self.head_dim).transpose(1, 2),
             dim=-1,
+            eps=1e-5,
         )  # (B, H, N, Dh)
         k = F.normalize(
             self.k_proj(audio_ctx).view(bsz, n_len, self.n_heads, self.head_dim).transpose(1, 2),
             dim=-1,
+            eps=1e-5,
         )  # (B, H, N, Dh)
         v = self.v_proj(hidden).view(bsz, n_len, self.n_heads, self.head_dim).transpose(1, 2)  # (B, H, N, Dh)
 
@@ -218,10 +220,12 @@ class CausalMotifAttention(nn.Module):
         q = F.normalize(
             self.q_proj(audio_ctx_i).view(bsz, self.n_heads, 1, self.head_dim),
             dim=-1,
+            eps=1e-5,
         )  # (B, H, 1, Dh)
         k_past = F.normalize(
             self.k_proj(past_audio_ctx[:, :usable]).view(bsz, usable, self.n_heads, self.head_dim).transpose(1, 2),
             dim=-1,
+            eps=1e-5,
         )  # (B, H, U, Dh)
         v_past = self.v_proj(past_hidden[:, :usable]).view(bsz, usable, self.n_heads, self.head_dim).transpose(1, 2)
 

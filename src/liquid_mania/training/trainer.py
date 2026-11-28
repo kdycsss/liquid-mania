@@ -185,6 +185,7 @@ class Trainer:
         accum = max(1, self.tcfg.grad_accum_steps)
         totals_t: dict[str, torch.Tensor] = {}
         n_batches = 0
+        skipped_nonfinite = 0
         total_loader_steps = len(loader)
 
         self.optimizer.zero_grad(set_to_none=True)
@@ -214,6 +215,12 @@ class Trainer:
                 loss, step_tensors = self._compute_loss_tensors(outputs, batch)
                 scaled_loss = loss / float(accum)
 
+            if not torch.isfinite(loss):
+                print(f"[WARN] Step {step}: non-finite loss={float(loss.detach())}, skipping batch.", flush=True)
+                self.optimizer.zero_grad(set_to_none=True)
+                skipped_nonfinite += 1
+                continue
+
             if self.scaler.is_enabled():
                 self.scaler.scale(scaled_loss).backward()
             else:
@@ -222,7 +229,17 @@ class Trainer:
             if (step + 1) % accum == 0 or (step + 1) == total_loader_steps:
                 if self.scaler.is_enabled():
                     self.scaler.unscale_(self.optimizer)
-                torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.tcfg.grad_clip)
+                total_norm = torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.tcfg.grad_clip)
+                if not torch.isfinite(total_norm):
+                    print(
+                        f"[WARN] Step {step}: non-finite grad_norm={float(total_norm.detach())}, skipping optimizer step.",
+                        flush=True,
+                    )
+                    self.optimizer.zero_grad(set_to_none=True)
+                    if self.scaler.is_enabled():
+                        self.scaler.update()
+                    skipped_nonfinite += 1
+                    continue
                 self._update_lr(total_steps)
                 if self.scaler.is_enabled():
                     self.scaler.step(self.optimizer)
@@ -249,7 +266,10 @@ class Trainer:
                 )
                 pbar.set_postfix(loss=f"{loss_v:.4f}", acc=f"{acc_v:.3f}")
 
-        return self._reduce_epoch_tensors(totals_t, n_batches)
+        metrics = self._reduce_epoch_tensors(totals_t, n_batches)
+        if skipped_nonfinite > 0:
+            metrics["skipped_nonfinite"] = float(skipped_nonfinite)
+        return metrics
 
     @torch.no_grad()
     def validate(self, loader: DataLoader[Any]) -> dict[str, float]:
@@ -335,13 +355,17 @@ class Trainer:
             if val_loader is not None and (epoch + 1) % self.tcfg.val_every_epochs == 0:
                 val_metrics = self.validate(val_loader)
                 record.update({f"val_{k}": v for k, v in val_metrics.items()})
-                if val_metrics["loss_total"] < self.best_val_loss:
-                    self.best_val_loss = val_metrics["loss_total"]
+                val_loss = val_metrics.get("loss_total", float("nan"))
+                if math.isfinite(val_loss) and val_loss < self.best_val_loss:
+                    self.best_val_loss = val_loss
                     self.save_checkpoint(self.output_dir / "best.pt", epoch + 1, record)
                     is_best = True
 
             if (epoch + 1) % self.tcfg.save_every_epochs == 0 or (epoch + 1) == n_epochs:
-                self.save_checkpoint(self.output_dir / "last.pt", epoch + 1, record)
+                if math.isfinite(train_metrics.get("loss_total", float("nan"))):
+                    self.save_checkpoint(self.output_dir / "last.pt", epoch + 1, record)
+                else:
+                    print(f"[WARN] Epoch {epoch + 1}: skipping last.pt save due to non-finite train_loss.", flush=True)
 
             summary_parts = [
                 f"[Epoch {epoch + 1}/{n_epochs}]",
@@ -352,6 +376,8 @@ class Trainer:
                 summary_parts.append(f"val_loss={record['val_loss_total']:.4f}")
                 summary_parts.append(f"val_acc={record['val_lane_acc']:.3f}")
             summary_parts.append(f"ss_prob={ss_prob:.3f}")
+            if train_metrics.get("skipped_nonfinite", 0.0) > 0:
+                summary_parts.append(f"skipped={int(train_metrics['skipped_nonfinite'])}")
             if is_best:
                 summary_parts.append("[BEST]")
             print(" | ".join(summary_parts), flush=True)

@@ -464,6 +464,8 @@ class _FastCfCMixedFn(torch.autograd.Function):
 
             dc, dc_prev = dc_prev, dc
             torch.mm(grad_z_all[t], lstm_rec_w, out=dh)
+            dc.clamp_(-1e4, 1e4)
+            dh.clamp_(-1e4, 1e4)
 
         grad_lstm_in = grad_z_all if ctx.needs_input_grad[0] else None
         grad_bb_in = grad_p_all if ctx.needs_input_grad[1] else None

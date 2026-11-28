@@ -337,3 +337,79 @@ def test_length_bucket_batch_sampler_shard_windowing() -> None:
     spans = [max(steps) - min(steps) for steps in shard_steps.values()]
     assert max(spans) <= max_allowed_span
 
+
+def test_trainer_skips_nonfinite_grad_without_poisoning_weights(tmp_path: Path) -> None:
+    torch.manual_seed(11)
+    pcfg = ProtocolConfig()
+    mcfg = ModelConfig(
+        d_cond=32,
+        d_model=64,
+        n_conv_layers=2,
+        conv_dilations=[1, 2],
+        downsample_factor=8,
+        n_gqa_layers=1,
+        n_heads=4,
+        n_kv_heads=2,
+        d_cfc=64,
+        cfc_layers=1,
+        lookahead_offsets=[0, 4],
+        motif_top_k=2,
+        motif_min_gap=2,
+        d_lane_ar=32,
+        dropout=0.0,
+    )
+    cfg = ProjectConfig(
+        protocol=pcfg,
+        model=mcfg,
+        train=TrainConfig(epochs=1, batch_size=2, grad_accum_steps=1, lr=1e-3, amp_dtype="fp32", ema_decay=0.9),
+    )
+    model = HybridLiquidManiaNet(pcfg, mcfg)
+    trainer = Trainer(model, cfg, output_dir=tmp_path / "nan_guard_ckpts", device="cpu")
+
+    init_model_params = [p.detach().clone() for p in trainer.model.parameters()]
+    assert trainer.ema is not None
+    init_ema_params = [p.detach().clone() for p in trainer.ema.module.parameters()]
+
+    # Inject Inf into one parameter's gradient on backward
+    target_param = next(p for p in trainer.model.parameters() if p.requires_grad)
+
+    def _inject_inf(grad: torch.Tensor) -> torch.Tensor:
+        out = grad.clone()
+        out.view(-1)[0] = float("inf")
+        return out
+
+    hook = target_param.register_hook(_inject_inf)
+    try:
+        bsz, t_len, n_ev, k = 2, 48, 8, 4
+        batch = {
+            "audio_feat": torch.randn(bsz, t_len, pcfg.audio_dim),
+            "frame_mask": torch.ones(bsz, t_len, dtype=torch.bool),
+            "onset_target": torch.rand(bsz, t_len),
+            "density_target": torch.rand(bsz, t_len),
+            "sv_target": torch.zeros(bsz, t_len),
+            "beat_target": torch.rand(bsz, t_len),
+            "downbeat_target": torch.rand(bsz, t_len),
+            "local_diff_target": torch.rand(bsz, t_len),
+            "cond_vec": torch.randn(bsz, pcfg.cond_dim),
+            "keycount": torch.full((bsz,), k, dtype=torch.long),
+            "frame_idx": torch.linspace(4, t_len - 5, n_ev).long().unsqueeze(0).expand(bsz, -1),
+            "dt_sec": torch.full((bsz, n_ev), 0.1),
+            "dt_beats": torch.full((bsz, n_ev), 0.2),
+            "lane_states": torch.randint(0, 3, (bsz, n_ev, k)),
+            "active_ln_mask": torch.zeros(bsz, n_ev, k),
+            "ln_held_sec": torch.zeros(bsz, n_ev, k),
+            "event_mask": torch.ones(bsz, n_ev, dtype=torch.bool),
+        }
+        metrics = trainer.train_epoch([batch], total_steps=1)
+    finally:
+        hook.remove()
+
+    assert metrics.get("skipped_nonfinite") == 1.0
+    assert trainer.global_step == 0
+    for p0, p_now in zip(init_model_params, trainer.model.parameters()):
+        assert torch.isfinite(p_now).all()
+        assert torch.equal(p0, p_now)
+    for e0, e_now in zip(init_ema_params, trainer.ema.module.parameters()):
+        assert torch.isfinite(e_now).all()
+        assert torch.equal(e0, e_now)
+

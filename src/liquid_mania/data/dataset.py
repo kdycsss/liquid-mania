@@ -200,6 +200,14 @@ class LiquidManiaDataset(Dataset[dict[str, Any]]):
         ln_held_sec = chart["ln_held_sec"][valid_ev].to(torch.float32)
         cond_vec = chart["cond_vec"].to(torch.float32)
 
+        # Sanitize corrupted/extreme numerical outliers from raw .osu gimmick redlines or fp16 audio stats
+        audio_feat = torch.nan_to_num(audio_feat, nan=0.0, posinf=0.0, neginf=0.0)
+        cond_vec = torch.nan_to_num(cond_vec, nan=0.0, posinf=0.0, neginf=0.0)
+        sv_target = torch.nan_to_num(sv_target, nan=0.0, posinf=0.0, neginf=0.0).clamp(-3.0, 3.0)
+        local_diff_target = torch.nan_to_num(local_diff_target, nan=0.0, posinf=0.0, neginf=0.0).clamp(0.0, 1.5)
+        dt_sec = torch.nan_to_num(dt_sec, nan=0.1, posinf=4.0, neginf=0.005).clamp(0.005, 4.0)
+        dt_beats = torch.nan_to_num(dt_beats, nan=0.2, posinf=256.0, neginf=0.0).clamp(0.0, 256.0)
+
         if self.time_stretch_prob > 0.0 and torch.rand(1).item() < self.time_stretch_prob and len(frame_idx) > 0:
             (
                 audio_feat,
