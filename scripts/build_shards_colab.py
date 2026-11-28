@@ -19,6 +19,10 @@ def main() -> None:
     parser.add_argument("--songs-per-shard", type=int, default=64, help="Songs per shard file.")
     parser.add_argument("--max-events", type=int, default=4000, help="Max sparse events per chart.")
     parser.add_argument("--device", type=str, default="auto", help="cpu, cuda, or auto.")
+    parser.add_argument("--only-packs", nargs="*", default=None, help="Optional subset of pack filenames (e.g. pack_019.tar).")
+    parser.add_argument("--shard-start-idx", type=int, default=0, help="Minimum shard index to prevent collisions (e.g. 1000).")
+    parser.add_argument("--index-suffix", type=str, default="", help="Optional sidecar suffix (e.g. 'supp' -> index_supp.json).")
+    parser.add_argument("--demucs-batch-size", type=int, default=4, help="Songs per batched Demucs call (1 disables batching).")
     args = parser.parse_args()
 
     summary = build_shards_from_packs(
@@ -30,6 +34,10 @@ def main() -> None:
         songs_per_shard=args.songs_per_shard,
         max_events=args.max_events,
         device=args.device,
+        only_packs=args.only_packs,
+        shard_start_idx=args.shard_start_idx,
+        index_suffix=args.index_suffix,
+        demucs_batch_size=args.demucs_batch_size,
     )
     print(json.dumps(summary, indent=2, ensure_ascii=False))
 

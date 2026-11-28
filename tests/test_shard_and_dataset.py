@@ -214,3 +214,23 @@ def test_load_shard_index_int8_without_index_json(tmp_path: Path) -> None:
     assert len(manifest) == 1
     assert manifest[0]["num_frames"] == 200
     assert manifest[0]["tier"] == "extended"
+
+
+def test_load_shard_index_merges_supplement_index_files(tmp_path: Path) -> None:
+    import json
+    from liquid_mania.data.shard_io import load_shard_index
+
+    main_entries = [
+        {"shard": "shard_0000.pt", "song_offset": 0, "chart_offset": 0, "keycount": 4, "num_frames": 100, "num_events": 10}
+    ]
+    supp_entries = [
+        # Duplicate entry should be deduplicated cleanly
+        {"shard": "shard_0000.pt", "song_offset": 0, "chart_offset": 0, "keycount": 4, "num_frames": 100, "num_events": 10},
+        {"shard": "shard_1000.pt", "song_offset": 0, "chart_offset": 0, "keycount": 4, "num_frames": 150, "num_events": 20},
+    ]
+    (tmp_path / "index.json").write_text(json.dumps(main_entries), encoding="utf-8")
+    (tmp_path / "index_supp.json").write_text(json.dumps(supp_entries), encoding="utf-8")
+
+    merged = load_shard_index(tmp_path)
+    assert len(merged) == 2
+    assert {m["shard"] for m in merged} == {"shard_0000.pt", "shard_1000.pt"}

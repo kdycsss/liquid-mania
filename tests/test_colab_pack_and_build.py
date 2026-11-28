@@ -194,3 +194,39 @@ def test_pack_for_colab_core_first_and_resumable_4stem_build(tmp_path: Path) -> 
     assert sample["audio_feat"].shape[-1] == 192
     assert sample["cond_vec"].shape == (57,)
     assert sample["cond_vec"][4].item() == 1.0  # has_dan from MMA mock
+
+    # Verify sidecar supplement mode (only_packs + shard_start_idx + index_suffix) merges cleanly
+    supp_out = tmp_path / "shards_supp_merged"
+    build_rep_supp = build_shards_from_packs(
+        packs_dir=packs_dir,
+        out_dir=supp_out,
+        work_dir=work_dir,
+        use_stems=True,
+        audio_storage="int8",
+        songs_per_shard=4,
+        device="cpu",
+        custom_stems_fn=fake_stems_fn,
+        only_packs=["pack_002.tar"],
+        shard_start_idx=1000,
+        index_suffix="supp",
+    )
+    assert build_rep_supp["packs_processed_now"] == 1
+    assert (supp_out / "completed_packs_supp.json").exists()
+    train_or_val = (supp_out / "train" / "shard_1000.pt").exists() or (supp_out / "val" / "shard_1000.pt").exists()
+    assert train_or_val
+    # Running again without only_packs skips pack_002.tar automatically via completed_packs_supp.json
+    build_rep_rest = build_shards_from_packs(
+        packs_dir=packs_dir,
+        out_dir=supp_out,
+        work_dir=work_dir,
+        use_stems=True,
+        audio_storage="int8",
+        songs_per_shard=4,
+        device="cpu",
+        custom_stems_fn=fake_stems_fn,
+    )
+    assert build_rep_rest["packs_processed_now"] == 2
+    merged_total = len(LiquidManiaDataset(supp_out / "train", keycount_filter=4)) + len(
+        LiquidManiaDataset(supp_out / "val", keycount_filter=4)
+    )
+    assert merged_total == 3

@@ -59,11 +59,27 @@ def read_shard(path: str | Path) -> list[dict[str, Any]]:
 
 
 def load_shard_index(shard_dir: str | Path) -> list[dict[str, Any]]:
-    """Load index.json from a shard directory, or build it dynamically from shard_*.pt."""
+    """Load index.json (+ any index_*.json sidecars) or build dynamically from *.pt shards."""
     base = Path(shard_dir)
-    index_path = base / "index.json"
-    if index_path.exists():
-        return json.loads(index_path.read_text(encoding="utf-8"))
+    index_files: list[Path] = []
+    main_idx = base / "index.json"
+    if main_idx.exists():
+        index_files.append(main_idx)
+    for sidecar in sorted(base.glob("index_*.json")):
+        if sidecar != main_idx:
+            index_files.append(sidecar)
+
+    if index_files:
+        merged: list[dict[str, Any]] = []
+        seen: set[tuple[str, int, int]] = set()
+        for idx_file in index_files:
+            entries = json.loads(idx_file.read_text(encoding="utf-8"))
+            for e in entries:
+                key = (str(e.get("shard", "")), int(e.get("song_offset", 0)), int(e.get("chart_offset", 0)))
+                if key not in seen:
+                    seen.add(key)
+                    merged.append(e)
+        return merged
 
     manifest: list[dict[str, Any]] = []
     for shard_file in sorted(base.glob("*.pt")):

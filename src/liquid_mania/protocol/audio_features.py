@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import math
 import shutil
 import subprocess
@@ -116,6 +117,20 @@ class AudioFeatureExtractor(nn.Module):
         )
         window = torch.hann_window(self.cfg.n_fft)
         self.register_buffer("stft_window", window, persistent=False)
+        self._resamplers: dict[int, torchaudio.transforms.Resample] = {}
+
+    def _resample_to_target(self, wav: torch.Tensor, orig_sr: int) -> torch.Tensor:
+        if orig_sr == self.cfg.sample_rate:
+            return wav
+        resampler = self._resamplers.get(orig_sr)
+        if resampler is None or resampler.orig_freq != orig_sr:
+            resampler = torchaudio.transforms.Resample(
+                orig_freq=orig_sr,
+                new_freq=self.cfg.sample_rate,
+            )
+            self._resamplers[orig_sr] = resampler
+        resampler = resampler.to(self.stft_window.device)
+        return resampler(wav)
 
     @torch.no_grad()
     def extract_from_tensor(
@@ -132,11 +147,7 @@ class AudioFeatureExtractor(nn.Module):
         waveform = waveform.to(device=self.stft_window.device, dtype=torch.float32)
 
         if orig_sample_rate != self.cfg.sample_rate:
-            resampler = torchaudio.transforms.Resample(
-                orig_freq=orig_sample_rate,
-                new_freq=self.cfg.sample_rate,
-            ).to(waveform.device)
-            waveform = resampler(waveform)
+            waveform = self._resample_to_target(waveform, orig_sample_rate)
 
         # 1. Log-Mel (80 bands)
         mel_power = self.mel(waveform)  # (1, 80, T)
@@ -206,6 +217,23 @@ class AudioFeatureExtractor(nn.Module):
         return combined.to(torch.float16) if as_fp16 else combined
 
     @torch.no_grad()
+    def extract_from_waveform_and_stems(
+        self,
+        waveform: torch.Tensor,
+        orig_sample_rate: int,
+        stems: Mapping[str, torch.Tensor],
+        stem_sample_rate: int,
+        as_fp16: bool = True,
+    ) -> torch.Tensor:
+        """Extract 192-dim features from a pre-decoded waveform and its separated stems (single decode)."""
+        mix_feat = self.extract_from_tensor(waveform, orig_sample_rate, as_fp16=False)  # (T, 128)
+        if not self.cfg.use_stems:
+            return mix_feat.to(torch.float16) if as_fp16 else mix_feat
+        stem_feat = self.extract_compact_stem_features(stems, stem_sample_rate, target_frames=mix_feat.shape[0])
+        combined = torch.cat([mix_feat, stem_feat.to(mix_feat.device)], dim=-1)  # (T, 192)
+        return combined.to(torch.float16) if as_fp16 else combined
+
+    @torch.no_grad()
     def extract_compact_stem_features(
         self,
         stems: Mapping[str, torch.Tensor],
@@ -227,8 +255,7 @@ class AudioFeatureExtractor(nn.Module):
                 wav = wav.mean(dim=0, keepdim=True)
             wav = wav.to(device=self.stft_window.device, dtype=torch.float32)
             if orig_sample_rate != self.cfg.sample_rate:
-                resampler = torchaudio.transforms.Resample(orig_sample_rate, self.cfg.sample_rate).to(wav.device)
-                wav = resampler(wav)
+                wav = self._resample_to_target(wav, orig_sample_rate)
             log_m = torch.log(torch.clamp(stem_mel_tfm(wav), min=1e-5)).squeeze(0).transpose(0, 1)  # (T', 8)
             if log_m.shape[0] != target_frames:
                 log_m = F.interpolate(
@@ -290,6 +317,64 @@ class DemucsStemSeparator:
             if name in STEM_NAMES
         }
         return stem_dict, self.sample_rate
+
+    @torch.no_grad()
+    def separate_batch(self, paths: list[str | Path]) -> list[tuple[torch.Tensor, dict[str, torch.Tensor], int]]:
+        """Decode concurrently on CPU and run batched Demucs GPU inference for higher throughput."""
+        if not paths:
+            return []
+        if len(paths) == 1:
+            wav = decode_audio_ffmpeg(paths[0], target_sr=self.sample_rate)
+            wav_stereo = wav.repeat(2, 1).unsqueeze(0).to(self.device)
+            use_amp = self.device.type == "cuda"
+            amp_dtype = torch.bfloat16 if (use_amp and torch.cuda.is_bf16_supported()) else torch.float16
+            with torch.amp.autocast(device_type=self.device.type, dtype=amp_dtype, enabled=use_amp):
+                sources = self._apply_model(
+                    self.model,
+                    wav_stereo,
+                    shifts=0,
+                    split=True,
+                    overlap=0.25,
+                    progress=False,
+                )[0]
+            sources_cpu = sources.float().cpu()
+            stem_dict = {name: sources_cpu[idx] for idx, name in enumerate(self.sources) if name in STEM_NAMES}
+            return [(wav, stem_dict, self.sample_rate)]
+
+        n_workers = min(4, len(paths))
+        with ThreadPoolExecutor(max_workers=n_workers) as pool:
+            wavs = list(pool.map(lambda p: decode_audio_ffmpeg(p, target_sr=self.sample_rate), paths))
+
+        lengths = [int(w.shape[-1]) for w in wavs]
+        max_len = max(lengths)
+        batch_stereo = torch.zeros(len(wavs), 2, max_len, dtype=torch.float32)
+        for i, wav in enumerate(wavs):
+            cur_len = lengths[i]
+            batch_stereo[i, :, :cur_len] = wav.repeat(2, 1)
+
+        wav_dev = batch_stereo.to(self.device)
+        use_amp = self.device.type == "cuda"
+        amp_dtype = torch.bfloat16 if (use_amp and torch.cuda.is_bf16_supported()) else torch.float16
+        with torch.amp.autocast(device_type=self.device.type, dtype=amp_dtype, enabled=use_amp):
+            sources_batch = self._apply_model(
+                self.model,
+                wav_dev,
+                shifts=0,
+                split=True,
+                overlap=0.25,
+                progress=False,
+            )  # (B, n_sources, 2, max_len)
+
+        sources_cpu = sources_batch.float().cpu()
+        results: list[tuple[torch.Tensor, dict[str, torch.Tensor], int]] = []
+        for i, cur_len in enumerate(lengths):
+            stem_dict = {
+                name: sources_cpu[i, idx, :, :cur_len]
+                for idx, name in enumerate(self.sources)
+                if name in STEM_NAMES
+            }
+            results.append((wavs[i], stem_dict, self.sample_rate))
+        return results
 
 
 def separate_stems_demucs(path: str | Path, device: str = "auto") -> tuple[dict[str, torch.Tensor], int]:
