@@ -353,6 +353,21 @@ def test_encoder_grad_checkpoint_equivalence() -> None:
             assert p1.grad is not None and p2.grad is not None, f"Missing grad for {n1}"
             assert torch.allclose(p1.grad, p2.grad, atol=1e-5, rtol=1e-5), f"Grad mismatch for {n1}"
 
+    # Verify partial checkpointing (first 2 of 3 conv_blocks) matches uncheckpointed reference
+    m_partial = copy.deepcopy(enc_ref).train()
+    m_partial.grad_checkpoint = True
+    m_partial.grad_checkpoint_layers = 2
+    a_part = audio_base.clone().requires_grad_(True)
+    c_part = cond_base.clone().requires_grad_(True)
+    out_part = m_partial(a_part, c_part, frame_mask=mask_pad)
+    (out_part.pow(2).mean()).backward()
+    assert torch.allclose(out_ref, out_part, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(a_ref.grad, a_part.grad, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(c_ref.grad, c_part.grad, atol=1e-5, rtol=1e-5)
+    for (n1, p1), (_, p2) in zip(m_ref.named_parameters(), m_partial.named_parameters()):
+        assert p1.grad is not None and p2.grad is not None
+        assert torch.allclose(p1.grad, p2.grad, atol=1e-5, rtol=1e-5), f"Partial ckpt grad mismatch for {n1}"
+
     # Verify finite loss and grads under bf16 autocast with grad_checkpoint=True
     m_bf16 = copy.deepcopy(enc_ref).train()
     m_bf16.grad_checkpoint = True
@@ -449,20 +464,20 @@ def test_causal_event_gqa_right_padded_fast_path() -> None:
         assert torch.allclose(p1.grad, p2.grad, atol=1e-5, rtol=1e-5), f"Grad mismatch for {n1}"
 
 
-def test_fast_cfc_torchscript_matches_ncps_forward_and_backward() -> None:
+def test_fast_cfc_autograd_matches_ncps_and_gradcheck() -> None:
     import copy
     from ncps.torch import CfC
-    from liquid_mania.model.fast_cfc import _get_cfc_mixed_scan, can_use_fast_cfc, fast_cfc_forward
+    from liquid_mania.model.fast_cfc import _FastCfCMixedFn, can_use_fast_cfc, fast_cfc_forward
 
     torch.manual_seed(77)
     bsz, d_cfc = 3, 48
     cfc_ref = CfC(input_size=d_cfc, units=d_cfc, return_sequences=True, batch_first=True, mixed_memory=True)
     assert can_use_fast_cfc(cfc_ref)
-    scan_fn = _get_cfc_mixed_scan()
-    assert isinstance(scan_fn, torch.jit.ScriptFunction)
 
     for n_len in (25, 0):
         x_base = torch.randn(bsz, n_len, d_cfc)
+        h0_base = torch.randn(bsz, d_cfc)
+        c0_base = torch.randn(bsz, d_cfc)
         ts_2d = torch.rand(bsz, n_len).clamp(0.01, 2.0)
         ts_3d = ts_2d.unsqueeze(-1).expand(-1, -1, d_cfc)
 
@@ -477,21 +492,42 @@ def test_fast_cfc_torchscript_matches_ncps_forward_and_backward() -> None:
             m1 = copy.deepcopy(cfc_ref)
             m2 = copy.deepcopy(cfc_ref)
             x1 = x_base.clone().requires_grad_(True)
+            h1_in = h0_base.clone().requires_grad_(True)
+            c1_in = c0_base.clone().requires_grad_(True)
             x2 = x_base.clone().requires_grad_(True)
+            h2_in = h0_base.clone().requires_grad_(True)
+            c2_in = c0_base.clone().requires_grad_(True)
 
             ts_ncps = ts_in.unsqueeze(-1).expand(-1, -1, d_cfc) if ts_in.ndim == 2 else ts_in
-            o1, (h1, c1) = m1(x1, timespans=ts_ncps)
-            (o1.pow(2).mean() + h1.pow(2).mean() * 0.1).backward()
+            o1, (h1, c1) = m1(x1, hx=(h1_in, c1_in), timespans=ts_ncps)
+            (o1.pow(2).mean() + h1.pow(2).mean() * 0.1 + c1.pow(2).mean() * 0.05).backward()
 
-            o2, (h2, c2) = fast_cfc_forward(m2, x2, timespans=ts_in)
-            (o2.pow(2).mean() + h2.pow(2).mean() * 0.1).backward()
+            o2, (h2, c2) = fast_cfc_forward(m2, x2, timespans=ts_in, hx=(h2_in, c2_in))
+            (o2.pow(2).mean() + h2.pow(2).mean() * 0.1 + c2.pow(2).mean() * 0.05).backward()
 
             assert torch.allclose(o1, o2, atol=1e-5, rtol=1e-5)
             assert torch.allclose(h1, h2, atol=1e-5, rtol=1e-5)
             assert torch.allclose(c1, c2, atol=1e-5, rtol=1e-5)
             assert torch.allclose(x1.grad, x2.grad, atol=1e-5, rtol=1e-5)
+            assert torch.allclose(h1_in.grad, h2_in.grad, atol=1e-5, rtol=1e-5)
+            assert torch.allclose(c1_in.grad, c2_in.grad, atol=1e-5, rtol=1e-5)
             for (n1, p1), (_, p2) in zip(m1.named_parameters(), m2.named_parameters()):
                 assert p1.grad is not None and p2.grad is not None, f"Missing grad for {n1}"
                 assert torch.allclose(p1.grad, p2.grad, atol=1e-5, rtol=1e-5), f"Grad mismatch for {n1}"
+
+    # Finite-difference gradcheck in float64 across all 9 inputs including timespans
+    n_gc, b_gc, d_gc, h_gc = 4, 2, 4, 3
+    gc_inputs = (
+        torch.randn(n_gc, b_gc, 4 * d_gc, dtype=torch.float64, requires_grad=True),
+        torch.randn(n_gc, b_gc, h_gc, dtype=torch.float64, requires_grad=True),
+        torch.rand(n_gc, b_gc, 1, dtype=torch.float64).clamp(0.05, 1.5).requires_grad_(True),
+        torch.randn(b_gc, d_gc, dtype=torch.float64, requires_grad=True),
+        torch.randn(b_gc, d_gc, dtype=torch.float64, requires_grad=True),
+        torch.randn(4 * d_gc, d_gc, dtype=torch.float64, requires_grad=True),
+        torch.randn(h_gc, d_gc, dtype=torch.float64, requires_grad=True),
+        torch.randn(4 * d_gc, h_gc, dtype=torch.float64, requires_grad=True),
+        torch.randn(4 * d_gc, dtype=torch.float64, requires_grad=True),
+    )
+    assert torch.autograd.gradcheck(_FastCfCMixedFn.apply, gc_inputs, eps=1e-6, atol=1e-4, rtol=1e-4)
 
 

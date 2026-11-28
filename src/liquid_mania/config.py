@@ -80,6 +80,8 @@ class TrainConfig:
     grad_clip: float = 1.0
     amp_dtype: str = "bf16"
     grad_checkpoint_encoder: bool = True
+    grad_checkpoint_encoder_layers: int | None = None
+    compile_encoder: bool = False
     mirror_aug_prob: float = 0.5
     cond_dropout_prob: float = 0.2
     frame_jitter_prob: float = 0.5

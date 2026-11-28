@@ -199,10 +199,12 @@ class HybridLiquidEncoder(nn.Module):
         n_kv_heads: int = 2,
         dropout: float = 0.1,
         grad_checkpoint: bool = False,
+        grad_checkpoint_layers: int | None = None,
     ) -> None:
         super().__init__()
         self.downsample_factor = downsample_factor
         self.grad_checkpoint = bool(grad_checkpoint)
+        self.grad_checkpoint_layers = grad_checkpoint_layers
         dilations = conv_dilations or [2**i for i in range(n_conv_layers)]
 
         self.stem_proj = nn.Linear(audio_dim, d_model)
@@ -252,8 +254,11 @@ class HybridLiquidEncoder(nn.Module):
 
         local_feat = x
         use_ckpt = self.grad_checkpoint and self.training and torch.is_grad_enabled()
-        for block in self.conv_blocks:
-            if use_ckpt:
+        ckpt_limit = (
+            len(self.conv_blocks) if self.grad_checkpoint_layers is None else int(self.grad_checkpoint_layers)
+        )
+        for idx, block in enumerate(self.conv_blocks):
+            if use_ckpt and idx < ckpt_limit:
                 local_feat = grad_checkpoint(block, local_feat, cond_emb, frame_mask, use_reentrant=False)
             else:
                 local_feat = block(local_feat, cond_emb, frame_mask)

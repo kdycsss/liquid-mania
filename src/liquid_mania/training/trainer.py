@@ -88,6 +88,17 @@ class Trainer:
         self.ema = ModelEMA(self.model, decay=self.tcfg.ema_decay) if self.tcfg.ema_decay > 0.0 else None
         if self.tcfg.grad_checkpoint_encoder and hasattr(self.model, "encoder"):
             self.model.encoder.grad_checkpoint = True
+            self.model.encoder.grad_checkpoint_layers = self.tcfg.grad_checkpoint_encoder_layers
+        if (
+            self.device.type == "cuda"
+            and self.tcfg.compile_encoder
+            and hasattr(self.model, "encoder")
+            and hasattr(self.model.encoder, "compile")
+        ):
+            try:
+                self.model.encoder.compile(dynamic=True)
+            except Exception as exc:
+                print(f"[WARN] torch.compile(encoder) failed ({exc}); continuing eager.", flush=True)
 
         adamw_kwargs: dict[str, Any] = {
             "lr": self.tcfg.lr,
