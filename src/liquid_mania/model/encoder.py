@@ -79,6 +79,7 @@ class GatedShortConvBlock(nn.Module):
         self.norm1 = RMSNorm(d_model)
         self.film = FiLM(d_cond, d_model)
         self.in_proj = nn.Linear(d_model, d_model * 2, bias=False)
+        self._needs_trim = kernel_size % 2 == 0
         padding = (kernel_size - 1) * dilation // 2
         self.dw_conv = nn.Conv1d(
             d_model,
@@ -105,7 +106,7 @@ class GatedShortConvBlock(nn.Module):
         gate, val = self.in_proj(h).chunk(2, dim=-1)
         conv_in = (F.silu(gate) * val).transpose(1, 2)
         conv_out = self.dw_conv(conv_in).transpose(1, 2)
-        if conv_out.shape[1] > x.shape[1]:
+        if self._needs_trim and conv_out.shape[1] > x.shape[1]:
             conv_out = conv_out[:, : x.shape[1], :]
         x = x + self.drop(self.out_proj(conv_out))
         x = x + self.drop(self.mlp(self.norm2(x)))
@@ -286,6 +287,10 @@ class HybridLiquidEncoder(nn.Module):
 
     def compile_conv_blocks(self, **compile_kwargs: Any) -> None:
         """Compile the full conv_blocks stack as one graph with checkpointing inside."""
+        try:
+            torch._dynamo.config.cache_size_limit = max(int(torch._dynamo.config.cache_size_limit), 64)
+        except Exception:
+            pass
         self._compiled_conv_blocks = torch.compile(self._forward_conv_blocks, **compile_kwargs)
 
     def _forward_macro_bicfc(
@@ -354,12 +359,20 @@ class HybridLiquidEncoder(nn.Module):
             x = x * frame_mask.unsqueeze(-1).to(x.dtype)
 
         if self._compiled_conv_blocks is not None:
-            try:
-                torch._dynamo.mark_dynamic(x, 1)
-                if frame_mask is not None:
-                    torch._dynamo.mark_dynamic(frame_mask, 1)
-            except Exception:
-                pass
+            maybe_mark = getattr(torch._dynamo, "maybe_mark_dynamic", None)
+            if maybe_mark is not None:
+                try:
+                    if bsz > 1:
+                        maybe_mark(x, 0)
+                        maybe_mark(cond_emb, 0)
+                        if frame_mask is not None:
+                            maybe_mark(frame_mask, 0)
+                    if seq_len > 1:
+                        maybe_mark(x, 1)
+                        if frame_mask is not None:
+                            maybe_mark(frame_mask, 1)
+                except Exception:
+                    pass
             local_feat = self._compiled_conv_blocks(x, cond_emb, frame_mask)
         else:
             local_feat = self._forward_conv_blocks(x, cond_emb, frame_mask)

@@ -9,6 +9,7 @@ import torch
 from liquid_mania.config import load_yaml_config
 from liquid_mania.data.dataset import LiquidManiaDataset, collate_mania_batch
 from liquid_mania.model.cfc_decoder import LiquidHawkesTimeHead, gather_continuous
+from liquid_mania.model.encoder import HybridLiquidEncoder
 from liquid_mania.model.liquid_mania_net import HybridLiquidManiaNet
 from liquid_mania.protocol.schema import STATE_LN_HEAD, STATE_LN_TAIL, STATE_TAP
 from liquid_mania.protocol.timing import estimate_timing_from_logits
@@ -233,3 +234,37 @@ def test_subframe_parabolic_beat_refinement_accuracy() -> None:
     assert len(tps) >= 1
     est_bpm = 60000.0 / tps[0].beat_length
     assert abs(est_bpm - (60000.0 / 373.5)) < 0.5
+
+
+def test_compiled_encoder_varying_lengths_no_constraint_violation() -> None:
+    torch.manual_seed(0)
+    enc = HybridLiquidEncoder(
+        audio_dim=32,
+        d_cond=16,
+        d_model=32,
+        n_conv_layers=2,
+        conv_dilations=[1, 2],
+        conv_kernel_size=5,
+        downsample_factor=16,
+        n_gqa_layers=1,
+        n_heads=4,
+        n_kv_heads=2,
+        dropout=0.0,
+        grad_checkpoint=True,
+        grad_checkpoint_layers=2,
+        use_timing_input=True,
+        encoder_bicfc=True,
+    )
+    enc.compile_conv_blocks(dynamic=True, backend="aot_eager")
+    enc.train()
+
+    for bsz, seq_len in ((2, 128), (2, 192), (1, 96)):
+        audio = torch.randn(bsz, seq_len, 32, requires_grad=True)
+        cond_emb = torch.randn(bsz, 16, requires_grad=True)
+        frame_mask = torch.ones(bsz, seq_len, dtype=torch.bool)
+        timing_in = torch.zeros(bsz, seq_len, 3)
+        out = enc(audio, cond_emb, frame_mask=frame_mask, timing_in=timing_in)
+        assert out.shape == (bsz, seq_len, 32)
+        assert torch.isfinite(out).all()
+        out.mean().backward()
+        enc.zero_grad(set_to_none=True)
