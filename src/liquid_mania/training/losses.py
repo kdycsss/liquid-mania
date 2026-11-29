@@ -85,7 +85,9 @@ class LiquidManiaLoss(nn.Module):
         # Stage A frame losses
         onset_logits = outputs["onset_logits"].float()
         onset_target = batch["onset_target"].float()
-        onset_loss = soft_binary_focal_loss(onset_logits, onset_target, mask=frame_mask)
+        onset_loss = soft_binary_focal_loss(
+            onset_logits, onset_target, mask=frame_mask, alpha=self.cfg.onset_focal_alpha
+        )
 
         # Stage A 2-second windowed onset density/count alignment
         t_len = onset_logits.shape[1]
@@ -113,13 +115,19 @@ class LiquidManiaLoss(nn.Module):
         ).sum() / f_denom
 
         zero_scalar = onset_loss * 0.0
-        if "beat_logits" in outputs and "beat_target" in batch:
-            beat_loss = soft_binary_focal_loss(outputs["beat_logits"].float(), batch["beat_target"].float(), mask=frame_mask)
+        beat_mask = frame_mask
+        if self.cfg.timing_input_dropout_prob > 0.0 and "timing_dropped" in batch:
+            beat_mask = frame_mask & batch["timing_dropped"].unsqueeze(-1)
+
+        if "beat_logits" in outputs and "beat_target" in batch and beat_mask.any():
+            beat_loss = soft_binary_focal_loss(outputs["beat_logits"].float(), batch["beat_target"].float(), mask=beat_mask)
         else:
             beat_loss = zero_scalar
 
-        if "downbeat_logits" in outputs and "downbeat_target" in batch:
-            downbeat_loss = soft_binary_focal_loss(outputs["downbeat_logits"].float(), batch["downbeat_target"].float(), mask=frame_mask)
+        if "downbeat_logits" in outputs and "downbeat_target" in batch and beat_mask.any():
+            downbeat_loss = soft_binary_focal_loss(
+                outputs["downbeat_logits"].float(), batch["downbeat_target"].float(), mask=beat_mask
+            )
         else:
             downbeat_loss = zero_scalar
 
@@ -134,6 +142,28 @@ class LiquidManiaLoss(nn.Module):
             ).sum() / f_denom
         else:
             local_diff_loss = zero_scalar
+
+        if "section_energy_pred" in outputs and "section_energy_target" in batch:
+            section_energy_loss = (
+                F.smooth_l1_loss(
+                    outputs["section_energy_pred"].float(),
+                    batch["section_energy_target"].float(),
+                    reduction="none",
+                )
+                * f_mask_f
+            ).sum() / f_denom
+        else:
+            section_energy_loss = zero_scalar
+
+        if "section_boundary_logits" in outputs and "section_boundary_target" in batch:
+            section_boundary_loss = soft_binary_focal_loss(
+                outputs["section_boundary_logits"].float(),
+                batch["section_boundary_target"].float(),
+                mask=frame_mask,
+                alpha=0.75,
+            )
+        else:
+            section_boundary_loss = zero_scalar
 
         # Stage B lane classification loss (masked by state machine legality & active keycount)
         lane_logits = outputs["lane_logits"].float()
@@ -162,6 +192,34 @@ class LiquidManiaLoss(nn.Module):
         else:
             ce_per = lane_logits.sum() * 0.0
 
+        tpp_loss = outputs["tpp_nll"].float() if "tpp_nll" in outputs else zero_scalar
+
+        if "stem_focus_logits" in outputs and "stem_focus_target" in batch and event_mask.any():
+            stem_logits = outputs["stem_focus_logits"].float()
+            log_p_stem = F.log_softmax(stem_logits, dim=-1)
+            tgt_stem = batch["stem_focus_target"].float().clamp(min=1e-6)
+            tgt_stem = tgt_stem / tgt_stem.sum(dim=-1, keepdim=True)
+            kl_ev = F.kl_div(log_p_stem, tgt_stem, reduction="none").sum(dim=-1)
+            stem_focus_loss = (kl_ev * event_mask.float()).sum() / event_mask.float().sum().clamp(min=1.0)
+
+            if n_len > 1:
+                p_stem = F.softmax(stem_logits, dim=-1).clamp(min=1e-6)
+                sym_kl = 0.5 * (
+                    (p_stem[:, 1:] * (log_p_stem[:, 1:] - log_p_stem[:, :-1])).sum(dim=-1)
+                    + (p_stem[:, :-1] * (log_p_stem[:, :-1] - log_p_stem[:, 1:])).sum(dim=-1)
+                )
+                pair_valid = (event_mask[:, 1:] & event_mask[:, :-1]).float()
+                if "section_boundary_target" in batch:
+                    f_next = batch["frame_idx"][:, 1:].long().clamp(0, max(0, t_len - 1))
+                    bnd_next = torch.gather(batch["section_boundary_target"].float(), 1, f_next)
+                    pair_valid = pair_valid * (1.0 - bnd_next).clamp(0.0, 1.0)
+                stem_consistency_loss = (sym_kl * pair_valid).sum() / pair_valid.sum().clamp(min=1.0)
+            else:
+                stem_consistency_loss = zero_scalar
+        else:
+            stem_focus_loss = zero_scalar
+            stem_consistency_loss = zero_scalar
+
         w = self.cfg.loss_weights
         total = (
             w.onset * onset_loss
@@ -172,6 +230,11 @@ class LiquidManiaLoss(nn.Module):
             + w.downbeat * downbeat_loss
             + w.local_diff * local_diff_loss
             + w.lane * ce_per
+            + w.tpp * tpp_loss
+            + w.section_energy * section_energy_loss
+            + w.section_boundary * section_boundary_loss
+            + w.stem_focus * stem_focus_loss
+            + w.stem_consistency * stem_consistency_loss
         )
 
         # Non-differentiable diagnostics kept as 0-d tensors to avoid per-step GPU sync stalls
@@ -200,6 +263,11 @@ class LiquidManiaLoss(nn.Module):
             "loss_downbeat": downbeat_loss.detach(),
             "loss_local_diff": local_diff_loss.detach(),
             "loss_lane": ce_per.detach(),
+            "loss_tpp": tpp_loss.detach(),
+            "loss_section_energy": section_energy_loss.detach(),
+            "loss_section_boundary": section_boundary_loss.detach(),
+            "loss_stem_focus": stem_focus_loss.detach(),
+            "loss_stem_consistency": stem_consistency_loss.detach(),
             "lane_acc": acc,
             "chord_mae": chord_err,
             "fast_jack_rate": same_jack,

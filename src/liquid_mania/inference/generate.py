@@ -69,9 +69,16 @@ def build_argparser() -> argparse.ArgumentParser:
     parser.add_argument("--timing-mode", choices=["auto", "beat_this", "native", "manual"], default="auto", help="Timing estimation strategy (auto tries Beat This!, falls back to native Stage A head).")
     parser.add_argument("--bpm", type=float, default=None, help="Optional manual song BPM override (implies manual timing).")
     parser.add_argument("--offset-ms", type=float, default=0.0, help="Manual first beat offset in ms (used with --bpm or manual mode).")
-    parser.add_argument("--snap-divisor", type=int, default=4, help="Beat snap divisor (0 disables snapping).")
+    parser.add_argument("--snap-divisor", type=int, default=4, help="Beat snap divisor (4=1/4, 12=1/4+1/3, 24=1/4+1/3+1/8, 0 disables).")
+    parser.add_argument("--onset-mode", choices=["grid", "raw"], default="grid", help="Onset selection strategy (grid=hierarchical beat-grid prominence, raw=legacy peaks+snap).")
     parser.add_argument("--onset-threshold", type=float, default=0.35, help="Stage A onset threshold.")
-    parser.add_argument("--temperature", type=float, default=0.9, help="Sampling temperature (0 for greedy).")
+    parser.add_argument("--adaptive-delta", type=float, default=0.02, help="Local prominence delta over baseline for grid onset picking.")
+    parser.add_argument("--temperature", type=float, default=0.9, help="Lane sampling temperature (0 for greedy).")
+    parser.add_argument("--time-temperature", type=float, default=0.5, help="Continuous inter-event timing temperature (v2 Liquid Hawkes).")
+    parser.add_argument("--cfg-scale", type=float, default=1.5, help="Classifier-Free Guidance scale (v2 models, 1.0 disables).")
+    parser.add_argument("--debias-strength", type=float, default=1.0, help="Log-class-weight prior debias strength (1.0 cancels training class_weights).")
+    parser.add_argument("--no-debias", action="store_true", help="Disable Bayes prior debiasing against training class_weights.")
+    parser.add_argument("--allow-empty-veto", action="store_true", help="Allow Stage B decoder to emit all-empty rows to filter false onset peaks.")
     parser.add_argument("--title", type=str, default=None, help="Beatmap title metadata.")
     parser.add_argument("--artist", type=str, default="Unknown", help="Beatmap artist metadata.")
     parser.add_argument("--no-ema", action="store_true", help="Load raw model_state instead of ema_state from checkpoint.")
@@ -92,6 +99,15 @@ def main(argv: list[str] | None = None) -> Path:
     model = HybridLiquidManiaNet(cfg.protocol, cfg.model).to(device)
     if args.checkpoint is not None:
         ckpt = torch.load(args.checkpoint, map_location=device, weights_only=False)
+        if isinstance(ckpt, dict) and "project_config" in ckpt and args.config is None:
+            from ..config import LossWeightsConfig, ModelConfig, ProtocolConfig, TrainConfig, _merge_dataclass
+            raw_pc = ckpt["project_config"]
+            cfg = ProjectConfig(
+                protocol=_merge_dataclass(ProtocolConfig, raw_pc.get("protocol")),
+                model=_merge_dataclass(ModelConfig, raw_pc.get("model")),
+                train=_merge_dataclass(TrainConfig, raw_pc.get("train")),
+            )
+            model = HybridLiquidManiaNet(cfg.protocol, cfg.model).to(device)
         if isinstance(ckpt, dict) and ("ema_state" in ckpt or "model_state" in ckpt):
             state = ckpt["model_state"] if (args.no_ema or "ema_state" not in ckpt) else ckpt["ema_state"]
         else:
@@ -126,6 +142,12 @@ def main(argv: list[str] | None = None) -> Path:
         device=device_str,
     )
 
+    class_weights = [
+        cfg.train.empty_class_weight,
+        1.0,
+        cfg.train.ln_head_class_weight,
+        cfg.train.ln_tail_class_weight,
+    ]
     gen = model.generate_from_features(
         audio_feat=audio_feat,
         cond_vec=cond.vector.to(device),
@@ -136,6 +158,13 @@ def main(argv: list[str] | None = None) -> Path:
         offset_ms=args.offset_ms,
         snap_divisor=args.snap_divisor,
         timing_points=tps_in,
+        enforce_non_empty=not args.allow_empty_veto,
+        class_weights=None if args.no_debias else class_weights,
+        debias_strength=0.0 if args.no_debias else args.debias_strength,
+        onset_mode=args.onset_mode,
+        adaptive_delta=args.adaptive_delta,
+        cfg_scale=args.cfg_scale,
+        time_temperature=args.time_temperature,
     )
 
     tps = gen["timing_points"]

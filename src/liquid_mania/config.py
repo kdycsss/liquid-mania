@@ -38,13 +38,18 @@ class ModelConfig:
     conv_dilations: list[int] = field(default_factory=lambda: [1, 2, 4, 8, 16, 32])
     conv_kernel_size: int = 5
     downsample_factor: int = 16
+    use_timing_input: bool = False
+    encoder_bicfc: bool = False
+    use_section_heads: bool = False
     n_gqa_layers: int = 2
     n_heads: int = 8
     n_kv_heads: int = 2
     d_cfc: int = 256
     cfc_layers: int = 2
     cfc_mixed_memory: bool = True
+    use_continuous_time: bool = False
     lookahead_offsets: list[int] = field(default_factory=lambda: [0, 5, 15, 40])
+    beat_lookahead_offsets: list[float] = field(default_factory=list)
     event_gqa_layers: int = 1
     event_gqa_heads: int = 8
     event_gqa_kv_heads: int = 2
@@ -52,6 +57,8 @@ class ModelConfig:
     motif_min_gap: int = 16
     motif_heads: int = 4
     d_lane_ar: int = 64
+    hawkes_dim: int = 64
+    hawkes_quad_points: int = 16
     dropout: float = 0.1
 
 
@@ -65,6 +72,11 @@ class LossWeightsConfig:
     downbeat: float = 0.5
     local_diff: float = 0.3
     lane: float = 1.0
+    tpp: float = 0.0
+    section_energy: float = 0.0
+    section_boundary: float = 0.0
+    stem_focus: float = 0.0
+    stem_consistency: float = 0.0
 
 
 @dataclass
@@ -87,6 +99,10 @@ class TrainConfig:
     frame_jitter_prob: float = 0.5
     spec_augment_prob: float = 0.3
     time_stretch_prob: float = 0.25
+    timing_input_dropout_prob: float = 0.0
+    sharp_onset_sigma: float | None = None
+    onset_focal_alpha: float = 0.75
+    compute_section_and_stem_targets: bool = False
     max_frames: int = 18000
     max_events: int = 2500
     num_workers: int = 2

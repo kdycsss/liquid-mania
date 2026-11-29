@@ -8,9 +8,11 @@ from typing import Any
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from ncps.torch import CfC
 from torch.utils.checkpoint import checkpoint as grad_checkpoint
 
 from .conditioning import FiLM
+from .fast_cfc import can_use_fast_cfc, fast_cfc_forward
 
 
 class RMSNorm(nn.Module):
@@ -184,7 +186,7 @@ class SparseGQABlock(nn.Module):
 
 
 class HybridLiquidEncoder(nn.Module):
-    """Bidirectional LFM2-style Conv Backbone + 16x Downsampled Sparse RoPE-GQA."""
+    """Bidirectional LFM2-style Conv Backbone + optional Macro BiCfC + 16x Downsampled Sparse RoPE-GQA."""
 
     def __init__(
         self,
@@ -201,15 +203,20 @@ class HybridLiquidEncoder(nn.Module):
         dropout: float = 0.1,
         grad_checkpoint: bool = False,
         grad_checkpoint_layers: int | None = None,
+        use_timing_input: bool = False,
+        encoder_bicfc: bool = False,
     ) -> None:
         super().__init__()
         self.downsample_factor = downsample_factor
         self.grad_checkpoint = bool(grad_checkpoint)
         self.grad_checkpoint_layers = grad_checkpoint_layers
+        self.use_timing_input = bool(use_timing_input)
+        self.encoder_bicfc = bool(encoder_bicfc)
         self._compiled_conv_blocks: Any = None
         dilations = conv_dilations or [2**i for i in range(n_conv_layers)]
 
-        self.stem_proj = nn.Linear(audio_dim, d_model)
+        in_dim = audio_dim + (3 if self.use_timing_input else 0)
+        self.stem_proj = nn.Linear(in_dim, d_model)
         self.stem_conv = nn.Conv1d(d_model, d_model, kernel_size=5, padding=2, groups=d_model)
         self.stem_norm = RMSNorm(d_model)
 
@@ -225,6 +232,25 @@ class HybridLiquidEncoder(nn.Module):
                 for i in range(n_conv_layers)
             ]
         )
+
+        if self.encoder_bicfc:
+            self.macro_cfc_fwd = CfC(
+                input_size=d_model,
+                units=d_model,
+                return_sequences=True,
+                batch_first=True,
+                mixed_memory=True,
+            )
+            self.macro_cfc_bwd = CfC(
+                input_size=d_model,
+                units=d_model,
+                return_sequences=True,
+                batch_first=True,
+                mixed_memory=True,
+            )
+            self.macro_cfc_proj = nn.Linear(d_model * 2, d_model)
+            self.macro_cfc_norm = RMSNorm(d_model)
+            self.macro_drop = nn.Dropout(dropout)
 
         self.gqa_blocks = nn.ModuleList(
             [
@@ -262,25 +288,83 @@ class HybridLiquidEncoder(nn.Module):
         """Compile the full conv_blocks stack as one graph with checkpointing inside."""
         self._compiled_conv_blocks = torch.compile(self._forward_conv_blocks, **compile_kwargs)
 
+    def _forward_macro_bicfc(
+        self,
+        global_feat: torch.Tensor,
+        ds_mask: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """Run bidirectional continuous-time CfC along the 16x macro sequence."""
+        bsz, t_ds, d_model = global_feat.shape
+        if t_ds == 0:
+            return global_feat
+        orig_dtype = global_feat.dtype
+        ts = torch.full((bsz, t_ds, d_model), 0.16, device=global_feat.device, dtype=torch.float32)
+
+        def _run_cfc(mod: CfC, seq: torch.Tensor) -> torch.Tensor:
+            if can_use_fast_cfc(mod):
+                out, _ = fast_cfc_forward(mod, seq, timespans=ts)
+            else:
+                out, _ = mod(seq, timespans=ts)
+            return out
+
+        h_f32 = global_feat.float()
+        with torch.amp.autocast(device_type=h_f32.device.type, enabled=False):
+            out_f = _run_cfc(self.macro_cfc_fwd, h_f32)
+            if ds_mask is None:
+                rev_in = torch.flip(h_f32, dims=[1])
+                out_b = torch.flip(_run_cfc(self.macro_cfc_bwd, rev_in), dims=[1])
+            else:
+                lengths = ds_mask.long().sum(dim=1).clamp(min=1)
+                pos = torch.arange(t_ds, device=h_f32.device).unsqueeze(0)
+                rev_idx = (lengths.unsqueeze(1) - 1 - pos).clamp(min=0, max=t_ds - 1)
+                valid = pos < lengths.unsqueeze(1)
+                rev_in = torch.gather(h_f32, 1, rev_idx.unsqueeze(-1).expand(-1, -1, d_model))
+                rev_in = rev_in * valid.unsqueeze(-1).to(rev_in.dtype)
+                out_b_rev = _run_cfc(self.macro_cfc_bwd, rev_in)
+                out_b = torch.gather(out_b_rev, 1, rev_idx.unsqueeze(-1).expand(-1, -1, d_model))
+                out_b = out_b * ds_mask.unsqueeze(-1).to(out_b.dtype)
+
+        fused = self.macro_cfc_proj(torch.cat([out_f.to(orig_dtype), out_b.to(orig_dtype)], dim=-1))
+        out = self.macro_cfc_norm(global_feat + self.macro_drop(fused))
+        if ds_mask is not None:
+            out = out * ds_mask.unsqueeze(-1).to(orig_dtype)
+        return out
+
     def forward(
         self,
         audio_feat: torch.Tensor,
         cond_emb: torch.Tensor,
         frame_mask: torch.Tensor | None = None,
+        timing_in: torch.Tensor | None = None,
     ) -> torch.Tensor:
         bsz, seq_len, _ = audio_feat.shape
-        x = self.stem_proj(audio_feat)
+        if self.use_timing_input:
+            if timing_in is None:
+                t_feat = torch.zeros(bsz, seq_len, 3, device=audio_feat.device, dtype=audio_feat.dtype)
+            else:
+                t_feat = timing_in[:, :seq_len, :3].to(device=audio_feat.device, dtype=audio_feat.dtype)
+            proj_in = torch.cat([audio_feat, t_feat], dim=-1)
+        else:
+            proj_in = audio_feat
+
+        x = self.stem_proj(proj_in)
         x = x + self.stem_conv(x.transpose(1, 2)).transpose(1, 2)
         x = self.stem_norm(x)
         if frame_mask is not None:
             x = x * frame_mask.unsqueeze(-1).to(x.dtype)
 
         if self._compiled_conv_blocks is not None:
+            try:
+                torch._dynamo.mark_dynamic(x, 1)
+                if frame_mask is not None:
+                    torch._dynamo.mark_dynamic(frame_mask, 1)
+            except Exception:
+                pass
             local_feat = self._compiled_conv_blocks(x, cond_emb, frame_mask)
         else:
             local_feat = self._forward_conv_blocks(x, cond_emb, frame_mask)
 
-        # Downsample for global structure GQA
+        # Downsample for global structure BiCfC + GQA
         ds = self.downsample_factor
         if seq_len >= ds:
             pad_len = (ds - (seq_len % ds)) % ds
@@ -294,6 +378,9 @@ class HybridLiquidEncoder(nn.Module):
         else:
             global_feat = local_feat.mean(dim=1, keepdim=True)
             ds_mask = torch.ones(bsz, 1, device=audio_feat.device, dtype=torch.bool)
+
+        if self.encoder_bicfc:
+            global_feat = self._forward_macro_bicfc(global_feat, ds_mask)
 
         for gqa in self.gqa_blocks:
             global_feat = gqa(global_feat, ds_mask)

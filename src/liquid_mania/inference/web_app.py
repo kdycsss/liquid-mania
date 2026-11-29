@@ -1,0 +1,192 @@
+"""FastAPI Web GUI server for Liquid-Mania interactive 4K beatmap generation."""
+
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+import json
+import os
+from pathlib import Path
+import shutil
+import threading
+import time
+from typing import Any
+import uuid
+
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse
+import uvicorn
+
+from .service import DEFAULT_MMA_DIR, InferenceEngine
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+
+@dataclass
+class _JobState:
+    job_id: str
+    status: str = "queued"
+    stage: str = "queued"
+    message: str = "等待处理..."
+    created_at: float = field(default_factory=time.time)
+    result: dict[str, Any] | None = None
+    error: str | None = None
+
+
+def create_app(engine: InferenceEngine) -> FastAPI:
+    """Create the FastAPI Web GUI application wrapping an InferenceEngine."""
+    app = FastAPI(title="Liquid-Mania 4K Studio", version="0.1.0")
+    jobs: dict[str, _JobState] = {}
+    jobs_lock = threading.Lock()
+    executor = ThreadPoolExecutor(max_workers=1)
+
+    @app.get("/", response_class=HTMLResponse)
+    def index() -> HTMLResponse:
+        html_path = STATIC_DIR / "index.html"
+        if not html_path.exists():
+            raise HTTPException(status_code=500, detail="index.html not found")
+        return HTMLResponse(html_path.read_text(encoding="utf-8"))
+
+    @app.get("/api/info")
+    def api_info() -> dict[str, Any]:
+        return engine.get_system_info()
+
+    @app.post("/api/generate")
+    async def api_generate(
+        audio: UploadFile | None = File(default=None),
+        audio_path: str = Form(default=""),
+        params_json: str = Form(default="{}"),
+    ) -> dict[str, Any]:
+        try:
+            params = json.loads(params_json) if params_json else {}
+            if not isinstance(params, dict):
+                raise ValueError("params_json must be a JSON object")
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid params_json: {exc}") from exc
+
+        job_id = uuid.uuid4().hex[:12]
+        job_dir = engine.output_dir / job_id
+        job_dir.mkdir(parents=True, exist_ok=True)
+
+        if audio is not None and audio.filename:
+            raw_name = Path(audio.filename).name
+            src_path = job_dir / f"upload_{raw_name}"
+            with src_path.open("wb") as f:
+                shutil.copyfileobj(audio.file, f)
+            if not params.get("title"):
+                params["title"] = Path(raw_name).stem
+        elif audio_path.strip():
+            src_path = Path(audio_path.strip().strip('"'))
+            if not src_path.exists():
+                raise HTTPException(status_code=400, detail=f"Local audio file not found: {src_path}")
+        else:
+            raise HTTPException(status_code=400, detail="Please upload an audio file or provide audio_path.")
+
+        params["job_id"] = job_id
+        job = _JobState(job_id=job_id, status="queued", stage="queued", message="已进入推理队列...")
+        with jobs_lock:
+            jobs[job_id] = job
+
+        def _update(stage: str, msg: str) -> None:
+            with jobs_lock:
+                j = jobs[job_id]
+                j.status = "running"
+                j.stage = stage
+                j.message = msg
+
+        def _worker() -> None:
+            try:
+                _update("starting", "正在初始化推理任务...")
+                res = engine.generate(src_path, params=params, progress_cb=_update)
+                # Remove temporary uploaded duplicate if copied cleanly to sanitized filename
+                if src_path.name.startswith("upload_") and src_path.resolve() != Path(res["audio_path"]).resolve():
+                    src_path.unlink(missing_ok=True)
+                with jobs_lock:
+                    j = jobs[job_id]
+                    j.status = "done"
+                    j.stage = "done"
+                    j.message = f"生成完成（耗时 {res['total_sec']}s）"
+                    j.result = res
+            except Exception as exc:
+                with jobs_lock:
+                    j = jobs[job_id]
+                    j.status = "error"
+                    j.stage = "error"
+                    j.message = str(exc)
+                    j.error = str(exc)
+
+        executor.submit(_worker)
+        return {"job_id": job_id, "status": "queued"}
+
+    @app.get("/api/jobs/{job_id}")
+    def api_job_status(job_id: str) -> dict[str, Any]:
+        with jobs_lock:
+            job = jobs.get(job_id)
+            if job is None:
+                raise HTTPException(status_code=404, detail="Job not found")
+            return {
+                "job_id": job.job_id,
+                "status": job.status,
+                "stage": job.stage,
+                "message": job.message,
+                "error": job.error,
+                "result": job.result,
+            }
+
+    def _get_done_job(job_id: str) -> dict[str, Any]:
+        with jobs_lock:
+            job = jobs.get(job_id)
+        if job is None or job.status != "done" or job.result is None:
+            raise HTTPException(status_code=404, detail="Completed job not found")
+        return job.result
+
+    @app.get("/api/outputs/{job_id}/osz")
+    def api_download_osz(job_id: str) -> FileResponse:
+        res = _get_done_job(job_id)
+        return FileResponse(res["osz_path"], filename=res["osz_filename"], media_type="application/octet-stream")
+
+    @app.get("/api/outputs/{job_id}/osu")
+    def api_download_osu(job_id: str) -> FileResponse:
+        res = _get_done_job(job_id)
+        return FileResponse(res["osu_path"], filename=res["osu_filename"], media_type="text/plain; charset=utf-8")
+
+    @app.get("/api/outputs/{job_id}/audio")
+    def api_stream_audio(job_id: str) -> FileResponse:
+        res = _get_done_job(job_id)
+        return FileResponse(res["audio_path"], filename=res["audio_filename"])
+
+    return app
+
+
+def build_argparser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="Run the Liquid-Mania 4K Web GUI inference studio.")
+    p.add_argument("--config", type=Path, default=Path("configs/model_4k_stems.yaml"))
+    p.add_argument("--checkpoint-dir", type=Path, default=Path(r"E:\liquid_mania_eval\checkpoints"))
+    p.add_argument("--output-dir", type=Path, default=Path(r"E:\liquid_mania_eval\outputs"))
+    p.add_argument("--torch-home", type=Path, default=Path(r"E:\liquid_mania_eval\torch_cache"))
+    p.add_argument("--mma-dir", type=Path, default=DEFAULT_MMA_DIR)
+    p.add_argument("--device", type=str, default="auto")
+    p.add_argument("--host", type=str, default="127.0.0.1")
+    p.add_argument("--port", type=int, default=7860)
+    return p
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = build_argparser().parse_args(argv)
+    if args.torch_home is not None:
+        args.torch_home.mkdir(parents=True, exist_ok=True)
+        os.environ.setdefault("TORCH_HOME", str(args.torch_home))
+    engine = InferenceEngine(
+        config_path=args.config,
+        checkpoint_dir=args.checkpoint_dir,
+        output_dir=args.output_dir,
+        device=args.device,
+        mma_dir=args.mma_dir,
+    )
+    app = create_app(engine)
+    uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+
+
+if __name__ == "__main__":
+    main()

@@ -25,6 +25,7 @@ dev = [
 
 [project.scripts]
 liquid-mania-gen = "liquid_mania.inference.generate:main"
+liquid-mania-web = "liquid_mania.inference.web_app:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

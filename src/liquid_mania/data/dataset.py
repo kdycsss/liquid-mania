@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import math
 from collections import OrderedDict
 from collections.abc import Iterator, Sequence
 from pathlib import Path
 import random
 from typing import Any
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 from torch.utils.data import Dataset, Sampler, Subset
@@ -15,6 +17,121 @@ from torch.utils.data import Dataset, Sampler, Subset
 from ..protocol.audio_features import dequantize_audio_int8
 from ..protocol.events import apply_condition_dropout
 from .shard_io import load_shard_index, read_shard
+
+
+def _splat_sharp_onsets(
+    frame_positions: torch.Tensor,
+    num_frames: int,
+    sigma_frames: float,
+) -> torch.Tensor:
+    """Render soft Gaussian peaks at continuous fractional frame positions."""
+    arr = torch.zeros(num_frames, dtype=torch.float32)
+    if num_frames <= 0 or frame_positions.numel() == 0:
+        return arr
+    sig = max(0.2, float(sigma_frames))
+    radius = int(math.ceil(3.0 * sig))
+    pos_np = frame_positions.detach().cpu().numpy()
+    out_np = np.zeros(num_frames, dtype=np.float32)
+    for f_pos in pos_np:
+        c = int(round(float(f_pos)))
+        lo = max(0, c - radius)
+        hi = min(num_frames, c + radius + 1)
+        if hi > lo:
+            idx = np.arange(lo, hi, dtype=np.float32)
+            k = np.exp(-0.5 * ((idx - float(f_pos)) / sig) ** 2).astype(np.float32)
+            out_np[lo:hi] = np.maximum(out_np[lo:hi], k)
+    return torch.from_numpy(out_np)
+
+
+def _compute_section_and_stem_targets(
+    audio_feat: torch.Tensor,
+    event_time_sec: torch.Tensor,
+    lane_states: torch.Tensor,
+    local_diff_target: torch.Tensor,
+    num_frames: int,
+    fps: float = 100.0,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Derive 100Hz section energy/boundary curves and per-event 4-stem focus weights without shard reprocessing."""
+    n_ev = int(event_time_sec.shape[0])
+    if num_frames <= 0:
+        return (
+            torch.zeros(0, dtype=torch.float32),
+            torch.zeros(0, dtype=torch.float32),
+            torch.full((n_ev, 4), 0.25, dtype=torch.float32),
+        )
+
+    # 1. Event-rate smoothed 4s activity envelope blended with MMA local difficulty
+    imp = torch.zeros(num_frames, dtype=torch.float32)
+    if n_ev > 0:
+        f_idx = torch.round(event_time_sec * fps).long().clamp(0, num_frames - 1)
+        active = ((lane_states == 1) | (lane_states == 2) | (lane_states == 3)).sum(dim=-1).float().clamp(min=1.0)
+        imp.index_add_(0, f_idx, active)
+
+    win = min(num_frames, max(1, int(round(4.0 * fps))))
+    pad_l = win // 2
+    pad_r = win - 1 - pad_l
+    rate = F.avg_pool1d(F.pad(imp.view(1, 1, -1), (pad_l, pad_r), mode="replicate"), kernel_size=win, stride=1).view(-1)
+    rate_p95 = float(torch.quantile(rate, 0.95).item()) if rate.numel() > 16 else float(rate.max().item())
+    rate_norm = (rate / max(1e-4, rate_p95)).clamp(0.0, 1.0)
+    diff_norm = (local_diff_target.float() * 20.0 / 16.0).clamp(0.0, 1.0)
+    section_energy = (0.65 * rate_norm + 0.35 * diff_norm).clamp(0.0, 1.0)
+
+    # 2. Section boundary peaks where 4s future vs 4s past energy jumps sharply
+    if num_frames >= 200:
+        w2 = min(num_frames, int(round(4.0 * fps)))
+        past_avg = F.avg_pool1d(F.pad(section_energy.view(1, 1, -1), (w2 - 1, 0), mode="replicate"), kernel_size=w2, stride=1).view(-1)
+        fut_avg = F.avg_pool1d(F.pad(section_energy.view(1, 1, -1), (0, w2 - 1), mode="replicate"), kernel_size=w2, stride=1).view(-1)
+        delta_e = (fut_avg - past_avg).abs().numpy()
+        peaks: list[int] = []
+        min_gap = int(round(4.0 * fps))
+        cands = [
+            (float(delta_e[f]), f)
+            for f in range(1, num_frames - 1)
+            if delta_e[f] >= 0.22 and delta_e[f] >= delta_e[f - 1] and delta_e[f] >= delta_e[f + 1]
+        ]
+        cands.sort(reverse=True)
+        for _, f in cands:
+            if all(abs(f - prev) >= min_gap for prev in peaks):
+                peaks.append(f)
+        section_boundary = _splat_sharp_onsets(torch.tensor(peaks, dtype=torch.float32), num_frames, sigma_frames=10.0)
+    else:
+        section_boundary = torch.zeros(num_frames, dtype=torch.float32)
+
+    # 3. 4-stem dominance distribution (drums, bass, vocals, other) from flux channels [136:144, 152:160, 168:176, 184:192]
+    if n_ev > 0 and audio_feat.shape[-1] >= 192:
+        stem_flux = torch.stack(
+            [
+                audio_feat[:, 136:144].mean(dim=-1),
+                audio_feat[:, 152:160].mean(dim=-1),
+                audio_feat[:, 168:176].mean(dim=-1),
+                audio_feat[:, 184:192].mean(dim=-1),
+            ],
+            dim=-1,
+        )  # (T, 4)
+        mean_s = stem_flux.mean(dim=0, keepdim=True)
+        std_s = stem_flux.std(dim=0, keepdim=True).clamp(min=1e-3)
+        z_stem = ((stem_flux - mean_s) / std_s).clamp(-3.0, 5.0)
+        pos = (event_time_sec * fps).float().clamp(0.0, max(0.0, float(num_frames - 1)))
+        f0 = pos.floor().long()
+        f1 = (f0 + 1).clamp(max=max(0, num_frames - 1))
+        alpha = (pos - f0.float()).unsqueeze(-1)
+        ev_stem = z_stem[f0] + alpha * (z_stem[f1] - z_stem[f0])  # (N, 4)
+        if n_ev > 1:
+            k_ev = min(n_ev, 13)
+            p_l = k_ev // 2
+            p_r = k_ev - 1 - p_l
+            ev_smooth = F.avg_pool1d(
+                F.pad(ev_stem.transpose(0, 1).unsqueeze(0), (p_l, p_r), mode="replicate"),
+                kernel_size=k_ev,
+                stride=1,
+            ).squeeze(0).transpose(0, 1)
+        else:
+            ev_smooth = ev_stem
+        stem_focus = F.softmax(ev_smooth * 1.5, dim=-1)
+    else:
+        stem_focus = torch.full((n_ev, 4), 0.25, dtype=torch.float32)
+
+    return section_energy, section_boundary, stem_focus
 
 
 class LiquidManiaDataset(Dataset[dict[str, Any]]):
@@ -30,6 +147,9 @@ class LiquidManiaDataset(Dataset[dict[str, Any]]):
         frame_jitter_prob: float = 0.0,
         spec_augment_prob: float = 0.0,
         time_stretch_prob: float = 0.0,
+        timing_input_dropout_prob: float = 0.0,
+        sharp_onset_sigma: float | None = None,
+        compute_section_and_stem_targets: bool = False,
         max_frames: int = 18000,
         max_events: int = 2500,
         cache_shards: int = 16,
@@ -40,6 +160,9 @@ class LiquidManiaDataset(Dataset[dict[str, Any]]):
         self.frame_jitter_prob = frame_jitter_prob
         self.spec_augment_prob = spec_augment_prob
         self.time_stretch_prob = time_stretch_prob
+        self.timing_input_dropout_prob = timing_input_dropout_prob
+        self.sharp_onset_sigma = sharp_onset_sigma
+        self.compute_section_and_stem_targets = compute_section_and_stem_targets
         self.max_frames = max_frames
         self.max_events = max_events
         self.cache_shards = cache_shards
@@ -193,6 +316,12 @@ class LiquidManiaDataset(Dataset[dict[str, Any]]):
             valid_ev = valid_ev[: self.max_events]
 
         frame_idx = frame_idx[valid_ev]
+        ts_t = chart.get("timestamps_ms")
+        event_time_sec = (
+            ts_t[valid_ev].to(torch.float32) / 1000.0
+            if ts_t is not None
+            else frame_idx.to(torch.float32) / 100.0
+        )
         dt_sec = chart["dt_sec"][valid_ev].to(torch.float32)
         dt_beats = chart["dt_beats"][valid_ev].to(torch.float32)
         lane_states = chart["lane_states"][valid_ev].to(torch.long)
@@ -207,8 +336,12 @@ class LiquidManiaDataset(Dataset[dict[str, Any]]):
         local_diff_target = torch.nan_to_num(local_diff_target, nan=0.0, posinf=0.0, neginf=0.0).clamp(0.0, 1.5)
         dt_sec = torch.nan_to_num(dt_sec, nan=0.1, posinf=4.0, neginf=0.005).clamp(0.005, 4.0)
         dt_beats = torch.nan_to_num(dt_beats, nan=0.2, posinf=256.0, neginf=0.0).clamp(0.0, 256.0)
+        event_time_sec = torch.nan_to_num(event_time_sec, nan=0.0, posinf=600.0, neginf=0.0).clamp(
+            0.0, max(0.0, float(t_len - 1) / 100.0)
+        )
 
         if self.time_stretch_prob > 0.0 and torch.rand(1).item() < self.time_stretch_prob and len(frame_idx) > 0:
+            old_t_stretch = audio_feat.shape[0]
             (
                 audio_feat,
                 onset_target,
@@ -234,10 +367,30 @@ class LiquidManiaDataset(Dataset[dict[str, Any]]):
                 ln_held_sec,
                 cond_vec,
             )
+            eff_rate = float(old_t_stretch) / float(audio_feat.shape[0])
+            event_time_sec = (event_time_sec / eff_rate).clamp(0.0, max(0.0, float(audio_feat.shape[0] - 1) / 100.0))
+
+        cur_t_len = audio_feat.shape[0]
+        if self.sharp_onset_sigma is not None and len(event_time_sec) > 0:
+            onset_target = _splat_sharp_onsets(event_time_sec * 100.0, cur_t_len, sigma_frames=self.sharp_onset_sigma)
+
+        if self.compute_section_and_stem_targets:
+            section_energy_target, section_boundary_target, stem_focus_target = _compute_section_and_stem_targets(
+                audio_feat=audio_feat,
+                event_time_sec=event_time_sec,
+                lane_states=lane_states,
+                local_diff_target=local_diff_target,
+                num_frames=cur_t_len,
+                fps=100.0,
+            )
+        else:
+            section_energy_target = torch.zeros(cur_t_len, dtype=torch.float32)
+            section_boundary_target = torch.zeros(cur_t_len, dtype=torch.float32)
+            stem_focus_target = torch.full((len(event_time_sec), 4), 0.25, dtype=torch.float32)
 
         if self.frame_jitter_prob > 0.0 and torch.rand(1).item() < self.frame_jitter_prob and len(frame_idx) > 0:
             jitter = torch.randint(-1, 2, frame_idx.shape, dtype=torch.long)
-            frame_idx = (frame_idx + jitter).clamp(0, max(0, audio_feat.shape[0] - 1))
+            frame_idx = (frame_idx + jitter).clamp(0, max(0, cur_t_len - 1))
 
         if self.spec_augment_prob > 0.0 and torch.rand(1).item() < self.spec_augment_prob:
             audio_feat = self._apply_spec_augment(audio_feat)
@@ -250,19 +403,34 @@ class LiquidManiaDataset(Dataset[dict[str, Any]]):
         if self.cond_dropout_prob > 0.0:
             cond_vec = apply_condition_dropout(cond_vec, group_drop_prob=self.cond_dropout_prob)
 
+        timing_dropped = bool(self.timing_input_dropout_prob > 0.0 and torch.rand(1).item() < self.timing_input_dropout_prob)
+        if timing_dropped:
+            timing_in = torch.zeros(cur_t_len, 3, dtype=torch.float32)
+        else:
+            timing_in = torch.stack(
+                [beat_target, downbeat_target, torch.ones_like(beat_target)],
+                dim=-1,
+            )
+
         return {
             "song_id": song["song_id"],
             "beatmap_id": chart.get("beatmap_id", ""),
             "keycount": int(chart["keycount"]),
             "cond_vec": cond_vec,
             "audio_feat": audio_feat,
+            "timing_in": timing_in,
+            "timing_dropped": timing_dropped,
             "onset_target": onset_target,
             "density_target": density_target,
             "sv_target": sv_target,
             "beat_target": beat_target,
             "downbeat_target": downbeat_target,
             "local_diff_target": local_diff_target,
+            "section_energy_target": section_energy_target,
+            "section_boundary_target": section_boundary_target,
+            "stem_focus_target": stem_focus_target,
             "frame_idx": frame_idx,
+            "event_time_sec": event_time_sec,
             "dt_sec": dt_sec,
             "dt_beats": dt_beats,
             "lane_states": lane_states,
@@ -281,23 +449,29 @@ def collate_mania_batch(batch: list[dict[str, Any]]) -> dict[str, Any]:
     d_cond = batch[0]["cond_vec"].shape[-1]
 
     audio_feat = torch.zeros(bsz, max_t, d_audio, dtype=torch.float32)
+    timing_in = torch.zeros(bsz, max_t, 3, dtype=torch.float32)
+    timing_dropped = torch.zeros(bsz, dtype=torch.bool)
     onset_target = torch.zeros(bsz, max_t, dtype=torch.float32)
     density_target = torch.zeros(bsz, max_t, dtype=torch.float32)
     sv_target = torch.zeros(bsz, max_t, dtype=torch.float32)
     beat_target = torch.zeros(bsz, max_t, dtype=torch.float32)
     downbeat_target = torch.zeros(bsz, max_t, dtype=torch.float32)
     local_diff_target = torch.zeros(bsz, max_t, dtype=torch.float32)
+    section_energy_target = torch.zeros(bsz, max_t, dtype=torch.float32)
+    section_boundary_target = torch.zeros(bsz, max_t, dtype=torch.float32)
     frame_mask = torch.zeros(bsz, max_t, dtype=torch.bool)
 
     cond_vec = torch.zeros(bsz, d_cond, dtype=torch.float32)
     keycount = torch.zeros(bsz, dtype=torch.long)
 
     frame_idx = torch.zeros(bsz, max_n, dtype=torch.long)
+    event_time_sec = torch.zeros(bsz, max_n, dtype=torch.float32)
     dt_sec = torch.full((bsz, max_n), 0.1, dtype=torch.float32)
     dt_beats = torch.full((bsz, max_n), 0.2, dtype=torch.float32)
     lane_states = torch.zeros(bsz, max_n, max_k, dtype=torch.long)
     active_ln_mask = torch.zeros(bsz, max_n, max_k, dtype=torch.float32)
     ln_held_sec = torch.zeros(bsz, max_n, max_k, dtype=torch.float32)
+    stem_focus_target = torch.full((bsz, max_n, 4), 0.25, dtype=torch.float32)
     event_mask = torch.zeros(bsz, max_n, dtype=torch.bool)
 
     for b, item in enumerate(batch):
@@ -306,6 +480,9 @@ def collate_mania_batch(batch: list[dict[str, Any]]) -> dict[str, Any]:
         k = item["keycount"]
 
         audio_feat[b, :t_len] = item["audio_feat"]
+        if "timing_in" in item:
+            timing_in[b, :t_len] = item["timing_in"]
+        timing_dropped[b] = bool(item.get("timing_dropped", False))
         onset_target[b, :t_len] = item["onset_target"]
         density_target[b, :t_len] = item["density_target"]
         sv_target[b, :t_len] = item["sv_target"]
@@ -315,6 +492,10 @@ def collate_mania_batch(batch: list[dict[str, Any]]) -> dict[str, Any]:
             downbeat_target[b, :t_len] = item["downbeat_target"]
         if "local_diff_target" in item:
             local_diff_target[b, :t_len] = item["local_diff_target"]
+        if "section_energy_target" in item:
+            section_energy_target[b, :t_len] = item["section_energy_target"]
+        if "section_boundary_target" in item:
+            section_boundary_target[b, :t_len] = item["section_boundary_target"]
         frame_mask[b, :t_len] = True
 
         cond_vec[b] = item["cond_vec"]
@@ -322,15 +503,20 @@ def collate_mania_batch(batch: list[dict[str, Any]]) -> dict[str, Any]:
 
         if n_len > 0:
             frame_idx[b, :n_len] = item["frame_idx"]
+            event_time_sec[b, :n_len] = item.get("event_time_sec", item["frame_idx"].to(torch.float32) / 100.0)
             dt_sec[b, :n_len] = item["dt_sec"]
             dt_beats[b, :n_len] = item["dt_beats"]
             lane_states[b, :n_len, :k] = item["lane_states"]
             active_ln_mask[b, :n_len, :k] = item["active_ln_mask"]
             ln_held_sec[b, :n_len, :k] = item["ln_held_sec"]
+            if "stem_focus_target" in item:
+                stem_focus_target[b, :n_len] = item["stem_focus_target"]
             event_mask[b, :n_len] = True
 
     return {
         "audio_feat": audio_feat,
+        "timing_in": timing_in,
+        "timing_dropped": timing_dropped,
         "frame_mask": frame_mask,
         "onset_target": onset_target,
         "density_target": density_target,
@@ -338,9 +524,13 @@ def collate_mania_batch(batch: list[dict[str, Any]]) -> dict[str, Any]:
         "beat_target": beat_target,
         "downbeat_target": downbeat_target,
         "local_diff_target": local_diff_target,
+        "section_energy_target": section_energy_target,
+        "section_boundary_target": section_boundary_target,
+        "stem_focus_target": stem_focus_target,
         "cond_vec": cond_vec,
         "keycount": keycount,
         "frame_idx": frame_idx,
+        "event_time_sec": event_time_sec,
         "dt_sec": dt_sec,
         "dt_beats": dt_beats,
         "lane_states": lane_states,

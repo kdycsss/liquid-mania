@@ -1,0 +1,782 @@
+"""Inference service, checkpoint inspector, .osz packager, and MMA analyzer."""
+
+from __future__ import annotations
+
+from collections import OrderedDict
+from datetime import datetime, timezone
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+from typing import Any, Callable
+import uuid
+import zipfile
+
+import numpy as np
+import torch
+
+from ..config import ModelConfig, ProjectConfig, ProtocolConfig, TrainConfig, _merge_dataclass, load_yaml_config
+from ..model.liquid_mania_net import HybridLiquidManiaNet
+from ..protocol.audio_features import AudioFeatureExtractor, DemucsStemSeparator
+from ..protocol.events import build_condition_vector, events_to_beatmap
+from ..protocol.osu_parser import write_osu_file
+from ..protocol.schema import (
+    CORE_PATTERN_NAMES,
+    MODE_TAG_NAMES,
+    SUBTYPE_PATTERN_NAMES,
+    SV_MODE_NAMES,
+    TRAIT_NAMES,
+    ManiaBeatmap,
+)
+from .generate import _parse_patterns
+from .timing import estimate_timing_beat_this, resolve_timing_points
+
+DEFAULT_MMA_DIR = Path(r"E:\liquid_mania_4k_shards\_deps\osumania_map_analyser")
+DEFAULT_MMA_BRIDGE = Path(__file__).resolve().parents[3] / "tools" / "mma_bridge" / "analyze_batch.mjs"
+
+# Exact statistics computed across the 22 packed 4K tar archives (10,783 songs / 13,151 charts)
+# and the final deduplicated 4-stem shard split (12,736 sharded charts: 12,077 train + 659 val).
+DATASET_COVERAGE_SUMMARY: dict[str, Any] = {
+    "packed_songs": 10783,
+    "packed_charts": 13151,
+    "sharded_total": 12736,
+    "sharded_train": 12077,
+    "sharded_val": 659,
+    "tiers": {"core": 4422, "extended": 8729},
+    "statuses": {
+        "ranked": 2194,
+        "loved": 709,
+        "graveyard": 7394,
+        "unsubmitted": 2781,
+        "wip": 59,
+        "pending": 14,
+    },
+    "star_rating": {
+        "min": 2.51,
+        "p5": 3.33,
+        "p25": 5.05,
+        "p50": 6.20,
+        "p75": 7.38,
+        "p95": 8.85,
+        "max": 10.47,
+        "histogram": [
+            {"bucket": "2-3*", "count": 301},
+            {"bucket": "3-4*", "count": 991},
+            {"bucket": "4-5*", "count": 1886},
+            {"bucket": "5-6*", "count": 2724},
+            {"bucket": "6-7*", "count": 3081},
+            {"bucket": "7-8*", "count": 2146},
+            {"bucket": "8-9*", "count": 1552},
+            {"bucket": "9-10*", "count": 461},
+            {"bucket": "10+*", "count": 9},
+        ],
+    },
+    "mode_tags": {"RC": 11088, "Mix": 992, "HB": 761, "LN": 291},
+    "mma_ok_count": 13132,
+    "ln_ratio": {"min": 0.0, "p50": 0.01, "p75": 0.06, "p95": 0.73, "max": 1.0},
+    "dan_rc": {"n": 11088, "min": 0.0, "p5": 3.60, "p25": 9.86, "p50": 13.55, "p75": 15.04, "p95": 16.89, "max": 18.61},
+    "dan_ln": {"n": 2044, "p95": 4.24, "max": 18.93},
+    "bpm": {"min": 15.0, "p5": 128.0, "p25": 161.5, "p50": 185.0, "p75": 222.0, "p95": 300.0, "max": 2023.0},
+    "duration_sec": {
+        "min": 30.26,
+        "p5": 86.01,
+        "p25": 119.85,
+        "p50": 152.56,
+        "p75": 208.96,
+        "p95": 295.99,
+        "max": 359.84,
+        "train_max_frames": 18000,
+        "train_max_events": 2500,
+    },
+    "sv": {"nonzero": 392, "dynamic": 323, "total_mma": 13132},
+    "traits": {"tournament": 1454, "ln_practice": 66},
+    "core_6d_dominant": {
+        "Jacks": 5147,
+        "Chordstream": 3912,
+        "Stream": 2351,
+        "Density": 744,
+        "Wildcard": 557,
+        "Coordination": 421,
+    },
+    "top_subtypes_28d": [
+        {"name": "Jumpstream", "count": 5128},
+        {"name": "Chordjacks", "count": 4202},
+        {"name": "Jacky WC", "count": 858},
+        {"name": "Longjacks", "count": 544},
+        {"name": "Minijacks", "count": 514},
+        {"name": "Handstream", "count": 455},
+        {"name": "Minitrills", "count": 420},
+        {"name": "Speedy WC", "count": 237},
+        {"name": "Jumptrill", "count": 227},
+        {"name": "Rolls", "count": 185},
+        {"name": "JS Density", "count": 179},
+        {"name": "Inverse", "count": 65},
+    ],
+    "notes": [
+        "主力甜蜜区间：SR 4.0* ~ 8.5*，RC 为主（84.4%），Mix/HB/LN 合计约 15.6%。",
+        "RC 段位覆盖广泛（p25=9.86 ~ p95=16.89，即高 Reform 到 Alpha/Beta/Gamma），LN 专项高段样本较少但可用 ln_ratio / mode=LN 引导。",
+        "训练集单曲截断上限为 180 秒（18000 帧）与 2500 事件，超长曲目推理前建议控制在 3 分钟内体验更佳。",
+        "SV 变变速谱仅占约 3%（多数谱面无绿线 SV），默认建议 sv_mode 留空或 none。",
+    ],
+}
+
+
+def detect_audio_extension(path: Path) -> str:
+    """Infer an appropriate audio file extension when source filename lacks one (e.g. lazer blob)."""
+    ext = path.suffix.lower()
+    if ext in {".mp3", ".ogg", ".wav", ".flac", ".m4a", ".opus", ".aac"}:
+        return ext
+    try:
+        head = path.read_bytes()[:16]
+    except OSError:
+        return ".mp3"
+    if head.startswith(b"OggS"):
+        return ".ogg"
+    if head.startswith(b"fLaC"):
+        return ".flac"
+    if head.startswith(b"RIFF") and head[8:12] == b"WAVE":
+        return ".wav"
+    if len(head) >= 8 and head[4:8] == b"ftyp":
+        return ".m4a"
+    return ".mp3"
+
+
+def sanitize_filename_stem(name: str, fallback: str = "liquid_mania") -> str:
+    """Sanitize a string for cross-platform Windows/osu! filenames."""
+    cleaned = "".join(c if c not in '<>:"/\\|?*\r\n\t' else "_" for c in name).strip(" .")
+    return cleaned[:80] or fallback
+
+
+def inspect_checkpoint(path: str | Path) -> dict[str, Any]:
+    """Read metadata from a saved trainer checkpoint without loading tensors to GPU."""
+    p = Path(path)
+    stat = p.stat()
+    ckpt = torch.load(p, map_location="cpu", weights_only=False)
+    if not isinstance(ckpt, dict):
+        return {
+            "name": p.name,
+            "path": str(p),
+            "size_mb": round(stat.st_size / (1024.0 * 1024.0), 2),
+            "modified_time": datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc).isoformat(),
+            "epoch": None,
+            "global_step": None,
+            "best_val_loss": None,
+            "has_ema": False,
+            "extra": {},
+        }
+    extra_raw = ckpt.get("extra") or {}
+    extra: dict[str, Any] = {}
+    for k, v in extra_raw.items():
+        if isinstance(v, (int, float)) and math.isfinite(float(v)):
+            extra[k] = round(float(v), 5)
+        elif isinstance(v, (str, bool)):
+            extra[k] = v
+    best_vl = ckpt.get("best_val_loss")
+    return {
+        "name": p.name,
+        "path": str(p),
+        "size_mb": round(stat.st_size / (1024.0 * 1024.0), 2),
+        "modified_time": datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc).isoformat(),
+        "epoch": int(ckpt["epoch"]) if ckpt.get("epoch") is not None else None,
+        "global_step": int(ckpt["global_step"]) if ckpt.get("global_step") is not None else None,
+        "best_val_loss": round(float(best_vl), 5) if isinstance(best_vl, (int, float)) and math.isfinite(float(best_vl)) else None,
+        "has_ema": "ema_state" in ckpt,
+        "extra": extra,
+    }
+
+
+def list_checkpoints(checkpoint_dir: str | Path) -> list[dict[str, Any]]:
+    """List and inspect all .pt checkpoints in a directory, sorted newest first."""
+    d = Path(checkpoint_dir)
+    if not d.exists():
+        return []
+    files = sorted(d.glob("*.pt"), key=lambda p: p.stat().st_mtime, reverse=True)
+    out: list[dict[str, Any]] = []
+    for f in files:
+        try:
+            out.append(inspect_checkpoint(f))
+        except Exception as exc:
+            out.append({"name": f.name, "path": str(f), "error": str(exc)})
+    return out
+
+
+def package_osz(
+    osu_path: str | Path,
+    audio_path: str | Path,
+    out_osz_path: str | Path,
+    audio_arcname: str | None = None,
+) -> Path:
+    """Create a standard .osz archive containing the .osu chart and its audio file."""
+    osu_p = Path(osu_path)
+    audio_p = Path(audio_path)
+    out_p = Path(out_osz_path)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    tmp_p = out_p.with_name(f"{out_p.name}.tmp")
+    arc_audio = audio_arcname or audio_p.name
+
+    with zipfile.ZipFile(tmp_p, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.write(osu_p, arcname=osu_p.name)
+        zf.write(audio_p, arcname=arc_audio, compress_type=zipfile.ZIP_STORED)
+    os.replace(tmp_p, out_p)
+    return out_p
+
+
+def compute_chart_stats(
+    beatmap: ManiaBeatmap,
+    gen: dict[str, Any] | None = None,
+    fps: float = 100.0,
+) -> dict[str, Any]:
+    """Compute note counts, chord breakdown, peak NPS, and lightweight preview data for the Web UI."""
+    notes = beatmap.notes
+    total_notes = len(notes)
+    ln_notes = sum(1 for n in notes if n.is_ln)
+    tap_notes = total_notes - ln_notes
+    ln_ratio = float(ln_notes) / float(max(1, total_notes))
+
+    chord_hist: dict[str, int] = {str(i): 0 for i in range(1, beatmap.keycount + 1)}
+    by_time: dict[int, int] = {}
+    for n in notes:
+        by_time[n.start_time_ms] = by_time.get(n.start_time_ms, 0) + 1
+    for cnt in by_time.values():
+        key = str(min(beatmap.keycount, max(1, cnt)))
+        chord_hist[key] = chord_hist.get(key, 0) + 1
+
+    if notes:
+        first_ms = min(n.start_time_ms for n in notes)
+        last_ms = max(max(n.start_time_ms, n.end_time_ms) for n in notes)
+        span_sec = max(1.0, (last_ms - first_ms) / 1000.0)
+        avg_nps = float(total_notes) / span_sec
+        starts_arr = np.array(sorted(n.start_time_ms for n in notes), dtype=np.float64)
+        right_idx = np.searchsorted(starts_arr, starts_arr + 2000.0, side="right")
+        peak_nps_2s = float((right_idx - np.arange(len(starts_arr))).max() / 2.0)
+    else:
+        last_ms = 0
+        span_sec = 0.0
+        avg_nps = 0.0
+        peak_nps_2s = 0.0
+
+    # Fast jack rate (consecutive hits on same lane with dt < 75ms)
+    last_lane_t = [-10**9] * beatmap.keycount
+    jack_hits = 0
+    for n in sorted(notes, key=lambda x: (x.start_time_ms, x.lane)):
+        if 0 < (n.start_time_ms - last_lane_t[n.lane]) < 75:
+            jack_hits += 1
+        last_lane_t[n.lane] = n.start_time_ms
+    fast_jack_rate = float(jack_hits) / float(max(1, total_notes))
+
+    redlines = [
+        {"t": round(float(tp.time_ms), 2), "bpm": round(float(60000.0 / tp.beat_length), 2), "meter": int(tp.meter)}
+        for tp in beatmap.timing_points
+        if tp.uninherited and tp.beat_length > 0
+    ]
+    num_greenlines = sum(1 for tp in beatmap.timing_points if not tp.uninherited)
+    bpm_primary = redlines[0]["bpm"] if redlines else None
+
+    preview_notes = [
+        {"l": int(n.lane), "t": int(n.start_time_ms), "e": int(n.end_time_ms), "ln": bool(n.is_ln)}
+        for n in notes
+    ]
+
+    onset_curve_1hz: list[float] = []
+    local_diff_1hz: list[float] = []
+    if gen is not None:
+        step = max(1, int(round(fps)))
+        if "onset_probs" in gen and isinstance(gen["onset_probs"], torch.Tensor) and gen["onset_probs"].numel() > 0:
+            arr = gen["onset_probs"].detach().float().cpu().numpy()
+            n_sec = max(1, int(math.ceil(len(arr) / step)))
+            for s in range(n_sec):
+                seg = arr[s * step : (s + 1) * step]
+                onset_curve_1hz.append(round(float(seg.max()), 3))
+        if "local_diff_pred" in gen and isinstance(gen["local_diff_pred"], torch.Tensor) and gen["local_diff_pred"].numel() > 0:
+            arr = gen["local_diff_pred"].detach().float().cpu().numpy() * 20.0
+            n_sec = max(1, int(math.ceil(len(arr) / step)))
+            for s in range(n_sec):
+                seg = arr[s * step : (s + 1) * step]
+                local_diff_1hz.append(round(float(seg.mean()), 3))
+
+    return {
+        "total_notes": total_notes,
+        "tap_notes": tap_notes,
+        "ln_notes": ln_notes,
+        "ln_ratio": round(ln_ratio, 4),
+        "duration_sec": round(last_ms / 1000.0, 2),
+        "active_span_sec": round(span_sec, 2),
+        "avg_nps": round(avg_nps, 2),
+        "peak_nps_2s": round(peak_nps_2s, 2),
+        "fast_jack_rate": round(fast_jack_rate, 4),
+        "chord_counts": chord_hist,
+        "bpm_primary": bpm_primary,
+        "num_redlines": len(redlines),
+        "num_greenlines": num_greenlines,
+        "redlines": redlines,
+        "preview_notes": preview_notes,
+        "onset_curve_1hz": onset_curve_1hz,
+        "local_diff_1hz": local_diff_1hz,
+    }
+
+
+def run_mma_analysis(
+    osu_path: str | Path,
+    mma_dir: Path | None = None,
+    bridge_script: Path | None = None,
+) -> dict[str, Any]:
+    """Run osumania_map_analyser via Node.js bridge on one generated .osu file."""
+    mma_root = Path(mma_dir) if mma_dir is not None else DEFAULT_MMA_DIR
+    bridge = Path(bridge_script) if bridge_script is not None else DEFAULT_MMA_BRIDGE
+    node_exe = shutil.which("node")
+
+    if node_exe is None:
+        return {"ok": False, "error": "node executable not found on PATH"}
+    if not bridge.exists():
+        return {"ok": False, "error": f"MMA bridge not found: {bridge}"}
+    if not mma_root.exists():
+        return {"ok": False, "error": f"MMA directory not found: {mma_root}"}
+
+    osu_p = Path(osu_path)
+    try:
+        with tempfile.TemporaryDirectory(prefix="lm_mma_") as tmp:
+            tmp_dir = Path(tmp)
+            in_jsonl = tmp_dir / "in.jsonl"
+            out_jsonl = tmp_dir / "out.jsonl"
+            in_jsonl.write_text(
+                json.dumps(
+                    {
+                        "beatmap_id": "generated",
+                        "osu_hash": "generated",
+                        "osu_path": str(osu_p.resolve()),
+                    },
+                    ensure_ascii=False,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            subprocess.run(
+                [
+                    node_exe,
+                    str(bridge),
+                    "--mma-dir",
+                    str(mma_root),
+                    "--input-jsonl",
+                    str(in_jsonl),
+                    "--output-jsonl",
+                    str(out_jsonl),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            if not out_jsonl.exists():
+                return {"ok": False, "error": "MMA produced no output"}
+            lines = [ln.strip() for ln in out_jsonl.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            if not lines:
+                return {"ok": False, "error": "MMA returned empty output"}
+            rec = json.loads(lines[0])
+            if not rec.get("ok"):
+                return {"ok": False, "error": rec.get("error", "MMA analysis failed")}
+            sub_raw = rec.get("subtype_28d") or {}
+            top_subtypes = sorted(
+                [(k, round(float(v), 4)) for k, v in sub_raw.items() if float(v) > 0.005],
+                key=lambda kv: kv[1],
+                reverse=True,
+            )[:10]
+            return {
+                "ok": True,
+                "dan_label": rec.get("dan_label"),
+                "dan_numeric": round(float(rec["dan_numeric"]), 2) if rec.get("dan_numeric") is not None else None,
+                "dan_is_ln": bool(rec.get("dan_is_ln", False)),
+                "mode_tag": rec.get("mode_tag"),
+                "category": rec.get("category"),
+                "ln_ratio": round(float(rec["ln_ratio"]), 4) if rec.get("ln_ratio") is not None else None,
+                "sv_amount": round(float(rec["sv_amount"]), 1) if rec.get("sv_amount") is not None else None,
+                "is_vibro": bool(rec.get("is_vibro", False)),
+                "core_6d": {k: round(float(v), 4) for k, v in (rec.get("core_6d") or {}).items()},
+                "top_subtypes": [{"name": k, "weight": v} for k, v in top_subtypes],
+            }
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def _opt_float(val: Any) -> float | None:
+    if val is None or val == "":
+        return None
+    return float(val)
+
+
+def _opt_int(val: Any) -> int | None:
+    if val is None or val == "":
+        return None
+    return int(val)
+
+
+def _opt_str(val: Any) -> str | None:
+    if val is None:
+        return None
+    s = str(val).strip()
+    return s if s else None
+
+
+class InferenceEngine:
+    """Thread-safe GPU inference engine with model, Demucs, and feature caching."""
+
+    def __init__(
+        self,
+        config_path: str | Path,
+        checkpoint_dir: str | Path,
+        output_dir: str | Path,
+        device: str = "auto",
+        mma_dir: Path | None = None,
+        max_feature_cache: int = 8,
+    ) -> None:
+        self.config_path = Path(config_path)
+        self.cfg: ProjectConfig = load_yaml_config(self.config_path)
+        self.checkpoint_dir = Path(checkpoint_dir)
+        self.output_dir = Path(output_dir)
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        self.device_str = ("cuda" if torch.cuda.is_available() else "cpu") if device == "auto" else device
+        self.device = torch.device(self.device_str)
+        self.mma_dir = Path(mma_dir) if mma_dir is not None else DEFAULT_MMA_DIR
+        self.max_feature_cache = max(1, int(max_feature_cache))
+
+        self._lock = threading.Lock()
+        self._extractor: AudioFeatureExtractor | None = None
+        self._stem_sep: DemucsStemSeparator | None = None
+        self._model_cache: dict[tuple[str, bool], tuple[HybridLiquidManiaNet, dict[str, Any]]] = {}
+        self._feat_cache: OrderedDict[str, torch.Tensor] = OrderedDict()
+        self._beat_this_cache: OrderedDict[str, list[Any]] = OrderedDict()
+
+    def _get_extractor(self) -> AudioFeatureExtractor:
+        if self._extractor is None:
+            self._extractor = AudioFeatureExtractor(self.cfg.protocol).to(self.device).eval()
+        return self._extractor
+
+    def _get_stem_separator(self) -> DemucsStemSeparator | None:
+        if not self.cfg.protocol.use_stems:
+            return None
+        if self._stem_sep is None:
+            self._stem_sep = DemucsStemSeparator(device=self.device_str)
+        return self._stem_sep
+
+    def _resolve_ckpt_config(self, ckpt: Any, state: dict[str, Any]) -> ProjectConfig:
+        if isinstance(ckpt, dict) and isinstance(ckpt.get("project_config"), dict):
+            raw_pc = ckpt["project_config"]
+            return ProjectConfig(
+                protocol=_merge_dataclass(ProtocolConfig, raw_pc.get("protocol")),
+                model=_merge_dataclass(ModelConfig, raw_pc.get("model")),
+                train=_merge_dataclass(TrainConfig, raw_pc.get("train")),
+            )
+        if any(k.startswith("decoder.hawkes_head.") or k.startswith("encoder.macro_cfc_fwd.") for k in state):
+            v2_m = Path(__file__).resolve().parents[3] / "configs" / "model_4k_stems_v2.yaml"
+            v2_t = Path(__file__).resolve().parents[3] / "configs" / "train_colab_l4_v2.yaml"
+            if v2_m.exists():
+                return load_yaml_config(*([v2_m, v2_t] if v2_t.exists() else [v2_m]))
+        return self.cfg
+
+    def _load_model(self, checkpoint_path: Path, use_ema: bool) -> tuple[HybridLiquidManiaNet, dict[str, Any], ProjectConfig]:
+        resolved = str(checkpoint_path.resolve())
+        key = (resolved, bool(use_ema))
+        if key in self._model_cache:
+            return self._model_cache[key]
+
+        meta = inspect_checkpoint(checkpoint_path)
+        ckpt = torch.load(checkpoint_path, map_location=self.device, weights_only=False)
+        if isinstance(ckpt, dict) and ("ema_state" in ckpt or "model_state" in ckpt):
+            state = ckpt["ema_state"] if (use_ema and "ema_state" in ckpt) else ckpt["model_state"]
+        else:
+            state = ckpt
+        ckpt_cfg = self._resolve_ckpt_config(ckpt, state)
+        meta["is_v2"] = bool(ckpt_cfg.model.use_continuous_time)
+        model = HybridLiquidManiaNet(ckpt_cfg.protocol, ckpt_cfg.model).to(self.device)
+        model.load_state_dict(state)
+        model.eval()
+        # Keep up to 2 loaded checkpoints in VRAM/RAM to stay light
+        if len(self._model_cache) >= 2:
+            self._model_cache.clear()
+            if self.device.type == "cuda":
+                torch.cuda.empty_cache()
+        self._model_cache[key] = (model, meta, ckpt_cfg)
+        return model, meta, ckpt_cfg
+
+    @staticmethod
+    def _file_sha256(path: Path) -> str:
+        h = hashlib.sha256()
+        with path.open("rb") as f:
+            while True:
+                chunk = f.read(1024 * 1024)
+                if not chunk:
+                    break
+                h.update(chunk)
+        return h.hexdigest()
+
+    def _extract_features_cached(self, audio_path: Path, audio_hash: str) -> tuple[torch.Tensor, bool]:
+        if audio_hash in self._feat_cache:
+            feat_cpu = self._feat_cache[audio_hash]
+            self._feat_cache.move_to_end(audio_hash)
+            return feat_cpu.to(self.device, dtype=torch.float32), True
+
+        extractor = self._get_extractor()
+        stem_sep = self._get_stem_separator()
+        feat = extractor.extract_from_file(audio_path, as_fp16=True, stem_separator=stem_sep)
+        feat_cpu = feat.detach().cpu()
+        self._feat_cache[audio_hash] = feat_cpu
+        while len(self._feat_cache) > self.max_feature_cache:
+            self._feat_cache.popitem(last=False)
+        return feat_cpu.to(self.device, dtype=torch.float32), False
+
+    def resolve_checkpoint_path(self, checkpoint_name: str | None) -> Path:
+        if checkpoint_name:
+            cand = Path(checkpoint_name)
+            if cand.exists():
+                return cand
+            in_dir = self.checkpoint_dir / checkpoint_name
+            if in_dir.exists():
+                return in_dir
+            raise FileNotFoundError(f"Checkpoint not found: {checkpoint_name}")
+        best = self.checkpoint_dir / "best.pt"
+        if best.exists():
+            return best
+        pts = sorted(self.checkpoint_dir.glob("*.pt"), key=lambda p: p.stat().st_mtime, reverse=True)
+        if not pts:
+            raise FileNotFoundError(f"No .pt checkpoints found in {self.checkpoint_dir}")
+        return pts[0]
+
+    def get_system_info(self) -> dict[str, Any]:
+        gpu_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "CPU"
+        return {
+            "device": self.device_str,
+            "gpu_name": gpu_name,
+            "cuda_available": torch.cuda.is_available(),
+            "use_stems": self.cfg.protocol.use_stems,
+            "audio_dim": self.cfg.protocol.audio_dim,
+            "config_path": str(self.config_path),
+            "checkpoint_dir": str(self.checkpoint_dir),
+            "output_dir": str(self.output_dir),
+            "checkpoints": list_checkpoints(self.checkpoint_dir),
+            "mma_available": bool(shutil.which("node") and DEFAULT_MMA_BRIDGE.exists() and self.mma_dir.exists()),
+            "schema": {
+                "modes": list(MODE_TAG_NAMES),
+                "core_patterns": list(CORE_PATTERN_NAMES),
+                "subtype_patterns": list(SUBTYPE_PATTERN_NAMES),
+                "sv_modes": list(SV_MODE_NAMES),
+                "traits": list(TRAIT_NAMES),
+            },
+            "dataset_coverage": DATASET_COVERAGE_SUMMARY,
+        }
+
+    def generate(
+        self,
+        audio_path: str | Path,
+        params: dict[str, Any] | None = None,
+        progress_cb: Callable[[str, str], None] | None = None,
+    ) -> dict[str, Any]:
+        """Run end-to-end 4K beatmap generation, package .osz, and compute stats + optional MMA."""
+        p = dict(params or {})
+        src_audio = Path(audio_path)
+        if not src_audio.exists():
+            raise FileNotFoundError(f"Audio file not found: {src_audio}")
+
+        t_start = time.perf_counter()
+        job_id = str(p.get("job_id") or uuid.uuid4().hex[:12])
+        job_dir = self.output_dir / job_id
+        job_dir.mkdir(parents=True, exist_ok=True)
+
+        title = _opt_str(p.get("title")) or sanitize_filename_stem(src_audio.stem, fallback="Untitled")
+        artist = _opt_str(p.get("artist")) or "Unknown"
+        version = _opt_str(p.get("version"))
+
+        ext = detect_audio_extension(src_audio)
+        safe_stem = sanitize_filename_stem(title, fallback="audio")
+        audio_filename = f"{safe_stem}{ext}"
+        copied_audio = job_dir / audio_filename
+        if src_audio.resolve() != copied_audio.resolve():
+            shutil.copy2(src_audio, copied_audio)
+
+        keycount = int(p.get("keycount") or 4)
+        star_rating = _opt_float(p.get("star_rating"))
+        dan = _opt_float(p.get("dan"))
+        dan_track = _opt_str(p.get("dan_track"))
+        ln_ratio = _opt_float(p.get("ln_ratio"))
+        mode_tag = _opt_str(p.get("mode"))
+        sv_mode = _opt_str(p.get("sv_mode"))
+        nps = _opt_float(p.get("nps"))
+        chord_density = _opt_float(p.get("chord_density"))
+        patterns_raw = p.get("patterns") or []
+        if isinstance(patterns_raw, str):
+            patterns_raw = [x.strip() for x in patterns_raw.replace(",", " ").split() if x.strip()]
+        traits_raw = p.get("traits") or []
+        if isinstance(traits_raw, str):
+            traits_raw = [x.strip() for x in traits_raw.replace(",", " ").split() if x.strip()]
+
+        timing_mode = (_opt_str(p.get("timing_mode")) or "auto").lower()
+        bpm = _opt_float(p.get("bpm"))
+        offset_ms = float(p.get("offset_ms") or 0.0)
+        snap_divisor = int(p.get("snap_divisor") if p.get("snap_divisor") not in (None, "") else 24)
+        onset_mode = (_opt_str(p.get("onset_mode")) or "grid").lower()
+        onset_threshold = float(p.get("onset_threshold") if p.get("onset_threshold") not in (None, "") else 0.50)
+        adaptive_delta = float(p.get("adaptive_delta") if p.get("adaptive_delta") not in (None, "") else 0.02)
+        min_gap_frames = int(p.get("min_gap_frames") if p.get("min_gap_frames") not in (None, "") else 3)
+        temperature = float(p.get("temperature") if p.get("temperature") not in (None, "") else 0.9)
+        time_temperature = float(p.get("time_temperature") if p.get("time_temperature") not in (None, "") else 0.5)
+        cfg_scale = float(p.get("cfg_scale") if p.get("cfg_scale") not in (None, "") else 1.5)
+        debias_strength = float(p.get("debias_strength") if p.get("debias_strength") not in (None, "") else 1.0)
+        allow_empty_veto = bool(p.get("allow_empty_veto", False))
+        use_ema = bool(p.get("use_ema", True))
+        export_sv = bool(p.get("export_sv", sv_mode in ("subtle", "dynamic")))
+        run_mma = bool(p.get("run_mma", True))
+        seed = _opt_int(p.get("seed"))
+
+        ckpt_path = self.resolve_checkpoint_path(_opt_str(p.get("checkpoint")))
+
+        with self._lock:
+            if progress_cb:
+                progress_cb("audio_features", "正在提取音频特征（含 Demucs 4 轨分离，同曲自动命中缓存）...")
+            audio_hash = self._file_sha256(copied_audio)
+            audio_feat, feat_cached = self._extract_features_cached(copied_audio, audio_hash)
+
+            if progress_cb:
+                progress_cb("loading_model", f"正在加载权重 {ckpt_path.name} ({'EMA' if use_ema else 'Raw'})...")
+            model, ckpt_meta, ckpt_cfg = self._load_model(ckpt_path, use_ema=use_ema)
+
+            if progress_cb:
+                progress_cb("timing", f"正在分析节拍对齐 (timing={timing_mode})...")
+            tps_in = None
+            timing_source = timing_mode
+            if bpm is not None and bpm > 0:
+                tps_in = resolve_timing_points(copied_audio, timing_mode="manual", bpm=bpm, offset_ms=offset_ms, device=self.device_str)
+                timing_source = "manual_bpm"
+            elif timing_mode in ("auto", "beat_this"):
+                if audio_hash in self._beat_this_cache:
+                    tps_in = list(self._beat_this_cache[audio_hash])
+                    self._beat_this_cache.move_to_end(audio_hash)
+                    timing_source = "beat_this_cached"
+                else:
+                    try:
+                        tps_in = estimate_timing_beat_this(copied_audio, device=self.device_str)
+                        self._beat_this_cache[audio_hash] = list(tps_in)
+                        while len(self._beat_this_cache) > self.max_feature_cache:
+                            self._beat_this_cache.popitem(last=False)
+                        timing_source = "beat_this"
+                    except Exception:
+                        if timing_mode == "beat_this":
+                            raise
+                        tps_in = None
+                        timing_source = "native_head"
+            else:
+                tps_in = resolve_timing_points(copied_audio, timing_mode=timing_mode, bpm=bpm, offset_ms=offset_ms, device=self.device_str)
+
+            core_p, sub_p = _parse_patterns(list(patterns_raw))
+            traits = {t: True for t in traits_raw} if traits_raw else None
+            dan_is_ln = (dan_track == "ln") if dan_track is not None else ((ln_ratio or 0.0) > 0.15 if dan is not None else None)
+            cond = build_condition_vector(
+                keycount=keycount,
+                star_rating=star_rating,
+                dan_numeric=dan,
+                dan_is_ln=dan_is_ln,
+                ln_ratio=ln_ratio,
+                mode_tag=mode_tag,
+                core_patterns=core_p,
+                subtype_patterns=sub_p,
+                sv_mode=sv_mode,
+                nps=nps,
+                chord_density=chord_density,
+                traits=traits,
+            )
+
+            if seed is not None:
+                torch.manual_seed(seed)
+                if torch.cuda.is_available():
+                    torch.cuda.manual_seed_all(seed)
+
+            if progress_cb:
+                progress_cb("generating", "正在进行 Stage A 节拍检测 + Stage B Event-CfC 自回归制谱...")
+            t_infer0 = time.perf_counter()
+            class_weights = [
+                ckpt_cfg.train.empty_class_weight,
+                1.0,
+                ckpt_cfg.train.ln_head_class_weight,
+                ckpt_cfg.train.ln_tail_class_weight,
+            ]
+            gen = model.generate_from_features(
+                audio_feat=audio_feat,
+                cond_vec=cond.vector.to(self.device),
+                keycount=keycount,
+                onset_threshold=onset_threshold,
+                min_gap_frames=min_gap_frames,
+                temperature=temperature,
+                bpm=bpm,
+                offset_ms=offset_ms,
+                snap_divisor=snap_divisor,
+                timing_points=tps_in,
+                enforce_non_empty=not allow_empty_veto,
+                class_weights=class_weights,
+                debias_strength=debias_strength,
+                onset_mode=onset_mode,
+                adaptive_delta=adaptive_delta,
+                cfg_scale=cfg_scale,
+                time_temperature=time_temperature,
+            )
+            infer_sec = time.perf_counter() - t_infer0
+
+        sr_tag = f" {star_rating:.1f}*" if star_rating is not None else ""
+        ver_label = version or f"{keycount}K Liquid-Mania{sr_tag}".strip()
+        beatmap = events_to_beatmap(
+            timestamps_ms=gen["timestamps_ms"],
+            lane_states=gen["lane_states"],
+            keycount=keycount,
+            timing_points=gen["timing_points"],
+            sv_pred=gen["sv_pred"] if export_sv else None,
+            fps=self.cfg.protocol.fps,
+            audio_filename=audio_filename,
+            title=title,
+            artist=artist,
+            creator="Liquid-Mania",
+            version=ver_label,
+        )
+
+        if progress_cb:
+            progress_cb("packaging", "正在写入 .osu / 打包 .osz 并计算谱面统计...")
+
+        base_name = sanitize_filename_stem(f"{artist} - {title} [{ver_label}]", fallback="beatmap")
+        osu_path = job_dir / f"{base_name}.osu"
+        osz_path = job_dir / f"{base_name}.osz"
+        write_osu_file(beatmap, osu_path)
+        package_osz(osu_path, copied_audio, osz_path, audio_arcname=audio_filename)
+
+        stats = compute_chart_stats(beatmap, gen=gen, fps=self.cfg.protocol.fps)
+        mma_result = None
+        if run_mma:
+            if progress_cb:
+                progress_cb("mma", "正在运行 osumania_map_analyser (MMA) 独立评测...")
+            mma_result = run_mma_analysis(osu_path, mma_dir=self.mma_dir)
+
+        total_sec = time.perf_counter() - t_start
+        return {
+            "job_id": job_id,
+            "checkpoint": ckpt_meta,
+            "use_ema": use_ema,
+            "debias_strength": debias_strength,
+            "onset_mode": onset_mode,
+            "adaptive_delta": adaptive_delta,
+            "allow_empty_veto": allow_empty_veto,
+            "timing_source": timing_source,
+            "feature_cached": feat_cached,
+            "infer_sec": round(infer_sec, 2),
+            "total_sec": round(total_sec, 2),
+            "title": title,
+            "artist": artist,
+            "version": ver_label,
+            "osu_filename": osu_path.name,
+            "osz_filename": osz_path.name,
+            "audio_filename": copied_audio.name,
+            "osu_path": str(osu_path),
+            "osz_path": str(osz_path),
+            "audio_path": str(copied_audio),
+            "stats": stats,
+            "mma": mma_result,
+        }

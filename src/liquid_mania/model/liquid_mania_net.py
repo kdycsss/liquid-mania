@@ -2,19 +2,87 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Sequence
 
 import numpy as np
 import torch
 import torch.nn as nn
 
 from ..config import ModelConfig, ProtocolConfig
+from ..protocol.events import _compute_beat_targets
 from ..protocol.schema import TimingPoint
 from ..protocol.timing import compute_dt_beats, estimate_timing_from_logits, snap_timestamps_to_timing_points
 from .cfc_decoder import EventCfCDecoder
 from .conditioning import ConditionEncoder
 from .encoder import HybridLiquidEncoder
-from .onset_head import OnsetSVHead, extract_onset_peaks
+from .onset_head import OnsetSVHead, extract_grid_aware_onsets, extract_onset_peaks
+
+
+def _local_beat_len_fn(timing_points: list[TimingPoint] | None):
+    redlines = sorted((tp for tp in (timing_points or []) if tp.uninherited and tp.beat_length > 0), key=lambda tp: tp.time_ms)
+    if not redlines:
+        return lambda _t_sec: 0.5
+    red_times_sec = np.array([tp.time_ms / 1000.0 for tp in redlines], dtype=np.float64)
+    red_beat_sec = np.array([tp.beat_length / 1000.0 for tp in redlines], dtype=np.float64)
+
+    def _fn(t_sec: float) -> float:
+        idx = int(np.clip(np.searchsorted(red_times_sec, t_sec, side="right") - 1, 0, len(red_beat_sec) - 1))
+        return float(red_beat_sec[idx])
+
+    return _fn
+
+
+def _resnap_preserving_events(
+    ts_ms: np.ndarray,
+    timing_points: list[TimingPoint],
+    snap_divisor: int,
+    fps: float = 100.0,
+) -> np.ndarray:
+    """Lightly align continuous timestamps to musical grid while preserving strict monotonicity and count."""
+    if len(ts_ms) == 0 or snap_divisor <= 0 or not timing_points:
+        return ts_ms
+    redlines = sorted((tp for tp in timing_points if tp.uninherited and tp.beat_length > 0), key=lambda tp: tp.time_ms)
+    if not redlines:
+        return ts_ms
+    red_times = np.array([tp.time_ms for tp in redlines], dtype=np.float64)
+    div = int(snap_divisor)
+    snapped: list[int] = []
+    for raw_t in ts_ms.tolist():
+        t_f = float(raw_t)
+        idx = max(0, int(np.searchsorted(red_times, t_f, side="right")) - 1)
+        tp = redlines[idx]
+        beat_len = max(10.0, float(tp.beat_length))
+        step4 = beat_len / 4.0
+        step3 = beat_len / 3.0
+
+        def _snap_sub(sub: int) -> tuple[float, float]:
+            st = beat_len / float(sub)
+            return abs(t_f - (tp.time_ms + round((t_f - tp.time_ms) / st) * st)), tp.time_ms + round((t_f - tp.time_ms) / st) * st
+
+        if div in (1, 2, 3, 4):
+            _, t_best = _snap_sub(div)
+        elif div == 12:
+            d4, c4 = _snap_sub(4)
+            d3, c3 = _snap_sub(3)
+            t_best = c4 if d4 <= 0.25 * step4 else (c3 if d3 <= 0.25 * step3 else c4)
+        else:
+            d4, c4 = _snap_sub(4)
+            d3, c3 = _snap_sub(3)
+            d8, c8 = _snap_sub(8)
+            if d4 <= 0.25 * step4:
+                t_best = c4
+            elif d3 <= d8 and d3 <= 0.20 * step3:
+                t_best = c3
+            elif d8 <= 0.22 * step4:
+                t_best = c8
+            else:
+                t_best = c4
+        t_int = max(0, int(round(t_best)))
+        if snapped and t_int <= snapped[-1]:
+            # Keep strictly increasing event timestamps so LN head/tail order is preserved
+            t_int = snapped[-1] + max(5, int(round(1000.0 / fps)))
+        snapped.append(t_int)
+    return np.array(snapped, dtype=np.int32)
 
 
 class HybridLiquidManiaNet(nn.Module):
@@ -46,11 +114,14 @@ class HybridLiquidManiaNet(nn.Module):
             n_heads=self.mcfg.n_heads,
             n_kv_heads=self.mcfg.n_kv_heads,
             dropout=self.mcfg.dropout,
+            use_timing_input=self.mcfg.use_timing_input,
+            encoder_bicfc=self.mcfg.encoder_bicfc,
         )
         self.onset_head = OnsetSVHead(
             d_model=self.mcfg.d_model,
             d_cond=self.mcfg.d_cond,
             dropout=self.mcfg.dropout,
+            use_section_heads=self.mcfg.use_section_heads,
         )
         self.decoder = EventCfCDecoder(
             d_model=self.mcfg.d_model,
@@ -60,6 +131,7 @@ class HybridLiquidManiaNet(nn.Module):
             cfc_mixed_memory=self.mcfg.cfc_mixed_memory,
             max_keycount=self.mcfg.max_keycount,
             lookahead_offsets=self.mcfg.lookahead_offsets,
+            beat_lookahead_offsets=self.mcfg.beat_lookahead_offsets,
             event_gqa_layers=self.mcfg.event_gqa_layers,
             event_gqa_heads=self.mcfg.event_gqa_heads,
             event_gqa_kv_heads=self.mcfg.event_gqa_kv_heads,
@@ -68,10 +140,23 @@ class HybridLiquidManiaNet(nn.Module):
             motif_heads=self.mcfg.motif_heads,
             d_lane_ar=self.mcfg.d_lane_ar,
             dropout=self.mcfg.dropout,
+            use_continuous_time=self.mcfg.use_continuous_time,
+            use_section_heads=self.mcfg.use_section_heads,
+            hawkes_dim=self.mcfg.hawkes_dim,
+            hawkes_quad_points=self.mcfg.hawkes_quad_points,
+            fps=self.pcfg.fps,
         )
 
     def count_parameters(self, trainable_only: bool = True) -> int:
         return sum(p.numel() for p in self.parameters() if (not trainable_only or p.requires_grad))
+
+    def _build_section_ctx(self, stage_a: dict[str, torch.Tensor]) -> torch.Tensor | None:
+        if not self.mcfg.use_section_heads or "section_energy_pred" not in stage_a:
+            return None
+        return torch.stack(
+            [stage_a["section_energy_pred"], torch.sigmoid(stage_a["section_boundary_logits"])],
+            dim=-1,
+        )
 
     def forward(
         self,
@@ -87,11 +172,15 @@ class HybridLiquidManiaNet(nn.Module):
         ln_held_sec: torch.Tensor,
         event_mask: torch.Tensor | None = None,
         scheduled_sampling_prob: float = 0.0,
+        event_time_sec: torch.Tensor | None = None,
+        timing_in: torch.Tensor | None = None,
+        ss_logit_bias: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         cond_emb = self.cond_encoder(cond_vec, keycount)
-        enc_out = self.encoder(audio_feat, cond_emb, frame_mask=frame_mask)
+        enc_out = self.encoder(audio_feat, cond_emb, frame_mask=frame_mask, timing_in=timing_in)
         stage_a = self.onset_head(enc_out, cond_emb)
-        lane_logits = self.decoder.forward_train(
+        section_ctx = self._build_section_ctx(stage_a)
+        dec_out = self.decoder.forward_train(
             enc_out=enc_out,
             cond_emb=cond_emb,
             keycount=keycount,
@@ -103,11 +192,15 @@ class HybridLiquidManiaNet(nn.Module):
             ln_held_sec=ln_held_sec,
             event_mask=event_mask,
             scheduled_sampling_prob=scheduled_sampling_prob,
+            event_time_sec=event_time_sec,
+            section_ctx=section_ctx,
+            ss_logit_bias=ss_logit_bias,
+            return_aux=self.mcfg.use_continuous_time,
         )
-        return {
-            **stage_a,
-            "lane_logits": lane_logits,
-        }
+        if self.mcfg.use_continuous_time:
+            lane_logits, aux = dec_out
+            return {**stage_a, "lane_logits": lane_logits, **aux}
+        return {**stage_a, "lane_logits": dec_out}
 
     @torch.no_grad()
     def generate_from_features(
@@ -123,57 +216,152 @@ class HybridLiquidManiaNet(nn.Module):
         snap_divisor: int = 4,
         timing_points: list[TimingPoint] | None = None,
         enforce_non_empty: bool = True,
+        class_weights: Sequence[float] | None = None,
+        debias_strength: float = 1.0,
+        onset_mode: str = "grid",
+        adaptive_delta: float = 0.02,
+        cfg_scale: float = 1.5,
+        time_temperature: float = 0.5,
     ) -> dict[str, Any]:
-        """Run two-stage inference from a single song's (T, D) or (1, T, D) feature tensor."""
+        """Run two-stage (v1) or continuous Liquid Neural Hawkes (v2) inference."""
         was_training = self.training
         self.eval()
         try:
-            if audio_feat.ndim == 2:
-                audio_in = audio_feat.unsqueeze(0)
-            else:
-                audio_in = audio_feat
-            if cond_vec.ndim == 1:
-                cond_in = cond_vec.unsqueeze(0)
-            else:
-                cond_in = cond_vec
-
+            audio_in = audio_feat.unsqueeze(0) if audio_feat.ndim == 2 else audio_feat
+            cond_in = cond_vec.unsqueeze(0) if cond_vec.ndim == 1 else cond_vec
             device = audio_in.device
-            k_tensor = torch.tensor([keycount], device=device, dtype=torch.long)
-            cond_emb = self.cond_encoder(cond_in.float(), k_tensor)
-            enc_out = self.encoder(audio_in.float(), cond_emb, frame_mask=None)
+            t_len = int(audio_in.shape[1])
+
+            known_tps: list[TimingPoint] | None = None
+            if timing_points is not None:
+                known_tps = list(timing_points)
+            elif bpm is not None and bpm > 0:
+                known_tps = [TimingPoint(time_ms=float(offset_ms), beat_length=60000.0 / float(bpm), meter=4, uninherited=True)]
+
+            def _make_timing_in(tps: list[TimingPoint] | None, bsz: int) -> torch.Tensor | None:
+                if not self.mcfg.use_timing_input:
+                    return None
+                if not tps:
+                    return torch.zeros(bsz, t_len, 3, device=device, dtype=torch.float32)
+                b_t, db_t = _compute_beat_targets(tps, t_len, self.pcfg.fps)
+                one_song = torch.stack([b_t, db_t, torch.ones_like(b_t)], dim=-1).to(device=device, dtype=torch.float32)
+                return one_song.unsqueeze(0).expand(bsz, -1, -1)
+
+            use_cfg = self.mcfg.use_continuous_time and abs(float(cfg_scale) - 1.0) > 1e-4
+            if use_cfg:
+                cond_batch = torch.cat([cond_in.float(), torch.zeros_like(cond_in.float())], dim=0)
+                audio_batch = audio_in.float().expand(2, -1, -1)
+                k_tensor = torch.full((2,), keycount, device=device, dtype=torch.long)
+            else:
+                cond_batch = cond_in.float()
+                audio_batch = audio_in.float()
+                k_tensor = torch.tensor([keycount], device=device, dtype=torch.long)
+
+            cond_emb = self.cond_encoder(cond_batch, k_tensor)
+            timing_in = _make_timing_in(known_tps, audio_batch.shape[0])
+            enc_out = self.encoder(audio_batch, cond_emb, frame_mask=None, timing_in=timing_in)
             stage_a = self.onset_head(enc_out, cond_emb)
 
-            if timing_points is not None:
-                resolved_tps = list(timing_points)
-            elif bpm is not None and bpm > 0:
-                resolved_tps = [TimingPoint(time_ms=float(offset_ms), beat_length=60000.0 / float(bpm), meter=4, uninherited=True)]
+            if known_tps is not None:
+                resolved_tps = known_tps
             else:
                 resolved_tps = estimate_timing_from_logits(
                     beat_logits=stage_a["beat_logits"][0],
                     downbeat_logits=stage_a["downbeat_logits"][0],
                     fps=self.pcfg.fps,
                 )
+                if self.mcfg.use_timing_input and resolved_tps:
+                    timing_in = _make_timing_in(resolved_tps, audio_batch.shape[0])
+                    enc_out = self.encoder(audio_batch, cond_emb, frame_mask=None, timing_in=timing_in)
+                    stage_a = self.onset_head(enc_out, cond_emb)
 
-            onset_probs = torch.sigmoid(stage_a["onset_logits"][0])
-            ts_raw_np, _ = extract_onset_peaks(
-                onset_probs=onset_probs,
-                threshold=onset_threshold,
-                min_gap_frames=min_gap_frames,
-                fps=self.pcfg.fps,
-                bpm=None,
-                snap_divisor=0,
-            )
-            ts_np = (
-                snap_timestamps_to_timing_points(ts_raw_np, resolved_tps, snap_divisor=snap_divisor)
-                if snap_divisor > 0 and len(ts_raw_np) > 0
-                else ts_raw_np
-            )
-            t_len = int(onset_probs.shape[0])
-            frame_np = (
-                np.clip(np.round(ts_np.astype(np.float32) * self.pcfg.fps / 1000.0).astype(np.int32), 0, max(0, t_len - 1))
-                if len(ts_np) > 0
-                else np.zeros(0, dtype=np.int32)
-            )
+            if use_cfg:
+                onset_logits_eff = stage_a["onset_logits"][1] + float(cfg_scale) * (
+                    stage_a["onset_logits"][0] - stage_a["onset_logits"][1]
+                )
+            else:
+                onset_logits_eff = stage_a["onset_logits"][0]
+            onset_probs = torch.sigmoid(onset_logits_eff)
+
+            logit_bias: torch.Tensor | None = None
+            if class_weights is not None and debias_strength != 0.0:
+                cw = torch.tensor(list(class_weights), device=device, dtype=torch.float32).clamp(min=1e-6)
+                logit_bias = -float(debias_strength) * torch.log(cw)
+
+            if self.mcfg.use_continuous_time:
+                first_peaks, _ = extract_onset_peaks(
+                    onset_probs=onset_probs,
+                    threshold=max(0.15, float(onset_threshold) * 0.7),
+                    min_gap_frames=min_gap_frames,
+                    fps=self.pcfg.fps,
+                    snap_divisor=0,
+                )
+                max_time_sec = float(max(1, t_len - 1)) / float(self.pcfg.fps)
+                if len(first_peaks) > 0:
+                    t_start_sec = float(first_peaks[0]) / 1000.0
+                elif resolved_tps:
+                    t_start_sec = max(0.0, min(max_time_sec * 0.5, float(resolved_tps[0].time_ms) / 1000.0))
+                else:
+                    t_start_sec = 0.0
+
+                section_ctx = self._build_section_ctx(stage_a)
+                cont = self.decoder.autoregressive_decode_continuous(
+                    enc_out=enc_out,
+                    cond_emb=cond_emb,
+                    keycount=keycount,
+                    t_start_sec=t_start_sec,
+                    max_time_sec=max_time_sec,
+                    beat_lengths_fn=_local_beat_len_fn(resolved_tps),
+                    section_ctx=section_ctx,
+                    temperature=temperature,
+                    time_temperature=time_temperature,
+                    cfg_scale=cfg_scale if use_cfg else 1.0,
+                    enforce_non_empty=enforce_non_empty,
+                    logit_bias=logit_bias,
+                )
+                ts_np = cont["timestamps_ms"].numpy()
+                if snap_divisor > 0 and len(ts_np) > 0 and resolved_tps:
+                    ts_np = _resnap_preserving_events(ts_np, resolved_tps, snap_divisor=snap_divisor, fps=self.pcfg.fps)
+                return {
+                    "timestamps_ms": torch.from_numpy(ts_np),
+                    "lane_states": cont["lane_states"],
+                    "active_ln_mask": cont["active_ln_mask"],
+                    "stem_focus": cont["stem_focus"],
+                    "sv_pred": stage_a["sv_pred"][0].cpu(),
+                    "onset_probs": onset_probs.cpu(),
+                    "local_diff_pred": stage_a["local_diff_pred"][0].cpu(),
+                    "section_energy_pred": stage_a["section_energy_pred"][0].cpu() if "section_energy_pred" in stage_a else None,
+                    "timing_points": resolved_tps,
+                }
+            if onset_mode.strip().lower() == "grid" and snap_divisor > 0 and resolved_tps:
+                ts_np, frame_np = extract_grid_aware_onsets(
+                    onset_probs=onset_probs,
+                    timing_points=resolved_tps,
+                    threshold=onset_threshold,
+                    snap_divisor=snap_divisor,
+                    min_gap_frames=min_gap_frames,
+                    fps=self.pcfg.fps,
+                    adaptive_delta=adaptive_delta,
+                )
+            else:
+                ts_raw_np, _ = extract_onset_peaks(
+                    onset_probs=onset_probs,
+                    threshold=onset_threshold,
+                    min_gap_frames=min_gap_frames,
+                    fps=self.pcfg.fps,
+                    bpm=None,
+                    snap_divisor=0,
+                )
+                ts_np = (
+                    snap_timestamps_to_timing_points(ts_raw_np, resolved_tps, snap_divisor=snap_divisor)
+                    if snap_divisor > 0 and len(ts_raw_np) > 0
+                    else ts_raw_np
+                )
+                frame_np = (
+                    np.clip(np.round(ts_np.astype(np.float32) * self.pcfg.fps / 1000.0).astype(np.int32), 0, max(0, t_len - 1))
+                    if len(ts_np) > 0
+                    else np.zeros(0, dtype=np.int32)
+                )
 
             n_events = len(ts_np)
             if n_events == 0:
@@ -208,6 +396,7 @@ class HybridLiquidManiaNet(nn.Module):
                 dt_beats=dt_beats_t,
                 temperature=temperature,
                 enforce_non_empty=enforce_non_empty,
+                logit_bias=logit_bias,
             )
 
             return {

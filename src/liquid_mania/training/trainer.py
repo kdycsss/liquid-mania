@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+from dataclasses import asdict
 import math
 import os
 from pathlib import Path
@@ -198,6 +199,7 @@ class Trainer:
                 dtype=self.amp_dtype or torch.float32,
                 enabled=use_amp,
             ):
+                ss_bias = -torch.log(self.criterion.class_weights.clamp(min=1e-6))
                 outputs = self.model(
                     audio_feat=batch["audio_feat"],
                     frame_mask=batch["frame_mask"],
@@ -211,6 +213,9 @@ class Trainer:
                     ln_held_sec=batch["ln_held_sec"],
                     event_mask=batch["event_mask"],
                     scheduled_sampling_prob=scheduled_sampling_prob,
+                    event_time_sec=batch.get("event_time_sec"),
+                    timing_in=batch.get("timing_in"),
+                    ss_logit_bias=ss_bias,
                 )
                 loss, step_tensors = self._compute_loss_tensors(outputs, batch)
                 scaled_loss = loss / float(accum)
@@ -297,6 +302,8 @@ class Trainer:
                     active_ln_mask=batch["active_ln_mask"],
                     ln_held_sec=batch["ln_held_sec"],
                     event_mask=batch["event_mask"],
+                    event_time_sec=batch.get("event_time_sec"),
+                    timing_in=batch.get("timing_in"),
                 )
                 _, step_tensors = self._compute_loss_tensors(outputs, batch)
             for k, v in step_tensors.items():
@@ -312,6 +319,7 @@ class Trainer:
             "epoch": epoch,
             "global_step": self.global_step,
             "best_val_loss": self.best_val_loss,
+            "project_config": asdict(self.cfg),
             "model_state": self.model.state_dict(),
             "optimizer_state": self.optimizer.state_dict(),
             "extra": extra or {},
@@ -375,6 +383,9 @@ class Trainer:
             if "val_loss_total" in record:
                 summary_parts.append(f"val_loss={record['val_loss_total']:.4f}")
                 summary_parts.append(f"val_acc={record['val_lane_acc']:.3f}")
+            if record.get("val_loss_tpp", 0.0) > 0.0 or record.get("train_loss_tpp", 0.0) > 0.0:
+                tpp_v = record.get("val_loss_tpp", record.get("train_loss_tpp", 0.0))
+                summary_parts.append(f"tpp={tpp_v:.3f}")
             summary_parts.append(f"ss_prob={ss_prob:.3f}")
             if train_metrics.get("skipped_nonfinite", 0.0) > 0:
                 summary_parts.append(f"skipped={int(train_metrics['skipped_nonfinite'])}")

@@ -210,6 +210,20 @@ def compute_dt_beats(
     return dt_sec, dt_beats
 
 
+def _refine_peak_subframe(probs: np.ndarray, idx: int) -> float:
+    """3-point parabolic sub-frame interpolation around a discrete local maximum."""
+    if idx <= 0 or idx + 1 >= len(probs):
+        return float(idx)
+    p0 = float(probs[idx - 1])
+    p1 = float(probs[idx])
+    p2 = float(probs[idx + 1])
+    denom = p0 - 2.0 * p1 + p2
+    if abs(denom) <= 1e-8:
+        return float(idx)
+    delta = float(np.clip(0.5 * (p0 - p2) / denom, -0.5, 0.5))
+    return float(idx) + delta
+
+
 def estimate_timing_from_logits(
     beat_logits: torch.Tensor | np.ndarray,
     downbeat_logits: torch.Tensor | None = None,
@@ -219,7 +233,7 @@ def estimate_timing_from_logits(
     min_bpm: float = 40.0,
     max_bpm: float = 360.0,
 ) -> list[TimingPoint]:
-    """Estimate TimingPoints directly from Stage A beat_logits and downbeat_logits."""
+    """Estimate TimingPoints directly from Stage A beat_logits and downbeat_logits with sub-frame parabolic refinement."""
     b_probs = (
         torch.sigmoid(beat_logits.float()).detach().cpu().numpy()
         if isinstance(beat_logits, torch.Tensor)
@@ -227,7 +241,7 @@ def estimate_timing_from_logits(
     )
     min_gap = max(1, int(round(fps * 60.0 / max_bpm * 0.85)))
     beat_frames = _extract_1d_peaks(b_probs, threshold=beat_threshold, min_gap_frames=min_gap)
-    beat_sec = np.array(beat_frames, dtype=np.float64) / float(fps)
+    beat_sec = np.array([_refine_peak_subframe(b_probs, f) for f in beat_frames], dtype=np.float64) / float(fps)
 
     downbeat_sec: np.ndarray | None = None
     if downbeat_logits is not None:
@@ -238,7 +252,7 @@ def estimate_timing_from_logits(
         )
         db_gap = max(1, int(round(fps * 0.6)))
         db_frames = _extract_1d_peaks(db_probs, threshold=downbeat_threshold, min_gap_frames=db_gap)
-        downbeat_sec = np.array(db_frames, dtype=np.float64) / float(fps)
+        downbeat_sec = np.array([_refine_peak_subframe(db_probs, f) for f in db_frames], dtype=np.float64) / float(fps)
 
     return beats_to_timing_points(
         beat_times_sec=beat_sec,
