@@ -851,7 +851,10 @@ class InferenceEngine:
                     torch.cuda.manual_seed_all(seed)
 
             if progress_cb:
-                progress_cb("generating", "正在进行 Stage A 节拍检测 + Stage B Event-CfC 自回归制谱...")
+                if bool(ckpt_cfg.model.use_continuous_time):
+                    progress_cb("generating", "正在运行 V2 编码器 + 连续时间 Liquid Hawkes & Event-CfC 自回归制谱...")
+                else:
+                    progress_cb("generating", "正在进行 V1 Stage A 节拍检测 + Stage B Event-CfC 自回归制谱...")
             t_infer0 = time.perf_counter()
             class_weights = [
                 ckpt_cfg.train.empty_class_weight,

@@ -268,3 +268,82 @@ def test_compiled_encoder_varying_lengths_no_constraint_violation() -> None:
         assert torch.isfinite(out).all()
         out.mean().backward()
         enc.zero_grad(set_to_none=True)
+
+
+def test_vectorized_hawkes_sampler_cdf_accuracy_and_cfg() -> None:
+    import torch.nn.functional as F
+
+    head = LiquidHawkesTimeHead(
+        d_cfc=16, d_model=16, d_cond=8, max_keycount=4, hawkes_dim=8, quad_points=8
+    ).eval()
+    with torch.no_grad():
+        for p in head.parameters():
+            p.zero_()
+
+    h_1 = torch.zeros(1, 16)
+    lanes_1 = torch.zeros(1, 4, dtype=torch.long)
+    active_1 = torch.zeros(1, 4)
+    stem_1 = torch.full((1, 4), 0.25)
+    cond_1 = torch.zeros(1, 8)
+    k_all_1 = torch.zeros(1, 800, 8)
+
+    # Constant intensity: softplus(bias) + 1e-5; refractory = softplus(0) = ln(2) decay over 25ms
+    # Set param_proj.bias refractory slot to -30 so softplus(-30) ~ 0, isolating pure constant rate.
+    bias_idx = head.hawkes_dim * 3
+    refr_idx = head.hawkes_dim * 3 + 1
+    with torch.no_grad():
+        head.param_proj.bias[refr_idx] = -30.0
+
+        # 1) Short interval (< 0.5s): bias = 1.5
+        head.param_proj.bias[bias_idx] = 1.5
+    lam_short = float(F.softplus(torch.tensor(1.5)).item()) + 1e-5
+    t_short = head.sample_next_time_sec(
+        h_1, lanes_1, active_1, stem_1, cond_1, k_all_1,
+        t_cur_sec=1.0, max_time_sec=6.0, fps=100.0, cfg_scale=1.0, time_temperature=0.0,
+    )
+    assert t_short is not None
+    assert abs((t_short - 1.0) - (math.log(2.0) / lam_short)) < 0.01
+
+    # 2) Long interval crossing chunk boundary (> 2.0s): bias = -1.5
+    with torch.no_grad():
+        head.param_proj.bias[bias_idx] = -1.5
+    lam_long = float(F.softplus(torch.tensor(-1.5)).item()) + 1e-5
+    t_long = head.sample_next_time_sec(
+        h_1, lanes_1, active_1, stem_1, cond_1, k_all_1,
+        t_cur_sec=0.5, max_time_sec=7.0, fps=100.0, cfg_scale=1.0, time_temperature=0.0,
+    )
+    assert t_long is not None and (t_long - 0.5) > 2.0
+    assert abs((t_long - 0.5) - (math.log(2.0) / lam_long)) < 0.025
+
+    # 3) CFG (bsz=2) combining distinct cond vs uncond biases
+    with torch.no_grad():
+        head.param_proj.bias[bias_idx] = 0.0
+        # Make state_mlp output channel 0 linear in cond_emb[:, 0] -> base_bias
+        head.state_mlp[0].weight.zero_()
+        head.state_mlp[0].bias.zero_()
+        head.state_mlp[0].weight[0, -8] = 1.0
+        head.state_mlp[1].weight.fill_(1.0)
+        head.param_proj.weight.zero_()
+        head.param_proj.weight[bias_idx, 0] = 1.0
+
+    cond_2 = torch.zeros(2, 8)
+    cond_2[0, 0] = 2.0
+    cond_2[1, 0] = 0.5
+    h_2 = torch.zeros(2, 16)
+    lanes_2 = torch.zeros(2, 4, dtype=torch.long)
+    active_2 = torch.zeros(2, 4)
+    stem_2 = torch.full((2, 4), 0.25)
+    k_all_2 = torch.zeros(2, 800, 8)
+    f_r, _, _, b_2, _ = head._project_state_params(
+        h_2.unsqueeze(1), lanes_2.unsqueeze(1), active_2.unsqueeze(1), stem_2.unsqueeze(1), cond_2
+    )
+    lam_c = float(F.softplus(b_2[0, 0]).item()) + 1e-5
+    lam_u = float(F.softplus(b_2[1, 0]).item()) + 1e-5
+    cfg_scale = 1.6
+    lam_eff = math.exp(math.log(lam_u) + cfg_scale * (math.log(lam_c) - math.log(lam_u)))
+    t_cfg = head.sample_next_time_sec(
+        h_2, lanes_2, active_2, stem_2, cond_2, k_all_2,
+        t_cur_sec=0.2, max_time_sec=6.0, fps=100.0, cfg_scale=cfg_scale, time_temperature=0.0,
+    )
+    assert t_cfg is not None
+    assert abs((t_cfg - 0.2) - (math.log(2.0) / lam_eff)) < 0.015

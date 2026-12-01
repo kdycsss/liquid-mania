@@ -444,6 +444,10 @@ class LiquidHawkesTimeHead(nn.Module):
         w_gl = torch.tensor(0.5 * weights, dtype=torch.float32)
         self.register_buffer("gl_nodes", s_gl, persistent=False)
         self.register_buffer("gl_weights", w_gl, persistent=False)
+        sample_first = np.concatenate([np.arange(0.005, 0.505, 0.005), np.arange(0.52, 2.02, 0.02)])
+        sample_tail = np.arange(0.02, 2.02, 0.02)
+        self.register_buffer("sample_grid_first", torch.tensor(sample_first, dtype=torch.float32), persistent=False)
+        self.register_buffer("sample_grid_tail_base", torch.tensor(sample_tail, dtype=torch.float32), persistent=False)
 
     def _pad_to_max_k(self, t: torch.Tensor, pad_val: float = 0.0) -> torch.Tensor:
         cur_k = t.shape[-1]
@@ -619,45 +623,56 @@ class LiquidHawkesTimeHead(nn.Module):
             u = max(1e-6, float(torch.rand(1, device=h_i.device).item()))
             target_hazard = (1.0 - min(1.0, temp)) * math.log(2.0) + min(1.0, temp) * (-math.log(u))
 
-        cum_hazard = 0.0
-        prev_tau = 0.0
-        prev_lam: float | None = None
+        dev = h_i.device
+        work_dtype = k_all_f32.dtype
+        cum_hazard_t = torch.zeros((), device=dev, dtype=work_dtype)
+        prev_tau_t = torch.zeros((), device=dev, dtype=work_dtype)
+        prev_lam_t: torch.Tensor | None = None
 
-        fine_first = np.concatenate([np.arange(0.005, 0.505, 0.005), np.arange(0.52, 2.02, 0.02)])
         chunk_idx = 0
-        while t_cur_sec + prev_tau < max_time_sec:
+        while t_cur_sec + float(prev_tau_t.item()) < max_time_sec:
             if chunk_idx == 0:
-                taus_np = fine_first
+                taus = self.sample_grid_first.to(device=dev, dtype=work_dtype)
             else:
-                start_tau = 2.0 * float(chunk_idx) + 0.02
-                taus_np = np.arange(start_tau, start_tau + 2.0, 0.02)
+                taus = self.sample_grid_tail_base.to(device=dev, dtype=work_dtype) + (2.0 * float(chunk_idx))
             chunk_idx += 1
 
-            valid_mask = (t_cur_sec + taus_np) <= max_time_sec
-            if not np.any(valid_mask):
+            valid_mask = (float(t_cur_sec) + taus) <= float(max_time_sec)
+            if not bool(valid_mask.any().item()):
                 break
-            taus_np = taus_np[valid_mask]
-            tau_t = torch.tensor(taus_np, device=h_i.device, dtype=torch.float32).view(1, 1, -1).expand(bsz, 1, -1)
+            if not bool(valid_mask.all().item()):
+                taus = taus[valid_mask]
+
+            tau_t = taus.view(1, 1, -1).expand(bsz, 1, -1)
             lam = self._eval_intensity(f_r, g1, g2, bias, refr, k_all_f32, t_base, tau_t, fps=fps)[:, 0, :]  # (B, M)
             if use_cfg:
                 log_eff = torch.log(lam[1]) + float(cfg_scale) * (torch.log(lam[0]) - torch.log(lam[1]))
-                lam_eff = torch.exp(log_eff.clamp(-11.5, 10.0)).cpu().numpy()
+                lam_eff = torch.exp(log_eff.clamp(-11.5, 10.0))
             else:
-                lam_eff = lam[0].cpu().numpy()
+                lam_eff = lam[0]
 
-            for k_idx, (tau_val, lam_val) in enumerate(zip(taus_np.tolist(), lam_eff.tolist())):
-                if prev_lam is None:
-                    prev_lam = lam_val
-                dt_step = tau_val - prev_tau
-                seg_haz = 0.5 * (prev_lam + lam_val) * dt_step
-                if cum_hazard + seg_haz >= target_hazard:
-                    rem = max(0.0, target_hazard - cum_hazard)
-                    frac = rem / max(1e-9, seg_haz)
-                    tau_star = prev_tau + frac * dt_step
-                    return min(max_time_sec, t_cur_sec + max(0.005, tau_star))
-                cum_hazard += seg_haz
-                prev_tau = tau_val
-                prev_lam = lam_val
+            tau_aug = torch.cat([prev_tau_t.view(1), taus], dim=0)
+            lam_head = lam_eff[:1] if prev_lam_t is None else prev_lam_t.view(1)
+            lam_aug = torch.cat([lam_head, lam_eff], dim=0)
+
+            dt_steps = tau_aug[1:] - tau_aug[:-1]
+            seg_haz = 0.5 * (lam_aug[:-1] + lam_aug[1:]) * dt_steps
+            cum_vec = cum_hazard_t + torch.cumsum(seg_haz, dim=0)
+            hit = cum_vec >= target_hazard
+            if bool(hit.any().item()):
+                idx = int(torch.nonzero(hit, as_tuple=False)[0, 0].item())
+                before = float(cum_hazard_t.item()) if idx == 0 else float(cum_vec[idx - 1].item())
+                seg_h = float(seg_haz[idx].item())
+                rem = max(0.0, target_hazard - before)
+                frac = rem / max(1e-9, seg_h)
+                tau0 = float(tau_aug[idx].item())
+                dt_val = float(dt_steps[idx].item())
+                tau_star = tau0 + frac * dt_val
+                return min(max_time_sec, t_cur_sec + max(0.005, tau_star))
+
+            cum_hazard_t = cum_vec[-1]
+            prev_tau_t = taus[-1]
+            prev_lam_t = lam_eff[-1]
 
         return None
 
