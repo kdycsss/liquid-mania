@@ -349,7 +349,25 @@
             <label>本机音频绝对路径（支持 osu!lazer 无后缀哈希音频）</label>
             <input type="text" id="audioPathInput" placeholder="例如 E:\music\song.mp3" />
           </div>
-          <div class="grid-3">
+          <div class="mode-highlight" style="border-color:rgba(16,185,129,0.35);background:rgba(16,185,129,0.07);margin-bottom:9px">
+        <label class="inline-check" style="font-weight:600;color:#6ee7b7">
+          <input type="checkbox" id="lockNoSvCheck" checked /> 锁定无变速（恒定单红线 + 彻底关闭 SV）
+        </label>
+        <div class="muted" style="font-size:11px;margin-top:3px">拟合全局恒定主 BPM 并禁止导出任何变速/绿线；如确实需要多红线变速曲目可取消勾选。</div>
+      </div>
+
+      <div class="grid-2">
+        <div class="field">
+          <label title="防止同轨道高速双击子弹，0=关闭；选中 Jack 类自动切 60ms">防莫名子弹 同轨冷却 (ms)</label>
+          <input type="number" id="minSameLaneGapInput" step="5" min="0" max="300" value="90" />
+        </div>
+        <div class="field">
+          <label title="V2 连续 Hawkes 最小步间隔，防止单鼓点重复触发">最小步间隔 (ms)</label>
+          <input type="number" id="minEventGapInput" step="2" min="5" max="150" value="48" />
+        </div>
+      </div>
+
+      <div class="grid-3">
             <div class="field"><label>歌名 Title</label><input type="text" id="titleInput" placeholder="自动" /></div>
             <div class="field"><label>曲师 Artist</label><input type="text" id="artistInput" value="Unknown" /></div>
             <div class="field"><label>难度名 Version</label><input type="text" id="versionInput" placeholder="自动" /></div>
@@ -416,14 +434,30 @@
         </div>
       </div>
 
-      <div class="field" style="margin-top:4px">
-        <label>核心键型 Core 6D（可多选，均分权重）</label>
-        <div id="coreChips" class="preset-row"></div>
+      <div class="field" style="margin-top:6px">
+        <label>
+          <span>4K 标准键型分类（可多选，自动映射到模型条件空间）</span>
+          <button type="button" id="clearPatBtn" class="btn sm" style="padding:2px 7px;font-size:11px">清空键型</button>
+        </label>
+        <div class="muted" style="font-size:11px;margin:2px 0 4px">RC 纯单（核心技能：Jack / Stream(Stamina) / Speed / Tech + 细分）</div>
+        <div id="rcChips" class="preset-row" style="margin-bottom:6px"></div>
+        <div class="muted" style="font-size:11px;margin:2px 0 4px">Hybrid 混条（Coordination / Wildcard）</div>
+        <div id="hybridChips" class="preset-row" style="margin-bottom:6px"></div>
+        <div class="muted" style="font-size:11px;margin:2px 0 4px">LN 长条（Release / Inverse / Wall / Shield）</div>
+        <div id="lnChips" class="preset-row" style="margin-bottom:4px"></div>
       </div>
-      <div class="field">
-        <label>细分键型 Subtype（高频代表项，可多选）</label>
-        <div id="subChips" class="preset-row"></div>
-      </div>
+
+      <details class="adv-box" id="sectionAdvDetails">
+        <summary>
+          <span>分段难度 / 键型时间轴（按秒自定义段落，可选）</span>
+          <span class="pill" id="sectionCountBadge">全曲统一</span>
+        </summary>
+        <div class="adv-inner">
+          <div class="muted" style="margin-bottom:6px">按时间区间覆写星数 / 段位 / 模式 / 键型（例如副歌段切 High SR + Chordjacks，尾杀切 Speed/LN）。</div>
+          <div id="sectionList" style="display:flex;flex-direction:column;gap:6px;margin-bottom:8px"></div>
+          <button type="button" id="addSectionBtn" class="btn sm">+ 添加时间段落</button>
+        </div>
+      </details>
 
       <details class="adv-box" id="patternAdvDetails">
         <summary>
@@ -431,7 +465,25 @@
           <span class="pill" id="advFilterCount">未额外限制</span>
         </summary>
         <div class="adv-inner">
-          <div class="grid-3">
+          <div class="mode-highlight" style="border-color:rgba(16,185,129,0.35);background:rgba(16,185,129,0.07);margin-bottom:9px">
+        <label class="inline-check" style="font-weight:600;color:#6ee7b7">
+          <input type="checkbox" id="lockNoSvCheck" checked /> 锁定无变速（恒定单红线 + 彻底关闭 SV）
+        </label>
+        <div class="muted" style="font-size:11px;margin-top:3px">拟合全局恒定主 BPM 并禁止导出任何变速/绿线；如确实需要多红线变速曲目可取消勾选。</div>
+      </div>
+
+      <div class="grid-2">
+        <div class="field">
+          <label title="防止同轨道高速双击子弹，0=关闭；选中 Jack 类自动切 60ms">防莫名子弹 同轨冷却 (ms)</label>
+          <input type="number" id="minSameLaneGapInput" step="5" min="0" max="300" value="90" />
+        </div>
+        <div class="field">
+          <label title="V2 连续 Hawkes 最小步间隔，防止单鼓点重复触发">最小步间隔 (ms)</label>
+          <input type="number" id="minEventGapInput" step="2" min="5" max="150" value="48" />
+        </div>
+      </div>
+
+      <div class="grid-3">
             <div class="field"><label>段位轨道</label>
               <select id="danTrackSelect"><option value="">自动</option><option value="rc">RC</option><option value="ln">LN</option></select>
             </div>
@@ -461,6 +513,24 @@
     <!-- 3. Timing & Sampling -->
     <div class="card">
       <h2><span><span class="step-num">3</span>节拍对齐与采样</span><span id="samplingModeBadge" class="pill">加载中</span></h2>
+      <div class="mode-highlight" style="border-color:rgba(16,185,129,0.35);background:rgba(16,185,129,0.07);margin-bottom:9px">
+        <label class="inline-check" style="font-weight:600;color:#6ee7b7">
+          <input type="checkbox" id="lockNoSvCheck" checked /> 锁定无变速（恒定单红线 + 彻底关闭 SV）
+        </label>
+        <div class="muted" style="font-size:11px;margin-top:3px">拟合全局恒定主 BPM 并禁止导出任何变速/绿线；如确实需要多红线变速曲目可取消勾选。</div>
+      </div>
+
+      <div class="grid-2">
+        <div class="field">
+          <label title="防止同轨道高速双击子弹，0=关闭；选中 Jack 类自动切 60ms">防莫名子弹 同轨冷却 (ms)</label>
+          <input type="number" id="minSameLaneGapInput" step="5" min="0" max="300" value="90" />
+        </div>
+        <div class="field">
+          <label title="V2 连续 Hawkes 最小步间隔，防止单鼓点重复触发">最小步间隔 (ms)</label>
+          <input type="number" id="minEventGapInput" step="2" min="5" max="150" value="48" />
+        </div>
+      </div>
+
       <div class="grid-3">
         <div class="field"><label>Timing 模式</label>
           <select id="timingSelect">
@@ -528,9 +598,9 @@
             <div class="field"><label title="1.0=抵消训练权重偏移, 0=关闭">先验去偏 Debias</label><input type="number" id="debiasInput" step="0.05" min="0" max="1.5" value="1.0" /></div>
             <div class="field"><label>随机种子 Seed</label><input type="number" id="seedInput" placeholder="留空随机" /></div>
           </div>
-          <div style="display:flex;gap:14px;flex-wrap:wrap;margin-top:4px">
+          <div style="display:flex;gap:14px;flex-wrap:wrap;margin-top:4px;align-items:center">
             <label id="emptyVetoWrap" class="inline-check"><input type="checkbox" id="emptyVetoCheck" /> 允许空拍否决 (V1)</label>
-            <label class="inline-check"><input type="checkbox" id="runMmaCheck" checked /> 生成后运行 MMA 独立评测</label>
+            <label class="inline-check"><input type="checkbox" id="runMmaCheck" checked /> 运行 MMA 独立评测 <span id="mmaAvailHint" class="muted"></span></label>
           </div>
         </div>
       </details>
@@ -631,11 +701,45 @@
 </div>
 
 <script>
-const TOP_SUBTYPES = [
-  "Jumpstream", "Chordjacks", "Handstream", "Rolls", "Trills", "Minitrills",
-  "Longjacks", "Minijacks", "Split Trill", "Jumptrill", "JS Density", "Inverse", "Release"
+const RC_PATTERN_CHIPS = [
+  { val: "Jack", label: "Jack (纵连核心)" },
+  { val: "Stamina", label: "Stream / Stamina (交互耐力)" },
+  { val: "Speed", label: "Speed (高速)" },
+  { val: "Tech", label: "Tech (技术)" },
+  { val: "Jumpstream", label: "Jumpstream (JS)" },
+  { val: "Handstream", label: "Handstream (HS)" },
+  { val: "Chordstream", label: "Chordstream" },
+  { val: "Chordjacks", label: "Chordjacks (CJ)" },
+  { val: "Longjacks", label: "Longjacks" },
+  { val: "Minijacks", label: "Minijacks" },
+  { val: "Gluts", label: "Gluts" },
+  { val: "Quadstream", label: "Quadstream" },
+  { val: "Rolls", label: "Rolls" },
+  { val: "Trills", label: "Trills" },
+  { val: "Minitrills", label: "Minitrills" },
+  { val: "Split Trill", label: "Split Trill" },
+  { val: "Jumptrill", label: "Jumptrill" },
+  { val: "Brackets", label: "Brackets" },
+  { val: "Chord Rolls", label: "Chord Rolls" },
 ];
-const CORE_NAMES = ["Stream", "Chordstream", "Jacks", "Coordination", "Density", "Wildcard"];
+const HYBRID_PATTERN_CHIPS = [
+  { val: "Hybrid", label: "Hybrid (混条协调)" },
+  { val: "Coordination", label: "Coordination" },
+  { val: "Wildcard", label: "Wildcard" },
+  { val: "Jacky WC", label: "Jacky WC" },
+  { val: "Speedy WC", label: "Speedy WC" },
+];
+const LN_PATTERN_CHIPS = [
+  { val: "Release", label: "Release (放条)" },
+  { val: "Inverse", label: "Inverse (反面)" },
+  { val: "Wall", label: "Wall (面墙)" },
+  { val: "Shield", label: "Shield (盾条)" },
+  { val: "Column Lock", label: "Column Lock (锁轨)" },
+  { val: "JS Density", label: "JS Density" },
+  { val: "HS Density", label: "HS Density" },
+  { val: "DCS Density", label: "DCS Density" },
+];
+const JACK_KEYS = new Set(["Jack", "Jacks", "Chordjacks", "Longjacks", "Minijacks", "Gluts"]);
 
 const DAN_BASE = {
   intro: 0, intro1: 0, intro2: 0, intro3: 0,
@@ -651,8 +755,8 @@ const TIER_OFFSETS = { low: -0.4, midlow: -0.2, mid: 0, midhigh: 0.2, high: 0.4 
 let sysInfo = null;
 let currentResult = null;
 let sessionHistory = [];
-let selectedCores = new Set();
-let selectedSubs = new Set();
+let selectedPatterns = new Set();
+let laneGapManuallyEdited = false;
 let pollTimer = null;
 let jobStartTs = 0;
 let scrubbingMinimap = false;
@@ -744,63 +848,131 @@ function syncTimingUI() {
   $("bpmInput").placeholder = isManual ? "必填 (如 180)" : "留空自动";
 }
 
+function syncNoSvUI() {
+  const locked = $("lockNoSvCheck").checked;
+  $("svSelect").disabled = locked;
+  $("exportSvCheck").disabled = locked;
+  if (locked) $("exportSvCheck").checked = false;
+}
+
+function syncLaneGapAuto() {
+  if (laneGapManuallyEdited) return;
+  const hasJack = Array.from(selectedPatterns).some(p => JACK_KEYS.has(p));
+  $("minSameLaneGapInput").value = hasJack ? "60" : "90";
+}
+
 function initChips() {
-  const cc = $("coreChips");
-  CORE_NAMES.forEach(n => {
-    const el = document.createElement("span");
-    el.className = "chip";
-    el.textContent = n;
-    el.onclick = () => {
-      if (selectedCores.has(n)) selectedCores.delete(n); else selectedCores.add(n);
-      el.classList.toggle("active", selectedCores.has(n));
-      updateAdvFilterCount();
-    };
-    cc.appendChild(el);
-  });
-  const sc = $("subChips");
-  TOP_SUBTYPES.forEach(n => {
-    const el = document.createElement("span");
-    el.className = "chip";
-    el.textContent = n;
-    el.onclick = () => {
-      if (selectedSubs.has(n)) selectedSubs.delete(n); else selectedSubs.add(n);
-      el.classList.toggle("active", selectedSubs.has(n));
-      updateAdvFilterCount();
-    };
-    sc.appendChild(el);
-  });
+  const renderGroup = (containerId, items) => {
+    const root = $(containerId);
+    root.innerHTML = "";
+    items.forEach(it => {
+      const el = document.createElement("span");
+      el.className = "chip";
+      el.dataset.val = it.val;
+      el.textContent = it.label;
+      el.onclick = () => {
+        if (selectedPatterns.has(it.val)) selectedPatterns.delete(it.val);
+        else selectedPatterns.add(it.val);
+        el.classList.toggle("active", selectedPatterns.has(it.val));
+        syncLaneGapAuto();
+      };
+      root.appendChild(el);
+    });
+  };
+  renderGroup("rcChips", RC_PATTERN_CHIPS);
+  renderGroup("hybridChips", HYBRID_PATTERN_CHIPS);
+  renderGroup("lnChips", LN_PATTERN_CHIPS);
 }
 
 function syncChipUI() {
-  document.querySelectorAll("#coreChips .chip").forEach(el => el.classList.toggle("active", selectedCores.has(el.textContent)));
-  document.querySelectorAll("#subChips .chip").forEach(el => el.classList.toggle("active", selectedSubs.has(el.textContent)));
+  document.querySelectorAll("#rcChips .chip, #hybridChips .chip, #lnChips .chip").forEach(el => {
+    el.classList.toggle("active", selectedPatterns.has(el.dataset.val));
+  });
+  syncLaneGapAuto();
   updateAdvFilterCount();
+}
+
+function addSectionRow(preset = {}) {
+  const list = $("sectionList");
+  const rows = list.querySelectorAll(".sec-row");
+  let defStart = 0;
+  if (rows.length > 0) {
+    const prevEnd = Number(rows[rows.length - 1].querySelector(".sec-end").value || 0);
+    if (Number.isFinite(prevEnd) && prevEnd >= 0) defStart = prevEnd;
+  }
+  const startVal = preset.start_sec != null ? preset.start_sec : defStart;
+  const endVal = preset.end_sec != null ? preset.end_sec : (defStart + 30);
+
+  const row = document.createElement("div");
+  row.className = "sec-row";
+  row.style.cssText = "display:grid;grid-template-columns:62px 62px 76px 1fr 28px;gap:5px;align-items:center";
+  row.innerHTML = `
+    <input type="number" class="sec-start" min="0" step="1" value="${startVal}" title="起始秒数" placeholder="起(s)" />
+    <input type="number" class="sec-end" min="1" step="1" value="${endVal}" title="结束秒数" placeholder="止(s)" />
+    <input type="text" class="sec-sr" value="${esc(preset.sr_or_dan || "")}" title="填数字如 6.5* 或段位如 Delta" placeholder="SR/段位" />
+    <input type="text" class="sec-pat" value="${esc(preset.patterns || "")}" title="键型如 Jumpstream, Jack, Speed" placeholder="键型 (可选)" />
+    <button type="button" class="btn sm sec-del" title="删除段落" style="padding:5px 0;justify-content:center">×</button>
+  `;
+  row.querySelector(".sec-del").onclick = () => {
+    row.remove();
+    updateSectionCount();
+  };
+  list.appendChild(row);
+  updateSectionCount();
+}
+
+function updateSectionCount() {
+  const n = document.querySelectorAll("#sectionList .sec-row").length;
+  $("sectionCountBadge").textContent = n ? `${n} 段自定义` : "全曲统一";
+  $("sectionCountBadge").className = n ? "pill v1" : "pill";
+}
+
+function collectSections() {
+  const out = [];
+  document.querySelectorAll("#sectionList .sec-row").forEach(row => {
+    const t0 = Number(row.querySelector(".sec-start").value);
+    const t1 = Number(row.querySelector(".sec-end").value);
+    const srRaw = row.querySelector(".sec-sr").value.trim();
+    const patRaw = row.querySelector(".sec-pat").value.trim();
+    if (!Number.isFinite(t0) || !Number.isFinite(t1) || t1 <= t0) return;
+    const item = { start_sec: t0, end_sec: t1 };
+    if (srRaw) {
+      if (/^[+-]?\d+(\.\d+)?\*?$/.test(srRaw)) {
+        item.star_rating = Number(srRaw.replace("*", ""));
+      } else {
+        item.dan = srRaw;
+      }
+    }
+    if (patRaw) item.patterns = patRaw;
+    out.push(item);
+  });
+  return out;
 }
 
 function applyPreset(name) {
   $("presetRow").querySelectorAll(".chip").forEach(ch => ch.classList.toggle("active", ch.dataset.preset === name));
-  selectedCores.clear(); selectedSubs.clear();
+  selectedPatterns.clear();
   $("srInput").value = ""; $("modeSelect").value = ""; $("lnRatioInput").value = "";
   $("danInput").value = ""; $("danTrackSelect").value = ""; $("svSelect").value = "";
   $("npsInput").value = ""; $("chordInput").value = "";
   if (name === "js") {
     $("srInput").value = "5.5"; $("modeSelect").value = "RC"; $("lnRatioInput").value = "0.02";
-    selectedCores.add("Stream"); selectedSubs.add("Jumpstream");
+    selectedPatterns.add("Stamina"); selectedPatterns.add("Jumpstream");
   } else if (name === "cj") {
     $("srInput").value = "6.5"; $("modeSelect").value = "RC"; $("lnRatioInput").value = "0.02";
-    selectedCores.add("Jacks"); selectedSubs.add("Chordjacks");
+    selectedPatterns.add("Jack"); selectedPatterns.add("Chordjacks");
   } else if (name === "delta_rc") {
     $("danInput").value = "Delta"; $("modeSelect").value = "RC"; $("lnRatioInput").value = "0.02";
-    selectedCores.add("Stream"); selectedCores.add("Jacks");
+    selectedPatterns.add("Stamina"); selectedPatterns.add("Jack");
   } else if (name === "mix") {
     $("srInput").value = "6.0"; $("modeSelect").value = "Mix"; $("lnRatioInput").value = "0.35";
-    selectedCores.add("Coordination");
+    selectedPatterns.add("Hybrid");
   } else if (name === "ln") {
     $("srInput").value = "6.8"; $("modeSelect").value = "LN"; $("lnRatioInput").value = "0.85";
-    selectedCores.add("Density"); selectedSubs.add("Inverse");
+    selectedPatterns.add("Wall"); selectedPatterns.add("Inverse");
   } else if (name === "easy") {
     $("srInput").value = "4.0"; $("modeSelect").value = "RC"; $("lnRatioInput").value = "0.02";
-    selectedCores.add("Stream");
+    selectedPatterns.add("Stamina");
   }
   updateDanPreview();
   syncChipUI();
@@ -868,6 +1040,14 @@ async function loadInfo() {
     sel.appendChild(opt);
   }
   syncModelAwareUI();
+  if (!sysInfo.mma_available) {
+    $("runMmaCheck").checked = false;
+    $("runMmaCheck").disabled = true;
+    $("mmaAvailHint").textContent = "（未检测到 MMA，已自动跳过）";
+  } else {
+    $("runMmaCheck").disabled = false;
+    $("mmaAvailHint").textContent = "";
+  }
   renderCoverage(sysInfo.dataset_coverage);
 }
 
@@ -935,10 +1115,10 @@ async function startGenerate() {
     return;
   }
 
-  const patterns = [];
-  selectedCores.forEach(n => patterns.push(n));
-  selectedSubs.forEach(n => patterns.push(n));
+  const patterns = Array.from(selectedPatterns);
   const traits = Array.from(document.querySelectorAll(".trait-cb:checked")).map(cb => cb.value);
+  const sections = collectSections();
+  const lockNoSv = $("lockNoSvCheck").checked;
 
   const params = {
     checkpoint: $("ckptSelect").value || null,
@@ -951,16 +1131,21 @@ async function startGenerate() {
     ln_ratio: $("lnRatioInput").value !== "" ? Number($("lnRatioInput").value) : null,
     dan: $("danInput").value.trim() || null,
     dan_track: $("danTrackSelect").value || null,
-    sv_mode: $("svSelect").value || null,
-    export_sv: $("exportSvCheck").checked,
+    sv_mode: lockNoSv ? "none" : ($("svSelect").value || null),
+    export_sv: lockNoSv ? false : $("exportSvCheck").checked,
+    lock_constant_bpm: lockNoSv,
+    disable_sv: lockNoSv,
     nps: $("npsInput").value !== "" ? Number($("npsInput").value) : null,
     chord_density: $("chordInput").value !== "" ? Number($("chordInput").value) : null,
     patterns,
+    sections,
     traits,
     timing_mode: $("timingSelect").value,
     bpm: $("bpmInput").value !== "" ? Number($("bpmInput").value) : null,
     offset_ms: Number($("offsetInput").value || 0),
     snap_divisor: Number($("snapSelect").value),
+    min_same_lane_gap_ms: $("minSameLaneGapInput").value !== "" ? Number($("minSameLaneGapInput").value) : 90,
+    min_event_gap_ms: $("minEventGapInput").value !== "" ? Number($("minEventGapInput").value) : 48,
     onset_mode: $("onsetModeSelect").value,
     onset_threshold: Number($("onsetInput").value || 0.50),
     temperature: Number($("tempInput").value || 0.9),
@@ -1309,6 +1494,10 @@ window.addEventListener("DOMContentLoaded", () => {
   $("timingSelect").onchange = syncTimingUI;
   $("bpmInput").oninput = syncTimingUI;
   $("danInput").oninput = updateDanPreview;
+  $("lockNoSvCheck").onchange = syncNoSvUI;
+  $("minSameLaneGapInput").oninput = () => { laneGapManuallyEdited = true; };
+  $("clearPatBtn").onclick = () => { selectedPatterns.clear(); syncChipUI(); };
+  $("addSectionBtn").onclick = () => addSectionRow();
 
   ["danTrackSelect", "svSelect", "npsInput", "chordInput"].forEach(id => {
     $(id).addEventListener("input", updateAdvFilterCount);
@@ -1405,6 +1594,7 @@ window.addEventListener("DOMContentLoaded", () => {
   });
 
   $("genBtn").onclick = startGenerate;
+  syncNoSvUI();
   syncTimingUI();
   updateDanPreview();
   requestAnimationFrame(drawPlayfield);

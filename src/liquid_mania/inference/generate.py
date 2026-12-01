@@ -16,6 +16,23 @@ from ..protocol.schema import CORE_PATTERN_NAMES, SUBTYPE_PATTERN_NAMES
 from .timing import resolve_timing_points
 
 
+_PATTERN_ALIASES: dict[str, tuple[dict[str, float], dict[str, float]]] = {
+    "jack": ({"Jacks": 1.0}, {"Chordjacks": 0.4, "Longjacks": 0.35, "Minijacks": 0.25}),
+    "jacks": ({"Jacks": 1.0}, {}),
+    "stamina": ({"Stream": 0.6, "Chordstream": 0.4}, {"Jumpstream": 0.5, "Handstream": 0.5}),
+    "speed": (
+        {"Stream": 1.0},
+        {"Trills": 0.25, "Minitrills": 0.2, "Rolls": 0.2, "Split Trill": 0.15, "Jumptrill": 0.1, "Speedy WC": 0.1},
+    ),
+    "tech": (
+        {"Wildcard": 0.5, "Jacks": 0.5},
+        {"Brackets": 0.25, "Chord Rolls": 0.25, "Split Trill": 0.2, "Minijacks": 0.15, "Jacky WC": 0.15},
+    ),
+    "hybrid": ({"Coordination": 1.0}, {}),
+    "wall": ({"Density": 1.0}, {"DCS Density": 0.35, "HS Density": 0.25, "JS Density": 0.25, "Inverse": 0.15}),
+}
+
+
 def _parse_patterns(items: list[str] | None) -> tuple[dict[str, float] | None, dict[str, float] | None]:
     if not items:
         return None, None
@@ -31,9 +48,17 @@ def _parse_patterns(items: list[str] | None) -> tuple[dict[str, float] | None, d
             name, weight = raw, 1.0
         key = name.strip().lower()
         if key in core_map:
-            core[core_map[key]] = weight
+            k_name = core_map[key]
+            core[k_name] = core.get(k_name, 0.0) + weight
         elif key in sub_map:
-            sub[sub_map[key]] = weight
+            s_name = sub_map[key]
+            sub[s_name] = sub.get(s_name, 0.0) + weight
+        elif key in _PATTERN_ALIASES:
+            alias_core, alias_sub = _PATTERN_ALIASES[key]
+            for ck, cw in alias_core.items():
+                core[ck] = core.get(ck, 0.0) + weight * cw
+            for sk, sw in alias_sub.items():
+                sub[sk] = sub.get(sk, 0.0) + weight * sw
     if core:
         s = sum(core.values())
         if s > 0:
@@ -67,6 +92,8 @@ def build_argparser() -> argparse.ArgumentParser:
 
     # Sampling & timing post-process
     parser.add_argument("--timing-mode", choices=["auto", "beat_this", "native", "manual"], default="auto", help="Timing estimation strategy (auto tries Beat This!, falls back to native Stage A head).")
+    parser.add_argument("--allow-dynamic-bpm", action="store_true", help="Allow multiple BPM redlines (default locks a single constant BPM redline).")
+    parser.add_argument("--export-sv", action="store_true", help="Export greenline SV points from predicted SV curve (default disabled).")
     parser.add_argument("--bpm", type=float, default=None, help="Optional manual song BPM override (implies manual timing).")
     parser.add_argument("--offset-ms", type=float, default=0.0, help="Manual first beat offset in ms (used with --bpm or manual mode).")
     parser.add_argument("--snap-divisor", type=int, default=4, help="Beat snap divisor (4=1/4, 12=1/4+1/3, 24=1/4+1/3+1/8, 0 disables).")
@@ -76,6 +103,8 @@ def build_argparser() -> argparse.ArgumentParser:
     parser.add_argument("--temperature", type=float, default=0.9, help="Lane sampling temperature (0 for greedy).")
     parser.add_argument("--time-temperature", type=float, default=0.5, help="Continuous inter-event timing temperature (v2 Liquid Hawkes).")
     parser.add_argument("--cfg-scale", type=float, default=1.5, help="Classifier-Free Guidance scale (v2 models, 1.0 disables).")
+    parser.add_argument("--min-event-gap-ms", type=float, default=48.0, help="Minimum inter-event interval (ms) in v2 continuous sampling.")
+    parser.add_argument("--min-same-lane-gap-ms", type=float, default=90.0, help="Anti-bullet cooldown per lane in ms (0 disables).")
     parser.add_argument("--debias-strength", type=float, default=1.0, help="Log-class-weight prior debias strength (1.0 cancels training class_weights).")
     parser.add_argument("--no-debias", action="store_true", help="Disable Bayes prior debiasing against training class_weights.")
     parser.add_argument("--allow-empty-veto", action="store_true", help="Allow Stage B decoder to emit all-empty rows to filter false onset peaks.")
@@ -143,6 +172,7 @@ def main(argv: list[str] | None = None) -> Path:
         bpm=args.bpm,
         offset_ms=args.offset_ms,
         device=device_str,
+        constant_bpm=not args.allow_dynamic_bpm,
     )
 
     class_weights = [
@@ -168,6 +198,8 @@ def main(argv: list[str] | None = None) -> Path:
         adaptive_delta=args.adaptive_delta,
         cfg_scale=args.cfg_scale,
         time_temperature=args.time_temperature,
+        min_event_gap_ms=args.min_event_gap_ms,
+        min_same_lane_gap_ms=args.min_same_lane_gap_ms,
     )
 
     tps = gen["timing_points"]
@@ -177,7 +209,7 @@ def main(argv: list[str] | None = None) -> Path:
         lane_states=gen["lane_states"],
         keycount=args.keycount,
         timing_points=tps,
-        sv_pred=gen["sv_pred"],
+        sv_pred=gen["sv_pred"] if args.export_sv else None,
         fps=cfg.protocol.fps,
         audio_filename=args.audio.name,
         title=args.title or args.audio.stem,

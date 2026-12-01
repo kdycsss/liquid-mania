@@ -347,3 +347,76 @@ def test_vectorized_hawkes_sampler_cdf_accuracy_and_cfg() -> None:
     )
     assert t_cfg is not None
     assert abs((t_cfg - 0.2) - (math.log(2.0) / lam_eff)) < 0.015
+
+    # 4) min_step_sec guard prevents double-triggering inside a high-intensity peak
+    with torch.no_grad():
+        head.state_mlp[0].weight.zero_()
+        head.param_proj.weight.zero_()
+        head.param_proj.bias[bias_idx] = 4.0  # very high ~4.02/s -> would fire early without min_step_sec
+        head.param_proj.bias[refr_idx] = -30.0
+    t_min = head.sample_next_time_sec(
+        h_1, lanes_1, active_1, stem_1, cond_1, k_all_1,
+        t_cur_sec=1.0, max_time_sec=6.0, fps=100.0, cfg_scale=1.0, time_temperature=0.0, min_step_sec=0.06,
+    )
+    assert t_min is not None and (t_min - 1.0) >= 0.06 - 1e-6
+
+
+def test_anti_bullet_cooldown_and_per_section_cond() -> None:
+    from liquid_mania.protocol.schema import STATE_EMPTY
+
+    cfg = load_yaml_config(Path("configs/model_4k_stems_v2.yaml"), Path("configs/train_colab_l4_v2.yaml"))
+    cfg.model.d_model = 32
+    cfg.model.d_cond = 16
+    cfg.model.d_cfc = 32
+    cfg.model.n_conv_layers = 1
+    cfg.model.n_gqa_layers = 1
+    cfg.model.event_gqa_layers = 1
+    cfg.model.d_lane_ar = 16
+    cfg.model.hawkes_dim = 8
+    cfg.model.hawkes_quad_points = 8
+
+    model = HybridLiquidManiaNet(cfg.protocol, cfg.model).eval()
+    # Bias lane 0 heavily towards TAP while keeping LN-head rare
+    with torch.no_grad():
+        model.decoder.lane_head.out_proj.bias.copy_(torch.tensor([-0.5, 4.0, -4.0, -4.0]))
+
+    audio = torch.randn(500, cfg.protocol.audio_dim)
+    cond = torch.zeros(cfg.protocol.cond_dim)
+    secs = [
+        (0.0, 2.5, torch.zeros(cfg.protocol.cond_dim)),
+        (2.5, 5.0, torch.ones(cfg.protocol.cond_dim) * 0.5),
+    ]
+    gen = model.generate_from_features(
+        audio_feat=audio,
+        cond_vec=cond,
+        keycount=4,
+        bpm=180.0,
+        snap_divisor=0,
+        cfg_scale=1.4,
+        time_temperature=0.0,
+        min_event_gap_ms=48.0,
+        min_same_lane_gap_ms=110.0,
+        section_cond_vecs=secs,
+    )
+    ts = gen["timestamps_ms"].tolist()
+    ls = gen["lane_states"].tolist()
+    assert len(ts) >= 2
+    # Enforce minimum inter-event gap
+    for a, b in zip(ts, ts[1:]):
+        assert b - a >= 47
+    # Enforce per-lane cooldown across consecutive hits (TAP/LN_HEAD)
+    last_hit = [-1e9] * 4
+    holding = [False] * 4
+    for t_val, row in zip(ts, ls):
+        for lane, act in enumerate(row):
+            if act == STATE_LN_TAIL:
+                assert holding[lane]
+                holding[lane] = False
+            elif act in (STATE_TAP, STATE_LN_HEAD):
+                assert not holding[lane]
+                assert (t_val - last_hit[lane]) >= 109
+                last_hit[lane] = t_val
+                if act == STATE_LN_HEAD:
+                    holding[lane] = True
+            else:
+                assert act == STATE_EMPTY

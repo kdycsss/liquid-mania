@@ -58,6 +58,7 @@ def beats_to_timing_points(
     bpm_change_threshold: float = 1.5,
     min_bpm: float = 40.0,
     max_bpm: float = 360.0,
+    constant_bpm: bool = False,
 ) -> list[TimingPoint]:
     """Convert raw beat & downbeat timestamps (sec) into osu! uninherited redlines."""
     beats_ms = np.unique(np.round(np.asarray(beat_times_sec, dtype=np.float64) * 1000.0, 2))
@@ -78,6 +79,57 @@ def beats_to_timing_points(
     valid_mask = (ibis >= 60000.0 / max_bpm) & (ibis <= 60000.0 / min_bpm)
     if not np.any(valid_mask):
         return [TimingPoint(time_ms=round(float(beats_ms[0]), 2), beat_length=60000.0 / max(1.0, default_bpm), meter=meter, uninherited=True)]
+
+    if constant_bpm:
+        valid_ibis = ibis[valid_mask]
+        med_period = float(np.median(valid_ibis))
+        # Fit global beat line (t_k = origin + k * period) on consistent inlier beats
+        rel = np.round((beats_ms - beats_ms[0]) / max(1.0, med_period))
+        pred0 = beats_ms[0] + rel * med_period
+        inliers = np.abs(beats_ms - pred0) <= 0.15 * med_period
+        if int(np.sum(inliers)) >= 4 and len(np.unique(rel[inliers])) >= 4:
+            k_in = rel[inliers]
+            t_in = beats_ms[inliers]
+            slope, intercept = np.polyfit(k_in, t_in, 1)
+            if (60000.0 / max_bpm) <= slope <= (60000.0 / min_bpm):
+                med_period = float(slope)
+                base_offset = float(intercept)
+            else:
+                base_offset = float(beats_ms[0])
+        else:
+            base_offset = float(beats_ms[0])
+
+        est_bpm = 60000.0 / max(1.0, med_period)
+        # Snap near exact integer / half-integer BPMs to match clean studio tracks
+        nearest_half = round(est_bpm * 2.0) / 2.0
+        if abs(est_bpm - nearest_half) <= 0.06:
+            est_bpm = float(nearest_half)
+        beat_len = 60000.0 / max(min_bpm, min(max_bpm, est_bpm))
+
+        # Shift forward cleanly to >= 0ms and align to first detected downbeat if close
+        while base_offset < 0.0:
+            base_offset += beat_len
+        while base_offset >= beat_len:
+            base_offset -= beat_len
+        if db_ms is not None and len(db_ms) > 0:
+            # Find integer beat index matching earliest downbeat within 25ms
+            k_db = round((float(db_ms[0]) - base_offset) / beat_len)
+            cand_db = base_offset + k_db * beat_len
+            if cand_db >= 0.0 and abs(cand_db - float(db_ms[0])) <= 25.0:
+                base_offset = float(db_ms[0])
+                # Re-center first redline before earliest beat on the downbeat phase
+                first_b = float(beats_ms[0])
+                k_step = int(np.floor((base_offset - first_b) / beat_len))
+                base_offset = max(0.0, base_offset - max(0, k_step) * beat_len)
+
+        return [
+            TimingPoint(
+                time_ms=round(max(0.0, base_offset), 2),
+                beat_length=round(beat_len, 6),
+                meter=meter,
+                uninherited=True,
+            )
+        ]
 
     bpms = np.where(valid_mask, 60000.0 / np.maximum(ibis, 1.0), np.nan)
     redlines: list[TimingPoint] = []

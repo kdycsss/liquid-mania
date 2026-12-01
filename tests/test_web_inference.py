@@ -299,3 +299,62 @@ def test_list_checkpoints_multi_and_is_v2(tmp_path: Path) -> None:
     assert by_label["checkpoints_v2/best.pt"]["is_v2"] is True
     assert by_label["ep5.pt"]["is_v2"] is True
 
+
+def test_4k_pattern_aliases_disable_sv_and_sections(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from liquid_mania.inference.generate import _parse_patterns
+    from liquid_mania.model.liquid_mania_net import HybridLiquidManiaNet
+
+    core, sub = _parse_patterns(["Tech", "Speed", "Stamina", "Wall", "Jack"])
+    assert core is not None and sub is not None
+    assert pytest.approx(sum(core.values()), abs=1e-5) == 1.0
+    assert pytest.approx(sum(sub.values()), abs=1e-5) == 1.0
+    assert "Wildcard" in core and "Jacks" in core and "Stream" in core and "Density" in core
+    assert "Brackets" in sub and "Trills" in sub and "DCS Density" in sub
+
+    cfg = ProjectConfig()
+    cfg.protocol.use_stems = False
+    cfg.protocol.audio_dim = 128
+    cfg.model.d_model = 32
+    cfg.model.d_cond = 16
+    cfg.model.d_cfc = 32
+    cfg.model.n_conv_layers = 1
+    cfg.model.n_gqa_layers = 1
+    cfg.model.event_gqa_layers = 1
+    cfg.model.d_lane_ar = 16
+    cfg_path = tmp_path / "cfg.yaml"
+    save_yaml_config(cfg, cfg_path)
+
+    ckpt_dir = tmp_path / "ckpts"
+    ckpt_dir.mkdir()
+    m = HybridLiquidManiaNet(cfg.protocol, cfg.model)
+    torch.save({"epoch": 1, "model_state": m.state_dict(), "ema_state": m.state_dict()}, ckpt_dir / "best.pt")
+
+    audio_path = tmp_path / "demo.wav"
+    audio_path.write_bytes(b"RIFF0000WAVEfmt ")
+    engine = InferenceEngine(cfg_path, [ckpt_dir], tmp_path / "outs", device="cpu")
+    monkeypatch.setattr(engine, "_extract_features_cached", lambda p, h: (torch.zeros(400, 128), False))
+
+    res = engine.generate(
+        audio_path,
+        params={
+            "timing_mode": "manual",
+            "bpm": 170.0,
+            "lock_constant_bpm": True,
+            "disable_sv": True,
+            "export_sv": True,  # disable_sv must still win
+            "patterns": ["Tech", "Jack"],
+            "min_same_lane_gap_ms": 80.0,
+            "sections": [{"start_sec": 0, "end_sec": 2, "star_rating": 6.5, "patterns": ["Speed"]}],
+            "onset_threshold": 0.05,
+            "run_mma": False,
+        },
+    )
+    osu_txt = Path(res["osu_path"]).read_text(encoding="utf-8")
+    tp_lines = [
+        ln.strip()
+        for ln in osu_txt.split("[TimingPoints]")[1].split("[")[0].splitlines()
+        if ln.strip() and not ln.startswith("//")
+    ]
+    assert len(tp_lines) == 1
+    assert tp_lines[0].split(",")[6] == "1"  # 1 redline only, 0 greenlines
+

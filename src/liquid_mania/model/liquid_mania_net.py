@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any, Sequence
 
 import numpy as np
@@ -79,8 +80,14 @@ def _resnap_preserving_events(
                 t_best = c4
         t_int = max(0, int(round(t_best)))
         if snapped and t_int <= snapped[-1]:
-            # Keep strictly increasing event timestamps so LN head/tail order is preserved
-            t_int = snapped[-1] + max(5, int(round(1000.0 / fps)))
+            # Snap forward onto the next strictly greater musical grid slot instead of pushing +10ms off-grid
+            step_sub = float(div if div in (1, 2, 3, 4) else 8)
+            min_step = max(5.0, beat_len / step_sub)
+            n_next = math.floor((float(snapped[-1]) - float(tp.time_ms)) / min_step) + 1
+            t_cand = max(0, int(round(float(tp.time_ms) + n_next * min_step)))
+            if t_cand <= snapped[-1]:
+                t_cand = snapped[-1] + max(1, int(math.ceil(min_step)))
+            t_int = t_cand
         snapped.append(t_int)
     return np.array(snapped, dtype=np.int32)
 
@@ -222,6 +229,9 @@ class HybridLiquidManiaNet(nn.Module):
         adaptive_delta: float = 0.02,
         cfg_scale: float = 1.5,
         time_temperature: float = 0.5,
+        min_event_gap_ms: float = 45.0,
+        min_same_lane_gap_ms: float = 0.0,
+        section_cond_vecs: list[tuple[float, float, torch.Tensor]] | None = None,
     ) -> dict[str, Any]:
         """Run two-stage (v1) or continuous Liquid Neural Hawkes (v2) inference."""
         was_training = self.training
@@ -275,6 +285,27 @@ class HybridLiquidManiaNet(nn.Module):
                     enc_out = self.encoder(audio_batch, cond_emb, frame_mask=None, timing_in=timing_in)
                     stage_a = self.onset_head(enc_out, cond_emb)
 
+            cond_emb_fn = None
+            if section_cond_vecs:
+                compiled_sections: list[tuple[float, float, torch.Tensor]] = []
+                for s_t0, s_t1, s_vec in section_cond_vecs:
+                    sv = s_vec.to(device=device, dtype=torch.float32)
+                    if sv.ndim == 1:
+                        sv = sv.unsqueeze(0)
+                    if use_cfg:
+                        sv_batch = torch.cat([sv, torch.zeros_like(sv)], dim=0)
+                    else:
+                        sv_batch = sv
+                    compiled_sections.append((float(s_t0), float(s_t1), self.cond_encoder(sv_batch, k_tensor)))
+
+                def _resolve_sec_cond(t_sec: float, _secs=compiled_sections, _base=cond_emb) -> torch.Tensor:
+                    for t0, t1, ce in _secs:
+                        if t0 <= t_sec < t1:
+                            return ce
+                    return _base
+
+                cond_emb_fn = _resolve_sec_cond
+
             if use_cfg:
                 onset_logits_eff = stage_a["onset_logits"][1] + float(cfg_scale) * (
                     stage_a["onset_logits"][0] - stage_a["onset_logits"][1]
@@ -318,6 +349,9 @@ class HybridLiquidManiaNet(nn.Module):
                     cfg_scale=cfg_scale if use_cfg else 1.0,
                     enforce_non_empty=enforce_non_empty,
                     logit_bias=logit_bias,
+                    min_event_gap_ms=min_event_gap_ms,
+                    min_same_lane_gap_ms=min_same_lane_gap_ms,
+                    cond_emb_fn=cond_emb_fn,
                 )
                 ts_np = cont["timestamps_ms"].numpy()
                 if snap_divisor > 0 and len(ts_np) > 0 and resolved_tps:
@@ -397,6 +431,8 @@ class HybridLiquidManiaNet(nn.Module):
                 temperature=temperature,
                 enforce_non_empty=enforce_non_empty,
                 logit_bias=logit_bias,
+                min_same_lane_gap_ms=min_same_lane_gap_ms,
+                cond_emb_fn=cond_emb_fn,
             )
 
             return {

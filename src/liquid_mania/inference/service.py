@@ -36,10 +36,23 @@ from ..protocol.schema import (
     ManiaBeatmap,
 )
 from .generate import _parse_patterns
-from .timing import estimate_timing_beat_this, resolve_timing_points
+from .timing import (
+    beats_to_timing_points,
+    estimate_timing_beat_this,
+    extract_raw_beats_beat_this,
+    resolve_timing_points,
+)
 
 DEFAULT_MMA_DIR = Path(r"E:\liquid_mania_4k_shards\_deps\osumania_map_analyser")
+DEFAULT_MMA_COLAB_DIR = Path("/content/osumania_map_analyser")
 DEFAULT_MMA_BRIDGE = Path(__file__).resolve().parents[3] / "tools" / "mma_bridge" / "analyze_batch.mjs"
+
+
+def _resolve_mma_dir(candidate: Path | None = None) -> Path:
+    for p in (candidate, DEFAULT_MMA_DIR, DEFAULT_MMA_COLAB_DIR):
+        if p is not None and Path(p).exists():
+            return Path(p)
+    return Path(candidate) if candidate is not None else DEFAULT_MMA_DIR
 
 # Exact statistics computed across the 22 packed 4K tar archives (10,783 songs / 13,151 charts)
 # and the final deduplicated 4-stem shard split (12,736 sharded charts: 12,077 train + 659 val).
@@ -465,7 +478,7 @@ def run_mma_analysis(
     bridge_script: Path | None = None,
 ) -> dict[str, Any]:
     """Run osumania_map_analyser via Node.js bridge on one generated .osu file."""
-    mma_root = Path(mma_dir) if mma_dir is not None else DEFAULT_MMA_DIR
+    mma_root = _resolve_mma_dir(Path(mma_dir) if mma_dir is not None else None)
     bridge = Path(bridge_script) if bridge_script is not None else DEFAULT_MMA_BRIDGE
     node_exe = shutil.which("node")
 
@@ -581,7 +594,7 @@ class InferenceEngine:
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.device_str = ("cuda" if torch.cuda.is_available() else "cpu") if device == "auto" else device
         self.device = torch.device(self.device_str)
-        self.mma_dir = Path(mma_dir) if mma_dir is not None else DEFAULT_MMA_DIR
+        self.mma_dir = _resolve_mma_dir(mma_dir)
         self.max_feature_cache = max(1, int(max_feature_cache))
 
         self._lock = threading.Lock()
@@ -589,7 +602,7 @@ class InferenceEngine:
         self._stem_sep: DemucsStemSeparator | None = None
         self._model_cache: dict[tuple[str, bool, int, int], tuple[HybridLiquidManiaNet, dict[str, Any], ProjectConfig]] = {}
         self._feat_cache: OrderedDict[str, torch.Tensor] = OrderedDict()
-        self._beat_this_cache: OrderedDict[str, list[Any]] = OrderedDict()
+        self._beat_this_cache: OrderedDict[str, tuple[Any, Any]] = OrderedDict()
 
     def _get_extractor(self) -> AudioFeatureExtractor:
         if self._extractor is None:
@@ -771,6 +784,8 @@ class InferenceEngine:
             traits_raw = [x.strip() for x in traits_raw.replace(",", " ").split() if x.strip()]
 
         timing_mode = (_opt_str(p.get("timing_mode")) or "auto").lower()
+        lock_constant_bpm = bool(p.get("lock_constant_bpm", True))
+        disable_sv = bool(p.get("disable_sv", True))
         bpm = _opt_float(p.get("bpm"))
         offset_ms = float(p.get("offset_ms") or 0.0)
         snap_divisor = int(p.get("snap_divisor") if p.get("snap_divisor") not in (None, "") else 24)
@@ -778,13 +793,21 @@ class InferenceEngine:
         onset_threshold = float(p.get("onset_threshold") if p.get("onset_threshold") not in (None, "") else 0.50)
         adaptive_delta = float(p.get("adaptive_delta") if p.get("adaptive_delta") not in (None, "") else 0.02)
         min_gap_frames = int(p.get("min_gap_frames") if p.get("min_gap_frames") not in (None, "") else 3)
+        min_event_gap_ms = float(p.get("min_event_gap_ms") if p.get("min_event_gap_ms") not in (None, "") else 48.0)
+        raw_pat_lower = {str(x).split("=", 1)[0].strip().lower() for x in patterns_raw}
+        is_jack_style = bool(raw_pat_lower & {"jack", "jacks", "chordjacks", "longjacks", "minijacks", "gluts"})
+        default_lane_gap = 60.0 if is_jack_style else 90.0
+        min_same_lane_gap_ms = float(
+            p.get("min_same_lane_gap_ms") if p.get("min_same_lane_gap_ms") not in (None, "") else default_lane_gap
+        )
         temperature = float(p.get("temperature") if p.get("temperature") not in (None, "") else 0.9)
         time_temperature = float(p.get("time_temperature") if p.get("time_temperature") not in (None, "") else 0.5)
         cfg_scale = float(p.get("cfg_scale") if p.get("cfg_scale") not in (None, "") else 1.5)
         debias_strength = float(p.get("debias_strength") if p.get("debias_strength") not in (None, "") else 1.0)
         allow_empty_veto = bool(p.get("allow_empty_veto", False))
         use_ema = bool(p.get("use_ema", True))
-        export_sv = bool(p.get("export_sv", sv_mode in ("subtle", "dynamic")))
+        export_sv = False if disable_sv else bool(p.get("export_sv", sv_mode in ("subtle", "dynamic")))
+        eff_sv_mode = "none" if (disable_sv and sv_mode is None) else sv_mode
         run_mma = bool(p.get("run_mma", True))
         seed = _opt_int(p.get("seed"))
 
@@ -801,31 +824,52 @@ class InferenceEngine:
             model, ckpt_meta, ckpt_cfg = self._load_model(ckpt_path, use_ema=use_ema)
 
             if progress_cb:
-                progress_cb("timing", f"正在分析节拍对齐 (timing={timing_mode})...")
+                progress_cb("timing", f"正在分析节拍对齐 (timing={timing_mode}, constant_bpm={lock_constant_bpm})...")
             tps_in = None
             timing_source = timing_mode
             if bpm is not None and bpm > 0:
-                tps_in = resolve_timing_points(copied_audio, timing_mode="manual", bpm=bpm, offset_ms=offset_ms, device=self.device_str)
+                tps_in = resolve_timing_points(
+                    copied_audio, timing_mode="manual", bpm=bpm, offset_ms=offset_ms, device=self.device_str, constant_bpm=True
+                )
                 timing_source = "manual_bpm"
             elif timing_mode in ("auto", "beat_this"):
                 if audio_hash in self._beat_this_cache:
-                    tps_in = list(self._beat_this_cache[audio_hash])
+                    raw_beats, raw_dbs = self._beat_this_cache[audio_hash]
                     self._beat_this_cache.move_to_end(audio_hash)
-                    timing_source = "beat_this_cached"
+                    tps_in = beats_to_timing_points(
+                        raw_beats,
+                        downbeat_times_sec=raw_dbs,
+                        bpm_change_threshold=4.0,
+                        constant_bpm=lock_constant_bpm,
+                    )
+                    timing_source = "beat_this_cached_const" if lock_constant_bpm else "beat_this_cached_dyn"
                 else:
                     try:
-                        tps_in = estimate_timing_beat_this(copied_audio, device=self.device_str)
-                        self._beat_this_cache[audio_hash] = list(tps_in)
+                        raw_beats, raw_dbs = extract_raw_beats_beat_this(copied_audio, device=self.device_str)
+                        self._beat_this_cache[audio_hash] = (raw_beats, raw_dbs)
                         while len(self._beat_this_cache) > self.max_feature_cache:
                             self._beat_this_cache.popitem(last=False)
-                        timing_source = "beat_this"
+                        tps_in = beats_to_timing_points(
+                            raw_beats,
+                            downbeat_times_sec=raw_dbs,
+                            bpm_change_threshold=4.0,
+                            constant_bpm=lock_constant_bpm,
+                        )
+                        timing_source = "beat_this_const" if lock_constant_bpm else "beat_this_dyn"
                     except Exception:
                         if timing_mode == "beat_this":
                             raise
                         tps_in = None
                         timing_source = "native_head"
             else:
-                tps_in = resolve_timing_points(copied_audio, timing_mode=timing_mode, bpm=bpm, offset_ms=offset_ms, device=self.device_str)
+                tps_in = resolve_timing_points(
+                    copied_audio,
+                    timing_mode=timing_mode,
+                    bpm=bpm,
+                    offset_ms=offset_ms,
+                    device=self.device_str,
+                    constant_bpm=lock_constant_bpm,
+                )
 
             core_p, sub_p = _parse_patterns(list(patterns_raw))
             traits = {t: True for t in traits_raw} if traits_raw else None
@@ -839,11 +883,50 @@ class InferenceEngine:
                 mode_tag=mode_tag,
                 core_patterns=core_p,
                 subtype_patterns=sub_p,
-                sv_mode=sv_mode,
+                sv_mode=eff_sv_mode,
                 nps=nps,
                 chord_density=chord_density,
                 traits=traits,
             )
+
+            section_cond_vecs: list[tuple[float, float, torch.Tensor]] | None = None
+            raw_sections = p.get("sections") or []
+            if isinstance(raw_sections, list) and raw_sections:
+                sec_list: list[tuple[float, float, torch.Tensor]] = []
+                for sec in raw_sections:
+                    if not isinstance(sec, dict):
+                        continue
+                    s_t0 = _opt_float(sec.get("start_sec"))
+                    s_t1 = _opt_float(sec.get("end_sec"))
+                    if s_t0 is None or s_t1 is None or s_t1 <= s_t0:
+                        continue
+                    s_sr = _opt_float(sec.get("star_rating"))
+                    s_dan_raw = sec.get("dan")
+                    s_dan = parse_dan_value(s_dan_raw) if s_dan_raw not in (None, "") else dan
+                    s_mode = _opt_str(sec.get("mode")) or mode_tag
+                    s_ln = _opt_float(sec.get("ln_ratio"))
+                    s_pats = sec.get("patterns")
+                    if isinstance(s_pats, str):
+                        s_pats = [x.strip() for x in s_pats.replace(",", " ").split() if x.strip()]
+                    s_core, s_sub = _parse_patterns(list(s_pats)) if s_pats else (core_p, sub_p)
+                    eff_ln = s_ln if s_ln is not None else ln_ratio
+                    s_cond = build_condition_vector(
+                        keycount=keycount,
+                        star_rating=s_sr if s_sr is not None else star_rating,
+                        dan_numeric=s_dan,
+                        dan_is_ln=(dan_track == "ln") if dan_track is not None else ((eff_ln or 0.0) > 0.15 if s_dan is not None else None),
+                        ln_ratio=eff_ln,
+                        mode_tag=s_mode,
+                        core_patterns=s_core,
+                        subtype_patterns=s_sub,
+                        sv_mode=eff_sv_mode,
+                        nps=nps,
+                        chord_density=chord_density,
+                        traits=traits,
+                    )
+                    sec_list.append((float(s_t0), float(s_t1), s_cond.vector))
+                if sec_list:
+                    section_cond_vecs = sec_list
 
             if seed is not None:
                 torch.manual_seed(seed)
@@ -880,6 +963,9 @@ class InferenceEngine:
                 adaptive_delta=adaptive_delta,
                 cfg_scale=cfg_scale,
                 time_temperature=time_temperature,
+                min_event_gap_ms=min_event_gap_ms,
+                min_same_lane_gap_ms=min_same_lane_gap_ms,
+                section_cond_vecs=section_cond_vecs,
             )
             infer_sec = time.perf_counter() - t_infer0
 

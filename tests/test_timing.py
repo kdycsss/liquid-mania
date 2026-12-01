@@ -162,3 +162,23 @@ def test_estimate_timing_from_logits_and_native_generation() -> None:
     )
     assert "[TimingPoints]" in osu_txt
     assert "[HitObjects]" in osu_txt
+
+
+def test_constant_bpm_redline_and_musical_resnap() -> None:
+    import numpy as np
+    from liquid_mania.model.liquid_mania_net import _resnap_preserving_events
+
+    # Jittered 180 BPM beat stream (true beat = 333.333ms) -> must collapse cleanly to 1 constant redline
+    rng = np.random.default_rng(123)
+    true_beats_sec = np.arange(0.12, 30.0, 60.0 / 180.0)
+    jittered_sec = true_beats_sec + rng.normal(0.0, 0.008, size=len(true_beats_sec))
+    downbeats_sec = jittered_sec[::4]
+
+    tps_const = beats_to_timing_points(jittered_sec, downbeats_sec, constant_bpm=True)
+    assert len(tps_const) == 1
+    assert abs(60000.0 / tps_const[0].beat_length - 180.0) < 0.25
+
+    # Two close timestamps colliding on 120 BPM 1/4 grid (step=125ms) -> must snap to next musical slot, NOT +10ms
+    tp_120 = [TimingPoint(time_ms=0.0, beat_length=500.0, meter=4, uninherited=True)]
+    resnapped = _resnap_preserving_events(np.array([124, 130, 250], dtype=np.int32), tp_120, snap_divisor=4)
+    assert list(resnapped) == [125, 250, 375]
