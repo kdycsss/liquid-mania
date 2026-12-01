@@ -18,7 +18,7 @@ from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse
 import uvicorn
 
-from .service import DEFAULT_MMA_DIR, InferenceEngine
+from .service import DEFAULT_MMA_DIR, InferenceEngine, parse_dan_value
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
@@ -64,6 +64,11 @@ def create_app(engine: InferenceEngine) -> FastAPI:
                 raise ValueError("params_json must be a JSON object")
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Invalid params_json: {exc}") from exc
+
+        try:
+            params["dan"] = parse_dan_value(params.get("dan"))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         job_id = uuid.uuid4().hex[:12]
         job_dir = engine.output_dir / job_id
@@ -162,7 +167,15 @@ def create_app(engine: InferenceEngine) -> FastAPI:
 def build_argparser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Run the Liquid-Mania 4K Web GUI inference studio.")
     p.add_argument("--config", type=Path, default=Path("configs/model_4k_stems.yaml"))
-    p.add_argument("--checkpoint-dir", type=Path, default=Path(r"E:\liquid_mania_eval\checkpoints"))
+    p.add_argument(
+        "--checkpoint-dir",
+        type=Path,
+        action="append",
+        default=None,
+        metavar="DIR",
+        help="Checkpoint directory; repeat the flag to expose several directories in the GUI "
+        "(default: E:\\liquid_mania_eval\\checkpoints).",
+    )
     p.add_argument("--output-dir", type=Path, default=Path(r"E:\liquid_mania_eval\outputs"))
     p.add_argument("--torch-home", type=Path, default=Path(r"E:\liquid_mania_eval\torch_cache"))
     p.add_argument("--mma-dir", type=Path, default=DEFAULT_MMA_DIR)
@@ -179,7 +192,7 @@ def main(argv: list[str] | None = None) -> None:
         os.environ.setdefault("TORCH_HOME", str(args.torch_home))
     engine = InferenceEngine(
         config_path=args.config,
-        checkpoint_dir=args.checkpoint_dir,
+        checkpoint_dir=args.checkpoint_dir or [Path(r"E:\liquid_mania_eval\checkpoints")],
         output_dir=args.output_dir,
         device=args.device,
         mma_dir=args.mma_dir,

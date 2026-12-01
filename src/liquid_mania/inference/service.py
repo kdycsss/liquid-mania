@@ -2,19 +2,20 @@
 
 from __future__ import annotations
 
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from datetime import datetime, timezone
 import hashlib
 import json
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
 import threading
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 import uuid
 import zipfile
 
@@ -153,6 +154,125 @@ def sanitize_filename_stem(name: str, fallback: str = "liquid_mania") -> str:
     return cleaned[:80] or fallback
 
 
+# Dan (段位) scale shared by the training data and MMA's `rcDifficultyFormat.js`:
+#   Intro = 0.0, Reform 1-10 = 1.0..10.0, Alpha = 11.0 ... Theta = 18.0 ... Kappa = 20.0.
+#   Sub-tier suffixes match MMA's `RC_TIER_CANDIDATES`: low (-0.4), mid/low (-0.2), mid (0.0),
+#   mid/high (+0.2), high (+0.4).
+DAN_NAME_VALUES: dict[str, float] = {
+    "intro": 0.0,
+    "intro1": 0.0,
+    "intro2": 0.0,
+    "intro3": 0.0,
+    **{f"reform{i}": float(i) for i in range(1, 11)},
+    "alpha": 11.0,
+    "beta": 12.0,
+    "gamma": 13.0,
+    "delta": 14.0,
+    "epsilon": 15.0,
+    "zeta": 16.0,
+    "emikzeta": 16.0,
+    "eta": 17.0,
+    "thaumieleta": 17.0,
+    "theta": 18.0,
+    "cloverwisptheta": 18.0,
+    "iota": 19.0,
+    "kappa": 20.0,
+}
+
+_DAN_GREEK_ALIASES = {
+    "α": "alpha",
+    "β": "beta",
+    "γ": "gamma",
+    "δ": "delta",
+    "ε": "epsilon",
+    "ζ": "zeta",
+    "η": "eta",
+    "θ": "theta",
+    "ι": "iota",
+    "κ": "kappa",
+}
+
+_DAN_TIER_OFFSETS: dict[str, float] = {
+    "low": -0.4,
+    "midlow": -0.2,
+    "mid": 0.0,
+    "midhigh": 0.2,
+    "high": 0.4,
+}
+
+_DAN_TIER_RE = re.compile(
+    r"(?:^|[\s_-])(mid\s*[/-]\s*high|midhigh|mid\s*[/-]\s*low|midlow|high|low|mid)$",
+    re.IGNORECASE,
+)
+
+DAN_CHOICES_HINT = "数字 0~20 / Reform 1~10 / Alpha~Kappa（可附加 low/mid/high，如 Delta high）"
+
+
+def parse_dan_value(value: Any) -> float | None:
+    """Parse a 段位 (Dan) value given numerically (0-20) or by MMA name ("Delta", "Delta high", "Reform 5", "δ")."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError(f"无法识别的段位 {value!r}：{DAN_CHOICES_HINT}")
+    if isinstance(value, (int, float)):
+        num_val = float(value)
+        if not math.isfinite(num_val):
+            raise ValueError(f"段位数值必须为有限数字：{value!r}")
+        return num_val
+
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        parsed_num = float(text)
+    except ValueError:
+        parsed_num = None
+    if parsed_num is not None:
+        if not math.isfinite(parsed_num):
+            raise ValueError(f"段位数值必须为有限数字：{value!r}")
+        return parsed_num
+
+    work = text.lower()
+    tier_offset = 0.0
+    m_tier = _DAN_TIER_RE.search(work)
+    if m_tier:
+        tier_key = re.sub(r"[^a-z]+", "", m_tier.group(1).lower())
+        tier_offset = _DAN_TIER_OFFSETS[tier_key]
+        work = work[: m_tier.start()].strip()
+
+    work = work.replace("段位", " ").replace("track", " ").replace("dan", " ").replace("段", " ").strip(" -_/\\")
+    if work in _DAN_GREEK_ALIASES:
+        work = _DAN_GREEK_ALIASES[work]
+
+    try:
+        stripped_num = float(work)
+    except ValueError:
+        stripped_num = None
+    if stripped_num is not None:
+        if not math.isfinite(stripped_num):
+            raise ValueError(f"段位数值必须为有限数字：{value!r}")
+        return round(stripped_num + tier_offset, 4)
+
+    key = re.sub(r"[^a-z0-9]+", "", work)
+    if key in DAN_NAME_VALUES:
+        return round(DAN_NAME_VALUES[key] + tier_offset, 4)
+    raise ValueError(f"无法识别的段位 {value!r}：{DAN_CHOICES_HINT}（也支持 δ 等希腊字母）")
+
+
+def _is_v2_checkpoint(ckpt: Any) -> bool:
+    """True when a checkpoint was trained with the V2 continuous-time (Liquid Hawkes) architecture."""
+    if not isinstance(ckpt, dict):
+        return False
+    raw_pc = ckpt.get("project_config")
+    if isinstance(raw_pc, dict):
+        return bool((raw_pc.get("model") or {}).get("use_continuous_time", False))
+    state = ckpt.get("model_state") or ckpt.get("ema_state")
+    keys = state.keys() if isinstance(state, dict) else ckpt.keys()
+    return any(
+        str(k).startswith(("decoder.hawkes_head.", "encoder.macro_cfc_fwd.")) for k in keys
+    )
+
+
 def inspect_checkpoint(path: str | Path) -> dict[str, Any]:
     """Read metadata from a saved trainer checkpoint without loading tensors to GPU."""
     p = Path(path)
@@ -168,6 +288,7 @@ def inspect_checkpoint(path: str | Path) -> dict[str, Any]:
             "global_step": None,
             "best_val_loss": None,
             "has_ema": False,
+            "is_v2": False,
             "extra": {},
         }
     extra_raw = ckpt.get("extra") or {}
@@ -187,6 +308,7 @@ def inspect_checkpoint(path: str | Path) -> dict[str, Any]:
         "global_step": int(ckpt["global_step"]) if ckpt.get("global_step") is not None else None,
         "best_val_loss": round(float(best_vl), 5) if isinstance(best_vl, (int, float)) and math.isfinite(float(best_vl)) else None,
         "has_ema": "ema_state" in ckpt,
+        "is_v2": _is_v2_checkpoint(ckpt),
         "extra": extra,
     }
 
@@ -203,6 +325,22 @@ def list_checkpoints(checkpoint_dir: str | Path) -> list[dict[str, Any]]:
             out.append(inspect_checkpoint(f))
         except Exception as exc:
             out.append({"name": f.name, "path": str(f), "error": str(exc)})
+    return out
+
+
+def list_checkpoints_multi(checkpoint_dirs: Sequence[str | Path]) -> list[dict[str, Any]]:
+    """List checkpoints across several directories, labelling only the `name` collisions as `dir/name`."""
+    dirs = [Path(d) for d in checkpoint_dirs]
+    entries: list[tuple[Path, dict[str, Any]]] = []
+    for d in dirs:
+        for entry in list_checkpoints(d):
+            entries.append((d, entry))
+    counts = Counter(entry["name"] for _, entry in entries)
+    out: list[dict[str, Any]] = []
+    for d, entry in entries:
+        label = f"{d.name}/{entry['name']}" if counts[entry["name"]] > 1 else entry["name"]
+        out.append({**entry, "label": label})
+    out.sort(key=lambda e: str(e.get("modified_time") or ""), reverse=True)
     return out
 
 
@@ -428,7 +566,7 @@ class InferenceEngine:
     def __init__(
         self,
         config_path: str | Path,
-        checkpoint_dir: str | Path,
+        checkpoint_dir: str | Path | Sequence[str | Path],
         output_dir: str | Path,
         device: str = "auto",
         mma_dir: Path | None = None,
@@ -436,7 +574,9 @@ class InferenceEngine:
     ) -> None:
         self.config_path = Path(config_path)
         self.cfg: ProjectConfig = load_yaml_config(self.config_path)
-        self.checkpoint_dir = Path(checkpoint_dir)
+        raw_dirs = [checkpoint_dir] if isinstance(checkpoint_dir, (str, Path)) else list(checkpoint_dir)
+        self.checkpoint_dirs = [Path(d) for d in raw_dirs] or [Path("checkpoints")]
+        self.checkpoint_dir = self.checkpoint_dirs[0]
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.device_str = ("cuda" if torch.cuda.is_available() else "cpu") if device == "auto" else device
@@ -447,7 +587,7 @@ class InferenceEngine:
         self._lock = threading.Lock()
         self._extractor: AudioFeatureExtractor | None = None
         self._stem_sep: DemucsStemSeparator | None = None
-        self._model_cache: dict[tuple[str, bool], tuple[HybridLiquidManiaNet, dict[str, Any]]] = {}
+        self._model_cache: dict[tuple[str, bool, int, int], tuple[HybridLiquidManiaNet, dict[str, Any], ProjectConfig]] = {}
         self._feat_cache: OrderedDict[str, torch.Tensor] = OrderedDict()
         self._beat_this_cache: OrderedDict[str, list[Any]] = OrderedDict()
 
@@ -480,7 +620,9 @@ class InferenceEngine:
 
     def _load_model(self, checkpoint_path: Path, use_ema: bool) -> tuple[HybridLiquidManiaNet, dict[str, Any], ProjectConfig]:
         resolved = str(checkpoint_path.resolve())
-        key = (resolved, bool(use_ema))
+        # Include mtime+size so that an in-place re-trained checkpoint (same path, new weights) is reloaded
+        stat = checkpoint_path.stat()
+        key = (resolved, bool(use_ema), stat.st_mtime_ns, stat.st_size)
         if key in self._model_cache:
             return self._model_cache[key]
 
@@ -529,22 +671,36 @@ class InferenceEngine:
             self._feat_cache.popitem(last=False)
         return feat_cpu.to(self.device, dtype=torch.float32), False
 
+    def _dirs_with_same_name(self, label: str) -> list[Path]:
+        """Directories whose basename matches `label` (used for the `dir/name` labels)."""
+        return [d for d in self.checkpoint_dirs if d.name == label]
+
     def resolve_checkpoint_path(self, checkpoint_name: str | None) -> Path:
         if checkpoint_name:
             cand = Path(checkpoint_name)
-            if cand.exists():
+            if cand.exists() and cand.is_file():
                 return cand
-            in_dir = self.checkpoint_dir / checkpoint_name
-            if in_dir.exists():
-                return in_dir
+            for d in self.checkpoint_dirs:
+                in_dir = d / checkpoint_name
+                if in_dir.exists():
+                    return in_dir
+            # `dir/name` labels produced by list_checkpoints_multi for colliding filenames
+            if "/" in checkpoint_name or "\\" in checkpoint_name:
+                label, _, fname = checkpoint_name.replace("\\", "/").rpartition("/")
+                for d in self._dirs_with_same_name(label) or [Path(label)]:
+                    labelled = d / fname
+                    if labelled.exists():
+                        return labelled
             raise FileNotFoundError(f"Checkpoint not found: {checkpoint_name}")
-        best = self.checkpoint_dir / "best.pt"
-        if best.exists():
-            return best
-        pts = sorted(self.checkpoint_dir.glob("*.pt"), key=lambda p: p.stat().st_mtime, reverse=True)
-        if not pts:
-            raise FileNotFoundError(f"No .pt checkpoints found in {self.checkpoint_dir}")
-        return pts[0]
+        for d in self.checkpoint_dirs:
+            best = d / "best.pt"
+            if best.exists():
+                return best
+        for d in self.checkpoint_dirs:
+            pts = sorted(d.glob("*.pt"), key=lambda p: p.stat().st_mtime, reverse=True)
+            if pts:
+                return pts[0]
+        raise FileNotFoundError(f"No .pt checkpoints found in {[str(d) for d in self.checkpoint_dirs]}")
 
     def get_system_info(self) -> dict[str, Any]:
         gpu_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "CPU"
@@ -556,8 +712,9 @@ class InferenceEngine:
             "audio_dim": self.cfg.protocol.audio_dim,
             "config_path": str(self.config_path),
             "checkpoint_dir": str(self.checkpoint_dir),
+            "checkpoint_dirs": [str(d) for d in self.checkpoint_dirs],
             "output_dir": str(self.output_dir),
-            "checkpoints": list_checkpoints(self.checkpoint_dir),
+            "checkpoints": list_checkpoints_multi(self.checkpoint_dirs),
             "mma_available": bool(shutil.which("node") and DEFAULT_MMA_BRIDGE.exists() and self.mma_dir.exists()),
             "schema": {
                 "modes": list(MODE_TAG_NAMES),
@@ -599,7 +756,7 @@ class InferenceEngine:
 
         keycount = int(p.get("keycount") or 4)
         star_rating = _opt_float(p.get("star_rating"))
-        dan = _opt_float(p.get("dan"))
+        dan = parse_dan_value(p.get("dan"))
         dan_track = _opt_str(p.get("dan_track"))
         ln_ratio = _opt_float(p.get("ln_ratio"))
         mode_tag = _opt_str(p.get("mode"))

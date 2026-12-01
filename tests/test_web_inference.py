@@ -14,7 +14,9 @@ from liquid_mania.inference.service import (
     compute_chart_stats,
     detect_audio_extension,
     inspect_checkpoint,
+    list_checkpoints_multi,
     package_osz,
+    parse_dan_value,
 )
 from liquid_mania.protocol.schema import ManiaBeatmap, ManiaNote, TimingPoint
 
@@ -244,4 +246,56 @@ def test_enforce_non_empty_false_allows_stage_b_veto() -> None:
         audio, cond, keycount=4, onset_threshold=0.1, bpm=150.0, temperature=0.0, enforce_non_empty=False
     )
     assert int((gen["lane_states"] != STATE_EMPTY).sum().item()) == 0
+
+
+def test_parse_dan_value_mma_alignment_and_edge_cases() -> None:
+    assert parse_dan_value(None) is None
+    assert parse_dan_value("   ") is None
+    assert parse_dan_value(14) == pytest.approx(14.0)
+    assert parse_dan_value("13.2") == pytest.approx(13.2)
+
+    assert parse_dan_value("Intro") == pytest.approx(0.0)
+    assert parse_dan_value("Reform 5") == pytest.approx(5.0)
+    assert parse_dan_value("Alpha") == pytest.approx(11.0)
+    assert parse_dan_value("Delta") == pytest.approx(14.0)
+    assert parse_dan_value("Theta") == pytest.approx(18.0)
+    assert parse_dan_value("Kappa") == pytest.approx(20.0)
+
+    assert parse_dan_value("Delta high") == pytest.approx(14.4)
+    assert parse_dan_value("Delta low") == pytest.approx(13.6)
+    assert parse_dan_value("Delta mid/high") == pytest.approx(14.2)
+    assert parse_dan_value("Beta mid/low") == pytest.approx(11.8)
+    assert parse_dan_value("δ") == pytest.approx(14.0)
+    assert parse_dan_value("Dan 7") == pytest.approx(7.0)
+
+    for bad in ("nan", "inf", "-inf", float("nan"), float("inf"), True, "not_a_dan"):
+        with pytest.raises(ValueError):
+            parse_dan_value(bad)
+
+
+def test_list_checkpoints_multi_and_is_v2(tmp_path: Path) -> None:
+    d1 = tmp_path / "checkpoints"
+    d2 = tmp_path / "checkpoints_v2"
+    d1.mkdir()
+    d2.mkdir()
+
+    torch.save({"epoch": 7, "model_state": {"decoder.lane_head.w": torch.zeros(1)}}, d1 / "best.pt")
+    torch.save(
+        {
+            "epoch": 4,
+            "project_config": {"model": {"use_continuous_time": True}},
+            "model_state": {"decoder.hawkes_head.w": torch.zeros(1)},
+        },
+        d2 / "best.pt",
+    )
+    torch.save({"epoch": 5, "model_state": {"decoder.hawkes_head.w": torch.zeros(1)}}, d2 / "ep5.pt")
+
+    entries = list_checkpoints_multi([d1, d2])
+    by_label = {e["label"]: e for e in entries}
+    assert "checkpoints/best.pt" in by_label
+    assert "checkpoints_v2/best.pt" in by_label
+    assert "ep5.pt" in by_label
+    assert by_label["checkpoints/best.pt"]["is_v2"] is False
+    assert by_label["checkpoints_v2/best.pt"]["is_v2"] is True
+    assert by_label["ep5.pt"]["is_v2"] is True
 

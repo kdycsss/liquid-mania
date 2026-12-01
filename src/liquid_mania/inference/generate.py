@@ -55,7 +55,7 @@ def build_argparser() -> argparse.ArgumentParser:
 
     # All stylistic/difficulty parameters are optional (None => model infers from audio)
     parser.add_argument("--star-rating", type=float, default=None, help="Optional target star rating.")
-    parser.add_argument("--dan", type=float, default=None, help="Optional Dan slider value (0=Intro1, 1-10=Reform, 11+=Alpha..; or LN 1-20).")
+    parser.add_argument("--dan", type=str, default=None, help="Optional Dan/段位 value: number 0-18 or a name such as Reform5 / Alpha / Delta / Theta.")
     parser.add_argument("--dan-track", choices=["rc", "ln"], default=None, help="Optional Dan track type.")
     parser.add_argument("--ln-ratio", type=float, default=None, help="Optional target LN ratio in [0, 1].")
     parser.add_argument("--mode", choices=["rc", "hb", "mix", "ln"], default=None, help="Optional mode tag.")
@@ -87,7 +87,10 @@ def build_argparser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> Path:
+    from .service import parse_dan_value  # local import: service imports _parse_patterns from this module
+
     args = build_argparser().parse_args(argv)
+    args.dan = parse_dan_value(args.dan)
     cfg = load_yaml_config(args.config) if args.config else ProjectConfig()
 
     device_str = ("cuda" if torch.cuda.is_available() else "cpu") if args.device == "auto" else args.device

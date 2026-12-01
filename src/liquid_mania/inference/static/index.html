@@ -6,140 +6,293 @@
 <title>Liquid-Mania 4K Studio</title>
 <style>
   :root {
-    --bg: #0b0e14;
-    --panel: #131823;
-    --panel-2: #19202e;
-    --border: #273145;
-    --text: #e6edf7;
-    --muted: #8b98b0;
+    --bg: #070a11;
+    --bg-elev: #0c111d;
+    --panel: rgba(15, 21, 34, 0.88);
+    --panel-2: #151d2e;
+    --panel-3: #1c263b;
+    --border: rgba(148, 163, 184, 0.16);
+    --border-strong: rgba(56, 189, 248, 0.42);
+    --text: #e8eef8;
+    --text-soft: #b8c4d9;
+    --muted: #7f8ea8;
     --accent: #38bdf8;
     --accent-2: #a855f7;
-    --good: #22c55e;
+    --good: #10b981;
     --warn: #f59e0b;
     --danger: #ef4444;
-    --radius: 10px;
+    --radius: 12px;
+    --mono: "JetBrains Mono", "Cascadia Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   }
   * { box-sizing: border-box; }
+  html, body { height: 100%; }
   body {
     margin: 0;
-    background: radial-gradient(circle at top right, #161d2f 0%, var(--bg) 55%);
+    background:
+      radial-gradient(900px 500px at 88% -8%, rgba(168, 85, 247, 0.16), transparent 60%),
+      radial-gradient(800px 520px at 8% 12%, rgba(56, 189, 248, 0.12), transparent 55%),
+      var(--bg);
     color: var(--text);
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
-    font-size: 14px;
+    font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+    font-size: 13.5px;
     line-height: 1.45;
   }
+  .mono, .stat-tile .v, #playTimeBadge, .bar-val {
+    font-family: var(--mono);
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Header */
   header {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    padding: 14px 22px;
-    background: rgba(19, 24, 35, 0.9);
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 12px; padding: 12px 22px;
+    background: rgba(9, 13, 22, 0.86);
     border-bottom: 1px solid var(--border);
-    position: sticky;
-    top: 0;
-    z-index: 20;
-    backdrop-filter: blur(8px);
+    position: sticky; top: 0; z-index: 30;
+    backdrop-filter: blur(14px);
   }
   .brand { display: flex; align-items: center; gap: 12px; }
   .logo {
-    width: 34px; height: 34px; border-radius: 8px;
+    width: 36px; height: 36px; border-radius: 10px;
     background: linear-gradient(135deg, var(--accent), var(--accent-2));
-    display: grid; place-items: center; font-weight: 800; color: #081018;
+    box-shadow: 0 0 22px rgba(56, 189, 248, 0.28);
+    display: grid; place-items: center; font-weight: 800; font-size: 14px; color: #050a12;
+    letter-spacing: -0.5px;
   }
-  .title-wrap h1 { margin: 0; font-size: 17px; letter-spacing: 0.3px; }
-  .title-wrap .sub { font-size: 12px; color: var(--muted); }
-  .header-right { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
-  .badge {
-    padding: 5px 10px; border-radius: 999px; font-size: 12px;
-    background: var(--panel-2); border: 1px solid var(--border); color: var(--text);
+  .title-wrap h1 { margin: 0; font-size: 16.5px; font-weight: 700; letter-spacing: 0.2px; display: flex; align-items: center; gap: 8px; }
+  .title-wrap .sub { font-size: 11.5px; color: var(--muted); }
+  .header-right { display: flex; flex-wrap: wrap; align-items: center; gap: 9px; }
+
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 4px 10px; border-radius: 999px; font-size: 11.5px; font-weight: 500;
+    background: var(--panel-2); border: 1px solid var(--border); color: var(--text-soft);
+    white-space: nowrap;
   }
-  .badge.gpu { border-color: rgba(34, 197, 94, 0.45); color: #86efac; }
+  .pill.gpu { border-color: rgba(16, 185, 129, 0.45); color: #6ee7b7; background: rgba(16, 185, 129, 0.10); }
+  .pill.v2 { border-color: rgba(168, 85, 247, 0.55); color: #d8b4fe; background: rgba(168, 85, 247, 0.14); font-weight: 600; }
+  .pill.v1 { border-color: rgba(56, 189, 248, 0.45); color: #7dd3fc; background: rgba(56, 189, 248, 0.10); font-weight: 600; }
+  .pill.good { border-color: rgba(16, 185, 129, 0.45); color: #6ee7b7; background: rgba(16, 185, 129, 0.12); }
+  .pill.warn { border-color: rgba(245, 158, 11, 0.45); color: #fcd34d; background: rgba(245, 158, 11, 0.10); }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; display: inline-block; }
+
   .btn {
     border: 1px solid var(--border); background: var(--panel-2); color: var(--text);
-    padding: 7px 13px; border-radius: 8px; cursor: pointer; font-size: 13px; font-weight: 500;
-    transition: all 0.15s ease; text-decoration: none; display: inline-flex; align-items: center; gap: 6px;
+    padding: 7px 12px; border-radius: 8px; cursor: pointer; font-size: 12.5px; font-weight: 500;
+    transition: all 0.15s ease; text-decoration: none; display: inline-flex; align-items: center; justify-content: center; gap: 6px;
   }
-  .btn:hover:not(:disabled) { border-color: var(--accent); background: #1e283a; }
+  .btn:hover:not(:disabled) { border-color: var(--accent); background: var(--panel-3); }
   .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+  .btn.sm { padding: 4px 9px; font-size: 11.5px; border-radius: 6px; }
+  .btn.icon { padding: 6px 10px; }
   .btn.primary {
     background: linear-gradient(135deg, #0ea5e9, #7c3aed);
-    border: none; color: #fff; font-weight: 600; padding: 10px 18px; width: 100%; justify-content: center;
-    font-size: 15px;
+    border: none; color: #fff; font-weight: 700; padding: 11px 18px; width: 100%;
+    font-size: 14.5px; box-shadow: 0 6px 22px rgba(14, 165, 233, 0.25);
   }
-  .btn.primary:hover:not(:disabled) { filter: brightness(1.08); }
-  .btn.success { background: #14532d; border-color: #22c55e; color: #dcfce7; }
+  .btn.primary:hover:not(:disabled) { filter: brightness(1.08); transform: translateY(-1px); }
+  .btn.success {
+    background: linear-gradient(135deg, #059669, #10b981); border: none; color: #03150e; font-weight: 700;
+  }
+  .btn.success:hover:not(:disabled) { filter: brightness(1.06); }
+  .btn.active { border-color: var(--accent); background: rgba(56, 189, 248, 0.16); color: #7dd3fc; }
+
+  /* Layout */
   .container {
-    max-width: 1520px; margin: 0 auto; padding: 18px 22px;
-    display: grid; grid-template-columns: 440px minmax(0, 1fr); gap: 18px;
+    max-width: 1560px; margin: 0 auto; padding: 18px 22px 28px;
+    display: grid; grid-template-columns: 446px minmax(0, 1fr); gap: 18px; align-items: start;
   }
-  @media (max-width: 1080px) { .container { grid-template-columns: 1fr; } }
+  @media (max-width: 1120px) { .container { grid-template-columns: 1fr; } }
+
+  .control-rail { display: flex; flex-direction: column; gap: 12px; }
+  .right-stage { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+
   .card {
-    background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
-    padding: 15px 16px; margin-bottom: 14px;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 15px 16px;
+    backdrop-filter: blur(10px);
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.25);
   }
   .card h2 {
-    margin: 0 0 11px 0; font-size: 14px; font-weight: 600; color: #cbd5e1;
-    display: flex; align-items: center; justify-content: space-between;
+    margin: 0 0 11px 0; font-size: 13.5px; font-weight: 600; color: var(--text);
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
   }
+  .step-num {
+    display: inline-grid; place-items: center; width: 20px; height: 20px; border-radius: 6px;
+    background: rgba(56, 189, 248, 0.15); border: 1px solid rgba(56, 189, 248, 0.35);
+    color: #7dd3fc; font-size: 11px; font-weight: 700; margin-right: 6px;
+  }
+
+  /* Dropzone */
   .dropzone {
-    border: 2px dashed var(--border); border-radius: 9px; padding: 16px; text-align: center;
-    cursor: pointer; background: rgba(25, 32, 46, 0.45); transition: 0.15s;
+    border: 1.5px dashed rgba(148, 163, 184, 0.32); border-radius: 10px; padding: 15px;
+    text-align: center; cursor: pointer; background: rgba(21, 29, 46, 0.55); transition: 0.15s;
   }
   .dropzone:hover, .dropzone.drag { border-color: var(--accent); background: rgba(56, 189, 248, 0.08); }
-  .dropzone .main-txt { font-weight: 600; margin-bottom: 3px; }
-  .dropzone .hint { font-size: 12px; color: var(--muted); }
+  .dropzone .main-txt { font-weight: 600; font-size: 13px; color: var(--text); }
+  .dropzone .hint { font-size: 11.5px; color: var(--muted); margin-top: 3px; }
+  .file-pill {
+    display: none; margin-top: 9px; padding: 7px 10px; border-radius: 8px;
+    background: rgba(56, 189, 248, 0.10); border: 1px solid rgba(56, 189, 248, 0.32);
+    align-items: center; justify-content: space-between; gap: 8px; font-size: 12px;
+  }
+  .file-pill.show { display: flex; }
+  .file-pill .fname { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #bae6fd; font-weight: 600; }
+
+  /* Form controls */
   .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
-  .grid-3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; }
-  .field { display: flex; flex-direction: column; gap: 4px; margin-bottom: 9px; }
-  .field label { font-size: 12px; color: var(--muted); display: flex; justify-content: space-between; }
+  .grid-3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 9px; }
+  .field { display: flex; flex-direction: column; gap: 4px; margin-bottom: 9px; min-width: 0; }
+  .field:last-child { margin-bottom: 0; }
+  .field label {
+    font-size: 11.5px; color: var(--muted); display: flex; align-items: center; justify-content: space-between; gap: 6px;
+  }
+  .field label .val-tag { color: #7dd3fc; font-family: var(--mono); font-size: 11px; }
   input[type="text"], input[type="number"], select {
     width: 100%; background: var(--panel-2); border: 1px solid var(--border); color: var(--text);
-    border-radius: 7px; padding: 7px 9px; font-size: 13px; outline: none;
+    border-radius: 7px; padding: 7px 9px; font-size: 12.5px; outline: none; transition: border-color 0.15s;
   }
-  input:focus, select:focus { border-color: var(--accent); }
+  input:focus, select:focus { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.12); }
+  input[type="range"] { width: 100%; accent-color: var(--accent); cursor: pointer; }
+  .inline-check { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-soft); cursor: pointer; user-select: none; }
+  .inline-check input { accent-color: var(--accent); cursor: pointer; }
+
+  .dan-preview {
+    font-size: 11px; margin-top: 2px; min-height: 15px; color: var(--muted); font-family: var(--mono);
+  }
+  .dan-preview.ok { color: #6ee7b7; }
+  .dan-preview.err { color: #fca5a5; }
+
+  /* Chips */
   .preset-row { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
   .chip {
-    padding: 4px 9px; border-radius: 999px; font-size: 12px; cursor: pointer;
-    background: var(--panel-2); border: 1px solid var(--border); color: #cbd5e1; user-select: none;
+    padding: 4px 10px; border-radius: 999px; font-size: 11.5px; cursor: pointer;
+    background: var(--panel-2); border: 1px solid var(--border); color: var(--text-soft);
+    user-select: none; transition: all 0.12s;
   }
-  .chip:hover { border-color: var(--accent); }
-  .chip.active { background: rgba(56, 189, 248, 0.18); border-color: var(--accent); color: #7dd3fc; font-weight: 600; }
-  .inline-check { display: flex; align-items: center; gap: 7px; font-size: 12.5px; color: #cbd5e1; cursor: pointer; }
+  .chip:hover { border-color: var(--accent); color: var(--text); }
+  .chip.active {
+    background: rgba(56, 189, 248, 0.18); border-color: var(--accent); color: #7dd3fc; font-weight: 600;
+  }
+
+  /* Collapsible details */
+  details.adv-box {
+    margin-top: 8px; border-top: 1px solid var(--border); padding-top: 8px;
+  }
+  details.adv-box > summary {
+    cursor: pointer; list-style: none; font-size: 12px; font-weight: 600; color: var(--text-soft);
+    display: flex; align-items: center; justify-content: space-between; padding: 3px 0; user-select: none;
+  }
+  details.adv-box > summary::-webkit-details-marker { display: none; }
+  details.adv-box > summary::after { content: "▾"; color: var(--muted); transition: transform 0.15s; }
+  details.adv-box[open] > summary::after { transform: rotate(180deg); }
+  details.adv-box .adv-inner { padding-top: 9px; }
+
+  /* Model-aware highlighting */
+  .mode-highlight {
+    border: 1px solid rgba(168, 85, 247, 0.28); background: rgba(168, 85, 247, 0.06);
+    border-radius: 9px; padding: 9px 10px; margin-bottom: 9px;
+  }
+  .mode-dim { opacity: 0.62; transition: opacity 0.2s; }
+  .mode-dim:hover { opacity: 1; }
+  .hidden-soft { display: none !important; }
+
+  /* Sticky Generate Dock */
+  .sticky-dock {
+    position: sticky; bottom: 12px; z-index: 15;
+    background: rgba(11, 16, 28, 0.94);
+    border: 1px solid rgba(56, 189, 248, 0.28);
+    border-radius: var(--radius);
+    padding: 12px 14px;
+    backdrop-filter: blur(14px);
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+  }
+  .stepper {
+    display: none; grid-template-columns: repeat(4, 1fr); gap: 6px; margin-top: 10px;
+  }
+  .stepper.show { display: grid; }
+  .step-item {
+    background: var(--panel-2); border: 1px solid var(--border); border-radius: 7px;
+    padding: 5px 6px; font-size: 11px; color: var(--muted); text-align: center;
+    transition: all 0.15s;
+  }
+  .step-item.active {
+    border-color: var(--accent); color: #bae6fd; background: rgba(56, 189, 248, 0.14); font-weight: 600;
+  }
+  .step-item.done {
+    border-color: rgba(16, 185, 129, 0.45); color: #6ee7b7; background: rgba(16, 185, 129, 0.10);
+  }
   .status-box {
-    margin-top: 10px; padding: 10px 12px; border-radius: 8px;
-    background: var(--panel-2); border: 1px solid var(--border); font-size: 12.5px; display: none;
+    margin-top: 9px; padding: 8px 11px; border-radius: 8px;
+    background: var(--panel-2); border: 1px solid var(--border); font-size: 12px; display: none;
+    justify-content: space-between; align-items: center; gap: 8px;
   }
-  .status-box.show { display: block; }
-  .status-box.error { border-color: var(--danger); color: #fca5a5; }
-  .stats-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(125px, 1fr)); gap: 10px; }
+  .status-box.show { display: flex; }
+  .status-box.error { border-color: rgba(239, 68, 68, 0.65); background: rgba(127, 29, 29, 0.25); color: #fca5a5; }
+
+  /* Session History Strip */
+  .history-strip {
+    display: none; flex-wrap: wrap; gap: 8px; align-items: center;
+    padding: 10px 14px;
+  }
+  .history-strip.show { display: flex; }
+  .hist-tab {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 5px 11px; border-radius: 8px; font-size: 12px; cursor: pointer;
+    background: var(--panel-2); border: 1px solid var(--border); color: var(--text-soft);
+    transition: all 0.15s;
+  }
+  .hist-tab:hover { border-color: var(--accent); }
+  .hist-tab.active { border-color: var(--accent); background: rgba(56, 189, 248, 0.15); color: #e0f2fe; font-weight: 600; }
+
+  /* Stats & Bars */
+  .stats-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; }
   .stat-tile {
-    background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px; padding: 9px 11px;
+    background: rgba(21, 29, 46, 0.72); border: 1px solid var(--border); border-radius: 9px; padding: 10px 12px;
   }
-  .stat-tile .k { font-size: 11.5px; color: var(--muted); }
-  .stat-tile .v { font-size: 18px; font-weight: 700; margin-top: 2px; }
-  .bar-row { display: grid; grid-template-columns: 95px 1fr 48px; align-items: center; gap: 8px; margin: 5px 0; font-size: 12px; }
-  .bar-track { height: 8px; background: #0f141e; border-radius: 999px; overflow: hidden; border: 1px solid #1e2738; }
+  .stat-tile .k { font-size: 11px; color: var(--muted); }
+  .stat-tile .v { font-size: 17px; font-weight: 700; margin-top: 3px; color: var(--text); }
+  .bar-row { display: grid; grid-template-columns: 96px 1fr 44px; align-items: center; gap: 8px; margin: 5px 0; font-size: 12px; }
+  .bar-track { height: 7px; background: #090d16; border-radius: 999px; overflow: hidden; border: 1px solid rgba(148, 163, 184, 0.12); }
   .bar-fill { height: 100%; background: linear-gradient(90deg, var(--accent), var(--accent-2)); border-radius: 999px; }
-  .playfield-wrap { display: grid; grid-template-columns: 320px minmax(0, 1fr); gap: 14px; align-items: start; }
-  @media (max-width: 820px) { .playfield-wrap { grid-template-columns: 1fr; } }
+
+  /* Playfield & Minimap */
+  .playfield-wrap { display: grid; grid-template-columns: 332px minmax(0, 1fr); gap: 16px; align-items: start; }
+  @media (max-width: 860px) { .playfield-wrap { grid-template-columns: 1fr; } }
   canvas#playfield {
-    width: 320px; height: 470px; background: #07090e; border: 1px solid var(--border);
-    border-radius: 9px; display: block;
+    width: 332px; height: 480px; background: #05080f; border: 1px solid var(--border);
+    border-radius: 10px; display: block; box-shadow: inset 0 0 24px rgba(0, 0, 0, 0.8);
   }
   canvas#minimap {
-    width: 100%; height: 76px; background: #090c12; border: 1px solid var(--border);
-    border-radius: 7px; cursor: pointer; display: block; margin-top: 8px;
+    width: 100%; height: 92px; background: #070b14; border: 1px solid var(--border);
+    border-radius: 9px; cursor: crosshair; display: block; margin-top: 8px;
   }
-  .drawer {
-    display: none; max-width: 1520px; margin: 14px auto 0 auto; padding: 0 22px;
+  .player-toolbar {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
+    margin-top: 10px; padding: 9px 11px; border-radius: 9px;
+    background: var(--panel-2); border: 1px solid var(--border);
   }
+  .minimap-wrap { position: relative; margin-top: 8px; }
+  .minimap-tip {
+    position: absolute; top: 6px; padding: 2px 7px; border-radius: 5px;
+    background: rgba(7, 10, 17, 0.92); border: 1px solid var(--border);
+    font-size: 11px; font-family: var(--mono); color: #e2e8f0;
+    pointer-events: none; display: none; transform: translateX(-50%);
+  }
+
+  /* Drawer */
+  .drawer { display: none; max-width: 1560px; margin: 14px auto 0 auto; padding: 0 22px; }
   .drawer.open { display: block; }
-  .cov-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 14px; }
-  .note-list { margin: 6px 0 0 0; padding-left: 18px; color: #cbd5e1; font-size: 12.5px; }
+  .cov-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 14px; }
+  .note-list { margin: 6px 0 0 0; padding-left: 18px; color: var(--text-soft); font-size: 12px; }
   .muted { color: var(--muted); font-size: 12px; }
   .dl-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .kbd {
+    display: inline-block; padding: 1px 5px; border-radius: 4px; font-family: var(--mono); font-size: 10.5px;
+    background: var(--panel-3); border: 1px solid var(--border); color: var(--text-soft);
+  }
 </style>
 </head>
 <body>
@@ -147,98 +300,163 @@
   <div class="brand">
     <div class="logo">LM</div>
     <div class="title-wrap">
-      <h1>Liquid-Mania 4K Studio</h1>
-      <div class="sub">4-Stem Demucs + Event-CfC 混合液态神经网络制谱台</div>
+      <h1>Liquid-Mania 4K Studio <span id="archBadge" class="pill v2">检测权重中</span></h1>
+      <div class="sub">4-Stem Demucs + 连续时间 Liquid Hawkes &amp; Event-CfC 混合制谱台</div>
     </div>
   </div>
   <div class="header-right">
-    <span id="gpuBadge" class="badge">检测硬件中...</span>
-    <select id="ckptSelect" style="width:auto;min-width:250px"></select>
-    <label class="inline-check"><input type="checkbox" id="useEma" checked /> 使用 EMA 权重</label>
-    <button id="toggleCovBtn" class="btn">查看训练数据覆盖范围</button>
+    <span id="gpuBadge" class="pill"><span class="dot"></span>检测硬件中...</span>
+    <select id="ckptSelect" style="width:auto;min-width:255px;max-width:360px"></select>
+    <button id="refreshInfoBtn" class="btn icon" title="重新扫描 checkpoint 目录">刷新权重</button>
+    <label class="inline-check"><input type="checkbox" id="useEma" checked /> EMA 权重</label>
+    <button id="toggleCovBtn" class="btn">训练数据覆盖</button>
   </div>
 </header>
 
 <div id="covDrawer" class="drawer">
   <div class="card">
-    <h2>训练数据集覆盖范围（22 个 `.tar` 包：10,783 首歌 / 13,151 张 4K 谱面 → 去重分片 12,736 张）<span id="covSplitBadge" class="badge">train 12,077 | val 659</span></h2>
+    <h2>
+      <span>训练数据集覆盖范围（22 个 .tar 包：10,783 首歌 / 13,151 张 4K 谱面 → 去重分片 12,736 张）</span>
+      <span id="covSplitBadge" class="pill v1">train 12,077 | val 659</span>
+    </h2>
     <div id="covContent" class="cov-grid"></div>
   </div>
 </div>
 
 <div class="container">
-  <!-- Left Panel -->
-  <div>
+  <!-- Left Control Rail -->
+  <div class="control-rail">
+    <!-- 1. Audio & Metadata -->
     <div class="card">
-      <h2>1. 音频与元数据</h2>
+      <h2><span><span class="step-num">1</span>音频与元数据</span><span class="muted">同曲复用特征缓存</span></h2>
       <div id="dropzone" class="dropzone">
         <div class="main-txt" id="fileLabel">点击选择或拖拽音频文件 (.mp3 / .ogg / .wav / .flac)</div>
-        <div class="hint">同首歌调整星数 / 段位 / 键型二次生成会自动复用 Demucs 缓存</div>
+        <div class="hint">拖拽或选择文件后自动尝试解析「Artist - Title」</div>
         <input type="file" id="audioFile" accept="audio/*,.mp3,.ogg,.wav,.flac,.m4a" style="display:none" />
       </div>
-      <div class="field" style="margin-top:9px">
-        <label>或直接填本机音频路径（支持 osu!lazer 无后缀哈希音频）</label>
-        <input type="text" id="audioPathInput" placeholder="例如 E:\music\song.mp3" />
+      <div id="selectedFilePill" class="file-pill">
+        <span class="fname" id="selectedFileName"></span>
+        <button type="button" id="clearFileBtn" class="btn sm">清除</button>
       </div>
-      <div class="grid-3">
-        <div class="field"><label>歌名 Title</label><input type="text" id="titleInput" placeholder="自动" /></div>
-        <div class="field"><label>曲师 Artist</label><input type="text" id="artistInput" value="Unknown" /></div>
-        <div class="field"><label>难度名 Version</label><input type="text" id="versionInput" placeholder="自动" /></div>
-      </div>
+
+      <details class="adv-box" id="audioMetaDetails">
+        <summary><span>本机路径 &amp; 谱面信息（可选）</span><span class="muted" id="metaSummary">自动填充</span></summary>
+        <div class="adv-inner">
+          <div class="field">
+            <label>本机音频绝对路径（支持 osu!lazer 无后缀哈希音频）</label>
+            <input type="text" id="audioPathInput" placeholder="例如 E:\music\song.mp3" />
+          </div>
+          <div class="grid-3">
+            <div class="field"><label>歌名 Title</label><input type="text" id="titleInput" placeholder="自动" /></div>
+            <div class="field"><label>曲师 Artist</label><input type="text" id="artistInput" value="Unknown" /></div>
+            <div class="field"><label>难度名 Version</label><input type="text" id="versionInput" placeholder="自动" /></div>
+          </div>
+        </div>
+      </details>
     </div>
 
+    <!-- 2. Style & Difficulty -->
     <div class="card">
-      <h2>2. 风格与难度控制（留空 = 模型自动决定）</h2>
+      <h2><span><span class="step-num">2</span>风格与难度控制</span><span class="muted">留空 = 模型自动决定</span></h2>
       <div class="preset-row" id="presetRow">
-        <span class="chip" data-preset="auto">全自动推断</span>
-        <span class="chip" data-preset="js">5.5* RC Jumpstream</span>
-        <span class="chip" data-preset="cj">6.5* RC Chordjack</span>
-        <span class="chip" data-preset="mix">6.0* Mix/HB 混条</span>
-        <span class="chip" data-preset="ln">6.8* 高长条 LN</span>
-        <span class="chip" data-preset="easy">4.0* 入门 Stream</span>
-      </div>
-      <div class="grid-3">
-        <div class="field"><label>目标星数 SR</label><input type="number" id="srInput" step="0.1" min="1" max="12" placeholder="自动 (2.5~10)" /></div>
-        <div class="field"><label>模式 Mode</label>
-          <select id="modeSelect"><option value="">自动</option><option value="RC">RC (纯单)</option><option value="Mix">Mix (混合)</option><option value="HB">HB (半长条)</option><option value="LN">LN (全长条)</option></select>
-        </div>
-        <div class="field"><label>LN 占比 (0~1)</label><input type="number" id="lnRatioInput" step="0.05" min="0" max="1" placeholder="自动" /></div>
-      </div>
-      <div class="grid-3">
-        <div class="field"><label>目标段位 Dan</label><input type="number" id="danInput" step="0.5" min="0" max="20" placeholder="自动 (1~18)" /></div>
-        <div class="field"><label>段位轨道</label>
-          <select id="danTrackSelect"><option value="">自动</option><option value="rc">RC</option><option value="ln">LN</option></select>
-        </div>
-        <div class="field"><label>SV 变速模式</label>
-          <select id="svSelect"><option value="">自动 (极少SV)</option><option value="none">none (无SV)</option><option value="subtle">subtle (微调)</option><option value="dynamic">dynamic (动态)</option></select>
-        </div>
-      </div>
-      <div class="grid-2">
-        <div class="field"><label>目标 NPS (选填)</label><input type="number" id="npsInput" step="0.5" min="1" max="50" placeholder="自动" /></div>
-        <div class="field"><label>叠键密度 (0~1)</label><input type="number" id="chordInput" step="0.05" min="0" max="1" placeholder="自动" /></div>
+        <span class="chip active" data-preset="auto">全自动推断</span>
+        <span class="chip" data-preset="js">5.5* JS</span>
+        <span class="chip" data-preset="cj">6.5* CJ</span>
+        <span class="chip" data-preset="delta_rc">Delta RC</span>
+        <span class="chip" data-preset="mix">6.0* Mix/HB</span>
+        <span class="chip" data-preset="ln">6.8* LN</span>
+        <span class="chip" data-preset="easy">4.0* 入门</span>
       </div>
 
-      <div class="field">
-        <label>核心键型 Core 6D（可多选，均分权重）</label>
-        <div id="coreChips" class="preset-row"></div>
-      </div>
-      <div class="field">
-        <label>细分键型 Subtype（高频代表项，可多选）</label>
-        <div id="subChips" class="preset-row"></div>
-      </div>
-      <div class="field">
-        <label>特殊标签 Traits</label>
-        <div style="display:flex;gap:14px;flex-wrap:wrap">
-          <label class="inline-check"><input type="checkbox" class="trait-cb" value="tournament" /> 赛事图 tournament</label>
-          <label class="inline-check"><input type="checkbox" class="trait-cb" value="ln_practice" /> LN练习 ln_practice</label>
-          <label class="inline-check"><input type="checkbox" class="trait-cb" value="vibro_or_sv" /> 抖指/SV vibro_or_sv</label>
-          <label class="inline-check"><input type="checkbox" id="exportSvCheck" /> 导出绿线 SV</label>
+      <div class="grid-2">
+        <div class="field">
+          <label>目标星数 SR</label>
+          <input type="number" id="srInput" step="0.1" min="1" max="12" placeholder="自动 (2.5~10)" />
+        </div>
+        <div class="field">
+          <label>目标段位 Dan</label>
+          <input type="text" id="danInput" list="danOptions" placeholder="如 14 / Delta / Delta high" />
+          <datalist id="danOptions">
+            <option value="Intro"></option>
+            <option value="Reform 3"></option>
+            <option value="Reform 5"></option>
+            <option value="Reform 8"></option>
+            <option value="Reform 10"></option>
+            <option value="Alpha"></option>
+            <option value="Beta"></option>
+            <option value="Gamma"></option>
+            <option value="Delta"></option>
+            <option value="Delta high"></option>
+            <option value="Epsilon"></option>
+            <option value="Zeta"></option>
+            <option value="Eta"></option>
+            <option value="Theta"></option>
+          </datalist>
+          <div id="danPreview" class="dan-preview">自动段位（数字 0~20 或段位名）</div>
         </div>
       </div>
+
+      <div class="grid-2">
+        <div class="field">
+          <label>模式 Mode</label>
+          <select id="modeSelect">
+            <option value="">自动</option>
+            <option value="RC">RC (纯单)</option>
+            <option value="Mix">Mix (混合)</option>
+            <option value="HB">HB (半长条)</option>
+            <option value="LN">LN (全长条)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>LN 占比 (0~1)</label>
+          <input type="number" id="lnRatioInput" step="0.05" min="0" max="1" placeholder="自动" />
+        </div>
+      </div>
+
+      <details class="adv-box" id="patternAdvDetails">
+        <summary>
+          <span>键型分布、SV 与精细条件</span>
+          <span class="pill" id="advFilterCount">未额外限制</span>
+        </summary>
+        <div class="adv-inner">
+          <div class="grid-3">
+            <div class="field"><label>段位轨道</label>
+              <select id="danTrackSelect"><option value="">自动</option><option value="rc">RC</option><option value="ln">LN</option></select>
+            </div>
+            <div class="field"><label>SV 变速模式</label>
+              <select id="svSelect"><option value="">自动</option><option value="none">none (无SV)</option><option value="subtle">subtle (微调)</option><option value="dynamic">dynamic (动态)</option></select>
+            </div>
+            <div class="field"><label>目标 NPS</label><input type="number" id="npsInput" step="0.5" min="1" max="50" placeholder="自动" /></div>
+          </div>
+          <div class="grid-2">
+            <div class="field"><label>叠键密度 (0~1)</label><input type="number" id="chordInput" step="0.05" min="0" max="1" placeholder="自动" /></div>
+            <div class="field" style="justify-content:flex-end;padding-bottom:6px">
+              <label class="inline-check"><input type="checkbox" id="exportSvCheck" /> 导出绿线 SV</label>
+            </div>
+          </div>
+          <div class="field">
+            <label>核心键型 Core 6D（多选均分权重）</label>
+            <div id="coreChips" class="preset-row"></div>
+          </div>
+          <div class="field">
+            <label>细分键型 Subtype（高频代表项）</label>
+            <div id="subChips" class="preset-row"></div>
+          </div>
+          <div class="field">
+            <label>特殊标签 Traits</label>
+            <div style="display:flex;gap:12px;flex-wrap:wrap">
+              <label class="inline-check"><input type="checkbox" class="trait-cb" value="tournament" /> 赛事图 tournament</label>
+              <label class="inline-check"><input type="checkbox" class="trait-cb" value="ln_practice" /> LN练习 ln_practice</label>
+              <label class="inline-check"><input type="checkbox" class="trait-cb" value="vibro_or_sv" /> 抖指/SV vibro_or_sv</label>
+            </div>
+          </div>
+        </div>
+      </details>
     </div>
 
+    <!-- 3. Timing & Sampling -->
     <div class="card">
-      <h2>3. 节拍对齐与采样参数</h2>
+      <h2><span><span class="step-num">3</span>节拍对齐与采样</span><span id="samplingModeBadge" class="pill">加载中</span></h2>
       <div class="grid-3">
         <div class="field"><label>Timing 模式</label>
           <select id="timingSelect">
@@ -248,53 +466,102 @@
             <option value="manual">manual (手动BPM)</option>
           </select>
         </div>
-        <div class="field"><label>手动 BPM</label><input type="number" id="bpmInput" step="0.1" min="40" max="400" placeholder="留空自动" /></div>
+        <div class="field" id="bpmField"><label>手动 BPM</label><input type="number" id="bpmInput" step="0.1" min="40" max="400" placeholder="留空自动" /></div>
         <div class="field"><label>Offset (ms)</label><input type="number" id="offsetInput" step="1" value="0" /></div>
       </div>
-      <div class="grid-3">
+
+      <div class="grid-2">
         <div class="field"><label>节拍吸附 Snap</label>
           <select id="snapSelect">
-            <option value="24" selected>1/4优先 + 1/3 + 1/8 分级吸附</option>
-            <option value="12">1/4优先 + 1/3 混合网格</option>
+            <option value="24" selected>1/4优先 + 1/3 + 1/8 分级</option>
+            <option value="12">1/4优先 + 1/3 混合</option>
             <option value="4">1/4 严格16分网格</option>
             <option value="8">1/4优先 + 1/8 层级</option>
             <option value="6">1/2 + 1/3 + 1/6</option>
             <option value="3">1/3 三连音</option>
-            <option value="0">0 (不吸附)</option>
+            <option value="0">0 (不吸附 / 连续自由时值)</option>
           </select>
         </div>
-        <div class="field"><label>踩音策略 Onset</label>
+        <div class="field">
+          <label>键位温度 Temp <span id="tempValTag" class="val-tag">0.90</span></label>
+          <input type="range" id="tempSlider" min="0" max="1.6" step="0.05" value="0.9" />
+          <input type="hidden" id="tempInput" value="0.9" />
+        </div>
+      </div>
+
+      <!-- V2-focused continuous Hawkes / CFG block -->
+      <div id="v2SamplingBox" class="mode-highlight">
+        <div class="grid-2">
+          <div class="field">
+            <label title="V2 Classifier-Free Guidance 强度，1.0 = 关闭">CFG 引导强度 <span id="cfgValTag" class="val-tag">1.5</span></label>
+            <input type="range" id="cfgScaleInput" min="0.5" max="3.5" step="0.1" value="1.5" />
+          </div>
+          <div class="field">
+            <label title="V2 连续霍克斯时间采样温度，0 = 确定性中位">时距温度 TimeT <span id="timeTempValTag" class="val-tag">0.50</span></label>
+            <input type="range" id="timeTempInput" min="0" max="1.2" step="0.05" value="0.5" />
+          </div>
+        </div>
+      </div>
+
+      <!-- V1 onset block (auto-dimmed/tucked when v2 is active) -->
+      <div id="v1SamplingBox" class="grid-2">
+        <div class="field"><label>V1 踩音策略 Onset</label>
           <select id="onsetModeSelect">
             <option value="grid" selected>层级网格踩音 (推荐)</option>
             <option value="raw">原始峰值吸附</option>
           </select>
         </div>
-        <div class="field"><label>Onset 阈值</label><input type="number" id="onsetInput" step="0.02" min="0.05" max="0.95" value="0.50" /></div>
-      </div>
-      <div class="grid-3">
-        <div class="field"><label>采样温度 Temp</label><input type="number" id="tempInput" step="0.05" min="0" max="1.6" value="0.9" /></div>
-        <div class="field"><label title="v2 连续霍克斯采样随机度">时距温度 TimeT</label><input type="number" id="timeTempInput" step="0.05" min="0" max="1.2" value="0.5" /></div>
-        <div class="field"><label title="v2 CFG 引导强度 (1.0=关闭)">CFG 引导</label><input type="number" id="cfgScaleInput" step="0.1" min="0.5" max="4.0" value="1.5" /></div>
-      </div>
-      <div class="grid-3">
-        <div class="field"><label title="1.0=抵消训练权重偏移, 0=关闭">先验去偏 Debias</label><input type="number" id="debiasInput" step="0.05" min="0" max="1.5" value="1.0" /></div>
-        <div class="field"><label>随机种子 Seed (留空随机)</label><input type="number" id="seedInput" placeholder="例如 42" /></div>
-        <div class="field" style="justify-content:flex-end;padding-bottom:6px">
-          <label class="inline-check"><input type="checkbox" id="emptyVetoCheck" /> 允许空拍否决</label>
+        <div class="field">
+          <label>V1 Onset 阈值 <span id="onsetValTag" class="val-tag">0.50</span></label>
+          <input type="range" id="onsetInput" min="0.1" max="0.9" step="0.02" value="0.50" />
         </div>
       </div>
-      <div style="margin-bottom:8px">
-        <label class="inline-check"><input type="checkbox" id="runMmaCheck" checked /> 生成后运行 osumania_map_analyser (MMA) 独立评测</label>
-      </div>
+
+      <details class="adv-box" id="lowLevelDetails">
+        <summary><span>底层采样与 MMA 评测开关</span><span class="muted">Debias / Seed</span></summary>
+        <div class="adv-inner">
+          <div class="grid-2">
+            <div class="field"><label title="1.0=抵消训练权重偏移, 0=关闭">先验去偏 Debias</label><input type="number" id="debiasInput" step="0.05" min="0" max="1.5" value="1.0" /></div>
+            <div class="field"><label>随机种子 Seed</label><input type="number" id="seedInput" placeholder="留空随机" /></div>
+          </div>
+          <div style="display:flex;gap:14px;flex-wrap:wrap;margin-top:4px">
+            <label id="emptyVetoWrap" class="inline-check"><input type="checkbox" id="emptyVetoCheck" /> 允许空拍否决 (V1)</label>
+            <label class="inline-check"><input type="checkbox" id="runMmaCheck" checked /> 生成后运行 MMA 独立评测</label>
+          </div>
+        </div>
+      </details>
+    </div>
+
+    <!-- Sticky Action Dock -->
+    <div class="sticky-dock">
       <button id="genBtn" class="btn primary">开始生成 4K 谱面 (.osu / .osz)</button>
-      <div id="statusBox" class="status-box"></div>
+      <div id="stepper" class="stepper">
+        <div class="step-item" data-step="0">1. 音频分轨</div>
+        <div class="step-item" data-step="1">2. 权重/节拍</div>
+        <div class="step-item" data-step="2">3. LNN 制谱</div>
+        <div class="step-item" data-step="3">4. 打包/评测</div>
+      </div>
+      <div id="statusBox" class="status-box">
+        <span id="statusMsg">等待提交...</span>
+        <span id="elapsedTag" class="mono muted"></span>
+      </div>
     </div>
   </div>
 
-  <!-- Right Panel -->
-  <div>
+  <!-- Right Stage -->
+  <div class="right-stage">
+    <!-- History comparison strip -->
+    <div id="historyStrip" class="card history-strip">
+      <span class="muted" style="font-weight:600">本次会话对比：</span>
+      <div id="historyTabs" style="display:flex;flex-wrap:wrap;gap:6px"></div>
+    </div>
+
+    <!-- Result & Export Card -->
     <div class="card">
-      <h2>生成结果与导出 <span id="timingBadge" class="badge">等待生成</span></h2>
+      <h2>
+        <span>生成结果与导出</span>
+        <span id="timingBadge" class="pill">等待生成</span>
+      </h2>
       <div class="dl-row">
         <a id="dlOszBtn" class="btn success" style="pointer-events:none;opacity:0.4" download>下载 .osz（直接拖入 osu!lazer）</a>
         <a id="dlOsuBtn" class="btn" style="pointer-events:none;opacity:0.4" download>下载 .osu</a>
@@ -305,33 +572,54 @@
         <div class="stat-tile"><div class="k">Tap / LN (占比)</div><div class="v">-</div></div>
         <div class="stat-tile"><div class="k">平均 / 峰值 NPS</div><div class="v">-</div></div>
         <div class="stat-tile"><div class="k">主 BPM / 红线</div><div class="v">-</div></div>
-        <div class="stat-tile"><div class="k">1K / 2K / 3K / 4K</div><div class="v" style="font-size:14px">-</div></div>
+        <div class="stat-tile"><div class="k">1K / 2K / 3K / 4K</div><div class="v" style="font-size:13.5px">-</div></div>
         <div class="stat-tile"><div class="k">Fast Jack (&lt;75ms)</div><div class="v">-</div></div>
       </div>
     </div>
 
+    <!-- MMA Card -->
     <div class="card" id="mmaCard" style="display:none">
-      <h2>osumania_map_analyser (MMA) 独立评测 <span id="mmaBadge" class="badge"></span></h2>
+      <h2>
+        <span>osumania_map_analyser (MMA) 独立评测</span>
+        <span id="mmaBadge" class="pill"></span>
+      </h2>
       <div class="grid-2" id="mmaBody"></div>
     </div>
 
+    <!-- Playfield & Minimap -->
     <div class="card">
-      <h2>4K 实时音轨同步预览 <span id="playTimeBadge" class="badge">00:00.0</span></h2>
+      <h2>
+        <span>4K 实时音轨同步预览</span>
+        <span style="display:flex;align-items:center;gap:8px">
+          <span class="muted">快捷键 <span class="kbd">Space</span> 播放 <span class="kbd">←/→</span> ±3s <span class="kbd">↑/↓</span> 速度</span>
+          <span id="playTimeBadge" class="pill">00:00.0</span>
+        </span>
+      </h2>
       <div class="playfield-wrap">
-        <canvas id="playfield" width="320" height="470"></canvas>
-        <div>
+        <canvas id="playfield" width="332" height="480"></canvas>
+        <div style="min-width:0">
           <audio id="audioPlayer" controls style="width:100%"></audio>
-          <div class="grid-2" style="margin-top:10px">
-            <div class="field">
-              <label>下落速度 <span id="scrollVal">900 px/s</span></label>
-              <input type="range" id="scrollSlider" min="350" max="1700" step="50" value="900" />
+          <div class="player-toolbar">
+            <div style="flex:1;min-width:170px">
+              <div style="display:flex;justify-content:space-between;font-size:11.5px;color:var(--muted);margin-bottom:2px">
+                <span>下落速度 Scroll Speed</span>
+                <span id="scrollVal" class="mono" style="color:#7dd3fc">900 px/s</span>
+              </div>
+              <input type="range" id="scrollSlider" min="350" max="1800" step="50" value="900" />
             </div>
-            <div class="field" style="justify-content:flex-end;padding-bottom:6px">
-              <label class="inline-check"><input type="checkbox" id="upscrollCheck" /> 上落模式 (Upscroll)</label>
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+              <span class="muted">倍速:</span>
+              <button type="button" class="btn sm rate-btn" data-rate="0.75">0.75x</button>
+              <button type="button" class="btn sm rate-btn active" data-rate="1">1.0x</button>
+              <button type="button" class="btn sm rate-btn" data-rate="1.25">1.25x</button>
+              <label class="inline-check" style="margin-left:6px"><input type="checkbox" id="upscrollCheck" /> 上落 Upscroll (<span class="kbd">U</span>)</label>
             </div>
           </div>
-          <div class="muted" style="margin-top:4px">下方密度/难度曲线可点击直接跳转播放位置（蓝=Onset 概率，紫=预测局部难度）</div>
-          <canvas id="minimap" width="600" height="76"></canvas>
+          <div class="muted" style="margin-top:9px">全曲动态密度 / 难度包络（蓝 = Onset 强度，紫 = 预测局部难度，点击或拖动可跳转）</div>
+          <div class="minimap-wrap">
+            <canvas id="minimap" width="600" height="92"></canvas>
+            <div id="minimapTip" class="minimap-tip">00:00</div>
+          </div>
         </div>
       </div>
     </div>
@@ -345,13 +633,112 @@ const TOP_SUBTYPES = [
 ];
 const CORE_NAMES = ["Stream", "Chordstream", "Jacks", "Coordination", "Density", "Wildcard"];
 
+const DAN_BASE = {
+  intro: 0, intro1: 0, intro2: 0, intro3: 0,
+  reform1: 1, reform2: 2, reform3: 3, reform4: 4, reform5: 5,
+  reform6: 6, reform7: 7, reform8: 8, reform9: 9, reform10: 10,
+  alpha: 11, beta: 12, gamma: 13, delta: 14, epsilon: 15,
+  zeta: 16, emikzeta: 16, eta: 17, thaumieleta: 17,
+  theta: 18, cloverwisptheta: 18, iota: 19, kappa: 20,
+};
+const DAN_GREEK = { "α":"alpha","β":"beta","γ":"gamma","δ":"delta","ε":"epsilon","ζ":"zeta","η":"eta","θ":"theta","ι":"iota","κ":"kappa" };
+const TIER_OFFSETS = { low: -0.4, midlow: -0.2, mid: 0, midhigh: 0.2, high: 0.4 };
+
 let sysInfo = null;
 let currentResult = null;
+let sessionHistory = [];
 let selectedCores = new Set();
 let selectedSubs = new Set();
 let pollTimer = null;
+let jobStartTs = 0;
+let scrubbingMinimap = false;
 
 function $(id) { return document.getElementById(id); }
+
+function esc(str) {
+  return String(str ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function previewDanClient(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return { empty: true, text: "自动段位（数字 0~20 或段位名）" };
+  if (/^(nan|[+-]?inf(inity)?)$/i.test(s)) return { err: true, text: "段位不能为 NaN / Inf" };
+  if (/^[+-]?\d+(\.\d+)?$/.test(s)) {
+    const v = Number(s);
+    return { ok: true, val: v, text: `→ MMA 数值 ${v}` };
+  }
+  let work = s.toLowerCase();
+  let off = 0;
+  const m = work.match(/(?:^|[\s_-])(mid\s*[/-]\s*high|midhigh|mid\s*[/-]\s*low|midlow|high|low|mid)$/i);
+  if (m) {
+    off = TIER_OFFSETS[m[1].toLowerCase().replace(/[^a-z]+/g, "")] || 0;
+    work = work.slice(0, m.index).trim();
+  }
+  work = work.replace(/段位|track|dan|段/g, " ").replace(/^[\s\-_/\\]+|[\s\-_/\\]+$/g, "");
+  if (DAN_GREEK[work]) work = DAN_GREEK[work];
+  if (/^[+-]?\d+(\.\d+)?$/.test(work)) {
+    const v = Number((Number(work) + off).toFixed(2));
+    return { ok: true, val: v, text: `→ MMA 数值 ${v}` };
+  }
+  const key = work.replace(/[^a-z0-9]+/g, "");
+  if (key in DAN_BASE) {
+    const v = Number((DAN_BASE[key] + off).toFixed(2));
+    return { ok: true, val: v, text: `→ MMA 数值 ${v}` };
+  }
+  return { err: true, text: "无法识别，请输入 0~20 或 Reform 1~10 / Alpha~Kappa" };
+}
+
+function updateDanPreview() {
+  const el = $("danPreview");
+  const info = previewDanClient($("danInput").value);
+  el.textContent = info.text;
+  el.className = "dan-preview" + (info.ok ? " ok" : info.err ? " err" : "");
+}
+
+function updateAdvFilterCount() {
+  let cnt = selectedCores.size + selectedSubs.size;
+  cnt += document.querySelectorAll(".trait-cb:checked").length;
+  if ($("danTrackSelect").value) cnt++;
+  if ($("svSelect").value) cnt++;
+  if ($("npsInput").value !== "") cnt++;
+  if ($("chordInput").value !== "") cnt++;
+  $("advFilterCount").textContent = cnt ? `已设 ${cnt} 项` : "未额外限制";
+  $("advFilterCount").className = cnt ? "pill v1" : "pill";
+}
+
+function getSelectedCkptMeta() {
+  const name = $("ckptSelect").value;
+  return (sysInfo && sysInfo.checkpoints || []).find(c => (c.label || c.name) === name) || null;
+}
+
+function syncModelAwareUI() {
+  const ck = getSelectedCkptMeta();
+  const isV2 = ck ? Boolean(ck.is_v2) : true;
+  const arch = $("archBadge");
+  arch.textContent = isV2 ? "V2 连续时间 LNN · Hawkes" : "V1 离散 Onset + CfC";
+  arch.className = "pill " + (isV2 ? "v2" : "v1");
+
+  const sm = $("samplingModeBadge");
+  sm.textContent = isV2 ? "V2 连续采样" : "V1 Onset 采样";
+  sm.className = "pill " + (isV2 ? "v2" : "v1");
+
+  $("v2SamplingBox").classList.toggle("mode-highlight", isV2);
+  $("v2SamplingBox").classList.toggle("mode-dim", !isV2);
+  $("v1SamplingBox").classList.toggle("mode-dim", isV2);
+  $("emptyVetoWrap").classList.toggle("mode-dim", isV2);
+}
+
+function syncTimingUI() {
+  const mode = $("timingSelect").value;
+  const isManual = mode === "manual";
+  $("bpmField").style.opacity = (isManual || $("bpmInput").value !== "") ? "1" : "0.78";
+  $("bpmInput").placeholder = isManual ? "必填 (如 180)" : "留空自动";
+}
 
 function initChips() {
   const cc = $("coreChips");
@@ -362,6 +749,7 @@ function initChips() {
     el.onclick = () => {
       if (selectedCores.has(n)) selectedCores.delete(n); else selectedCores.add(n);
       el.classList.toggle("active", selectedCores.has(n));
+      updateAdvFilterCount();
     };
     cc.appendChild(el);
   });
@@ -373,6 +761,7 @@ function initChips() {
     el.onclick = () => {
       if (selectedSubs.has(n)) selectedSubs.delete(n); else selectedSubs.add(n);
       el.classList.toggle("active", selectedSubs.has(n));
+      updateAdvFilterCount();
     };
     sc.appendChild(el);
   });
@@ -381,9 +770,11 @@ function initChips() {
 function syncChipUI() {
   document.querySelectorAll("#coreChips .chip").forEach(el => el.classList.toggle("active", selectedCores.has(el.textContent)));
   document.querySelectorAll("#subChips .chip").forEach(el => el.classList.toggle("active", selectedSubs.has(el.textContent)));
+  updateAdvFilterCount();
 }
 
 function applyPreset(name) {
+  $("presetRow").querySelectorAll(".chip").forEach(ch => ch.classList.toggle("active", ch.dataset.preset === name));
   selectedCores.clear(); selectedSubs.clear();
   $("srInput").value = ""; $("modeSelect").value = ""; $("lnRatioInput").value = "";
   $("danInput").value = ""; $("danTrackSelect").value = ""; $("svSelect").value = "";
@@ -394,6 +785,9 @@ function applyPreset(name) {
   } else if (name === "cj") {
     $("srInput").value = "6.5"; $("modeSelect").value = "RC"; $("lnRatioInput").value = "0.02";
     selectedCores.add("Jacks"); selectedSubs.add("Chordjacks");
+  } else if (name === "delta_rc") {
+    $("danInput").value = "Delta"; $("modeSelect").value = "RC"; $("lnRatioInput").value = "0.02";
+    selectedCores.add("Stream"); selectedCores.add("Jacks");
   } else if (name === "mix") {
     $("srInput").value = "6.0"; $("modeSelect").value = "Mix"; $("lnRatioInput").value = "0.35";
     selectedCores.add("Coordination");
@@ -404,34 +798,36 @@ function applyPreset(name) {
     $("srInput").value = "4.0"; $("modeSelect").value = "RC"; $("lnRatioInput").value = "0.02";
     selectedCores.add("Stream");
   }
+  updateDanPreview();
   syncChipUI();
 }
 
 function renderCoverage(cov) {
-  const srMax = Math.max(...cov.star_rating.histogram.map(x => x.count));
+  if (!cov) return;
+  const srMax = Math.max(1, ...cov.star_rating.histogram.map(x => x.count));
   const srBars = cov.star_rating.histogram.map(x => `
-    <div class="bar-row"><span>SR ${x.bucket}</span><div class="bar-track"><div class="bar-fill" style="width:${(x.count/srMax*100).toFixed(1)}%"></div></div><span>${x.count}</span></div>
+    <div class="bar-row"><span>SR ${esc(x.bucket)}</span><div class="bar-track"><div class="bar-fill" style="width:${(x.count/srMax*100).toFixed(1)}%"></div></div><span class="bar-val">${x.count}</span></div>
   `).join("");
-  const modeTotal = Object.values(cov.mode_tags).reduce((a,b)=>a+b,0);
+  const modeTotal = Math.max(1, Object.values(cov.mode_tags).reduce((a,b)=>a+b,0));
   const modeBars = Object.entries(cov.mode_tags).map(([k,v]) => `
-    <div class="bar-row"><span>Mode ${k}</span><div class="bar-track"><div class="bar-fill" style="width:${(v/modeTotal*100).toFixed(1)}%"></div></div><span>${(v/modeTotal*100).toFixed(1)}%</span></div>
+    <div class="bar-row"><span>Mode ${esc(k)}</span><div class="bar-track"><div class="bar-fill" style="width:${(v/modeTotal*100).toFixed(1)}%"></div></div><span class="bar-val">${(v/modeTotal*100).toFixed(1)}%</span></div>
   `).join("");
-  const coreMax = Math.max(...Object.values(cov.core_6d_dominant));
+  const coreMax = Math.max(1, ...Object.values(cov.core_6d_dominant));
   const coreBars = Object.entries(cov.core_6d_dominant).map(([k,v]) => `
-    <div class="bar-row"><span>${k}</span><div class="bar-track"><div class="bar-fill" style="width:${(v/coreMax*100).toFixed(1)}%"></div></div><span>${v}</span></div>
+    <div class="bar-row"><span>${esc(k)}</span><div class="bar-track"><div class="bar-fill" style="width:${(v/coreMax*100).toFixed(1)}%"></div></div><span class="bar-val">${v}</span></div>
   `).join("");
-  const notes = cov.notes.map(n => `<li>${n}</li>`).join("");
+  const notes = (cov.notes || []).map(n => `<li>${esc(n)}</li>`).join("");
   $("covContent").innerHTML = `
     <div><strong>星数 SR 分布 (${cov.star_rating.min}* ~ ${cov.star_rating.max}*, 中位 ${cov.star_rating.p50}*)</strong>${srBars}</div>
-    <div><strong>玩法模式 & 主要键型分布</strong>${modeBars}<hr style="border:0;border-top:1px solid var(--border);margin:8px 0">${coreBars}</div>
+    <div><strong>玩法模式 &amp; 主要键型分布</strong>${modeBars}<hr style="border:0;border-top:1px solid var(--border);margin:8px 0">${coreBars}</div>
     <div>
       <strong>覆盖范围与训练边界</strong>
-      <div class="muted" style="margin-top:4px">
+      <div class="muted" style="margin-top:4px;line-height:1.65">
         BPM：p5=${cov.bpm.p5} / p50=${cov.bpm.p50} / p95=${cov.bpm.p95}<br>
         RC 段位：p5=${cov.dan_rc.p5} / p50=${cov.dan_rc.p50} / p95=${cov.dan_rc.p95} / max=${cov.dan_rc.max}<br>
         LN 段位样本：${cov.dan_ln.n} 张（max=${cov.dan_ln.max}）<br>
         时长范围：${cov.duration_sec.min}s ~ ${cov.duration_sec.max}s（训练截断 180s / 2500 事件）<br>
-        SV & 特殊：动态SV ${cov.sv.dynamic} 张，赛事图 ${cov.traits.tournament} 张
+        SV &amp; 特殊：动态SV ${cov.sv.dynamic} 张，赛事图 ${cov.traits.tournament} 张
       </div>
       <ul class="note-list">${notes}</ul>
     </div>
@@ -439,45 +835,105 @@ function renderCoverage(cov) {
 }
 
 async function loadInfo() {
+  const prevSel = $("ckptSelect").value;
   const resp = await fetch("/api/info");
   sysInfo = await resp.json();
-  $("gpuBadge").textContent = sysInfo.cuda_available ? `GPU: ${sysInfo.gpu_name}` : "CPU 模式";
-  if (sysInfo.cuda_available) $("gpuBadge").classList.add("gpu");
+  $("gpuBadge").innerHTML = sysInfo.cuda_available
+    ? `<span class="dot"></span>${esc(sysInfo.gpu_name)}`
+    : `<span class="dot"></span>CPU 模式`;
+  $("gpuBadge").className = "pill" + (sysInfo.cuda_available ? " gpu" : "");
+
   const sel = $("ckptSelect");
   sel.innerHTML = "";
   (sysInfo.checkpoints || []).forEach(c => {
     const opt = document.createElement("option");
-    opt.value = c.name;
+    opt.value = c.label || c.name;
     const ep = c.epoch != null ? `Ep${c.epoch}` : "";
-    const vl = c.best_val_loss != null ? `val_loss=${c.best_val_loss.toFixed(4)}` : "";
+    const vl = c.best_val_loss != null ? `loss=${c.best_val_loss.toFixed(3)}` : "";
     const va = c.extra && c.extra.val_lane_acc != null ? `acc=${(c.extra.val_lane_acc*100).toFixed(1)}%` : "";
-    opt.textContent = `${c.name} (${[ep, vl, va].filter(Boolean).join(" | ")})`;
+    const vt = c.is_v2 ? "V2" : "V1";
+    opt.textContent = `[${vt}] ${opt.value} (${[ep, vl, va].filter(Boolean).join(" | ")})`;
     sel.appendChild(opt);
   });
+  if (prevSel && Array.from(sel.options).some(o => o.value === prevSel)) {
+    sel.value = prevSel;
+  }
   if (!sel.options.length) {
     const opt = document.createElement("option");
     opt.value = ""; opt.textContent = "未找到模型权重 (.pt)";
     sel.appendChild(opt);
   }
+  syncModelAwareUI();
   renderCoverage(sysInfo.dataset_coverage);
 }
 
-function setStatus(msg, isError = false) {
+const STAGE_INDEX = { audio_features: 0, loading_model: 1, timing: 1, generating: 2, packaging: 3, mma: 3 };
+function updateStepper(stage, doneAll = false) {
+  const sp = $("stepper");
+  sp.classList.add("show");
+  const cur = doneAll ? 4 : (STAGE_INDEX[stage] ?? 0);
+  sp.querySelectorAll(".step-item").forEach(el => {
+    const idx = Number(el.dataset.step);
+    el.classList.toggle("done", idx < cur);
+    el.classList.toggle("active", !doneAll && idx === cur);
+  });
+}
+
+function setStatus(msg, isError = false, elapsedText = "") {
   const box = $("statusBox");
-  box.textContent = msg;
+  $("statusMsg").textContent = msg;
+  $("elapsedTag").textContent = elapsedText;
   box.className = "status-box show" + (isError ? " error" : "");
+}
+
+function parseFilenameHint(filename) {
+  const stem = String(filename || "").replace(/\.[^.]+$/, "").trim();
+  if (!stem) return;
+  const parts = stem.split(" - ");
+  if (parts.length >= 2) {
+    $("artistInput").placeholder = parts[0].trim();
+    $("titleInput").placeholder = parts.slice(1).join(" - ").trim();
+    if ($("artistInput").value === "Unknown" || !$("artistInput").value.trim()) {
+      $("artistInput").value = parts[0].trim();
+    }
+    if (!$("titleInput").value.trim()) $("titleInput").value = parts.slice(1).join(" - ").trim();
+  } else {
+    $("titleInput").placeholder = stem;
+  }
+  $("metaSummary").textContent = stem.slice(0, 24);
+}
+
+function setChosenFile(file) {
+  if (!file) {
+    $("audioFile").value = "";
+    $("fileLabel").textContent = "点击选择或拖拽音频文件 (.mp3 / .ogg / .wav / .flac)";
+    $("selectedFilePill").classList.remove("show");
+    return;
+  }
+  const mb = (file.size / (1024 * 1024)).toFixed(2);
+  $("fileLabel").textContent = "已就绪，点击可更换音频文件";
+  $("selectedFileName").textContent = `${file.name} (${mb} MB)`;
+  $("selectedFilePill").classList.add("show");
+  parseFilenameHint(file.name);
 }
 
 async function startGenerate() {
   const file = $("audioFile").files[0];
   const localPath = $("audioPathInput").value.trim();
   if (!file && !localPath) {
-    setStatus("请先选择一个音频文件或填写本机音频路径。", true);
+    setStatus("请先选择音频文件或填写本机音频路径。", true);
     return;
   }
+  const danCheck = previewDanClient($("danInput").value);
+  if (danCheck.err) {
+    setStatus(danCheck.text, true);
+    $("danInput").focus();
+    return;
+  }
+
   const patterns = [];
-  if (selectedCores.size) selectedCores.forEach(n => patterns.push(n));
-  if (selectedSubs.size) selectedSubs.forEach(n => patterns.push(n));
+  selectedCores.forEach(n => patterns.push(n));
+  selectedSubs.forEach(n => patterns.push(n));
   const traits = Array.from(document.querySelectorAll(".trait-cb:checked")).map(cb => cb.value);
 
   const params = {
@@ -489,7 +945,7 @@ async function startGenerate() {
     star_rating: $("srInput").value ? Number($("srInput").value) : null,
     mode: $("modeSelect").value || null,
     ln_ratio: $("lnRatioInput").value !== "" ? Number($("lnRatioInput").value) : null,
-    dan: $("danInput").value !== "" ? Number($("danInput").value) : null,
+    dan: $("danInput").value.trim() || null,
     dan_track: $("danTrackSelect").value || null,
     sv_mode: $("svSelect").value || null,
     export_sv: $("exportSvCheck").checked,
@@ -518,7 +974,9 @@ async function startGenerate() {
   fd.append("params_json", JSON.stringify(params));
 
   $("genBtn").disabled = true;
-  setStatus("正在提交生成任务...");
+  jobStartTs = performance.now();
+  updateStepper("audio_features", false);
+  setStatus("正在提交生成任务...", false, "0.0s");
   try {
     const res = await fetch("/api/generate", { method: "POST", body: fd });
     const data = await res.json();
@@ -533,48 +991,84 @@ async function startGenerate() {
 function pollJob(jobId) {
   if (pollTimer) clearInterval(pollTimer);
   const check = async () => {
+    const sec = ((performance.now() - jobStartTs) / 1000).toFixed(1) + "s";
     try {
       const r = await fetch(`/api/jobs/${jobId}`);
       const j = await r.json();
       if (j.status === "done") {
         clearInterval(pollTimer); pollTimer = null;
         $("genBtn").disabled = false;
-        setStatus(`生成完成！推理耗时 ${j.result.infer_sec}s（总计 ${j.result.total_sec}s）`);
+        updateStepper("mma", true);
+        setStatus(`生成完成！推理耗时 ${j.result.infer_sec}s`, false, `总计 ${j.result.total_sec}s`);
+        addToHistory(j.result);
         renderResult(j.result);
       } else if (j.status === "error") {
         clearInterval(pollTimer); pollTimer = null;
         $("genBtn").disabled = false;
-        setStatus("生成出错: " + (j.error || j.message), true);
+        setStatus("生成出错: " + (j.error || j.message), true, sec);
       } else {
-        setStatus(`[${j.stage}] ${j.message}`);
+        updateStepper(j.stage, false);
+        setStatus(j.message || j.stage, false, sec);
       }
     } catch (e) {
       clearInterval(pollTimer); pollTimer = null;
       $("genBtn").disabled = false;
-      setStatus("轮询状态失败: " + e.message, true);
+      setStatus("轮询状态失败: " + e.message, true, sec);
     }
   };
   check();
-  pollTimer = setInterval(check, 600);
+  pollTimer = setInterval(check, 550);
+}
+
+function addToHistory(res) {
+  sessionHistory.unshift(res);
+  if (sessionHistory.length > 8) sessionHistory.length = 8;
+  renderHistoryTabs(res.job_id);
+}
+
+function renderHistoryTabs(activeJobId) {
+  const strip = $("historyStrip");
+  const tabs = $("historyTabs");
+  if (!sessionHistory.length) {
+    strip.classList.remove("show");
+    return;
+  }
+  strip.classList.add("show");
+  tabs.innerHTML = "";
+  sessionHistory.forEach((item, idx) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "hist-tab" + (item.job_id === activeJobId ? " active" : "");
+    const ver = item.checkpoint && item.checkpoint.is_v2 ? "V2" : "V1";
+    const mmaTag = item.mma && item.mma.ok && item.mma.dan_label ? ` · ${item.mma.dan_label}` : "";
+    btn.textContent = `#${sessionHistory.length - idx} [${ver}] ${item.stats.total_notes}物量${mmaTag}`;
+    btn.onclick = () => {
+      renderResult(item);
+      renderHistoryTabs(item.job_id);
+    };
+    tabs.appendChild(btn);
+  });
 }
 
 function renderResult(res) {
   currentResult = res;
   const s = res.stats;
-  $("timingBadge").textContent = `Timing: ${res.timing_source}${res.feature_cached ? " | 音频特征命中缓存" : ""}`;
+  const ckTag = res.checkpoint ? (res.checkpoint.is_v2 ? "V2" : "V1") : "";
+  $("timingBadge").textContent = `${ckTag ? ckTag + " · " : ""}Timing: ${res.timing_source}${res.feature_cached ? " · 缓存命中" : ""}`;
+  $("timingBadge").className = "pill " + (res.feature_cached ? "good" : "v1");
   $("dlOszBtn").href = `/api/outputs/${res.job_id}/osz`;
   $("dlOszBtn").style.pointerEvents = "auto"; $("dlOszBtn").style.opacity = "1";
   $("dlOsuBtn").href = `/api/outputs/${res.job_id}/osu`;
   $("dlOsuBtn").style.pointerEvents = "auto"; $("dlOsuBtn").style.opacity = "1";
-  $("outMeta").textContent = `已保存：${res.osz_path}`;
+  $("outMeta").textContent = `${res.osz_filename || res.osz_path}`;
 
   const ch = s.chord_counts || {};
   $("statsGrid").innerHTML = `
-    <div class="stat-tile"><div class="k">总物量</div><div class="v">${s.total_notes}</div></div>
+    <div class="stat-tile"><div class="k">总物量 Total Notes</div><div class="v">${s.total_notes}</div></div>
     <div class="stat-tile"><div class="k">Tap / LN (占比)</div><div class="v" style="font-size:15px">${s.tap_notes} / ${s.ln_notes} (${(s.ln_ratio*100).toFixed(1)}%)</div></div>
-    <div class="stat-tile"><div class="k">平均 / 峰值 NPS</div><div class="v" style="font-size:16px">${s.avg_nps} / ${s.peak_nps_2s}</div></div>
+    <div class="stat-tile"><div class="k">平均 / 2s峰值 NPS</div><div class="v" style="font-size:16px">${s.avg_nps} / ${s.peak_nps_2s}</div></div>
     <div class="stat-tile"><div class="k">主 BPM / 红线</div><div class="v" style="font-size:16px">${s.bpm_primary ?? "-"} (${s.num_redlines})</div></div>
-    <div class="stat-tile"><div class="k">1K / 2K / 3K / 4K</div><div class="v" style="font-size:14px">${ch["1"]||0} / ${ch["2"]||0} / ${ch["3"]||0} / ${ch["4"]||0}</div></div>
+    <div class="stat-tile"><div class="k">1K / 2K / 3K / 4K</div><div class="v" style="font-size:13.5px">${ch["1"]||0} / ${ch["2"]||0} / ${ch["3"]||0} / ${ch["4"]||0}</div></div>
     <div class="stat-tile"><div class="k">Fast Jack (&lt;75ms)</div><div class="v">${(s.fast_jack_rate*100).toFixed(1)}%</div></div>
   `;
 
@@ -582,69 +1076,131 @@ function renderResult(res) {
     $("mmaCard").style.display = "block";
     if (res.mma.ok) {
       $("mmaBadge").textContent = `${res.mma.mode_tag || ""} | ${res.mma.category || ""}`;
+      $("mmaBadge").className = "pill good";
       const coreHtml = Object.entries(res.mma.core_6d || {}).map(([k, v]) => `
-        <div class="bar-row"><span>${k}</span><div class="bar-track"><div class="bar-fill" style="width:${(v*100).toFixed(1)}%"></div></div><span>${(v*100).toFixed(0)}%</span></div>
+        <div class="bar-row"><span>${esc(k)}</span><div class="bar-track"><div class="bar-fill" style="width:${(v*100).toFixed(1)}%"></div></div><span class="bar-val">${(v*100).toFixed(0)}%</span></div>
       `).join("");
-      const subHtml = (res.mma.top_subtypes || []).map(x => `<span class="chip">${x.name} ${(x.weight*100).toFixed(0)}%</span>`).join(" ");
+      const subHtml = (res.mma.top_subtypes || []).map(x => `<span class="chip">${esc(x.name)} ${(x.weight*100).toFixed(0)}%</span>`).join(" ");
       $("mmaBody").innerHTML = `
         <div>
-          <div style="font-size:20px;font-weight:700;color:#7dd3fc">${res.mma.dan_label || "N/A"} (${res.mma.dan_numeric ?? "-"})</div>
-          <div class="muted" style="margin:6px 0">LN占比: ${((res.mma.ln_ratio||0)*100).toFixed(1)}% | Vibro: ${res.mma.is_vibro ? "是" : "否"} | SV量: ${res.mma.sv_amount ?? 0}</div>
+          <div class="mono" style="font-size:21px;font-weight:700;color:#7dd3fc">${esc(res.mma.dan_label || "N/A")} <span style="font-size:14px;color:var(--muted)">(${res.mma.dan_numeric ?? "-"})</span></div>
+          <div class="muted" style="margin:6px 0 8px">LN占比: ${((res.mma.ln_ratio||0)*100).toFixed(1)}% · Vibro: ${res.mma.is_vibro ? "是" : "否"} · SV量: ${res.mma.sv_amount ?? 0}</div>
           <div class="preset-row">${subHtml}</div>
         </div>
         <div>${coreHtml}</div>
       `;
     } else {
       $("mmaBadge").textContent = "跳过 / 不可用";
-      $("mmaBody").innerHTML = `<div class="muted">${res.mma.error || "MMA 未返回有效结果"}</div>`;
+      $("mmaBadge").className = "pill warn";
+      $("mmaBody").innerHTML = `<div class="muted">${esc(res.mma.error || "MMA 未返回有效结果")}</div>`;
     }
   } else {
     $("mmaCard").style.display = "none";
   }
 
-  $("audioPlayer").src = `/api/outputs/${res.job_id}/audio`;
+  const player = $("audioPlayer");
+  player.src = `/api/outputs/${res.job_id}/audio`;
+  const activeRate = document.querySelector(".rate-btn.active");
+  if (activeRate) player.playbackRate = Number(activeRate.dataset.rate || 1);
   drawMinimap();
+}
+
+function fitHiDpiCanvas(cv, cssW, cssH) {
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  const w = Math.max(1, Math.round(cssW * dpr));
+  const h = Math.max(1, Math.round(cssH * dpr));
+  if (cv.width !== w || cv.height !== h) {
+    cv.width = w;
+    cv.height = h;
+  }
+  const ctx = cv.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  return { ctx, w: cssW, h: cssH };
 }
 
 function drawMinimap() {
   const cv = $("minimap");
-  const ctx = cv.getContext("2d");
-  ctx.clearRect(0, 0, cv.width, cv.height);
-  if (!currentResult) return;
+  const rect = cv.getBoundingClientRect();
+  const cssW = rect.width || 600;
+  const cssH = rect.height || 92;
+  const { ctx, w, h } = fitHiDpiCanvas(cv, cssW, cssH);
+
+  ctx.clearRect(0, 0, w, h);
+  ctx.fillStyle = "#060911";
+  ctx.fillRect(0, 0, w, h);
+
+  if (!currentResult) {
+    ctx.fillStyle = "#64748b";
+    ctx.font = "12px sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText("生成谱面后在此显示全曲 Onset 与局部难度包络曲线", w / 2, h / 2 + 4);
+    return;
+  }
   const onset = currentResult.stats.onset_curve_1hz || [];
   const diff = currentResult.stats.local_diff_1hz || [];
   const n = Math.max(onset.length, diff.length, 1);
-  const w = cv.width, h = cv.height;
 
-  ctx.strokeStyle = "#38bdf8"; ctx.lineWidth = 1.6; ctx.beginPath();
-  onset.forEach((v, i) => {
-    const x = (i / Math.max(1, n - 1)) * w;
-    const y = h - 4 - Math.min(1, v) * (h - 10);
-    if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
-  });
-  ctx.stroke();
-
-  if (diff.length) {
-    const maxD = Math.max(10, ...diff);
-    ctx.strokeStyle = "#a855f7"; ctx.lineWidth = 1.6; ctx.beginPath();
-    diff.forEach((v, i) => {
+  if (onset.length) {
+    ctx.beginPath();
+    ctx.moveTo(0, h - 2);
+    onset.forEach((v, i) => {
       const x = (i / Math.max(1, n - 1)) * w;
-      const y = h - 4 - Math.min(1, v / maxD) * (h - 10);
+      const y = h - 4 - Math.min(1, v) * (h - 14);
+      ctx.lineTo(x, y);
+    });
+    ctx.lineTo(w, h - 2);
+    ctx.closePath();
+    const grad = ctx.createLinearGradient(0, 0, 0, h);
+    grad.addColorStop(0, "rgba(56, 189, 248, 0.34)");
+    grad.addColorStop(1, "rgba(56, 189, 248, 0.02)");
+    ctx.fillStyle = grad;
+    ctx.fill();
+
+    ctx.strokeStyle = "#38bdf8"; ctx.lineWidth = 1.6; ctx.beginPath();
+    onset.forEach((v, i) => {
+      const x = (i / Math.max(1, n - 1)) * w;
+      const y = h - 4 - Math.min(1, v) * (h - 14);
       if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
     });
     ctx.stroke();
   }
+
+  if (diff.length) {
+    const maxD = Math.max(10, ...diff);
+    ctx.strokeStyle = "#c084fc"; ctx.lineWidth = 1.8; ctx.beginPath();
+    diff.forEach((v, i) => {
+      const x = (i / Math.max(1, n - 1)) * w;
+      const y = h - 4 - Math.min(1, v / maxD) * (h - 14);
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+  }
+
   const dur = Math.max(1, $("audioPlayer").duration || currentResult.stats.duration_sec || n);
   const curX = Math.max(0, Math.min(w, ($("audioPlayer").currentTime / dur) * w));
+  ctx.fillStyle = "rgba(253, 224, 71, 0.10)";
+  ctx.fillRect(0, 0, curX, h);
   ctx.strokeStyle = "#fde047"; ctx.lineWidth = 2;
   ctx.beginPath(); ctx.moveTo(curX, 0); ctx.lineTo(curX, h); ctx.stroke();
 }
 
+function drawRoundedRect(ctx, x, y, w, h, r) {
+  const rad = Math.min(r, w / 2, h / 2);
+  ctx.beginPath();
+  ctx.moveTo(x + rad, y);
+  ctx.arcTo(x + w, y, x + w, y + h, rad);
+  ctx.arcTo(x + w, y + h, x, y + h, rad);
+  ctx.arcTo(x, y + h, x, y, rad);
+  ctx.arcTo(x, y, x + w, y, rad);
+  ctx.closePath();
+}
+
 function drawPlayfield() {
   const cv = $("playfield");
-  const ctx = cv.getContext("2d");
-  const W = cv.width, H = cv.height;
-  ctx.fillStyle = "#07090e"; ctx.fillRect(0, 0, W, H);
+  const { ctx, w: W, h: H } = fitHiDpiCanvas(cv, 332, 480);
+
+  ctx.fillStyle = "#05080f";
+  ctx.fillRect(0, 0, W, H);
 
   const padX = 24;
   const fieldW = W - padX * 2;
@@ -652,29 +1208,28 @@ function drawPlayfield() {
   const upscroll = $("upscrollCheck").checked;
   const judgeY = upscroll ? 68 : H - 68;
   const dir = upscroll ? 1 : -1;
-  const speed = Number($("scrollSlider").value || 900); // px per sec
+  const speed = Number($("scrollSlider").value || 900);
   const nowMs = ($("audioPlayer").currentTime || 0) * 1000.0;
 
   const m = Math.floor(nowMs / 60000), s = ((nowMs % 60000) / 1000).toFixed(1).padStart(4, "0");
-  $("playTimeBadge").textContent = `${String(m).padStart(2,"0")}:${s}`;
+  $("playTimeBadge").textContent = `${String(m).padStart(2, "0")}:${s}`;
 
-  // Lane grid
   for (let l = 0; l < 4; l++) {
-    ctx.fillStyle = (l === 1 || l === 2) ? "#0c111b" : "#090d15";
+    ctx.fillStyle = (l === 1 || l === 2) ? "#0b111d" : "#080c15";
     ctx.fillRect(padX + l * laneW, 0, laneW, H);
-    ctx.strokeStyle = "#1d2638"; ctx.lineWidth = 1;
+    ctx.strokeStyle = "rgba(148, 163, 184, 0.14)"; ctx.lineWidth = 1;
     ctx.strokeRect(padX + l * laneW, 0, laneW, H);
   }
 
-  // Judgement line & receptors
-  ctx.strokeStyle = "#f8fafc"; ctx.lineWidth = 2.5;
+  // Judgement line glow
+  ctx.strokeStyle = "rgba(56, 189, 248, 0.35)"; ctx.lineWidth = 6;
   ctx.beginPath(); ctx.moveTo(padX, judgeY); ctx.lineTo(padX + fieldW, judgeY); ctx.stroke();
+  ctx.strokeStyle = "#f8fafc"; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(padX, judgeY); ctx.lineTo(padX + fieldW, judgeY); ctx.stroke();
+
   const colors = ["#e2e8f0", "#38bdf8", "#38bdf8", "#e2e8f0"];
-  const lnBodyColors = ["rgba(226,232,240,0.45)", "rgba(56,189,248,0.45)", "rgba(56,189,248,0.45)", "rgba(226,232,240,0.45)"];
-  for (let l = 0; l < 4; l++) {
-    ctx.strokeStyle = colors[l]; ctx.lineWidth = 1.5;
-    ctx.strokeRect(padX + l * laneW + 7, judgeY - 7, laneW - 14, 14);
-  }
+  const lnBodyColors = ["rgba(226,232,240,0.34)", "rgba(56,189,248,0.38)", "rgba(56,189,248,0.38)", "rgba(226,232,240,0.34)"];
+  const flashLanes = [false, false, false, false];
 
   if (currentResult && currentResult.stats) {
     const notes = currentResult.stats.preview_notes || [];
@@ -685,6 +1240,9 @@ function drawPlayfield() {
       const n = notes[i];
       if (n.e < minT) continue;
       if (n.t > maxT) break;
+      if (Math.abs(n.t - nowMs) < 42 || (n.ln && nowMs >= n.t && nowMs <= n.e)) {
+        flashLanes[n.l] = true;
+      }
       const yHead = judgeY + dir * ((n.t - nowMs) / 1000.0) * speed;
       const x = padX + n.l * laneW + 5;
       const w = laneW - 10;
@@ -692,24 +1250,80 @@ function drawPlayfield() {
         const yTail = judgeY + dir * ((n.e - nowMs) / 1000.0) * speed;
         const yTop = Math.min(yHead, yTail), yBot = Math.max(yHead, yTail);
         ctx.fillStyle = lnBodyColors[n.l];
-        ctx.fillRect(x + 4, yTop, w - 8, Math.max(2, yBot - yTop));
+        drawRoundedRect(ctx, x + 5, yTop, w - 10, Math.max(3, yBot - yTop), 4);
+        ctx.fill();
+        ctx.fillStyle = colors[n.l];
+        drawRoundedRect(ctx, x + 3, yTail - 3, w - 6, 6, 3);
+        ctx.fill();
       }
       ctx.fillStyle = colors[n.l];
-      ctx.fillRect(x, yHead - noteH / 2, w, noteH);
+      drawRoundedRect(ctx, x, yHead - noteH / 2, w, noteH, 5);
+      ctx.fill();
     }
     if (!$("audioPlayer").paused) drawMinimap();
   }
+
+  for (let l = 0; l < 4; l++) {
+    if (flashLanes[l]) {
+      ctx.fillStyle = (l === 1 || l === 2) ? "rgba(56, 189, 248, 0.28)" : "rgba(248, 250, 252, 0.25)";
+      drawRoundedRect(ctx, padX + l * laneW + 6, judgeY - 9, laneW - 12, 18, 5);
+      ctx.fill();
+    }
+    ctx.strokeStyle = flashLanes[l] ? "#fde047" : colors[l];
+    ctx.lineWidth = flashLanes[l] ? 2 : 1.3;
+    drawRoundedRect(ctx, padX + l * laneW + 7, judgeY - 8, laneW - 14, 16, 4);
+    ctx.stroke();
+  }
   requestAnimationFrame(drawPlayfield);
+}
+
+function scrubMinimapAt(clientX) {
+  if (!currentResult) return;
+  const cv = $("minimap");
+  const rect = cv.getBoundingClientRect();
+  const frac = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)));
+  const dur = $("audioPlayer").duration || currentResult.stats.duration_sec || 0;
+  if (dur > 0) {
+    $("audioPlayer").currentTime = frac * dur;
+    drawMinimap();
+  }
 }
 
 window.addEventListener("DOMContentLoaded", () => {
   initChips();
   loadInfo();
 
+  // Restore saved preferences
+  const savedSpeed = localStorage.getItem("lm_scroll_speed");
+  if (savedSpeed) { $("scrollSlider").value = savedSpeed; $("scrollVal").textContent = savedSpeed + " px/s"; }
+  const savedUp = localStorage.getItem("lm_upscroll");
+  if (savedUp === "1") $("upscrollCheck").checked = true;
+
   $("toggleCovBtn").onclick = () => $("covDrawer").classList.toggle("open");
+  $("refreshInfoBtn").onclick = () => loadInfo();
+  $("ckptSelect").onchange = syncModelAwareUI;
+  $("timingSelect").onchange = syncTimingUI;
+  $("bpmInput").oninput = syncTimingUI;
+  $("danInput").oninput = updateDanPreview;
+
+  ["danTrackSelect", "svSelect", "npsInput", "chordInput"].forEach(id => {
+    $(id).addEventListener("input", updateAdvFilterCount);
+    $(id).addEventListener("change", updateAdvFilterCount);
+  });
+  document.querySelectorAll(".trait-cb").forEach(cb => cb.addEventListener("change", updateAdvFilterCount));
+
+  $("tempSlider").oninput = () => {
+    $("tempInput").value = $("tempSlider").value;
+    $("tempValTag").textContent = Number($("tempSlider").value).toFixed(2);
+  };
+  $("cfgScaleInput").oninput = () => { $("cfgValTag").textContent = Number($("cfgScaleInput").value).toFixed(1); };
+  $("timeTempInput").oninput = () => { $("timeTempValTag").textContent = Number($("timeTempInput").value).toFixed(2); };
+  $("onsetInput").oninput = () => { $("onsetValTag").textContent = Number($("onsetInput").value).toFixed(2); };
+
   $("presetRow").querySelectorAll(".chip").forEach(ch => {
     ch.onclick = () => applyPreset(ch.dataset.preset);
   });
+
   const dz = $("dropzone");
   dz.onclick = () => $("audioFile").click();
   dz.ondragover = e => { e.preventDefault(); dz.classList.add("drag"); };
@@ -718,21 +1332,76 @@ window.addEventListener("DOMContentLoaded", () => {
     e.preventDefault(); dz.classList.remove("drag");
     if (e.dataTransfer.files.length) {
       $("audioFile").files = e.dataTransfer.files;
-      $("fileLabel").textContent = "已选择: " + e.dataTransfer.files[0].name;
+      setChosenFile(e.dataTransfer.files[0]);
     }
   };
-  $("audioFile").onchange = () => {
-    if ($("audioFile").files[0]) $("fileLabel").textContent = "已选择: " + $("audioFile").files[0].name;
+  $("audioFile").onchange = () => setChosenFile($("audioFile").files[0] || null);
+  $("clearFileBtn").onclick = () => setChosenFile(null);
+
+  $("scrollSlider").oninput = () => {
+    $("scrollVal").textContent = $("scrollSlider").value + " px/s";
+    localStorage.setItem("lm_scroll_speed", $("scrollSlider").value);
   };
-  $("scrollSlider").oninput = () => { $("scrollVal").textContent = $("scrollSlider").value + " px/s"; };
-  $("minimap").onclick = e => {
+  $("upscrollCheck").onchange = () => {
+    localStorage.setItem("lm_upscroll", $("upscrollCheck").checked ? "1" : "0");
+  };
+  document.querySelectorAll(".rate-btn").forEach(btn => {
+    btn.onclick = () => {
+      document.querySelectorAll(".rate-btn").forEach(b => b.classList.remove("active"));
+      btn.classList.add("active");
+      $("audioPlayer").playbackRate = Number(btn.dataset.rate || 1);
+    };
+  });
+
+  const mm = $("minimap");
+  mm.onmousedown = e => { scrubbingMinimap = true; scrubMinimapAt(e.clientX); };
+  window.addEventListener("mousemove", e => { if (scrubbingMinimap) scrubMinimapAt(e.clientX); });
+  window.addEventListener("mouseup", () => { scrubbingMinimap = false; });
+  mm.onmousemove = e => {
     if (!currentResult) return;
-    const rect = $("minimap").getBoundingClientRect();
-    const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+    const rect = mm.getBoundingClientRect();
+    const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
     const dur = $("audioPlayer").duration || currentResult.stats.duration_sec || 0;
-    if (dur > 0) { $("audioPlayer").currentTime = frac * dur; drawMinimap(); }
+    const sec = frac * dur;
+    const tip = $("minimapTip");
+    tip.textContent = `${String(Math.floor(sec/60)).padStart(2,"0")}:${String(Math.floor(sec%60)).padStart(2,"0")}`;
+    tip.style.left = `${(frac * 100).toFixed(2)}%`;
+    tip.style.display = "block";
   };
+  mm.onmouseleave = () => { $("minimapTip").style.display = "none"; };
+
+  window.addEventListener("keydown", e => {
+    const tag = (e.target && e.target.tagName) || "";
+    if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") return;
+    const player = $("audioPlayer");
+    if (e.code === "Space" && currentResult) {
+      e.preventDefault();
+      if (player.paused) player.play(); else player.pause();
+    } else if (e.code === "ArrowLeft" && currentResult) {
+      e.preventDefault();
+      player.currentTime = Math.max(0, player.currentTime - 3);
+      drawMinimap();
+    } else if (e.code === "ArrowRight" && currentResult) {
+      e.preventDefault();
+      player.currentTime = Math.min(player.duration || 9999, player.currentTime + 3);
+      drawMinimap();
+    } else if (e.code === "ArrowUp") {
+      e.preventDefault();
+      $("scrollSlider").value = Math.min(1800, Number($("scrollSlider").value) + 50);
+      $("scrollSlider").oninput();
+    } else if (e.code === "ArrowDown") {
+      e.preventDefault();
+      $("scrollSlider").value = Math.max(350, Number($("scrollSlider").value) - 50);
+      $("scrollSlider").oninput();
+    } else if (e.key === "u" || e.key === "U") {
+      $("upscrollCheck").checked = !$("upscrollCheck").checked;
+      $("upscrollCheck").onchange();
+    }
+  });
+
   $("genBtn").onclick = startGenerate;
+  syncTimingUI();
+  updateDanPreview();
   requestAnimationFrame(drawPlayfield);
 });
 </script>
