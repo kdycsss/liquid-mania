@@ -182,3 +182,14 @@ def test_constant_bpm_redline_and_musical_resnap() -> None:
     tp_120 = [TimingPoint(time_ms=0.0, beat_length=500.0, meter=4, uninherited=True)]
     resnapped = _resnap_preserving_events(np.array([124, 130, 250], dtype=np.int32), tp_120, snap_divisor=4)
     assert list(resnapped) == [125, 250, 375]
+
+    # Native beat logits with slight drift + constant_bpm=True must still collapse to 1 redline
+    fps = 100.0
+    t_len = 2000
+    b_logits = torch.full((t_len,), -6.0)
+    for k in range(45):
+        f = int(round((0.1 + k * (60.0 / 180.0 + (0.006 if k > 20 else 0.0))) * fps))
+        if f < t_len:
+            b_logits[f] = 6.0
+    tps_native_const = estimate_timing_from_logits(b_logits, fps=fps, constant_bpm=True)
+    assert len(tps_native_const) == 1

@@ -232,6 +232,7 @@ class HybridLiquidManiaNet(nn.Module):
         min_event_gap_ms: float = 45.0,
         min_same_lane_gap_ms: float = 0.0,
         section_cond_vecs: list[tuple[float, float, torch.Tensor]] | None = None,
+        constant_bpm: bool = True,
     ) -> dict[str, Any]:
         """Run two-stage (v1) or continuous Liquid Neural Hawkes (v2) inference."""
         was_training = self.training
@@ -279,6 +280,8 @@ class HybridLiquidManiaNet(nn.Module):
                     beat_logits=stage_a["beat_logits"][0],
                     downbeat_logits=stage_a["downbeat_logits"][0],
                     fps=self.pcfg.fps,
+                    constant_bpm=constant_bpm,
+                    bpm_change_threshold=4.0,
                 )
                 if self.mcfg.use_timing_input and resolved_tps:
                     timing_in = _make_timing_in(resolved_tps, audio_batch.shape[0])

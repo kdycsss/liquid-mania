@@ -284,6 +284,8 @@ def estimate_timing_from_logits(
     downbeat_threshold: float = 0.35,
     min_bpm: float = 40.0,
     max_bpm: float = 360.0,
+    constant_bpm: bool = False,
+    bpm_change_threshold: float = 4.0,
 ) -> list[TimingPoint]:
     """Estimate TimingPoints directly from Stage A beat_logits and downbeat_logits with sub-frame parabolic refinement."""
     b_probs = (
@@ -311,4 +313,6 @@ def estimate_timing_from_logits(
         downbeat_times_sec=downbeat_sec,
         min_bpm=min_bpm,
         max_bpm=max_bpm,
+        bpm_change_threshold=bpm_change_threshold,
+        constant_bpm=constant_bpm,
     )

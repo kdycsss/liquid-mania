@@ -200,6 +200,7 @@ def main(argv: list[str] | None = None) -> Path:
         time_temperature=args.time_temperature,
         min_event_gap_ms=args.min_event_gap_ms,
         min_same_lane_gap_ms=args.min_same_lane_gap_ms,
+        constant_bpm=not args.allow_dynamic_bpm,
     )
 
     tps = gen["timing_points"]

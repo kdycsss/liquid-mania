@@ -966,6 +966,7 @@ class InferenceEngine:
                 min_event_gap_ms=min_event_gap_ms,
                 min_same_lane_gap_ms=min_same_lane_gap_ms,
                 section_cond_vecs=section_cond_vecs,
+                constant_bpm=lock_constant_bpm,
             )
             infer_sec = time.perf_counter() - t_infer0
 
