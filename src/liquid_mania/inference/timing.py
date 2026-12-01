@@ -8,10 +8,13 @@ import numpy as np
 
 from ..protocol.schema import TimingPoint
 from ..protocol.timing import (
+    apply_constant_scroll_compensation,
+    beats_to_smart_multi_timing_points,
     beats_to_timing_points,
     compute_dt_beats,
     estimate_timing_from_logits,
     snap_timestamps_to_timing_points,
+    strip_model_sv_points,
 )
 
 
@@ -66,6 +69,13 @@ def resolve_timing_points(
         return [TimingPoint(time_ms=float(offset_ms), beat_length=60000.0 / 140.0, meter=4, uninherited=True)]
     if mode == "native":
         return None
+    if mode == "smart_multi":
+        try:
+            beats, dbs = extract_raw_beats_beat_this(audio_path, device=device)
+            tps, _ = beats_to_smart_multi_timing_points(beats, downbeat_times_sec=dbs)
+            return tps
+        except Exception:
+            return None
     if mode == "beat_this":
         return estimate_timing_beat_this(audio_path, device=device, constant_bpm=constant_bpm)
     if mode == "auto":
@@ -77,6 +87,8 @@ def resolve_timing_points(
 
 
 __all__ = [
+    "apply_constant_scroll_compensation",
+    "beats_to_smart_multi_timing_points",
     "beats_to_timing_points",
     "compute_dt_beats",
     "estimate_timing_beat_this",
@@ -84,4 +96,5 @@ __all__ = [
     "extract_raw_beats_beat_this",
     "resolve_timing_points",
     "snap_timestamps_to_timing_points",
+    "strip_model_sv_points",
 ]

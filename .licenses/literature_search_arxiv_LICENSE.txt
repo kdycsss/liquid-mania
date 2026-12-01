@@ -1,0 +1,15 @@
+arXiv Search and Retrieval (literature-search-arxiv) License Notice
+Recorded at: 2026-12-01T23:12:30+08:00
+
+User Notification Recorded:
+- Consult arXiv API Terms of Use at: https://info.arxiv.org/help/api/index.html
+- Always check the individual license of each paper retrieved via arXiv for reuse/redistribution restrictions.
+
+Papers referenced during Liquid-Mania v3 architecture design:
+- https://arxiv.org/abs/2607.12857
+- https://arxiv.org/abs/2607.09095
+- https://arxiv.org/abs/2610.14955
+- https://arxiv.org/abs/2605.12135
+- https://arxiv.org/abs/2406.02507
+- https://arxiv.org/abs/2306.08620
+- https://arxiv.org/abs/2307.16425

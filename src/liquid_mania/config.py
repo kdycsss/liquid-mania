@@ -20,6 +20,7 @@ class ProtocolConfig:
     use_stems: bool = False
     audio_dim: int = 128
     cond_dim: int = 57
+    protocol_version: str = "v1.1"
     onset_sigma_frames: float = 1.5
     min_dt_sec: float = 0.005
     max_dt_sec: float = 4.0
@@ -39,8 +40,12 @@ class ModelConfig:
     conv_kernel_size: int = 5
     downsample_factor: int = 16
     use_timing_input: bool = False
+    timing_in_dim: int = 3
+    use_acoustic_enricher: bool = False
     encoder_bicfc: bool = False
+    encoder_macro_type: str = "gqa_only"  # "gqa_only" | "bicfc" | "beat_bicfc"
     use_section_heads: bool = False
+    use_sunny_heads: bool = False
     n_gqa_layers: int = 2
     n_heads: int = 8
     n_kv_heads: int = 2
@@ -48,6 +53,11 @@ class ModelConfig:
     cfc_layers: int = 2
     cfc_mixed_memory: bool = True
     use_continuous_time: bool = False
+    timing_head_type: str = "hawkes"  # "hawkes" | "metrical"
+    use_physiological_state: bool = False
+    use_anticipatory_cond: bool = False
+    use_action_aware_motif: bool = False
+    motif_min_gap_sec: float = 0.0
     lookahead_offsets: list[int] = field(default_factory=lambda: [0, 5, 15, 40])
     beat_lookahead_offsets: list[float] = field(default_factory=list)
     event_gqa_layers: int = 1
@@ -73,6 +83,11 @@ class LossWeightsConfig:
     local_diff: float = 0.3
     lane: float = 1.0
     tpp: float = 0.0
+    metrical_time: float = 0.0
+    sunny_phys: float = 0.0
+    anti_bullet: float = 0.0
+    chord_size: float = 0.0
+    hand_balance: float = 0.0
     section_energy: float = 0.0
     section_boundary: float = 0.0
     stem_focus: float = 0.0
@@ -107,11 +122,19 @@ class TrainConfig:
     max_events: int = 2500
     num_workers: int = 2
     cache_shards: int = 48
+    preload_all_shards: bool = False
+    sidecar_path: str | None = None
+    use_v3_sampler: bool = False
+    mode_targets: dict[str, float] = field(default_factory=lambda: {"RC": 0.45, "HB": 0.45, "LN": 0.10})
+    max_oversample_cap: float = 3.5
     save_every_epochs: int = 2
     val_every_epochs: int = 1
     ema_decay: float = 0.999
+    ema_warmup_steps: int = 0
     scheduled_sampling_prob: float = 0.15
     label_smoothing: float = 0.08
+    sv_loss_active_only: bool = False
+    log_grad_norms: bool = False
     loss_weights: LossWeightsConfig = field(default_factory=LossWeightsConfig)
     empty_class_weight: float = 0.35
     ln_head_class_weight: float = 1.15

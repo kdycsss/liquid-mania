@@ -15,7 +15,14 @@ import torch.nn.functional as F
 from torch.utils.data import Dataset, Sampler, Subset
 
 from ..protocol.audio_features import dequantize_audio_int8
-from ..protocol.events import apply_condition_dropout
+from ..protocol.events import (
+    apply_condition_dropout,
+    apply_condition_dropout_v3,
+    build_condition_vector_v3,
+    compute_metrical_phase_features,
+    compute_physiological_features,
+)
+from ..protocol.schema import COND_DIM_V3, TimingPoint
 from .shard_io import load_shard_index, read_shard
 
 
@@ -153,6 +160,13 @@ class LiquidManiaDataset(Dataset[dict[str, Any]]):
         max_frames: int = 18000,
         max_events: int = 2500,
         cache_shards: int = 16,
+        preload_all_shards: bool = False,
+        sidecar_path: str | Path | None = None,
+        sidecar_filter_only: bool = True,
+        protocol_version: str = "v1.1",
+        timing_in_dim: int = 3,
+        use_physiological_state: bool = False,
+        dynamic_cond_train: bool = True,
     ) -> None:
         self.shard_dir = Path(shard_dir)
         self.mirror_prob = mirror_prob
@@ -165,15 +179,213 @@ class LiquidManiaDataset(Dataset[dict[str, Any]]):
         self.compute_section_and_stem_targets = compute_section_and_stem_targets
         self.max_frames = max_frames
         self.max_events = max_events
-        self.cache_shards = cache_shards
+        self.preload_all_shards = bool(preload_all_shards)
+        self.cache_shards = 100000 if self.preload_all_shards else cache_shards
+        self.protocol_version = str(protocol_version or "v1.1").strip().lower()
+        self.is_v3 = self.protocol_version == "v3"
+        self.timing_in_dim = int(timing_in_dim)
+        self.use_physiological_state = bool(use_physiological_state)
+        self.dynamic_cond_train = bool(dynamic_cond_train)
         self._cache: OrderedDict[str, list[dict[str, Any]]] = OrderedDict()
+
+        # Optional v3 sidecar (zero Demucs reprocessing for existing shards + automatic Vibro filtering!)
+        self._sidecar_by_hash: dict[str, dict[str, Any]] = {}
+        self._sidecar_bid_map: dict[str, str] = {}
+        if sidecar_path is not None and Path(sidecar_path).exists():
+            sc = torch.load(Path(sidecar_path), map_location="cpu", weights_only=False)
+            self._sidecar_by_hash = sc.get("by_osu_hash", {})
+            self._sidecar_bid_map = sc.get("bid_to_osu_hash", {})
 
         entries = load_shard_index(self.shard_dir)
         if keycount_filter is not None:
             entries = [e for e in entries if int(e["keycount"]) == int(keycount_filter)]
         if tier_filter is not None:
             entries = [e for e in entries if e.get("tier", "core") == tier_filter]
+
+        if self._sidecar_by_hash and sidecar_filter_only:
+            filtered_entries: list[dict[str, Any]] = []
+            for e in entries:
+                if self._lookup_sidecar(e) is not None:
+                    filtered_entries.append(e)
+            entries = filtered_entries
+
         self.entries = entries
+        self.v3_records: list[dict[str, Any]] = [self._meta_for_sampler(e) for e in self.entries]
+
+        if self.preload_all_shards:
+            unique_shards = sorted({str(e["shard"]) for e in self.entries})
+            for sh in unique_shards:
+                self._get_shard(sh)
+
+    def _lookup_sidecar(self, entry: dict[str, Any], chart: dict[str, Any] | None = None) -> dict[str, Any] | None:
+        if not self._sidecar_by_hash:
+            return None
+        oh = str(entry.get("osu_hash") or (chart.get("osu_hash") if chart else "") or "")
+        if oh and oh in self._sidecar_by_hash:
+            return self._sidecar_by_hash[oh]
+        bid = str(entry.get("beatmap_id") or (chart.get("beatmap_id") if chart else "") or "")
+        if bid and bid in self._sidecar_bid_map:
+            return self._sidecar_by_hash.get(self._sidecar_bid_map[bid])
+        return None
+
+    def _meta_for_sampler(self, entry: dict[str, Any]) -> dict[str, Any]:
+        sc = self._lookup_sidecar(entry)
+        if sc is not None:
+            return {
+                "mode_tag": sc.get("mode_tag", "RC"),
+                "ln_ratio": sc.get("ln_ratio", 0.0),
+                "rc_dan": sc.get("rc_dan"),
+                "ln_dan": sc.get("ln_dan"),
+                "sunny_sr": sc.get("sunny_sr", 5.0),
+                "is_core": bool(sc.get("is_core", False)),
+                "quality_score": float(sc.get("quality_score", 0.6)),
+                "tier": "core" if sc.get("is_core") else "extended",
+            }
+        return {
+            "mode_tag": entry.get("mode_tag", "RC"),
+            "ln_ratio": entry.get("ln_ratio", 0.0),
+            "rc_dan": entry.get("rc_dan"),
+            "ln_dan": entry.get("ln_dan"),
+            "star_rating": entry.get("star_rating", 5.0),
+            "tier": entry.get("tier", "core"),
+            "is_core": str(entry.get("tier", "core")).lower() == "core",
+            "quality_score": 0.8 if str(entry.get("tier", "core")).lower() == "core" else 0.5,
+        }
+
+    def _build_v3_cond_and_targets(
+        self,
+        sc: dict[str, Any] | None,
+        chart: dict[str, Any],
+        cur_t_len: int,
+        is_mirrored: bool,
+        eff_rate: float = 1.0,
+    ) -> tuple[torch.Tensor, torch.Tensor, bool]:
+        """Build 74-dim v3 dynamic condition sequence `(S, 74)` and 100Hz Sunny target `(T, 6)`."""
+        pr_pol = -1.0 if is_mirrored else 1.0
+        if sc is None:
+            # Graceful fallback if running v3 model on synthetic test shard without sidecar
+            legacy = chart["cond_vec"].to(torch.float32)
+            sr = float(legacy[0].item() * 10.0) if legacy.numel() >= 2 and legacy[1] > 0.5 else float(chart.get("star_rating", 5.0))
+            lr = float(legacy[5].item()) if legacy.numel() >= 11 and legacy[10] > 0.5 else 0.0
+            cv = build_condition_vector_v3(
+                keycount=int(chart["keycount"]),
+                osu_sr=sr * (eff_rate ** 0.65),
+                sunny_sr=sr * (eff_rate ** 0.65),
+                ln_ratio=lr,
+                mode_tag=str(chart.get("mode_tag", "RC")),
+                quality_score=0.8 if str(chart.get("tier", "core")) == "core" else 0.55,
+                is_core=(str(chart.get("tier", "core")) == "core"),
+                pr_polarity=pr_pol,
+            )
+            sunny_100 = torch.zeros(cur_t_len, 6, dtype=torch.float32)
+            sv_active = bool(chart["sv_target"].abs().max().item() > 0.03) if "sv_target" in chart else False
+            return cv.unsqueeze(0), sunny_100, sv_active
+
+        sunny_2s = sc["sunny_2s"].to(torch.float32)            # (S, 7)
+        skill_2s = sc["skill_10d_2s"].to(torch.float32)        # (S, 10)
+        sub_2s = sc["sub_20d_2s"].to(torch.float32)            # (S, 20)
+        mode_2s = sc["mode_2s"].to(torch.float32)              # (S, 3)
+        lr_2s = sc["ln_ratio_2s"].to(torch.float32)            # (S,)
+        hb_2s = sc["hb_row_ratio_2s"].to(torch.float32)        # (S,)
+        nps_2s = sc["nps_2s"].to(torch.float32) * eff_rate     # (S,)
+        cd_2s = sc["chord_density_2s"].to(torch.float32)       # (S,)
+        ld_2s = sc["local_diff_delta_2s"].to(torch.float32)    # (S,)
+        S = int(sunny_2s.shape[0])
+
+        # Multi-granularity dynamic conditioning: 60% 2s fine, 25% 8-16s section-smoothed, 15% chart-global
+        gran_r = float(torch.rand(1).item()) if self.dynamic_cond_train else 0.0
+        if gran_r >= 0.85 or S <= 1:
+            # Broadcast chart-global controls across all S windows
+            skill_use = sc["skill_10d"].to(torch.float32).unsqueeze(0).expand(S, -1)
+            sub_use = sc["sub_20d"].to(torch.float32).unsqueeze(0).expand(S, -1)
+            sunny_use = sc["sunny_global_7d"].to(torch.float32).unsqueeze(0).expand(S, -1)
+            lr_use = torch.full((S,), float(sc.get("ln_ratio", 0.0)), dtype=torch.float32)
+            hb_use = torch.full((S,), float(sc.get("hb_row_ratio", 0.0)), dtype=torch.float32)
+            m_tag = str(sc.get("mode_tag", "RC"))
+            m_one = torch.tensor([1.0 if m_tag == "RC" else 0.0, 1.0 if m_tag == "HB" else 0.0, 1.0 if m_tag == "LN" else 0.0])
+            mode_use = m_one.unsqueeze(0).expand(S, -1)
+            nps_use = torch.full((S,), float(nps_2s.mean().item()), dtype=torch.float32)
+            cd_use = torch.full((S,), float(cd_2s.mean().item()), dtype=torch.float32)
+            ld_use = torch.zeros(S, dtype=torch.float32)
+        elif gran_r >= 0.60 and S >= 4:
+            # 8-16s section-smoothed trajectories (pool kernel 5..8 windows)
+            k_pool = min(S, int(torch.randint(4, 9, (1,)).item()))
+            p_l = k_pool // 2
+            p_r = k_pool - 1 - p_l
+
+            def _sm(t: torch.Tensor) -> torch.Tensor:
+                if t.ndim == 1:
+                    return F.avg_pool1d(F.pad(t.view(1, 1, -1), (p_l, p_r), mode="replicate"), k_pool, stride=1).view(-1)
+                return F.avg_pool1d(F.pad(t.T.unsqueeze(0), (p_l, p_r), mode="replicate"), k_pool, stride=1).squeeze(0).T
+
+            skill_use = _sm(skill_2s)
+            sub_use = _sm(sub_2s)
+            sunny_use = _sm(sunny_2s)
+            lr_use = _sm(lr_2s)
+            hb_use = _sm(hb_2s)
+            mode_use = _sm(mode_2s)
+            nps_use = _sm(nps_2s)
+            cd_use = _sm(cd_2s)
+            ld_use = _sm(ld_2s)
+        else:
+            skill_use, sub_use, sunny_use = skill_2s, sub_2s, sunny_2s
+            lr_use, hb_use, mode_use = lr_2s, hb_2s, mode_2s
+            nps_use, cd_use, ld_use = nps_2s, cd_2s, ld_2s
+
+        # Build (S, 74) vectorized tensor matching schema.COND_GROUPS_V3
+        cond_seq = torch.zeros(S, COND_DIM_V3, dtype=torch.float32)
+        rate_sr = eff_rate ** 0.65
+        cond_seq[:, 0] = min(1.5, float(sc.get("osu_sr", 5.0)) * rate_sr / 10.0)
+        cond_seq[:, 1] = min(1.5, float(sc.get("sunny_sr", 5.0)) * rate_sr / 10.0)
+        cond_seq[:, 2] = 1.0
+        # Drop Dan under time stretch (non-linear under rate scaling)
+        if abs(eff_rate - 1.0) < 1e-3:
+            if sc.get("rc_dan") is not None:
+                cond_seq[:, 3] = max(-0.15, min(1.25, float(sc["rc_dan"]) / 20.0))
+                cond_seq[:, 4] = 1.0
+            if sc.get("ln_dan") is not None:
+                cond_seq[:, 5] = max(0.0, min(1.25, float(sc["ln_dan"]) / 18.0))
+                cond_seq[:, 6] = 1.0
+        cond_seq[:, 7] = ld_use.clamp(-3.0, 3.0) / 3.0
+
+        cond_seq[:, 8] = lr_use.clamp(0.0, 1.0)
+        cond_seq[:, 9] = hb_use.clamp(0.0, 1.0)
+        cond_seq[:, 10:13] = mode_use.clamp(0.0, 1.0)
+        cond_seq[:, 13] = 1.0
+
+        cond_seq[:, 14:24] = skill_use.clamp(0.0, 1.0)
+        cond_seq[:, 24] = 1.0
+        cond_seq[:, 25:45] = sub_use.clamp(0.0, 1.0)
+        cond_seq[:, 45] = 1.0
+        cond_seq[:, 46:53] = sunny_use.clamp(-2.0, 10.0)
+        cond_seq[:, 53] = 1.0
+
+        cond_seq[:, 54] = (nps_use / 30.0).clamp(0.0, 2.0)
+        cond_seq[:, 55] = cd_use.clamp(0.0, 1.0)
+        cond_seq[:, 56] = 1.0
+        sv_m = str(sc.get("sv_mode_eff", "none")).lower()
+        cond_seq[:, 57] = 1.0 if sv_m == "none" else 0.0
+        cond_seq[:, 58] = 1.0 if sv_m == "subtle" else 0.0
+        cond_seq[:, 59] = 1.0 if sv_m == "dynamic" else 0.0
+        cond_seq[:, 60] = 1.0
+        cond_seq[:, 61] = 1.0 if sc.get("is_tournament", False) else 0.0
+        cond_seq[:, 62] = 1.0 if sc.get("is_ln_pack", False) else 0.0
+        cond_seq[:, 63] = 1.0 if sc.get("is_multi_bpm", False) else 0.0
+        cond_seq[:, 64] = 1.0
+
+        cond_seq[:, 65] = float(sc.get("quality_score", 0.6))
+        cond_seq[:, 66] = 1.0 if sc.get("is_core", False) else 0.0
+        cond_seq[:, 67] = min(1.0, float(sc.get("hand_imbalance", 0.0)))
+        cond_seq[:, 68] = pr_pol
+        cond_seq[:, 69] = 1.0
+
+        # Upsample 2s Sunny curves [J, X, P, A, R, D] to 100Hz (T, 6)
+        s6 = sunny_2s[:, [0, 1, 2, 3, 4, 6]]  # (S, 6)
+        sunny_100 = F.interpolate(
+            s6.T.unsqueeze(0), size=max(1, cur_t_len), mode="linear", align_corners=False
+        ).squeeze(0).T
+        sv_active = bool(sc.get("sv_has_true_effect", False))
+        return cond_seq, sunny_100, sv_active
 
     def __len__(self) -> int:
         return len(self.entries)
@@ -340,6 +552,7 @@ class LiquidManiaDataset(Dataset[dict[str, Any]]):
             0.0, max(0.0, float(t_len - 1) / 100.0)
         )
 
+        eff_rate_total = 1.0
         if self.time_stretch_prob > 0.0 and torch.rand(1).item() < self.time_stretch_prob and len(frame_idx) > 0:
             old_t_stretch = audio_feat.shape[0]
             (
@@ -367,8 +580,8 @@ class LiquidManiaDataset(Dataset[dict[str, Any]]):
                 ln_held_sec,
                 cond_vec,
             )
-            eff_rate = float(old_t_stretch) / float(audio_feat.shape[0])
-            event_time_sec = (event_time_sec / eff_rate).clamp(0.0, max(0.0, float(audio_feat.shape[0] - 1) / 100.0))
+            eff_rate_total = float(old_t_stretch) / float(audio_feat.shape[0])
+            event_time_sec = (event_time_sec / eff_rate_total).clamp(0.0, max(0.0, float(audio_feat.shape[0] - 1) / 100.0))
 
         cur_t_len = audio_feat.shape[0]
         if self.sharp_onset_sigma is not None and len(event_time_sec) > 0:
@@ -395,24 +608,65 @@ class LiquidManiaDataset(Dataset[dict[str, Any]]):
         if self.spec_augment_prob > 0.0 and torch.rand(1).item() < self.spec_augment_prob:
             audio_feat = self._apply_spec_augment(audio_feat)
 
-        if self.mirror_prob > 0.0 and torch.rand(1).item() < self.mirror_prob:
+        is_mirrored = bool(self.mirror_prob > 0.0 and torch.rand(1).item() < self.mirror_prob)
+        if is_mirrored:
             lane_states = torch.flip(lane_states, dims=[-1])
             active_ln_mask = torch.flip(active_ln_mask, dims=[-1])
             ln_held_sec = torch.flip(ln_held_sec, dims=[-1])
 
-        if self.cond_dropout_prob > 0.0:
+        sc = self._lookup_sidecar(meta, chart) if (self.is_v3 or self._sidecar_by_hash) else None
+        sunny_phys_target: torch.Tensor | None = None
+        sv_active = bool(sv_target.abs().max().item() > 0.03) if sv_target.numel() > 0 else False
+        if self.is_v3:
+            cond_vec, sunny_phys_target, sv_active = self._build_v3_cond_and_targets(
+                sc=sc,
+                chart=chart,
+                cur_t_len=cur_t_len,
+                is_mirrored=is_mirrored,
+                eff_rate=eff_rate_total,
+            )
+            if self.cond_dropout_prob > 0.0:
+                cond_vec = apply_condition_dropout_v3(
+                    cond_vec,
+                    group_drop_prob=self.cond_dropout_prob,
+                    preserve_pr_polarity=True,
+                )
+        elif self.cond_dropout_prob > 0.0:
             cond_vec = apply_condition_dropout(cond_vec, group_drop_prob=self.cond_dropout_prob)
 
         timing_dropped = bool(self.timing_input_dropout_prob > 0.0 and torch.rand(1).item() < self.timing_input_dropout_prob)
-        if timing_dropped:
-            timing_in = torch.zeros(cur_t_len, 3, dtype=torch.float32)
+        if self.timing_in_dim >= 12:
+            if timing_dropped:
+                timing_in = torch.zeros(cur_t_len, self.timing_in_dim, dtype=torch.float32)
+            elif sc is not None and sc.get("redlines"):
+                red_tps = [
+                    TimingPoint(
+                        time_ms=float(t_ms) / eff_rate_total,
+                        beat_length=max(10.0, float(bl) / eff_rate_total),
+                        meter=int(m),
+                        uninherited=True,
+                    )
+                    for (t_ms, bl, m) in sc["redlines"]
+                ]
+                t12 = compute_metrical_phase_features(red_tps, cur_t_len, fps=100.0)
+                if self.timing_in_dim > 12:
+                    t12 = torch.cat([t12, torch.zeros(cur_t_len, self.timing_in_dim - 12)], dim=-1)
+                timing_in = t12
+            else:
+                # Fallback 12-ch approximation when sidecar redlines are absent
+                timing_in = torch.zeros(cur_t_len, self.timing_in_dim, dtype=torch.float32)
+                timing_in[:, 0] = beat_target
+                timing_in[:, 11] = downbeat_target
         else:
-            timing_in = torch.stack(
-                [beat_target, downbeat_target, torch.ones_like(beat_target)],
-                dim=-1,
-            )
+            if timing_dropped:
+                timing_in = torch.zeros(cur_t_len, 3, dtype=torch.float32)
+            else:
+                timing_in = torch.stack(
+                    [beat_target, downbeat_target, torch.ones_like(beat_target)],
+                    dim=-1,
+                )
 
-        return {
+        item_out: dict[str, Any] = {
             "song_id": song["song_id"],
             "beatmap_id": chart.get("beatmap_id", ""),
             "keycount": int(chart["keycount"]),
@@ -423,6 +677,7 @@ class LiquidManiaDataset(Dataset[dict[str, Any]]):
             "onset_target": onset_target,
             "density_target": density_target,
             "sv_target": sv_target,
+            "sv_active_mask": sv_active,
             "beat_target": beat_target,
             "downbeat_target": downbeat_target,
             "local_diff_target": local_diff_target,
@@ -437,31 +692,52 @@ class LiquidManiaDataset(Dataset[dict[str, Any]]):
             "active_ln_mask": active_ln_mask,
             "ln_held_sec": ln_held_sec,
         }
+        if sunny_phys_target is not None:
+            item_out["sunny_phys_target"] = sunny_phys_target
+        if self.use_physiological_state:
+            item_out["phys_feat"] = compute_physiological_features(
+                timestamps_ms=(event_time_sec * 1000.0).numpy(),
+                lane_states=lane_states,
+                active_ln_mask=active_ln_mask,
+                ln_held_sec=ln_held_sec,
+                keycount=int(chart["keycount"]),
+            )
+        return item_out
 
 
 def collate_mania_batch(batch: list[dict[str, Any]]) -> dict[str, Any]:
-    """Pad variable-length frame and event sequences into a uniform batch."""
+    """Pad variable-length frame, condition, and event sequences into a uniform batch."""
     bsz = len(batch)
     max_t = max(item["audio_feat"].shape[0] for item in batch)
     max_n = max(max(1, item["frame_idx"].shape[0]) for item in batch)
     max_k = max(item["keycount"] for item in batch)
     d_audio = batch[0]["audio_feat"].shape[-1]
     d_cond = batch[0]["cond_vec"].shape[-1]
+    d_timing = batch[0]["timing_in"].shape[-1] if "timing_in" in batch[0] else 3
+    cond_is_3d = any(item["cond_vec"].ndim == 2 for item in batch)
+    has_sunny = any("sunny_phys_target" in item for item in batch)
+    has_phys = any("phys_feat" in item for item in batch)
 
     audio_feat = torch.zeros(bsz, max_t, d_audio, dtype=torch.float32)
-    timing_in = torch.zeros(bsz, max_t, 3, dtype=torch.float32)
+    timing_in = torch.zeros(bsz, max_t, d_timing, dtype=torch.float32)
     timing_dropped = torch.zeros(bsz, dtype=torch.bool)
     onset_target = torch.zeros(bsz, max_t, dtype=torch.float32)
     density_target = torch.zeros(bsz, max_t, dtype=torch.float32)
     sv_target = torch.zeros(bsz, max_t, dtype=torch.float32)
+    sv_active_mask = torch.zeros(bsz, dtype=torch.bool)
     beat_target = torch.zeros(bsz, max_t, dtype=torch.float32)
     downbeat_target = torch.zeros(bsz, max_t, dtype=torch.float32)
     local_diff_target = torch.zeros(bsz, max_t, dtype=torch.float32)
     section_energy_target = torch.zeros(bsz, max_t, dtype=torch.float32)
     section_boundary_target = torch.zeros(bsz, max_t, dtype=torch.float32)
+    sunny_phys_target = torch.zeros(bsz, max_t, 6, dtype=torch.float32) if has_sunny else None
     frame_mask = torch.zeros(bsz, max_t, dtype=torch.bool)
 
-    cond_vec = torch.zeros(bsz, d_cond, dtype=torch.float32)
+    if cond_is_3d:
+        max_c = max((item["cond_vec"].shape[0] if item["cond_vec"].ndim == 2 else 1) for item in batch)
+        cond_vec = torch.zeros(bsz, max_c, d_cond, dtype=torch.float32)
+    else:
+        cond_vec = torch.zeros(bsz, d_cond, dtype=torch.float32)
     keycount = torch.zeros(bsz, dtype=torch.long)
 
     frame_idx = torch.zeros(bsz, max_n, dtype=torch.long)
@@ -472,6 +748,8 @@ def collate_mania_batch(batch: list[dict[str, Any]]) -> dict[str, Any]:
     active_ln_mask = torch.zeros(bsz, max_n, max_k, dtype=torch.float32)
     ln_held_sec = torch.zeros(bsz, max_n, max_k, dtype=torch.float32)
     stem_focus_target = torch.full((bsz, max_n, 4), 0.25, dtype=torch.float32)
+    d_phys = max((item["phys_feat"].shape[-1] for item in batch if "phys_feat" in item), default=0) if has_phys else 0
+    phys_feat = torch.zeros(bsz, max_n, d_phys, dtype=torch.float32) if has_phys else None
     event_mask = torch.zeros(bsz, max_n, dtype=torch.bool)
 
     for b, item in enumerate(batch):
@@ -481,11 +759,13 @@ def collate_mania_batch(batch: list[dict[str, Any]]) -> dict[str, Any]:
 
         audio_feat[b, :t_len] = item["audio_feat"]
         if "timing_in" in item:
-            timing_in[b, :t_len] = item["timing_in"]
+            ti = item["timing_in"]
+            timing_in[b, :t_len, : ti.shape[-1]] = ti
         timing_dropped[b] = bool(item.get("timing_dropped", False))
         onset_target[b, :t_len] = item["onset_target"]
         density_target[b, :t_len] = item["density_target"]
         sv_target[b, :t_len] = item["sv_target"]
+        sv_active_mask[b] = bool(item.get("sv_active_mask", False))
         if "beat_target" in item:
             beat_target[b, :t_len] = item["beat_target"]
         if "downbeat_target" in item:
@@ -496,9 +776,21 @@ def collate_mania_batch(batch: list[dict[str, Any]]) -> dict[str, Any]:
             section_energy_target[b, :t_len] = item["section_energy_target"]
         if "section_boundary_target" in item:
             section_boundary_target[b, :t_len] = item["section_boundary_target"]
+        if sunny_phys_target is not None and "sunny_phys_target" in item:
+            sunny_phys_target[b, :t_len] = item["sunny_phys_target"]
         frame_mask[b, :t_len] = True
 
-        cond_vec[b] = item["cond_vec"]
+        cv = item["cond_vec"]
+        if cond_is_3d:
+            if cv.ndim == 2:
+                c_len = cv.shape[0]
+                cond_vec[b, :c_len] = cv
+                if c_len < cond_vec.shape[1] and c_len > 0:
+                    cond_vec[b, c_len:] = cv[-1:]
+            else:
+                cond_vec[b] = cv.unsqueeze(0)
+        else:
+            cond_vec[b] = cv
         keycount[b] = k
 
         if n_len > 0:
@@ -511,9 +803,12 @@ def collate_mania_batch(batch: list[dict[str, Any]]) -> dict[str, Any]:
             ln_held_sec[b, :n_len, :k] = item["ln_held_sec"]
             if "stem_focus_target" in item:
                 stem_focus_target[b, :n_len] = item["stem_focus_target"]
+            if phys_feat is not None and "phys_feat" in item:
+                pf = item["phys_feat"]
+                phys_feat[b, :n_len, : pf.shape[-1]] = pf
             event_mask[b, :n_len] = True
 
-    return {
+    out: dict[str, Any] = {
         "audio_feat": audio_feat,
         "timing_in": timing_in,
         "timing_dropped": timing_dropped,
@@ -521,6 +816,7 @@ def collate_mania_batch(batch: list[dict[str, Any]]) -> dict[str, Any]:
         "onset_target": onset_target,
         "density_target": density_target,
         "sv_target": sv_target,
+        "sv_active_mask": sv_active_mask,
         "beat_target": beat_target,
         "downbeat_target": downbeat_target,
         "local_diff_target": local_diff_target,
@@ -538,6 +834,11 @@ def collate_mania_batch(batch: list[dict[str, Any]]) -> dict[str, Any]:
         "ln_held_sec": ln_held_sec,
         "event_mask": event_mask,
     }
+    if sunny_phys_target is not None:
+        out["sunny_phys_target"] = sunny_phys_target
+    if phys_feat is not None:
+        out["phys_feat"] = phys_feat
+    return out
 
 
 class LengthBucketBatchSampler(Sampler[list[int]]):

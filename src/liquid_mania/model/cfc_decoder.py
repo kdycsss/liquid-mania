@@ -11,7 +11,20 @@ import torch.nn as nn
 import torch.nn.functional as F
 from ncps.torch import CfC
 
-from ..protocol.schema import NUM_STATES, STATE_EMPTY, STATE_LN_HEAD, STATE_LN_TAIL, STATE_TAP
+from ..protocol.events import PhysiologicalStateTracker, quantize_dt_beats_to_metrical_slot
+from ..protocol.schema import (
+    METRICAL_BREAK_CLASS,
+    METRICAL_EOS_CLASS,
+    METRICAL_NUM_CLASSES,
+    METRICAL_SLOT_TICKS,
+    METRICAL_TICKS_PER_BEAT,
+    NUM_STATES,
+    STATE_EMPTY,
+    STATE_LN_HEAD,
+    STATE_LN_TAIL,
+    STATE_TAP,
+    physiological_feat_dim,
+)
 from ..protocol.state_machine import apply_legality_mask, step_ln_state
 from .conditioning import FiLM
 from .encoder import RMSNorm, SwiGLU, _apply_rope
@@ -136,7 +149,12 @@ class CausalEventGQABlock(nn.Module):
 
 
 class CausalMotifAttention(nn.Module):
-    """Multi-head causal retrieval of Top-k acoustically similar past events (j <= i - min_gap)."""
+    """Multi-head causal retrieval of Top-k acoustically similar past events (step & optional time gated).
+
+    When `use_action_aware=True`, retrieved values combine past decoder hidden state with
+    the past event's actually placed lane actions (strictly causal: j <= i - min_gap and
+    t_i - t_j >= min_gap_sec) so repeating musical motifs recall consistent lane geometry.
+    """
 
     def __init__(
         self,
@@ -146,27 +164,54 @@ class CausalMotifAttention(nn.Module):
         n_heads: int = 4,
         dropout: float = 0.1,
         q_chunk_size: int = 128,
+        use_action_aware: bool = False,
+        max_keycount: int = 10,
+        min_gap_sec: float = 0.0,
     ) -> None:
         super().__init__()
         if d_model % n_heads != 0:
             raise ValueError(f"d_model ({d_model}) must be divisible by n_heads ({n_heads})")
         self.top_k = top_k
         self.min_gap = min_gap
+        self.min_gap_sec = float(min_gap_sec)
         self.n_heads = n_heads
         self.head_dim = d_model // n_heads
         self.q_chunk_size = max(1, int(q_chunk_size))
+        self.use_action_aware = bool(use_action_aware)
+        self.max_keycount = int(max_keycount)
         self.q_proj = nn.Linear(d_model, d_model, bias=False)
         self.k_proj = nn.Linear(d_model, d_model, bias=False)
         self.v_proj = nn.Linear(d_model, d_model, bias=False)
+        if self.use_action_aware:
+            self.action_emb = nn.Embedding(NUM_STATES, 12)
+            self.action_v_proj = nn.Linear(self.max_keycount * 12, d_model, bias=False)
         self.out_proj = nn.Linear(d_model, d_model, bias=False)
         self.norm = RMSNorm(d_model)
         self.drop = nn.Dropout(dropout)
+
+    def _encode_past_actions(self, actions: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+        cur_k = actions.shape[-1]
+        if cur_k < self.max_keycount:
+            pad = torch.zeros(
+                *actions.shape[:-1],
+                self.max_keycount - cur_k,
+                device=actions.device,
+                dtype=actions.dtype,
+            )
+            act_pad = torch.cat([actions, pad], dim=-1)
+        else:
+            act_pad = actions[..., : self.max_keycount]
+        emb = self.action_emb(act_pad.long().clamp(0, NUM_STATES - 1))
+        flat = emb.reshape(*actions.shape[:-1], self.max_keycount * 12).to(dtype)
+        return self.action_v_proj(flat)
 
     def forward(
         self,
         audio_ctx: torch.Tensor,
         hidden: torch.Tensor,
         event_mask: torch.Tensor | None = None,
+        past_actions: torch.Tensor | None = None,
+        event_time_sec: torch.Tensor | None = None,
     ) -> torch.Tensor:
         bsz, n_len, dim = hidden.shape
         if n_len <= self.min_gap:
@@ -182,7 +227,10 @@ class CausalMotifAttention(nn.Module):
             dim=-1,
             eps=1e-5,
         )  # (B, H, N, Dh)
-        v = self.v_proj(hidden).view(bsz, n_len, self.n_heads, self.head_dim).transpose(1, 2)  # (B, H, N, Dh)
+        v_src = hidden
+        if self.use_action_aware and past_actions is not None:
+            v_src = hidden + self._encode_past_actions(past_actions, hidden.dtype)
+        v = self.v_proj(v_src).view(bsz, n_len, self.n_heads, self.head_dim).transpose(1, 2)  # (B, H, N, Dh)
 
         scale = math.sqrt(self.head_dim) * 0.25
         mask_val = -1e4 if q.dtype == torch.float16 else -1e9
@@ -204,6 +252,10 @@ class CausalMotifAttention(nn.Module):
             k_idx = torch.arange(max_k, device=hidden.device)
             causal_c = k_idx[None, :] <= q_idx[:, None] - self.min_gap  # (c_len, max_k)
             valid_c = causal_c.unsqueeze(0).expand(bsz, -1, -1)
+            if self.min_gap_sec > 0.0 and event_time_sec is not None:
+                t_q = event_time_sec[:, start:end].unsqueeze(-1)     # (B, c_len, 1)
+                t_k = event_time_sec[:, :max_k].unsqueeze(1)         # (B, 1, max_k)
+                valid_c = valid_c & ((t_q - t_k) >= self.min_gap_sec)
             if event_mask is not None:
                 valid_c = valid_c & event_mask[:, :max_k].unsqueeze(1)
 
@@ -229,6 +281,9 @@ class CausalMotifAttention(nn.Module):
         hidden_i: torch.Tensor,
         past_audio_ctx: torch.Tensor,
         past_hidden: torch.Tensor,
+        past_actions: torch.Tensor | None = None,
+        cur_time_sec: float | None = None,
+        past_times_sec: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Single-step multi-head causal motif retrieval during autoregressive decoding."""
         bsz, m_len, _ = past_audio_ctx.shape
@@ -246,9 +301,19 @@ class CausalMotifAttention(nn.Module):
             dim=-1,
             eps=1e-5,
         )  # (B, H, U, Dh)
-        v_past = self.v_proj(past_hidden[:, :usable]).view(bsz, usable, self.n_heads, self.head_dim).transpose(1, 2)
+        v_src = past_hidden[:, :usable]
+        if self.use_action_aware and past_actions is not None:
+            v_src = v_src + self._encode_past_actions(past_actions[:, :usable], v_src.dtype)
+        v_past = self.v_proj(v_src).view(bsz, usable, self.n_heads, self.head_dim).transpose(1, 2)
 
         scores = torch.matmul(q, k_past.transpose(-2, -1)).squeeze(2) * math.sqrt(self.head_dim) * 0.25  # (B, H, U)
+        if self.min_gap_sec > 0.0 and cur_time_sec is not None and past_times_sec is not None:
+            t_valid = (float(cur_time_sec) - past_times_sec[:usable]) >= self.min_gap_sec  # (U,)
+            if not bool(t_valid.any().item()):
+                return self.norm(hidden_i)
+            mask_val = -1e4 if q.dtype == torch.float16 else -1e9
+            scores = scores.masked_fill(~t_valid.view(1, 1, usable), mask_val)
+
         k_sel = min(self.top_k, usable)
         top_vals, top_idx = scores.topk(k_sel, dim=-1)  # (B, H, k_sel)
         attn = F.softmax(top_vals, dim=-1)  # (B, H, k_sel)
@@ -261,19 +326,52 @@ class CausalMotifAttention(nn.Module):
         return self.norm(hidden_i + self.drop(self.out_proj(retrieved)))
 
 
-class IntraStepLaneARHead(nn.Module):
-    """Arbitrary-keycount intra-step column-autoregressive output head with state-machine masking."""
+def _split_lane_phys_features(
+    phys_feat: torch.Tensor,
+    max_k: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Split causal physiological tensor `(..., 5*K + (K-1) + 3)` into per-lane `(..., K, 6)` + global `(..., 3)`."""
+    # Layout from PhysiologicalStateTracker.observe():
+    # [cool_80(K), cool_150(K), cool_500(K), ln_zone(K), rel_cool(K), cross(K-1), hand(3)]
+    k = max_k
+    c80 = phys_feat[..., 0:k]
+    c150 = phys_feat[..., k : 2 * k]
+    c500 = phys_feat[..., 2 * k : 3 * k]
+    lnz = phys_feat[..., 3 * k : 4 * k]
+    rel = phys_feat[..., 4 * k : 5 * k]
+    cross_pairs = phys_feat[..., 5 * k : 5 * k + max(1, k - 1)]
+    hand_g = phys_feat[..., -3:]
 
-    def __init__(self, d_hidden: int, max_keycount: int = 10, d_lane_ar: int = 64) -> None:
+    adj_cross = torch.zeros_like(c80)
+    if k > 1:
+        adj_cross[..., :-1] = adj_cross[..., :-1] + cross_pairs[..., : k - 1]
+        adj_cross[..., 1:] = adj_cross[..., 1:] + cross_pairs[..., : k - 1]
+    lane_p = torch.stack([c80, c150, c500, lnz, rel, adj_cross], dim=-1)
+    return lane_p, hand_g
+
+
+class IntraStepLaneARHead(nn.Module):
+    """Arbitrary-keycount intra-step column-autoregressive output head with optional Sunny/Interlude physiology."""
+
+    def __init__(
+        self,
+        d_hidden: int,
+        max_keycount: int = 10,
+        d_lane_ar: int = 64,
+        use_phys: bool = False,
+    ) -> None:
         super().__init__()
         self.max_keycount = max_keycount
         self.d_lane_ar = d_lane_ar
-        self.init_proj = nn.Linear(d_hidden, d_lane_ar)
+        self.use_phys = bool(use_phys)
+        self.lane_phys_dim = 6 if self.use_phys else 0
+        self.global_phys_dim = 3 if self.use_phys else 0
+        self.init_proj = nn.Linear(d_hidden + self.global_phys_dim, d_lane_ar)
         self.lane_id_emb = nn.Embedding(max_keycount, d_lane_ar)
         self.rel_pos_proj = nn.Linear(1, d_lane_ar)
         self.action_emb = nn.Embedding(NUM_STATES + 1, d_lane_ar)  # +1 for BOS token (index 4)
         self.bos_token = NUM_STATES
-        self.gru_cell = nn.GRUCell(d_lane_ar * 2 + 2, d_lane_ar)
+        self.gru_cell = nn.GRUCell(d_lane_ar * 2 + 2 + self.lane_phys_dim, d_lane_ar)
         self.out_proj = nn.Linear(d_lane_ar, NUM_STATES)
 
     def _lane_pos_feat(
@@ -296,20 +394,22 @@ class IntraStepLaneARHead(nn.Module):
         active_ln_mask: torch.Tensor,
         ln_held_sec: torch.Tensor,
         keycount: torch.Tensor,
+        phys_feat: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Teacher-forced intra-step column AR over K_max lanes.
-
-        Args:
-            hidden: (B, N, D_hidden)
-            lane_states: (B, N, K_max)
-            active_ln_mask: (B, N, K_max)
-            ln_held_sec: (B, N, K_max)
-            keycount: (B,)
-        Returns:
-            logits: (B, N, K_max, 4)
-        """
+        """Teacher-forced intra-step column AR over K_max lanes."""
         bsz, n_len, max_k = lane_states.shape
-        h_lane = torch.tanh(self.init_proj(hidden)).reshape(bsz * n_len, self.d_lane_ar)
+        lane_phys: torch.Tensor | None = None
+        if self.use_phys:
+            if phys_feat is not None:
+                lane_phys, hand_g = _split_lane_phys_features(phys_feat.to(hidden.dtype), max_k)
+            else:
+                lane_phys = torch.zeros(bsz, n_len, max_k, self.lane_phys_dim, device=hidden.device, dtype=hidden.dtype)
+                hand_g = torch.zeros(bsz, n_len, self.global_phys_dim, device=hidden.device, dtype=hidden.dtype)
+            init_in = torch.cat([hidden, hand_g], dim=-1)
+        else:
+            init_in = hidden
+
+        h_lane = torch.tanh(self.init_proj(init_in)).reshape(bsz * n_len, self.d_lane_ar)
         logits_per_lane: list[torch.Tensor] = []
 
         for k in range(max_k):
@@ -327,7 +427,10 @@ class IntraStepLaneARHead(nn.Module):
                 dim=-1,
             ).reshape(bsz * n_len, 2).to(hidden.dtype)
 
-            gru_in = torch.cat([pos_bn, act_e, ln_feat], dim=-1)
+            parts = [pos_bn, act_e, ln_feat]
+            if lane_phys is not None:
+                parts.append(lane_phys[:, :, k].reshape(bsz * n_len, self.lane_phys_dim))
+            gru_in = torch.cat(parts, dim=-1)
             h_lane = self.gru_cell(gru_in, h_lane)
             logits_k = self.out_proj(h_lane).view(bsz, n_len, NUM_STATES)
             logits_per_lane.append(logits_k)
@@ -346,16 +449,27 @@ class IntraStepLaneARHead(nn.Module):
         logit_bias: torch.Tensor | None = None,
         cfg_scale: float = 1.0,
         blocked_hit_mask: torch.Tensor | None = None,
+        phys_feat_i: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Autoregressively sample legal lane actions for all K lanes at one event step.
 
-        When cfg_scale != 1.0 and hidden_i.shape[0] == 2 (row 0 = cond, row 1 = uncond),
-        logits are blended via uncond + cfg_scale * (cond - uncond) and the sampled
-        action is broadcast to both rows so paired CFG states remain synchronized.
+        Supports both CFG (`row 0 = cond, row 1 = uncond`) and Quality Autoguidance
+        (`row 0 = Core, row 1 = Low`) seamlessly via paired 2-row logit blending.
         """
         bsz = hidden_i.shape[0]
         use_cfg = bsz == 2 and abs(float(cfg_scale) - 1.0) > 1e-4
-        h_lane = torch.tanh(self.init_proj(hidden_i))
+        lane_phys_i: torch.Tensor | None = None
+        if self.use_phys:
+            if phys_feat_i is not None:
+                lane_phys_i, hand_g_i = _split_lane_phys_features(phys_feat_i.to(hidden_i.dtype), keycount)
+            else:
+                lane_phys_i = torch.zeros(bsz, keycount, self.lane_phys_dim, device=hidden_i.device, dtype=hidden_i.dtype)
+                hand_g_i = torch.zeros(bsz, self.global_phys_dim, device=hidden_i.device, dtype=hidden_i.dtype)
+            init_in = torch.cat([hidden_i, hand_g_i], dim=-1)
+        else:
+            init_in = hidden_i
+
+        h_lane = torch.tanh(self.init_proj(init_in))
         k_tensor = torch.full((bsz,), keycount, device=hidden_i.device, dtype=torch.long)
 
         chosen_list: list[torch.Tensor] = []
@@ -368,7 +482,10 @@ class IntraStepLaneARHead(nn.Module):
             pos_b = self._lane_pos_feat(k, k_tensor, hidden_i.device, hidden_i.dtype)
             act_e = self.action_emb(prev_act)
             ln_feat = torch.stack([active_ln_i[:, k], ln_held_i[:, k]], dim=-1).to(hidden_i.dtype)
-            h_lane = self.gru_cell(torch.cat([pos_b, act_e, ln_feat], dim=-1), h_lane)
+            parts = [pos_b, act_e, ln_feat]
+            if lane_phys_i is not None:
+                parts.append(lane_phys_i[:, k])
+            h_lane = self.gru_cell(torch.cat(parts, dim=-1), h_lane)
 
             raw_logits = self.out_proj(h_lane)  # (B, 4)
             if bias_t is not None:
@@ -418,6 +535,260 @@ class IntraStepLaneARHead(nn.Module):
                         if use_cfg:
                             actions[1, best_k] = best_act
         return actions
+
+
+class LiquidMetricalTimeHead(nn.Module):
+    """v3 Grid-Anchored Liquid Metrical Time Head (48-tick/beat: 56 future slots + BREAK_JUMP + EOS = 58 classes).
+
+    Replaces unbounded Hawkes quadrature with exact positive bounded cross-entropy over
+    48-tick metrical slots while retaining CfC closed-form continuous-time query evolution:
+      q(tau_m) = sigmoid(-f_rate * tau_m) * g1 + (1 - sigmoid(-f_rate * tau_m)) * g2
+      logit_m  = <q(tau_m), K(enc_out(t + tau_m * beat_len))> / sqrt(D) + slot_bias[m]
+    """
+
+    def __init__(
+        self,
+        d_cfc: int,
+        d_model: int,
+        d_cond: int,
+        max_keycount: int = 10,
+        slot_dim: int = 64,
+        label_smoothing: float = 0.02,
+    ) -> None:
+        super().__init__()
+        self.slot_dim = int(slot_dim)
+        self.max_keycount = int(max_keycount)
+        self.label_smoothing = float(label_smoothing)
+        self.num_slots = len(METRICAL_SLOT_TICKS)  # 56
+        self.num_classes = METRICAL_NUM_CLASSES    # 58
+
+        slot_beats = torch.tensor(
+            [float(t) / float(METRICAL_TICKS_PER_BEAT) for t in METRICAL_SLOT_TICKS],
+            dtype=torch.float32,
+        )
+        self.register_buffer("slot_beats", slot_beats, persistent=False)
+
+        self.cur_lane_emb = nn.Embedding(NUM_STATES, 16)
+        self.cur_pattern_proj = nn.Linear(max_keycount * 16, 48)
+        self.cur_ln_proj = nn.Linear(max_keycount, 16)
+        self.stem_proj = nn.Linear(4, 16)
+        in_dim = d_cfc + 48 + 16 + 16 + d_cond
+        self.state_mlp = nn.Sequential(
+            nn.Linear(in_dim, d_cfc // 2),
+            RMSNorm(d_cfc // 2),
+            nn.SiLU(),
+        )
+        # f_rate (D), g1 (D), g2 (D), break_eos (2)
+        self.param_proj = nn.Linear(d_cfc // 2, self.slot_dim * 3 + 2)
+        self.k_proj = nn.Linear(d_model, self.slot_dim, bias=False)
+        self.slot_bias = nn.Parameter(torch.zeros(self.num_slots))
+
+    def _pad_to_max_k(self, t: torch.Tensor, pad_val: float = 0.0) -> torch.Tensor:
+        cur_k = t.shape[-1]
+        if cur_k >= self.max_keycount:
+            return t[..., : self.max_keycount]
+        pad = torch.full(list(t.shape[:-1]) + [self.max_keycount - cur_k], pad_val, device=t.device, dtype=t.dtype)
+        return torch.cat([t, pad], dim=-1)
+
+    def _compute_slot_logits_chunk(
+        self,
+        h_ev: torch.Tensor,
+        cur_lanes: torch.Tensor,
+        cur_active_ln: torch.Tensor,
+        stem_probs: torch.Tensor,
+        cond_ev: torch.Tensor,
+        k_all: torch.Tensor,
+        t_base_sec: torch.Tensor,
+        beat_len_sec: torch.Tensor,
+        fps: float,
+    ) -> torch.Tensor:
+        """Compute exact 58-class logits `(B, C, 58)` for a chunk of events."""
+        bsz, c_len, _ = h_ev.shape
+        lane_pad = self._pad_to_max_k(cur_lanes, pad_val=STATE_EMPTY).long()
+        pat_e = self.cur_pattern_proj(self.cur_lane_emb(lane_pad).reshape(bsz, c_len, -1))
+        ln_pad = self._pad_to_max_k(cur_active_ln, pad_val=0.0).to(h_ev.dtype)
+        ln_e = self.cur_ln_proj(ln_pad)
+        stem_e = self.stem_proj(stem_probs.to(h_ev.dtype))
+        cond_c = cond_ev.to(h_ev.dtype)
+        if cond_c.ndim == 2:
+            cond_c = cond_c.unsqueeze(1).expand(bsz, c_len, -1)
+
+        raw = self.param_proj(self.state_mlp(torch.cat([h_ev, pat_e, ln_e, stem_e, cond_c], dim=-1))).float()
+        ds = self.slot_dim
+        f_rate = F.softplus(raw[..., :ds]) + 0.05
+        g1 = raw[..., ds : 2 * ds]
+        g2 = raw[..., 2 * ds : 3 * ds]
+        break_eos = raw[..., 3 * ds : 3 * ds + 2]  # (B, C, 2)
+
+        tau_b = self.slot_beats.to(device=h_ev.device, dtype=torch.float32).view(1, 1, self.num_slots, 1)
+        decay = torch.sigmoid((-f_rate.unsqueeze(2) * tau_b).clamp(-20.0, 20.0))
+        q_slots = decay * g1.unsqueeze(2) + (1.0 - decay) * g2.unsqueeze(2)  # (B, C, 56, D)
+
+        t_cand = t_base_sec.float().unsqueeze(-1) + tau_b.squeeze(-1) * beat_len_sec.float().unsqueeze(-1)  # (B, C, 56)
+        t_len = k_all.shape[1]
+        frame_pos = (t_cand * float(fps)).clamp(0.0, float(max(0, t_len - 1)))
+        k_slots = gather_continuous(k_all, frame_pos)  # (B, C, 56, D)
+
+        slot_scores = (q_slots * k_slots).sum(dim=-1) / math.sqrt(float(ds)) + self.slot_bias.view(1, 1, -1)
+        return torch.cat([slot_scores, break_eos], dim=-1)  # (B, C, 58)
+
+    def compute_loss(
+        self,
+        h_out: torch.Tensor,
+        enc_out: torch.Tensor,
+        event_time_sec: torch.Tensor,
+        dt_sec: torch.Tensor,
+        dt_beats: torch.Tensor,
+        lane_states: torch.Tensor,
+        active_ln_mask: torch.Tensor,
+        stem_probs: torch.Tensor,
+        cond_ev: torch.Tensor,
+        event_mask: torch.Tensor | None = None,
+        fps: float = 100.0,
+        chunk_size: int = 128,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Compute chunked exact CE loss and top-1 slot accuracy over all valid events."""
+        bsz, n_len, _ = h_out.shape
+        if n_len < 1:
+            z = h_out.sum().float() * 0.0
+            return z, z.detach()
+
+        # Local beat length per event: dt_sec / dt_beats clamped to musical range [0.15s, 2.0s]
+        beat_len = (dt_sec.float() / dt_beats.float().clamp(min=1e-3)).clamp(0.15, 2.0)
+
+        # Target classes: 0..56 for i < last_valid, 57 (EOS) for the last valid event
+        targets = torch.full((bsz, n_len), METRICAL_EOS_CLASS, device=h_out.device, dtype=torch.long)
+        if n_len > 1:
+            next_dt_b = dt_beats[:, 1:]
+            slot_idx, _ = quantize_dt_beats_to_metrical_slot(next_dt_b)
+            targets[:, :-1] = slot_idx.to(h_out.device)
+
+        valid = event_mask if event_mask is not None else torch.ones((bsz, n_len), device=h_out.device, dtype=torch.bool)
+        if n_len > 1 and event_mask is not None:
+            # Last valid event in each padded row predicts EOS
+            is_last = event_mask & (~torch.cat([event_mask[:, 1:], torch.zeros(bsz, 1, device=h_out.device, dtype=torch.bool)], dim=1))
+            targets = torch.where(is_last, torch.full_like(targets, METRICAL_EOS_CLASS), targets)
+
+        if not valid.any():
+            z = h_out.sum().float() * 0.0
+            return z, z.detach()
+
+        k_all = self.k_proj(enc_out).float()
+        total_loss = torch.zeros((), device=h_out.device, dtype=torch.float32)
+        total_correct = torch.zeros((), device=h_out.device, dtype=torch.float32)
+        total_cnt = torch.zeros((), device=h_out.device, dtype=torch.float32)
+
+        for lo in range(0, n_len, chunk_size):
+            hi = min(n_len, lo + chunk_size)
+            v_c = valid[:, lo:hi]
+            if not v_c.any():
+                continue
+            cond_slice = cond_ev[:, lo:hi] if cond_ev.ndim == 3 else cond_ev
+            logits_c = self._compute_slot_logits_chunk(
+                h_ev=h_out[:, lo:hi],
+                cur_lanes=lane_states[:, lo:hi],
+                cur_active_ln=active_ln_mask[:, lo:hi],
+                stem_probs=stem_probs[:, lo:hi],
+                cond_ev=cond_slice,
+                k_all=k_all,
+                t_base_sec=event_time_sec[:, lo:hi],
+                beat_len_sec=beat_len[:, lo:hi],
+                fps=fps,
+            )  # (B, C, 58)
+
+            tgt_c = targets[:, lo:hi]
+            loss_flat = F.cross_entropy(
+                logits_c[v_c],
+                tgt_c[v_c],
+                label_smoothing=self.label_smoothing if self.training else 0.0,
+                reduction="sum",
+            )
+            with torch.no_grad():
+                pred_c = logits_c[v_c].argmax(dim=-1)
+                total_correct = total_correct + (pred_c == tgt_c[v_c]).float().sum()
+            total_loss = total_loss + loss_flat
+            total_cnt = total_cnt + v_c.float().sum()
+
+        denom = total_cnt.clamp(min=1.0)
+        return total_loss / denom, (total_correct / denom).detach()
+
+    @torch.no_grad()
+    def sample_next_time_sec(
+        self,
+        h_i: torch.Tensor,
+        cur_lanes_i: torch.Tensor,
+        cur_active_ln_i: torch.Tensor,
+        stem_probs_i: torch.Tensor,
+        cond_i: torch.Tensor,
+        k_all: torch.Tensor,
+        t_cur_sec: float,
+        beat_len_sec: float,
+        max_time_sec: float,
+        fps: float = 100.0,
+        cfg_scale: float = 1.0,
+        time_temperature: float = 0.5,
+        min_step_sec: float = 0.005,
+        stage_a_onset_sec: np.ndarray | None = None,
+    ) -> float | None:
+        """Sample next exact 48-tick metrical timestamp (or jump across break / terminate at EOS)."""
+        min_dt = max(0.005, float(min_step_sec))
+        if t_cur_sec + min_dt >= max_time_sec:
+            return None
+
+        bsz = h_i.shape[0]
+        use_cfg = bsz == 2 and abs(float(cfg_scale) - 1.0) > 1e-4
+        t_base = torch.full((bsz, 1), float(t_cur_sec), device=h_i.device, dtype=torch.float32)
+        bl_t = torch.full((bsz, 1), float(beat_len_sec), device=h_i.device, dtype=torch.float32)
+
+        logits = self._compute_slot_logits_chunk(
+            h_ev=h_i.unsqueeze(1),
+            cur_lanes=cur_lanes_i.unsqueeze(1),
+            cur_active_ln=cur_active_ln_i.unsqueeze(1),
+            stem_probs=stem_probs_i.unsqueeze(1),
+            cond_ev=cond_i.unsqueeze(1) if cond_i.ndim == 2 else cond_i,
+            k_all=k_all,
+            t_base_sec=t_base,
+            beat_len_sec=bl_t,
+            fps=fps,
+        )[:, 0, :]  # (B, 58)
+
+        if use_cfg:
+            eff = logits[1] + float(cfg_scale) * (logits[0] - logits[1])
+        else:
+            eff = logits[0]
+
+        # Mask slots that violate min_step_sec or overshoot max_time_sec
+        slot_dts = self.slot_beats.to(device=h_i.device, dtype=torch.float32) * float(beat_len_sec)
+        invalid_slots = (slot_dts < min_dt) | ((float(t_cur_sec) + slot_dts) > float(max_time_sec))
+        eff = eff.clone()
+        eff[: self.num_slots] = eff[: self.num_slots].masked_fill(invalid_slots, -1e9)
+        # Prevent premature EOS well before song end unless no valid slots remain
+        if t_cur_sec < max(0.0, max_time_sec - 4.0) and not bool(invalid_slots.all().item()):
+            eff[METRICAL_EOS_CLASS] = eff[METRICAL_EOS_CLASS] - 4.0
+
+        temp = max(0.0, float(time_temperature))
+        if temp <= 1e-3:
+            cls = int(eff.argmax().item())
+        else:
+            probs = F.softmax(eff / temp, dim=-1)
+            cls = int(torch.multinomial(probs, num_samples=1).item())
+
+        if cls == METRICAL_EOS_CLASS:
+            return None
+        if cls == METRICAL_BREAK_CLASS:
+            # Jump cleanly across silent break (>4 beats) to next Stage A onset peak
+            jump_floor = t_cur_sec + max(min_dt, 4.0 * float(beat_len_sec))
+            if stage_a_onset_sec is not None and stage_a_onset_sec.size > 0:
+                idx = int(np.searchsorted(stage_a_onset_sec, jump_floor, side="left"))
+                if idx < stage_a_onset_sec.size:
+                    nxt = float(stage_a_onset_sec[idx])
+                    if nxt < max_time_sec:
+                        return nxt
+            # Fallback if no Stage A peak remains
+            return None
+
+        dt_chosen = float(slot_dts[cls].item())
+        return min(max_time_sec, t_cur_sec + dt_chosen)
 
 
 class LiquidHawkesTimeHead(nn.Module):
@@ -719,7 +1090,11 @@ def _build_blocked_hit_mask(
 
 
 class EventCfCDecoder(nn.Module):
-    """Event-driven Closed-form Continuous-time (CfC) decoder with dual timescales and optional Liquid Hawkes timing."""
+    """Event-driven Closed-form Continuous-time (CfC) decoder with dual timescales,
+    optional Liquid Hawkes (v2) or Grid-Anchored 48-tick Liquid Metrical Time Head (v3),
+    causal Sunny+Interlude four-finger physiology, Anticipatory condition lookahead,
+    and Action-Aware time-gated Motif retrieval.
+    """
 
     def __init__(
         self,
@@ -736,23 +1111,33 @@ class EventCfCDecoder(nn.Module):
         event_gqa_kv_heads: int = 2,
         motif_top_k: int = 8,
         motif_min_gap: int = 16,
+        motif_min_gap_sec: float = 0.0,
         motif_heads: int = 4,
         d_lane_ar: int = 64,
         dropout: float = 0.1,
         use_continuous_time: bool = False,
+        timing_head_type: str = "hawkes",
         use_section_heads: bool = False,
+        use_physiological_state: bool = False,
+        use_anticipatory_cond: bool = False,
+        use_action_aware_motif: bool = False,
         hawkes_dim: int = 64,
         hawkes_quad_points: int = 16,
         fps: float = 100.0,
     ) -> None:
         super().__init__()
         self.d_model = d_model
+        self.d_cond = d_cond
         self.d_cfc = d_cfc
         self.max_keycount = max_keycount
         self.lookahead_offsets = lookahead_offsets if lookahead_offsets is not None else [0, 5, 15, 40]
         self.beat_lookahead_offsets = list(beat_lookahead_offsets) if beat_lookahead_offsets else []
         self.use_continuous_time = bool(use_continuous_time)
+        self.timing_head_type = str(timing_head_type or "hawkes").strip().lower()
         self.use_section_heads = bool(use_section_heads)
+        self.use_physiological_state = bool(use_physiological_state)
+        self.use_anticipatory_cond = bool(use_anticipatory_cond)
+        self.use_action_aware_motif = bool(use_action_aware_motif)
         self.fps = float(fps)
 
         n_look = len(self.lookahead_offsets) + len(self.beat_lookahead_offsets)
@@ -767,8 +1152,22 @@ class EventCfCDecoder(nn.Module):
         self.dt_beat_proj = nn.Sequential(nn.Linear(1, 32), nn.SiLU())
         if self.use_section_heads:
             self.section_ctx_proj = nn.Linear(2, 32)
+        if self.use_physiological_state:
+            self.phys_in_dim = physiological_feat_dim(max_keycount)
+            self.phys_proj = nn.Sequential(nn.Linear(self.phys_in_dim, 64), nn.SiLU())
+        if self.use_anticipatory_cond:
+            self.anticipatory_proj = nn.Sequential(nn.Linear(d_cond * 2, d_cond), nn.SiLU())
 
-        step_in_dim = d_cfc + 64 + 32 + 32 + d_cond + (32 if self.use_section_heads else 0)
+        step_in_dim = (
+            d_cfc
+            + 64
+            + 32
+            + 32
+            + d_cond
+            + (32 if self.use_section_heads else 0)
+            + (64 if self.use_physiological_state else 0)
+            + (d_cond if self.use_anticipatory_cond else 0)
+        )
         self.step_in_proj = nn.Sequential(
             nn.Linear(step_in_dim, d_cfc),
             RMSNorm(d_cfc),
@@ -814,22 +1213,35 @@ class EventCfCDecoder(nn.Module):
             min_gap=motif_min_gap,
             n_heads=motif_heads,
             dropout=dropout,
+            use_action_aware=self.use_action_aware_motif,
+            max_keycount=max_keycount,
+            min_gap_sec=motif_min_gap_sec,
         )
         self.lane_head = IntraStepLaneARHead(
             d_hidden=d_cfc,
             max_keycount=max_keycount,
             d_lane_ar=d_lane_ar,
+            use_phys=self.use_physiological_state,
         )
         if self.use_continuous_time:
             self.stem_focus_head = nn.Linear(d_cfc, 4)
-            self.hawkes_head = LiquidHawkesTimeHead(
-                d_cfc=d_cfc,
-                d_model=d_model,
-                d_cond=d_cond,
-                max_keycount=max_keycount,
-                hawkes_dim=hawkes_dim,
-                quad_points=hawkes_quad_points,
-            )
+            if self.timing_head_type == "metrical":
+                self.metrical_head = LiquidMetricalTimeHead(
+                    d_cfc=d_cfc,
+                    d_model=d_model,
+                    d_cond=d_cond,
+                    max_keycount=max_keycount,
+                    slot_dim=hawkes_dim,
+                )
+            else:
+                self.hawkes_head = LiquidHawkesTimeHead(
+                    d_cfc=d_cfc,
+                    d_model=d_model,
+                    d_cond=d_cond,
+                    max_keycount=max_keycount,
+                    hawkes_dim=hawkes_dim,
+                    quad_points=hawkes_quad_points,
+                )
 
     def _gather_audio_context(
         self,
@@ -875,6 +1287,55 @@ class EventCfCDecoder(nn.Module):
         pad = torch.full(pad_shape, pad_val, device=t.device, dtype=t.dtype)
         return torch.cat([t, pad], dim=-1)
 
+    def _pad_phys_to_max_k(self, phys_feat: torch.Tensor) -> torch.Tensor:
+        """Pad physiological feature vector from keycount K to `self.phys_in_dim`."""
+        cur_d = phys_feat.shape[-1]
+        if cur_d == self.phys_in_dim:
+            return phys_feat
+        if cur_d > self.phys_in_dim:
+            return phys_feat[..., : self.phys_in_dim]
+        pad = torch.zeros(
+            *phys_feat.shape[:-1],
+            self.phys_in_dim - cur_d,
+            device=phys_feat.device,
+            dtype=phys_feat.dtype,
+        )
+        return torch.cat([phys_feat, pad], dim=-1)
+
+    def _gather_cond_at_events(
+        self,
+        cond_emb: torch.Tensor,
+        t_sec: torch.Tensor,
+        dt_sec: torch.Tensor | None,
+        dt_beats: torch.Tensor | None,
+        t_len_frames: int,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Resolve per-event condition `(B, N, d_cond)` and optional anticipatory `(t+2b, t+4b)`."""
+        bsz, n_len = t_sec.shape
+        if cond_emb.ndim == 2:
+            cond_ev = cond_emb.unsqueeze(1).expand(bsz, n_len, -1)
+            if not self.use_anticipatory_cond:
+                return cond_ev, None
+            return cond_ev, torch.cat([cond_ev, cond_ev], dim=-1)
+
+        # Time-varying cond_emb: (B, L_cond, d_cond) mapped linearly across [0, t_len_frames-1]
+        l_cond = cond_emb.shape[1]
+        scale_t = float(max(1, l_cond - 1)) / float(max(1, t_len_frames - 1))
+        pos0 = (t_sec.float() * self.fps * scale_t).clamp(0.0, float(max(0, l_cond - 1)))
+        cond_ev = gather_continuous(cond_emb, pos0)
+        if not self.use_anticipatory_cond:
+            return cond_ev, None
+
+        if dt_sec is not None and dt_beats is not None:
+            sec_per_beat = (dt_sec.float() / dt_beats.float().clamp(min=1e-3)).clamp(0.15, 2.0)
+        else:
+            sec_per_beat = torch.full_like(t_sec.float(), 0.5)
+        pos2 = ((t_sec.float() + 2.0 * sec_per_beat) * self.fps * scale_t).clamp(0.0, float(max(0, l_cond - 1)))
+        pos4 = ((t_sec.float() + 4.0 * sec_per_beat) * self.fps * scale_t).clamp(0.0, float(max(0, l_cond - 1)))
+        c2 = gather_continuous(cond_emb, pos2)
+        c4 = gather_continuous(cond_emb, pos4)
+        return cond_ev, torch.cat([c2, c4], dim=-1)
+
     def _build_step_features(
         self,
         audio_ctx: torch.Tensor,
@@ -882,8 +1343,10 @@ class EventCfCDecoder(nn.Module):
         active_ln_mask: torch.Tensor,
         ln_held_sec: torch.Tensor,
         dt_beats: torch.Tensor,
-        cond_emb: torch.Tensor,
+        cond_ev: torch.Tensor,
         section_at_ev: torch.Tensor | None = None,
+        phys_feat: torch.Tensor | None = None,
+        anticipatory_cond: torch.Tensor | None = None,
     ) -> torch.Tensor:
         bsz, n_len, _ = audio_ctx.shape
         prev_pad = self._pad_to_max_k(prev_lanes, pad_val=STATE_EMPTY).long()
@@ -894,7 +1357,9 @@ class EventCfCDecoder(nn.Module):
         ln_e = self.ln_state_proj(torch.cat([ln_pad, held_pad], dim=-1).to(audio_ctx.dtype))
 
         dt_b_e = self.dt_beat_proj(torch.log1p(dt_beats.clamp(min=0.0)).unsqueeze(-1).to(audio_ctx.dtype))
-        cond_exp = cond_emb.unsqueeze(1).expand(bsz, n_len, -1).to(audio_ctx.dtype)
+        cond_exp = cond_ev.to(audio_ctx.dtype)
+        if cond_exp.ndim == 2:
+            cond_exp = cond_exp.unsqueeze(1).expand(bsz, n_len, -1)
 
         parts = [audio_ctx, prev_e, ln_e, dt_b_e, cond_exp]
         if self.use_section_heads:
@@ -903,8 +1368,20 @@ class EventCfCDecoder(nn.Module):
             else:
                 sec_in = section_at_ev.to(audio_ctx.dtype)
             parts.append(self.section_ctx_proj(sec_in))
+        if self.use_physiological_state:
+            if phys_feat is None:
+                p_in = torch.zeros(bsz, n_len, self.phys_in_dim, device=audio_ctx.device, dtype=audio_ctx.dtype)
+            else:
+                p_in = self._pad_phys_to_max_k(phys_feat.to(audio_ctx.dtype))
+            parts.append(self.phys_proj(p_in))
+        if self.use_anticipatory_cond:
+            if anticipatory_cond is None:
+                ant_in = torch.cat([cond_exp, cond_exp], dim=-1)
+            else:
+                ant_in = anticipatory_cond.to(audio_ctx.dtype)
+            parts.append(self.anticipatory_proj(ant_in))
         x = torch.cat(parts, dim=-1)
-        return self.in_film(self.step_in_proj(x), cond_emb)
+        return self.in_film(self.step_in_proj(x), cond_exp)
 
     def _layer_timespan(self, layer_idx: int, dt_sec: torch.Tensor, dt_beats: torch.Tensor) -> torch.Tensor:
         if self.use_continuous_time and layer_idx == 1:
@@ -915,7 +1392,7 @@ class EventCfCDecoder(nn.Module):
         self,
         enc_out_dtype: torch.dtype,
         audio_ctx: torch.Tensor,
-        cond_emb: torch.Tensor,
+        cond_ev: torch.Tensor,
         keycount: torch.Tensor,
         dt_sec: torch.Tensor,
         dt_beats: torch.Tensor,
@@ -925,6 +1402,9 @@ class EventCfCDecoder(nn.Module):
         ln_held_sec: torch.Tensor,
         event_mask: torch.Tensor | None = None,
         section_at_ev: torch.Tensor | None = None,
+        phys_feat: torch.Tensor | None = None,
+        anticipatory_cond: torch.Tensor | None = None,
+        event_time_sec: torch.Tensor | None = None,
         return_hidden: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         h = self._build_step_features(
@@ -933,8 +1413,10 @@ class EventCfCDecoder(nn.Module):
             active_ln_mask=active_ln_mask,
             ln_held_sec=ln_held_sec,
             dt_beats=dt_beats,
-            cond_emb=cond_emb,
+            cond_ev=cond_ev,
             section_at_ev=section_at_ev,
+            phys_feat=phys_feat,
+            anticipatory_cond=anticipatory_cond,
         )
 
         # Run CfC stack in float32 for numerical ODE-like stability under bf16 autocast
@@ -950,11 +1432,18 @@ class EventCfCDecoder(nn.Module):
             if layer_idx in self._gqa_after_cfc:
                 h_gqa = h_cfc.to(enc_out_dtype)
                 for g_idx in self._gqa_after_cfc[layer_idx]:
-                    h_gqa = self.event_gqa_blocks[g_idx](h_gqa, cond_emb, event_mask=event_mask)
+                    h_gqa = self.event_gqa_blocks[g_idx](h_gqa, cond_ev, event_mask=event_mask)
                 h_cfc = h_gqa.float() if (layer_idx + 1) < len(self.cfc_stack) else h_gqa
 
         h_out = h_cfc.to(enc_out_dtype)
-        h_out = self.motif_attn(audio_ctx, h_out, event_mask=event_mask)
+        # Strictly causal: motif_attn only attends to j <= i - min_gap (so lane_states[:, j] is strictly in the past)
+        h_out = self.motif_attn(
+            audio_ctx,
+            h_out,
+            event_mask=event_mask,
+            past_actions=lane_states if self.use_action_aware_motif else None,
+            event_time_sec=event_time_sec,
+        )
 
         logits = self.lane_head.forward_train(
             hidden=h_out,
@@ -962,6 +1451,7 @@ class EventCfCDecoder(nn.Module):
             active_ln_mask=active_ln_mask,
             ln_held_sec=ln_held_sec,
             keycount=keycount,
+            phys_feat=phys_feat,
         )
         if return_hidden:
             return logits, h_out
@@ -982,12 +1472,16 @@ class EventCfCDecoder(nn.Module):
         scheduled_sampling_prob: float = 0.0,
         event_time_sec: torch.Tensor | None = None,
         section_ctx: torch.Tensor | None = None,
+        phys_feat: torch.Tensor | None = None,
         ss_logit_bias: torch.Tensor | None = None,
         return_aux: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, dict[str, torch.Tensor]]:
-        """Parallel teacher-forced forward pass (with optional scheduled sampling and continuous TPP NLL)."""
+        """Parallel teacher-forced forward pass (v1/v2 Hawkes & v3 Liquid Metrical Time Head)."""
         bsz, n_len, _ = lane_states.shape
         t_sec = event_time_sec if event_time_sec is not None else (frame_idx.to(torch.float32) / self.fps)
+        cond_ev, ant_cond = self._gather_cond_at_events(
+            cond_emb, t_sec, dt_sec=dt_sec, dt_beats=dt_beats, t_len_frames=enc_out.shape[1]
+        )
         audio_ctx = self._gather_audio_context(
             enc_out,
             frame_idx,
@@ -1010,7 +1504,7 @@ class EventCfCDecoder(nn.Module):
                 ss_logits = self._forward_teacher_forced(
                     enc_out_dtype=enc_out.dtype,
                     audio_ctx=audio_ctx,
-                    cond_emb=cond_emb,
+                    cond_ev=cond_ev,
                     keycount=keycount,
                     dt_sec=dt_sec,
                     dt_beats=dt_beats,
@@ -1020,6 +1514,9 @@ class EventCfCDecoder(nn.Module):
                     ln_held_sec=ln_held_sec,
                     event_mask=event_mask,
                     section_at_ev=section_at_ev,
+                    phys_feat=phys_feat,
+                    anticipatory_cond=ant_cond,
+                    event_time_sec=t_sec,
                 )
                 if ss_logit_bias is not None:
                     ss_logits = ss_logits + ss_logit_bias.to(device=ss_logits.device, dtype=ss_logits.dtype)
@@ -1031,7 +1528,7 @@ class EventCfCDecoder(nn.Module):
         out = self._forward_teacher_forced(
             enc_out_dtype=enc_out.dtype,
             audio_ctx=audio_ctx,
-            cond_emb=cond_emb,
+            cond_ev=cond_ev,
             keycount=keycount,
             dt_sec=dt_sec,
             dt_beats=dt_beats,
@@ -1041,6 +1538,9 @@ class EventCfCDecoder(nn.Module):
             ln_held_sec=ln_held_sec,
             event_mask=event_mask,
             section_at_ev=section_at_ev,
+            phys_feat=phys_feat,
+            anticipatory_cond=ant_cond,
+            event_time_sec=t_sec,
             return_hidden=return_aux,
         )
         if not return_aux:
@@ -1051,19 +1551,38 @@ class EventCfCDecoder(nn.Module):
         if self.use_continuous_time:
             stem_logits = self.stem_focus_head(h_out)
             stem_probs = F.softmax(stem_logits.float(), dim=-1)
-            tpp_nll = self.hawkes_head.compute_nll(
-                h_out=h_out,
-                enc_out=enc_out,
-                event_time_sec=t_sec,
-                lane_states=lane_states,
-                active_ln_mask=active_ln_mask,
-                stem_probs=stem_probs,
-                cond_emb=cond_emb,
-                event_mask=event_mask,
-                fps=self.fps,
-            )
             aux["stem_focus_logits"] = stem_logits
-            aux["tpp_nll"] = tpp_nll
+            if self.timing_head_type == "metrical":
+                m_loss, m_acc = self.metrical_head.compute_loss(
+                    h_out=h_out,
+                    enc_out=enc_out,
+                    event_time_sec=t_sec,
+                    dt_sec=dt_sec,
+                    dt_beats=dt_beats,
+                    lane_states=lane_states,
+                    active_ln_mask=active_ln_mask,
+                    stem_probs=stem_probs,
+                    cond_ev=cond_ev,
+                    event_mask=event_mask,
+                    fps=self.fps,
+                )
+                aux["metrical_time_loss"] = m_loss
+                aux["metrical_slot_acc"] = m_acc
+            else:
+                # Backward-compatible v2 Hawkes expects 2D cond_emb (pool if 3D)
+                cond_2d = cond_emb.mean(dim=1) if cond_emb.ndim == 3 else cond_emb
+                tpp_nll = self.hawkes_head.compute_nll(
+                    h_out=h_out,
+                    enc_out=enc_out,
+                    event_time_sec=t_sec,
+                    lane_states=lane_states,
+                    active_ln_mask=active_ln_mask,
+                    stem_probs=stem_probs,
+                    cond_emb=cond_2d,
+                    event_mask=event_mask,
+                    fps=self.fps,
+                )
+                aux["tpp_nll"] = tpp_nll
         return lane_logits, aux
 
     @torch.no_grad()
@@ -1107,6 +1626,7 @@ class EventCfCDecoder(nn.Module):
         active_ln = torch.zeros(bsz, keycount, device=device, dtype=torch.float32)
         ln_held = torch.zeros(bsz, keycount, device=device, dtype=torch.float32)
         last_hit_ms = [-1e9] * keycount
+        phys_tracker = PhysiologicalStateTracker(keycount=keycount) if self.use_physiological_state else None
 
         hx_list: list[object | None] = [None] * len(self.cfc_stack)
         kv_caches: list[tuple[torch.Tensor, torch.Tensor] | None] = [None] * len(self.event_gqa_blocks)
@@ -1114,11 +1634,37 @@ class EventCfCDecoder(nn.Module):
         out_masks: list[torch.Tensor] = []
         past_audio: list[torch.Tensor] = []
         past_hidden: list[torch.Tensor] = []
+        past_actions_buf: list[torch.Tensor] = []
+        past_times_buf: list[float] = []
 
         for i in range(n_len):
             t_cur_s = t_sec_list[i]
             t_cur_ms = t_cur_s * 1000.0
-            step_cond = cond_emb_fn(t_cur_s) if cond_emb_fn is not None else cond_emb
+            if cond_emb_fn is not None:
+                step_cond = cond_emb_fn(t_cur_s)
+                ant_c = (
+                    torch.cat([cond_emb_fn(t_cur_s + 1.0), cond_emb_fn(t_cur_s + 2.0)], dim=-1).unsqueeze(1)
+                    if self.use_anticipatory_cond
+                    else None
+                )
+            elif cond_emb.ndim == 3:
+                t_one = torch.full((bsz, 1), t_cur_s, device=device, dtype=torch.float32)
+                step_cond_3d, ant_c = self._gather_cond_at_events(
+                    cond_emb, t_one, dt_sec=dt_sec[:, i : i + 1], dt_beats=dt_beats[:, i : i + 1], t_len_frames=enc_out.shape[1]
+                )
+                step_cond = step_cond_3d[:, 0, :]
+            else:
+                step_cond = cond_emb
+                ant_c = torch.cat([step_cond, step_cond], dim=-1).unsqueeze(1) if self.use_anticipatory_cond else None
+
+            phys_i_t: torch.Tensor | None = None
+            if phys_tracker is not None:
+                p_np = phys_tracker.observe(
+                    t_cur_ms,
+                    active_ln[0].detach().cpu().numpy(),
+                    ln_held[0].detach().cpu().numpy(),
+                )
+                phys_i_t = torch.from_numpy(p_np).to(device=device, dtype=enc_out.dtype).unsqueeze(0).expand(bsz, -1)
 
             out_masks.append(active_ln.clone())
             audio_i = audio_ctx_all[:, i : i + 1, :]
@@ -1129,8 +1675,10 @@ class EventCfCDecoder(nn.Module):
                 active_ln_mask=active_ln.unsqueeze(1),
                 ln_held_sec=ln_held.unsqueeze(1),
                 dt_beats=dt_beats[:, i : i + 1],
-                cond_emb=step_cond,
+                cond_ev=step_cond,
                 section_at_ev=sec_i,
+                phys_feat=phys_i_t.unsqueeze(1) if phys_i_t is not None else None,
+                anticipatory_cond=ant_c,
             )
 
             h_cfc = step_in.float()
@@ -1155,12 +1703,12 @@ class EventCfCDecoder(nn.Module):
                     hidden_i=h_pre_motif,
                     past_audio_ctx=torch.stack(past_audio, dim=1),
                     past_hidden=torch.stack(past_hidden, dim=1),
+                    past_actions=torch.stack(past_actions_buf, dim=1) if (self.use_action_aware_motif and past_actions_buf) else None,
+                    cur_time_sec=t_cur_s,
+                    past_times_sec=torch.tensor(past_times_buf, device=device, dtype=torch.float32),
                 )
             else:
                 h_i = self.motif_attn.norm(h_pre_motif)
-
-            past_audio.append(audio_i.squeeze(1))
-            past_hidden.append(h_pre_motif)
 
             blocked_mask = _build_blocked_hit_mask(
                 t_cur_ms,
@@ -1182,11 +1730,19 @@ class EventCfCDecoder(nn.Module):
                 logit_bias=logit_bias,
                 cfg_scale=cfg_scale,
                 blocked_hit_mask=blocked_mask,
+                phys_feat_i=phys_i_t,
             )
             act0 = actions_i[0].tolist()
             for l in range(keycount):
                 if act0[l] in (STATE_TAP, STATE_LN_HEAD):
                     last_hit_ms[l] = t_cur_ms
+            if phys_tracker is not None:
+                phys_tracker.update(t_cur_ms, np.asarray(act0, dtype=np.int64))
+
+            past_audio.append(audio_i.squeeze(1))
+            past_hidden.append(h_pre_motif)
+            past_actions_buf.append(actions_i)
+            past_times_buf.append(t_cur_s)
 
             out_actions.append(actions_i)
             prev_actions = actions_i
@@ -1215,25 +1771,34 @@ class EventCfCDecoder(nn.Module):
         min_event_gap_ms: float = 45.0,
         min_same_lane_gap_ms: float = 0.0,
         cond_emb_fn: Callable[[float], torch.Tensor] | None = None,
+        stage_a_onset_sec: np.ndarray | None = None,
     ) -> dict[str, torch.Tensor]:
-        """Jointly decode continuous timestamps and 4K lane actions via Liquid Neural Hawkes sampling."""
+        """Jointly decode timestamps & 4K actions via Liquid Hawkes (v2) or 48-tick Liquid Metrical Time Head (v3)."""
         if not self.use_continuous_time:
             raise RuntimeError("autoregressive_decode_continuous requires use_continuous_time=True")
 
         bsz = enc_out.shape[0]
         device = enc_out.device
         use_cfg = bsz == 2 and abs(float(cfg_scale) - 1.0) > 1e-4
+        use_metrical = self.timing_head_type == "metrical"
 
-        k_all_f32 = self.hawkes_head.k_proj(enc_out).float()
+        k_all_f32 = (
+            self.metrical_head.k_proj(enc_out).float()
+            if use_metrical
+            else self.hawkes_head.k_proj(enc_out).float()
+        )
         prev_actions = torch.zeros(bsz, keycount, device=device, dtype=torch.long)
         active_ln = torch.zeros(bsz, keycount, device=device, dtype=torch.float32)
         ln_held = torch.zeros(bsz, keycount, device=device, dtype=torch.float32)
         last_hit_ms = [-1e9] * keycount
+        phys_tracker = PhysiologicalStateTracker(keycount=keycount) if self.use_physiological_state else None
 
         hx_list: list[object | None] = [None] * len(self.cfc_stack)
         kv_caches: list[tuple[torch.Tensor, torch.Tensor] | None] = [None] * len(self.event_gqa_blocks)
         past_audio: list[torch.Tensor] = []
         past_hidden: list[torch.Tensor] = []
+        past_actions_buf: list[torch.Tensor] = []
+        past_times_buf: list[float] = []
 
         out_ts_ms: list[int] = []
         out_actions: list[torch.Tensor] = []
@@ -1246,16 +1811,44 @@ class EventCfCDecoder(nn.Module):
             if t_cur >= max_time_sec:
                 break
 
-            step_cond = cond_emb_fn(t_cur) if cond_emb_fn is not None else cond_emb
-            dt_sec_val = max(0.005, min(2.0 if step_idx == 0 else 4.0, t_cur - t_prev))
             beat_len_sec = float(beat_lengths_fn(t_cur)) if callable(beat_lengths_fn) else 0.5
             beat_len_sec = max(0.15, min(2.0, beat_len_sec))
+            dt_sec_val = max(0.005, min(2.0 if step_idx == 0 else 4.0, t_cur - t_prev))
             dt_beats_val = dt_sec_val / beat_len_sec
 
             t_cur_t = torch.full((bsz, 1), t_cur, device=device, dtype=torch.float32)
             dt_sec_t = torch.full((bsz, 1), dt_sec_val, device=device, dtype=torch.float32)
             dt_beats_t = torch.full((bsz, 1), dt_beats_val, device=device, dtype=torch.float32)
             dummy_frame = (t_cur_t * self.fps).long()
+
+            if cond_emb_fn is not None:
+                step_cond = cond_emb_fn(t_cur)
+                ant_c = (
+                    torch.cat(
+                        [cond_emb_fn(t_cur + 2.0 * beat_len_sec), cond_emb_fn(t_cur + 4.0 * beat_len_sec)],
+                        dim=-1,
+                    ).unsqueeze(1)
+                    if self.use_anticipatory_cond
+                    else None
+                )
+            elif cond_emb.ndim == 3:
+                step_cond_3d, ant_c = self._gather_cond_at_events(
+                    cond_emb, t_cur_t, dt_sec=dt_sec_t, dt_beats=dt_beats_t, t_len_frames=enc_out.shape[1]
+                )
+                step_cond = step_cond_3d[:, 0, :]
+            else:
+                step_cond = cond_emb
+                ant_c = torch.cat([step_cond, step_cond], dim=-1).unsqueeze(1) if self.use_anticipatory_cond else None
+
+            t_cur_ms = float(round(t_cur * 1000.0))
+            phys_i_t: torch.Tensor | None = None
+            if phys_tracker is not None:
+                p_np = phys_tracker.observe(
+                    t_cur_ms,
+                    active_ln[0].detach().cpu().numpy(),
+                    ln_held[0].detach().cpu().numpy(),
+                )
+                phys_i_t = torch.from_numpy(p_np).to(device=device, dtype=enc_out.dtype).unsqueeze(0).expand(bsz, -1)
 
             audio_i = self._gather_audio_context(
                 enc_out, dummy_frame, event_time_sec=t_cur_t, dt_sec=dt_sec_t, dt_beats=dt_beats_t
@@ -1271,8 +1864,10 @@ class EventCfCDecoder(nn.Module):
                 active_ln_mask=active_ln.unsqueeze(1),
                 ln_held_sec=ln_held.unsqueeze(1),
                 dt_beats=dt_beats_t,
-                cond_emb=step_cond,
+                cond_ev=step_cond,
                 section_at_ev=sec_i,
+                phys_feat=phys_i_t.unsqueeze(1) if phys_i_t is not None else None,
+                anticipatory_cond=ant_c,
             )
 
             h_cfc = step_in.float()
@@ -1297,14 +1892,13 @@ class EventCfCDecoder(nn.Module):
                     hidden_i=h_pre_motif,
                     past_audio_ctx=torch.stack(past_audio, dim=1),
                     past_hidden=torch.stack(past_hidden, dim=1),
+                    past_actions=torch.stack(past_actions_buf, dim=1) if (self.use_action_aware_motif and past_actions_buf) else None,
+                    cur_time_sec=t_cur,
+                    past_times_sec=torch.tensor(past_times_buf, device=device, dtype=torch.float32),
                 )
             else:
                 h_i = self.motif_attn.norm(h_pre_motif)
 
-            past_audio.append(audio_i.squeeze(1))
-            past_hidden.append(h_pre_motif)
-
-            t_cur_ms = float(round(t_cur * 1000.0))
             blocked_mask = _build_blocked_hit_mask(
                 t_cur_ms,
                 last_hit_ms,
@@ -1325,11 +1919,19 @@ class EventCfCDecoder(nn.Module):
                 logit_bias=logit_bias,
                 cfg_scale=cfg_scale,
                 blocked_hit_mask=blocked_mask,
+                phys_feat_i=phys_i_t,
             )
             act0 = actions_i[0].tolist()
             for l in range(keycount):
                 if act0[l] in (STATE_TAP, STATE_LN_HEAD):
                     last_hit_ms[l] = t_cur_ms
+            if phys_tracker is not None:
+                phys_tracker.update(t_cur_ms, np.asarray(act0, dtype=np.int64))
+
+            past_audio.append(audio_i.squeeze(1))
+            past_hidden.append(h_pre_motif)
+            past_actions_buf.append(actions_i)
+            past_times_buf.append(t_cur)
 
             stem_probs_i = F.softmax(self.stem_focus_head(h_i).float(), dim=-1)
             stem_out_row = stem_probs_i[0]
@@ -1341,20 +1943,38 @@ class EventCfCDecoder(nn.Module):
             prev_actions = actions_i[:1].expand(bsz, -1) if use_cfg else actions_i
 
             step_min_sec = max(0.005, float(min_event_gap_ms) / 1000.0, beat_len_sec / 12.0 if min_event_gap_ms > 0 else 0.005)
-            t_next = self.hawkes_head.sample_next_time_sec(
-                h_i=h_i,
-                cur_lanes_i=actions_i,
-                cur_active_ln_i=active_ln,
-                stem_probs_i=stem_probs_i,
-                cond_emb=step_cond,
-                k_all_f32=k_all_f32,
-                t_cur_sec=t_cur,
-                max_time_sec=max_time_sec,
-                fps=self.fps,
-                cfg_scale=cfg_scale,
-                time_temperature=time_temperature,
-                min_step_sec=step_min_sec,
-            )
+            if use_metrical:
+                t_next = self.metrical_head.sample_next_time_sec(
+                    h_i=h_i,
+                    cur_lanes_i=actions_i,
+                    cur_active_ln_i=active_ln,
+                    stem_probs_i=stem_probs_i,
+                    cond_i=step_cond,
+                    k_all=k_all_f32,
+                    t_cur_sec=t_cur,
+                    beat_len_sec=beat_len_sec,
+                    max_time_sec=max_time_sec,
+                    fps=self.fps,
+                    cfg_scale=cfg_scale,
+                    time_temperature=time_temperature,
+                    min_step_sec=step_min_sec,
+                    stage_a_onset_sec=stage_a_onset_sec,
+                )
+            else:
+                t_next = self.hawkes_head.sample_next_time_sec(
+                    h_i=h_i,
+                    cur_lanes_i=actions_i,
+                    cur_active_ln_i=active_ln,
+                    stem_probs_i=stem_probs_i,
+                    cond_emb=step_cond,
+                    k_all_f32=k_all_f32,
+                    t_cur_sec=t_cur,
+                    max_time_sec=max_time_sec,
+                    fps=self.fps,
+                    cfg_scale=cfg_scale,
+                    time_temperature=time_temperature,
+                    min_step_sec=step_min_sec,
+                )
             if t_next is None:
                 break
 

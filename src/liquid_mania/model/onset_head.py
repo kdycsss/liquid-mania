@@ -15,11 +15,19 @@ from .encoder import RMSNorm
 
 
 class OnsetSVHead(nn.Module):
-    """Predict 100Hz onset/beat/downbeat logits, note density, continuous log-SV, local diff, and optional section heads."""
+    """Predict 100Hz onset/beat/downbeat logits, density, log-SV, local diff, section & Sunny 5-axis heads."""
 
-    def __init__(self, d_model: int, d_cond: int, dropout: float = 0.1, use_section_heads: bool = False) -> None:
+    def __init__(
+        self,
+        d_model: int,
+        d_cond: int,
+        dropout: float = 0.1,
+        use_section_heads: bool = False,
+        use_sunny_heads: bool = False,
+    ) -> None:
         super().__init__()
         self.use_section_heads = bool(use_section_heads)
+        self.use_sunny_heads = bool(use_sunny_heads)
         self.norm = RMSNorm(d_model)
         self.film = FiLM(d_cond, d_model)
         self.hidden = nn.Sequential(
@@ -36,6 +44,9 @@ class OnsetSVHead(nn.Module):
         if self.use_section_heads:
             self.section_energy_proj = nn.Linear(d_model // 2, 1)
             self.section_boundary_proj = nn.Linear(d_model // 2, 1)
+        if self.use_sunny_heads:
+            # 6 channels: [log1p(J), log1p(X), log1p(P), A, log1p(R), D/10]
+            self.sunny_phys_proj = nn.Linear(d_model // 2, 6)
 
     def forward(self, enc_out: torch.Tensor, cond_emb: torch.Tensor) -> dict[str, torch.Tensor]:
         h = self.film(self.norm(enc_out), cond_emb)
@@ -51,6 +62,12 @@ class OnsetSVHead(nn.Module):
         if self.use_section_heads:
             out["section_energy_pred"] = torch.sigmoid(self.section_energy_proj(h).squeeze(-1))
             out["section_boundary_logits"] = self.section_boundary_proj(h).squeeze(-1)
+        if self.use_sunny_heads:
+            raw_s = self.sunny_phys_proj(h)
+            # Channels 0,1,2,4,5 are non-negative (softplus); channel 3 (A_bar) in (0, 2)
+            sp = F.softplus(raw_s)
+            a_ch = 2.0 * torch.sigmoid(raw_s[..., 3:4])
+            out["sunny_phys_pred"] = torch.cat([sp[..., :3], a_ch, sp[..., 4:]], dim=-1)
         return out
 
 

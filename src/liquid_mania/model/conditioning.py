@@ -1,16 +1,22 @@
-"""Conditioning encoder and zero-delta FiLM modulation layers."""
+"""Conditioning encoder and zero-delta FiLM modulation layers (2D global & 3D time-varying)."""
 
 from __future__ import annotations
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 
 class ConditionEncoder(nn.Module):
-    """Encode continuous 57-dim chart controls + discrete keycount into cond_emb."""
+    """Encode continuous 57-dim (v1/v2) or 74-dim (v3) chart controls + discrete keycount.
+
+    Supports both global 2D `(B, cond_dim) -> (B, d_cond)` and time-varying 3D
+    `(B, L, cond_dim) -> (B, L, d_cond)` controls seamlessly.
+    """
 
     def __init__(self, cond_dim: int = 57, max_keycount: int = 10, d_cond: int = 128) -> None:
         super().__init__()
+        self.cond_dim = int(cond_dim)
         self.max_keycount = max_keycount
         self.keycount_emb = nn.Embedding(max_keycount + 1, d_cond // 2)
         self.cont_mlp = nn.Sequential(
@@ -28,11 +34,17 @@ class ConditionEncoder(nn.Module):
         k_clamped = keycount.clamp(min=1, max=self.max_keycount).long()
         k_emb = self.keycount_emb(k_clamped)
         c_emb = self.cont_mlp(cond_vec)
+        if cond_vec.ndim == 3:
+            k_emb = k_emb.unsqueeze(1).expand(-1, cond_vec.shape[1], -1)
         return self.out_proj(torch.cat([c_emb, k_emb], dim=-1))
 
 
 class FiLM(nn.Module):
-    """Feature-wise Linear Modulation initialized to identity: x * (1 + scale) + shift."""
+    """Feature-wise Linear Modulation initialized to identity: x * (1 + scale) + shift.
+
+    Supports both global `(B, d_cond)` and time-varying `(B, L, d_cond)` conditioning;
+    if `L != x.shape[1]`, linearly interpolates `cond_emb` along the time dimension.
+    """
 
     def __init__(self, d_cond: int, d_hidden: int) -> None:
         super().__init__()
@@ -41,7 +53,15 @@ class FiLM(nn.Module):
         nn.init.zeros_(self.proj.bias)
 
     def forward(self, x: torch.Tensor, cond_emb: torch.Tensor) -> torch.Tensor:
-        scale, shift = self.proj(cond_emb).chunk(2, dim=-1)
+        c = cond_emb
+        if c.ndim == 3 and x.ndim == 3 and c.shape[1] != x.shape[1]:
+            c = F.interpolate(
+                c.transpose(1, 2).float(),
+                size=x.shape[1],
+                mode="linear",
+                align_corners=False,
+            ).transpose(1, 2).to(x.dtype)
+        scale, shift = self.proj(c).chunk(2, dim=-1)
         while scale.ndim < x.ndim:
             scale = scale.unsqueeze(1)
             shift = shift.unsqueeze(1)

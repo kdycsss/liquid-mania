@@ -18,16 +18,24 @@ from .losses import LiquidManiaLoss
 
 
 class ModelEMA:
-    """Exponential Moving Average of model weights for smoother validation and inference."""
+    """Exponential Moving Average of model weights with optional step warmup."""
 
-    def __init__(self, model: torch.nn.Module, decay: float = 0.999) -> None:
+    def __init__(self, model: torch.nn.Module, decay: float = 0.999, warmup_steps: int = 0) -> None:
         self.decay = decay
+        self.warmup_steps = max(0, int(warmup_steps))
+        self.num_updates = 0
         self.module = copy.deepcopy(model).eval()
         for p in self.module.parameters():
             p.requires_grad_(False)
 
     @torch.no_grad()
     def update(self, model: torch.nn.Module) -> None:
+        self.num_updates += 1
+        if self.warmup_steps > 0 and self.num_updates <= self.warmup_steps:
+            eff_decay = min(self.decay, (1.0 + self.num_updates) / (10.0 + self.num_updates))
+        else:
+            eff_decay = self.decay
+
         ema_fp: list[torch.Tensor] = []
         cur_fp: list[torch.Tensor] = []
         ema_nonfp: list[torch.Tensor] = []
@@ -45,10 +53,10 @@ class ModelEMA:
         cur_bufs = [b.detach() for b in model.buffers()]
 
         if hasattr(torch, "_foreach_lerp_") and ema_fp:
-            torch._foreach_lerp_(ema_fp, cur_fp, 1.0 - self.decay)
+            torch._foreach_lerp_(ema_fp, cur_fp, 1.0 - eff_decay)
         else:
             for e_t, c_t in zip(ema_fp, cur_fp):
-                e_t.lerp_(c_t, 1.0 - self.decay)
+                e_t.lerp_(c_t, 1.0 - eff_decay)
 
         copy_dst = ema_nonfp + ema_bufs
         copy_src = cur_nonfp + cur_bufs
@@ -86,7 +94,11 @@ class Trainer:
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
 
-        self.ema = ModelEMA(self.model, decay=self.tcfg.ema_decay) if self.tcfg.ema_decay > 0.0 else None
+        self.ema = (
+            ModelEMA(self.model, decay=self.tcfg.ema_decay, warmup_steps=self.tcfg.ema_warmup_steps)
+            if self.tcfg.ema_decay > 0.0
+            else None
+        )
         if self.tcfg.grad_checkpoint_encoder and hasattr(self.model, "encoder"):
             self.model.encoder.grad_checkpoint = True
             self.model.encoder.grad_checkpoint_layers = self.tcfg.grad_checkpoint_encoder_layers
@@ -215,6 +227,7 @@ class Trainer:
                     scheduled_sampling_prob=scheduled_sampling_prob,
                     event_time_sec=batch.get("event_time_sec"),
                     timing_in=batch.get("timing_in"),
+                    phys_feat=batch.get("phys_feat"),
                     ss_logit_bias=ss_bias,
                 )
                 loss, step_tensors = self._compute_loss_tensors(outputs, batch)
@@ -234,6 +247,21 @@ class Trainer:
             if (step + 1) % accum == 0 or (step + 1) == total_loader_steps:
                 if self.scaler.is_enabled():
                     self.scaler.unscale_(self.optimizer)
+                if self.tcfg.log_grad_norms and (self.global_step == 0 or (self.global_step + 1) % 50 == 0):
+                    with torch.no_grad():
+                        gn: dict[str, float] = {}
+                        for mod_name in ("encoder", "onset_head", "decoder"):
+                            mod = getattr(self.model, mod_name, None)
+                            if mod is None:
+                                continue
+                            sq = sum(
+                                float(p.grad.detach().float().pow(2).sum().item())
+                                for p in mod.parameters()
+                                if p.grad is not None
+                            )
+                            gn[mod_name] = math.sqrt(max(0.0, sq))
+                        for k_gn, v_gn in gn.items():
+                            step_tensors[f"grad_norm_{k_gn}"] = torch.tensor(v_gn, device=self.device, dtype=torch.float32)
                 total_norm = torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.tcfg.grad_clip)
                 if not torch.isfinite(total_norm):
                     print(
@@ -304,6 +332,7 @@ class Trainer:
                     event_mask=batch["event_mask"],
                     event_time_sec=batch.get("event_time_sec"),
                     timing_in=batch.get("timing_in"),
+                    phys_feat=batch.get("phys_feat"),
                 )
                 _, step_tensors = self._compute_loss_tensors(outputs, batch)
             for k, v in step_tensors.items():

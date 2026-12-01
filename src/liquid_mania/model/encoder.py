@@ -186,6 +186,90 @@ class SparseGQABlock(nn.Module):
         return x
 
 
+class AcousticEnricher(nn.Module):
+    """Parameter-free online +12D acoustic enricher for Pitch Relevance (PR) & 4-stem energy contrast.
+
+    Derives 12 musicological channels directly from 128-dim or 192-dim 4-stem features
+    with zero shard reprocessing:
+      [0]  normalized spectral centroid (pitch height)
+      [1]  first temporal derivative of spectral centroid (pitch contour -> PR)
+      [2]  spectral spread / bandwidth
+      [3]  total mel energy
+      [4]  mel energy temporal derivative (rise/drop)
+      [5]  chroma tonality / peak sharpness
+      [6]  global onset flux mean
+      [7]  global onset flux temporal derivative
+      [8:12] normalized 4-stem energy ratios (drums, bass, vocals, other)
+    """
+
+    OUT_EXTRA_DIM: int = 12
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.register_buffer("mel_bins", torch.linspace(0.0, 1.0, 80, dtype=torch.float32), persistent=False)
+
+    def forward(self, audio_feat: torch.Tensor) -> torch.Tensor:
+        x = audio_feat.float()
+        bsz, t_len, d_in = x.shape
+        mel = x[..., : min(80, d_in)]
+        # Shift mel to positive weights via softmax-like exp or rectified positive energy
+        mel_w = F.softplus(mel)
+        w_sum = mel_w.sum(dim=-1, keepdim=True).clamp(min=1e-4)
+        p_mel = mel_w / w_sum
+        bins = self.mel_bins[: mel.shape[-1]].to(device=x.device, dtype=torch.float32).view(1, 1, -1)
+
+        centroid = (p_mel * bins).sum(dim=-1)  # (B, T) in [0, 1]
+        d_cent = torch.zeros_like(centroid)
+        if t_len > 1:
+            d_cent[:, 1:] = (centroid[:, 1:] - centroid[:, :-1]).clamp(-1.0, 1.0) * 5.0
+
+        spread = ((p_mel * ((bins - centroid.unsqueeze(-1)) ** 2)).sum(dim=-1).clamp(min=0.0)).sqrt()
+        energy = mel.mean(dim=-1).clamp(-5.0, 5.0) * 0.25
+        d_energy = torch.zeros_like(energy)
+        if t_len > 1:
+            d_energy[:, 1:] = (energy[:, 1:] - energy[:, :-1]).clamp(-2.0, 2.0)
+
+        if d_in >= 104:
+            chroma = F.softplus(x[..., 80:104])
+            c_max = chroma.max(dim=-1).values
+            c_mean = chroma.mean(dim=-1).clamp(min=1e-4)
+            tonality = ((c_max / c_mean) - 1.0).clamp(0.0, 5.0) * 0.25
+        else:
+            tonality = torch.zeros_like(centroid)
+
+        if d_in >= 128:
+            flux = x[..., 104:128].mean(dim=-1).clamp(-5.0, 5.0) * 0.5
+        else:
+            flux = torch.zeros_like(centroid)
+        d_flux = torch.zeros_like(flux)
+        if t_len > 1:
+            d_flux[:, 1:] = (flux[:, 1:] - flux[:, :-1]).clamp(-2.0, 2.0)
+
+        if d_in >= 192:
+            # 4 stems x 16 dims ([0:8] mel, [8:16] flux) starting at index 128
+            s_e = torch.stack(
+                [
+                    F.softplus(x[..., 128:136]).mean(dim=-1),
+                    F.softplus(x[..., 144:152]).mean(dim=-1),
+                    F.softplus(x[..., 160:168]).mean(dim=-1),
+                    F.softplus(x[..., 176:184]).mean(dim=-1),
+                ],
+                dim=-1,
+            )
+            stem_ratios = s_e / s_e.sum(dim=-1, keepdim=True).clamp(min=1e-4)
+        else:
+            stem_ratios = torch.full((bsz, t_len, 4), 0.25, device=x.device, dtype=torch.float32)
+
+        extra = torch.cat(
+            [
+                torch.stack([centroid, d_cent, spread, energy, d_energy, tonality, flux, d_flux], dim=-1),
+                stem_ratios,
+            ],
+            dim=-1,
+        ).to(audio_feat.dtype)
+        return torch.cat([audio_feat, extra], dim=-1)
+
+
 class HybridLiquidEncoder(nn.Module):
     """Bidirectional LFM2-style Conv Backbone + optional Macro BiCfC + 16x Downsampled Sparse RoPE-GQA."""
 
@@ -205,18 +289,33 @@ class HybridLiquidEncoder(nn.Module):
         grad_checkpoint: bool = False,
         grad_checkpoint_layers: int | None = None,
         use_timing_input: bool = False,
+        timing_in_dim: int = 3,
+        use_acoustic_enricher: bool = False,
         encoder_bicfc: bool = False,
+        encoder_macro_type: str = "gqa_only",
     ) -> None:
         super().__init__()
         self.downsample_factor = downsample_factor
         self.grad_checkpoint = bool(grad_checkpoint)
         self.grad_checkpoint_layers = grad_checkpoint_layers
         self.use_timing_input = bool(use_timing_input)
-        self.encoder_bicfc = bool(encoder_bicfc)
+        self.timing_in_dim = int(timing_in_dim)
+        self.use_acoustic_enricher = bool(use_acoustic_enricher)
+        # Preserve backward compat: encoder_bicfc=True activates "bicfc" unless explicitly beat_bicfc
+        macro_t = str(encoder_macro_type or "gqa_only").strip().lower()
+        if encoder_bicfc and macro_t == "gqa_only":
+            macro_t = "bicfc"
+        self.encoder_macro_type = macro_t
+        self.encoder_bicfc = macro_t in ("bicfc", "beat_bicfc")
         self._compiled_conv_blocks: Any = None
         dilations = conv_dilations or [2**i for i in range(n_conv_layers)]
 
-        in_dim = audio_dim + (3 if self.use_timing_input else 0)
+        self.enricher = AcousticEnricher() if self.use_acoustic_enricher else None
+        in_dim = (
+            audio_dim
+            + (AcousticEnricher.OUT_EXTRA_DIM if self.use_acoustic_enricher else 0)
+            + (self.timing_in_dim if self.use_timing_input else 0)
+        )
         self.stem_proj = nn.Linear(in_dim, d_model)
         self.stem_conv = nn.Conv1d(d_model, d_model, kernel_size=5, padding=2, groups=d_model)
         self.stem_norm = RMSNorm(d_model)
@@ -297,13 +396,17 @@ class HybridLiquidEncoder(nn.Module):
         self,
         global_feat: torch.Tensor,
         ds_mask: torch.Tensor | None,
+        ds_timespan: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Run bidirectional continuous-time CfC along the 16x macro sequence."""
         bsz, t_ds, d_model = global_feat.shape
         if t_ds == 0:
             return global_feat
         orig_dtype = global_feat.dtype
-        ts = torch.full((bsz, t_ds, d_model), 0.16, device=global_feat.device, dtype=torch.float32)
+        if ds_timespan is not None:
+            ts = ds_timespan.clamp(0.04, 2.0).unsqueeze(-1).expand(bsz, t_ds, d_model).float()
+        else:
+            ts = torch.full((bsz, t_ds, d_model), 0.16, device=global_feat.device, dtype=torch.float32)
 
         def _run_cfc(mod: CfC, seq: torch.Tensor) -> torch.Tensor:
             if can_use_fast_cfc(mod):
@@ -343,14 +446,25 @@ class HybridLiquidEncoder(nn.Module):
         timing_in: torch.Tensor | None = None,
     ) -> torch.Tensor:
         bsz, seq_len, _ = audio_feat.shape
+        x_audio = self.enricher(audio_feat) if self.enricher is not None else audio_feat
         if self.use_timing_input:
+            t_dim = self.timing_in_dim
             if timing_in is None:
-                t_feat = torch.zeros(bsz, seq_len, 3, device=audio_feat.device, dtype=audio_feat.dtype)
+                t_feat = torch.zeros(bsz, seq_len, t_dim, device=audio_feat.device, dtype=audio_feat.dtype)
             else:
-                t_feat = timing_in[:, :seq_len, :3].to(device=audio_feat.device, dtype=audio_feat.dtype)
-            proj_in = torch.cat([audio_feat, t_feat], dim=-1)
+                t_raw = timing_in[:, :seq_len].to(device=audio_feat.device, dtype=audio_feat.dtype)
+                if t_raw.shape[-1] == t_dim:
+                    t_feat = t_raw
+                elif t_raw.shape[-1] > t_dim:
+                    t_feat = t_raw[..., :t_dim]
+                else:
+                    pad_t = torch.zeros(
+                        bsz, seq_len, t_dim - t_raw.shape[-1], device=audio_feat.device, dtype=audio_feat.dtype
+                    )
+                    t_feat = torch.cat([t_raw, pad_t], dim=-1)
+            proj_in = torch.cat([x_audio, t_feat], dim=-1)
         else:
-            proj_in = audio_feat
+            proj_in = x_audio
 
         x = self.stem_proj(proj_in)
         x = x + self.stem_conv(x.transpose(1, 2)).transpose(1, 2)
@@ -393,7 +507,19 @@ class HybridLiquidEncoder(nn.Module):
             ds_mask = torch.ones(bsz, 1, device=audio_feat.device, dtype=torch.bool)
 
         if self.encoder_bicfc:
-            global_feat = self._forward_macro_bicfc(global_feat, ds_mask)
+            ds_ts = None
+            if self.encoder_macro_type == "beat_bicfc" and timing_in is not None and timing_in.shape[-1] >= 11:
+                # Convert tempo channel timing_in[..., 10] = log(bpm/120) -> beats per 160ms macro token
+                log_bpm_rel = timing_in[:, :seq_len, 10].float()
+                bpm_cur = 120.0 * torch.exp(log_bpm_rel.clamp(-2.0, 2.0))
+                beats_per_token = (float(ds) / 100.0) * (bpm_cur / 60.0)
+                ds_ts = F.interpolate(
+                    beats_per_token.unsqueeze(1),
+                    size=global_feat.shape[1],
+                    mode="linear",
+                    align_corners=False,
+                ).squeeze(1)
+            global_feat = self._forward_macro_bicfc(global_feat, ds_mask, ds_timespan=ds_ts)
 
         for gqa in self.gqa_blocks:
             global_feat = gqa(global_feat, ds_mask)

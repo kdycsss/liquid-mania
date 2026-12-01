@@ -1,0 +1,78 @@
+# Liquid-Mania v3 Colab Ultra Training Config (RTX PRO 6000 96GB / H100 / A100-80G)
+# Zero L4 compromises: full-song 360s (36000 frames / 5000 events), full RAM preload, no encoder checkpointing.
+
+train:
+  seed: 42
+  epochs: 35
+  batch_size: 24
+  grad_accum_steps: 1
+  lr: 0.0003
+  min_lr: 0.00001
+  weight_decay: 0.02
+  warmup_steps: 500
+  grad_clip: 1.0
+  amp_dtype: "bf16"
+  grad_checkpoint_encoder: false
+  grad_checkpoint_encoder_layers: 0
+  compile_encoder: true
+
+  # Data & Sidecar v3 (zero Demucs reprocessing for existing 12,736 shards)
+  preload_all_shards: true
+  use_v3_sampler: true
+  mode_targets:
+    RC: 0.45
+    HB: 0.45
+    LN: 0.10
+  max_oversample_cap: 3.5
+
+  # Augmentations (preserve PR polarity on mirror, drop Dan on time stretch)
+  mirror_aug_prob: 0.50
+  cond_dropout_prob: 0.20
+  frame_jitter_prob: 0.0
+  spec_augment_prob: 0.25
+  time_stretch_prob: 0.20
+  timing_input_dropout_prob: 0.25
+  sharp_onset_sigma: 0.6
+  onset_focal_alpha: 0.55
+  compute_section_and_stem_targets: true
+
+  # Full-song context (no 180s / 2500-event truncation!)
+  max_frames: 36000
+  max_events: 5000
+  num_workers: 4
+  cache_shards: 256
+  save_every_epochs: 1
+  val_every_epochs: 1
+
+  # Stability & diagnostics
+  ema_decay: 0.999
+  ema_warmup_steps: 300
+  scheduled_sampling_prob: 0.15
+  label_smoothing: 0.03
+  sv_loss_active_only: true
+  log_grad_norms: true
+
+  # Calibrated class weights (neutral 1.0 eliminates logit distortion at inference)
+  empty_class_weight: 1.0
+  ln_head_class_weight: 1.0
+  ln_tail_class_weight: 1.0
+
+  loss_weights:
+    onset: 1.0
+    onset_count: 0.15
+    density: 0.30
+    sv: 0.25
+    beat: 0.45
+    downbeat: 0.45
+    local_diff: 0.40
+    sunny_phys: 0.40
+    lane: 1.0
+    tpp: 0.0
+    metrical_time: 1.0
+    anti_bullet: 0.25
+    chord_size: 0.15
+    hand_balance: 0.15
+    section_energy: 0.50
+    section_boundary: 0.40
+    stem_focus: 0.35
+    stem_consistency: 0.25

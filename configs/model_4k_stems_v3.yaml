@@ -1,0 +1,58 @@
+# Liquid-Mania v3 Model Architecture (4K Stems + Grid-Anchored 48-tick Metrical LNN)
+# Default: M-Tier (~34M params, peak inference VRAM < 2.0 GB on T4/8GB laptop GPU).
+# Optional L-Tier (~56M params, peak inference VRAM ~2.3 GB): set d_model: 512, d_cfc: 512, d_cond: 160.
+
+protocol:
+  protocol_version: "v3"
+  sample_rate: 24000
+  hop_length: 240
+  n_fft: 1024
+  n_mels: 80
+  n_chroma_bands: 24
+  n_flux_bands: 24
+  use_stems: true
+  audio_dim: 192
+  cond_dim: 74
+  onset_sigma_frames: 0.6
+  min_dt_sec: 0.005
+  max_dt_sec: 4.0
+
+model:
+  max_keycount: 4
+  d_cond: 128
+  d_model: 384
+  n_conv_layers: 6
+  conv_dilations: [1, 2, 4, 8, 16, 32]
+  conv_kernel_size: 5
+  downsample_factor: 8
+  use_timing_input: true
+  timing_in_dim: 12
+  use_acoustic_enricher: true
+  encoder_bicfc: false
+  encoder_macro_type: "beat_bicfc"   # Ablate in Tuning A: gqa_only | bicfc | beat_bicfc
+  use_section_heads: true
+  use_sunny_heads: true
+  n_gqa_layers: 6
+  n_heads: 8
+  n_kv_heads: 2
+  d_cfc: 384
+  cfc_layers: 2
+  cfc_mixed_memory: true
+  use_continuous_time: true
+  timing_head_type: "metrical"       # v3 Grid-Anchored 48-tick Liquid Metrical Time Head (58 classes)
+  use_physiological_state: true      # Causal Sunny + Interlude 4-finger physiological tracker
+  use_anticipatory_cond: true        # Anticipatory cond(t+2b / t+4b) phrase lookahead
+  use_action_aware_motif: true       # Action-Aware time-gated Motif attention
+  lookahead_offsets: [-15, 0, 5, 15, 40, 100]
+  beat_lookahead_offsets: [0.25, 0.5, 1.0, 2.0]
+  event_gqa_layers: 4
+  event_gqa_heads: 8
+  event_gqa_kv_heads: 2
+  motif_top_k: 8
+  motif_min_gap: 16
+  motif_min_gap_sec: 3.5             # Prevents local adjacent-bar loop collapse
+  motif_heads: 4
+  d_lane_ar: 128
+  hawkes_dim: 64
+  hawkes_quad_points: 16
+  dropout: 0.10

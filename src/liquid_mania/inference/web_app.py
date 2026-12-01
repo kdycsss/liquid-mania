@@ -67,6 +67,10 @@ def create_app(engine: InferenceEngine) -> FastAPI:
 
         try:
             params["dan"] = parse_dan_value(params.get("dan"))
+            if params.get("rc_dan") not in (None, ""):
+                params["rc_dan"] = parse_dan_value(params.get("rc_dan"))
+            if params.get("ln_dan") not in (None, ""):
+                params["ln_dan"] = parse_dan_value(params.get("ln_dan"))
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 

@@ -4,14 +4,15 @@
 
 ---
 
-## V1 vs V2 架构演进
+## V1 → V2 → V3 架构演进
 
-- **V1（离散两阶段：`configs/model_4k_stems.yaml`, `11.85M`）**：Stage A 从 100Hz Onset 曲线离散切分事件位置 → Stage B 沿选定点自回归生成列动作。
-- **V2（M 档连续时间架构：`configs/model_4k_stems_v2.yaml`, `30,152,162` 参数）**：
-  - **不再依赖 Stage A 离散切点**，统一在连续时间轴上由 **神经霍克斯点过程（`LiquidHawkesTimeHead`）** 边采样亚毫秒事件间隔边推进 **双时间尺度 CfC**（Layer 0 物理时间 `dt_sec` + Layer 1 拍子时间 `dt_beats`）与列自回归。
-  - **宏观结构 + 节拍上下文注入**：Encoder 引入 `16×` 降采样上的双向 `BiCfC`（`encoder_bicfc=True`）、`timing_in`（节拍/强拍曲线随机 dropout 注入）、段落能量/边界预测头（`section_energy` / `section_boundary`）。
-  - **段落内 4-Stem 踩音一致性**：Decoder 显式建模每步踩音主导乐器分布（Vocals / Drums / Bass / Other），配合**边界门控对称 KL 一致性损失**（段落内保持主乐器连贯，遇到段落边界允许自然切换）。
-  - **连续线性声学前瞻 + CFG**：支持物理帧 + 拍子相对偏移混合前瞻（`[-15,0,5,15,40,100]` 帧 + `[0.25,0.5,1.0,2.0]` 拍），推理支持 **Classifier-Free Guidance (`cfg_scale`)** 与 `time_temperature`。
+- **V3（Grid-Anchored 48-tick Metrical LNN + Sunny Rebirth 物理驱动：`configs/model_4k_stems_v3.yaml` + `configs/train_colab_ultra_v3.yaml`）**：
+  - **第一性原理物理引擎**：内置纯 Python/NumPy 矢量化 **Sunny Star Rating Rebirth** 五轴（`J / X / P / A / R` + `S / T / D`）+ **Interlude 双半衰期疲劳**（`1.575s Burst / 60s Stamina`）与 `±750ms Variety`，与 MMA JS 参考误差 `MAE = 0.000006*`（`~20ms/谱`）。
+  - **数据纯净与双段位标尺**：4 层联合 **Vibro 100% 清除**（Etterna MinaCalc 0.72.3 WASM + MMA Longjack + 豁免词元数据 + 物理防线），分离独立 **RC 段位（2–Theta-）** 与 **LN 段位（1–18，强化 HB LN 10–14.5）**，统一 `RC / HB / LN` 三模式，实现 `RC 45% : HB 45% : LN 10%` 倒 U 重采样（`≤ 3.5×` 上限）及零重跑 Demucs 的 `v3_sidecar.pt` 动态条件加载。
+  - **48-tick 网格锚定液态时间头与因果四指生理状态**：58 类 **`LiquidMetricalTimeHead`**（56 细分槽 + `BREAK_JUMP` + `EOS`）取代无界 Hawkes 积分；`AcousticEnricher (+12D)` + 12 通道多谐波节拍相位 + `74D` 动态 3D 条件与 `Anticipatory cond(t+2b/4b)` 前瞻 + 因果四指生理追踪器（训练/推理零漂移）+ 时间门控动作感知 `CausalMotifAttention (≥3.5s)`。
+  - **三阶段 Ultra 训练与反作弊 GRPO**：面向 **Colab Ultra（PRO 6000 96GB / H100 / A100-80G）** 全曲 360s/5000 事件无截断预训 → Core+Clean 精调 → **Stage 3 Critic-Free GRPO**（严格依据 `ChartGenEval` 排除原始困惑度与自相似防作弊），推理侧峰值显存 `< 2.5 GB`，支持 **Quality Autoguidance (Core vs Low)**、**Best-of-N Sunny 重排**、`smart_multi` 恒速多 BPM 补偿及一键 **「清除模型产出的 SV 效果」**。
+- **V2（M 档连续时间架构：`configs/model_4k_stems_v2.yaml`, `30.15M` 参数）**：`LiquidHawkesTimeHead` 连续时间点过程 + `BiCfC` + 4-Stem 一致性。
+- **V1（离散两阶段：`configs/model_4k_stems.yaml`, `11.85M` 参数）**：Stage A 100Hz Onset 切点 → Stage B Event-CfC 列自回归。
 
 ---
 
@@ -107,9 +108,10 @@ liquid-mania-web \
 ```
 打开 `http://127.0.0.1:7860` 即可使用（若无内置环境可直接运行 `python scripts/run_web_ui.py`）。
 
-### 3. Google Colab 一键推理 & 训练笔记本
-- **云端推理**：直接使用 [`notebooks/inference_colab.ipynb`](notebooks/inference_colab.ipynb)（支持扫描 Drive 中的 `checkpoints_v2`/`checkpoints`、Colab 表单全参生成、密度图可视化、备份至 Drive 与自动下载 `.osz`，并支持 Cell 5 在 Colab 窗口拉起完整 Web Studio）。
-- **云端预处理与 L4 训练**：使用 [`notebooks/pipeline_colab_l4.ipynb`](notebooks/pipeline_colab_l4.ipynb)（`MODEL_VERSION = "v2"` 自动读取既有 `shards_4k_stems` 分片训练 M 档模型并存至 `checkpoints_v2`）。
+### 3. Google Colab 一键推理 & Ultra v3 训练笔记本
+- **Ultra v3 训练（推荐）**：使用 [`notebooks/train_colab_ultra_v3.ipynb`](notebooks/train_colab_ultra_v3.ipynb)（面向 RTX PRO 6000 96GB / H100 / A100-80G，零重跑 Demucs 复用已有分片 + `v3_sidecar.pt`，完整包含 `Tuning A` → `Stage 1 (35ep)` → `Stage 2 Core (13ep)` → `Stage 3 Critic-Free GRPO (6ep)` → `Tuning B` → `Gate 3`）。
+- **云端推理**：直接使用 [`notebooks/inference_colab.ipynb`](notebooks/inference_colab.ipynb)（自动扫描 `checkpoints_v3`/`checkpoints_v2`/`checkpoints`，支持双段位 `RC_DAN`/`LN_DAN`、`STRIP_MODEL_SV`、`smart_multi`、`Quality Autoguidance`、`Best-of-N Sunny 重排` 与 Sunny $D(s)$ 呼吸曲线可视化）。
+- **旧版 L4 训练**：[`notebooks/pipeline_colab_l4.ipynb`](notebooks/pipeline_colab_l4.ipynb)（兼容 V2/V1）。
 
 ### 4. CLI 命令行推理
 

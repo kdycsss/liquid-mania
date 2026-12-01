@@ -1,0 +1,396 @@
+"""Stage 3 Critic-Free GRPO Alignment for Liquid-Mania v3.
+
+Follows ChartGenEval (arXiv:2607.12857, Fig. 3) anti-reward-hacking principles:
+  - STRICTLY EXCLUDES raw LM perplexity and raw self-similarity from rewards (prevents
+    template memorization and loop collapse).
+  - Optimizes strictly first-principles Sunny Rebirth physics + ChartGenEval middle-80%
+    human typicality bands (4-gram entropy/repetition, Reciprocity, Interlude Variety),
+    non-jack <85ms bullet avoidance, L/R hand balance, and Run-Head Onset Support,
+    regularized by token-level KL divergence against the frozen Stage 2 reference policy.
+"""
+
+from __future__ import annotations
+
+from collections import Counter, defaultdict
+import copy
+import math
+from typing import Any, Mapping, Sequence
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+from ..protocol.schema import STATE_EMPTY, STATE_LN_HEAD, STATE_LN_TAIL, STATE_TAP
+from ..protocol.state_machine import apply_legality_mask
+from ..protocol.sunny_rebirth import compute_sunny_from_events
+
+
+def typicality_band_score(value: float, p10: float, p90: float) -> float:
+    """ChartGenEval Eq. (1): s(x) = 1 / (1 + d(x)^2) relative to human 10th-90th band."""
+    width = max(1e-4, float(p90) - float(p10))
+    if p10 <= value <= p90:
+        return 1.0
+    if value < p10:
+        d = (p10 - value) / width
+    else:
+        d = (value - p90) / width
+    return 1.0 / (1.0 + d * d)
+
+
+def compute_playability_reward(
+    timestamps_ms: np.ndarray,
+    lane_states: np.ndarray,
+    *,
+    target_sunny_sr: float | None = None,
+    target_ln_ratio: float | None = None,
+    target_is_jack: bool = False,
+    onset_flux_100hz: np.ndarray | None = None,
+    dominant_bpm: float = 140.0,
+    human_band: Mapping[str, Mapping[str, float]] | None = None,
+    keycount: int = 4,
+) -> tuple[float, dict[str, float]]:
+    """Compute anti-hack composite playability reward in [-2, +2] from first principles."""
+    ts = np.asarray(timestamps_ms, dtype=np.float64)
+    ls = np.asarray(lane_states, dtype=np.int64)
+    if ts.size < 16 or ls.size == 0:
+        return -1.5, {"empty_penalty": -1.5}
+
+    # 1. First-principles Sunny Rebirth physics & Interlude Variety
+    sunny = compute_sunny_from_events(ts, ls, keycount=keycount, od=8.0, with_interlude=True)
+    if sunny.total_notes < 16:
+        return -1.5, {"empty_penalty": -1.5}
+
+    parts: dict[str, float] = {}
+
+    # 1a. Target Sunny SR alignment
+    if target_sunny_sr is not None and target_sunny_sr > 0.5:
+        sr_err = abs(sunny.star_rating - float(target_sunny_sr))
+        parts["r_sunny_sr"] = float(math.exp(-((sr_err / 0.65) ** 2)))
+    else:
+        parts["r_sunny_sr"] = 0.5
+
+    # 1b. Target LN ratio alignment
+    if target_ln_ratio is not None:
+        lr_err = abs(sunny.ln_ratio - float(target_ln_ratio))
+        parts["r_ln_ratio"] = float(math.exp(-((lr_err / 0.15) ** 2)))
+    else:
+        parts["r_ln_ratio"] = 0.5
+
+    # 2. Hard feasibility penalties (non-jack <85ms bullets, micro-LN <40ms, loop collapse)
+    hits = (ls == STATE_TAP) | (ls == STATE_LN_HEAD)
+    last_hit = [-1e9] * keycount
+    open_ln = [-1.0] * keycount
+    bullets = 0
+    total_hits = 0
+    micro_lns = 0
+    total_lns = 0
+    l_hits = 0
+    r_hits = 0
+    row_masks: list[int] = []
+    row_times: list[float] = []
+
+    for i in range(ts.size):
+        t = float(ts[i])
+        mask = 0
+        for k in range(keycount):
+            st = int(ls[i, k])
+            if st == STATE_TAP or st == STATE_LN_HEAD:
+                mask |= (1 << k)
+                total_hits += 1
+                if k < keycount // 2:
+                    l_hits += 1
+                else:
+                    r_hits += 1
+                if (t - last_hit[k]) < 85.0:
+                    bullets += 1
+                last_hit[k] = t
+                if st == STATE_LN_HEAD:
+                    open_ln[k] = t
+            elif st == STATE_LN_TAIL and open_ln[k] >= 0.0:
+                total_lns += 1
+                if (t - open_ln[k]) < 40.0:
+                    micro_lns += 1
+                open_ln[k] = -1.0
+        if mask > 0:
+            row_masks.append(mask)
+            row_times.append(t)
+
+    bullet_rate = bullets / float(max(1, total_hits))
+    bullet_tol = 0.08 if target_is_jack else 0.005
+    parts["p_bullet"] = -2.0 * max(0.0, bullet_rate - bullet_tol)
+
+    micro_ln_rate = micro_lns / float(max(1, total_lns)) if total_lns > 0 else 0.0
+    parts["p_micro_ln"] = -1.5 * max(0.0, micro_ln_rate - 0.01)
+
+    hand_imb = abs(l_hits - r_hits) / float(max(1, total_hits))
+    parts["r_hand_bal"] = float(math.exp(-((max(0.0, hand_imb - 0.015) / 0.04) ** 2)))
+
+    # 3. Anti-Loop-Collapse check (ICMR 2026: L=16, R=4 consecutive repeats)
+    loop_collapse = 0.0
+    if len(row_masks) >= 64:
+        for L in (8, 12, 16):
+            streak = 0
+            for i in range(L, len(row_masks) - L + 1, L):
+                if row_masks[i : i + L] == row_masks[i - L : i]:
+                    streak += 1
+                    if streak >= 3:
+                        loop_collapse = 1.0
+                        break
+                else:
+                    streak = 0
+            if loop_collapse > 0:
+                break
+    parts["p_loop_collapse"] = -1.5 * loop_collapse
+
+    # 4. ChartGenEval 4-gram 10-90% typicality band (NOT raw perplexity / NOT raw self-similarity!)
+    band = human_band or {}
+    if len(row_masks) >= 8:
+        grams = [tuple(row_masks[i : i + 4]) for i in range(len(row_masks) - 3)]
+        cnt = Counter(grams)
+        probs = np.array([c / float(len(grams)) for c in cnt.values()], dtype=np.float64)
+        ent = float(-np.sum(probs * np.log2(np.maximum(probs, 1e-12))))
+        b_ent = band.get("gram4_entropy", {"p10": 4.2, "p90": 7.8})
+        parts["r_gram4_band"] = typicality_band_score(ent, b_ent["p10"], b_ent["p90"])
+    else:
+        parts["r_gram4_band"] = 0.3
+
+    # 5. Interlude Variety typicality band
+    var_v = sunny.interlude.mean_variety if sunny.interlude is not None else 0.0
+    b_var = band.get("interlude_variety", {"p10": 2.5, "p90": 9.0})
+    parts["r_variety_band"] = typicality_band_score(var_v, b_var["p10"], b_var["p90"])
+
+    # 6. Reciprocity (non-adjacent 2-bar motif return within human typicality band)
+    bar2_ms = 8.0 * (60000.0 / max(40.0, float(dominant_bpm)))
+    reciprocity = 0.0
+    if len(row_masks) >= 32 and bar2_ms > 500.0:
+        t0 = row_times[0]
+        phrases: dict[int, set[tuple[int, ...]]] = defaultdict(set)
+        for i in range(len(row_masks) - 3):
+            phrases[int((row_times[i] - t0) // bar2_ms)].add(tuple(row_masks[i : i + 4]))
+        p_keys = sorted(k for k, s in phrases.items() if len(s) >= 4)
+        bests = []
+        for ka in p_keys:
+            sa = phrases[ka]
+            best = 0.0
+            for kb in p_keys:
+                if abs(ka - kb) < 2:
+                    continue
+                sb = phrases[kb]
+                inter = len(sa & sb)
+                if inter > 0:
+                    j = inter / float(len(sa | sb))
+                    if j > best:
+                        best = j
+            bests.append(best)
+        reciprocity = float(np.mean(bests)) if bests else 0.0
+    b_rec = band.get("reciprocity", {"p10": 0.05, "p90": 0.45})
+    parts["r_reciprocity"] = typicality_band_score(reciprocity, b_rec["p10"], b_rec["p90"])
+
+    # 7. Run-Head Onset Support (optional audio flux alignment at phrase starts)
+    if onset_flux_100hz is not None and len(onset_flux_100hz) > 10 and len(row_times) >= 4:
+        flux = np.asarray(onset_flux_100hz, dtype=np.float32)
+        f_mean = float(np.mean(flux))
+        f_std = max(1e-4, float(np.std(flux)))
+        # Run heads: rows preceded by gap >= 180ms
+        head_z = []
+        for i, rt in enumerate(row_times):
+            if i == 0 or (rt - row_times[i - 1]) >= 180.0:
+                fi = min(len(flux) - 1, max(0, int(round(rt / 10.0))))
+                lo = max(0, fi - 2)
+                hi = min(len(flux), fi + 3)
+                peak = float(np.max(flux[lo:hi]))
+                head_z.append((peak - f_mean) / f_std)
+        if head_z:
+            mean_z = float(np.mean(head_z))
+            parts["r_run_head_onset"] = float(1.0 / (1.0 + math.exp(-1.5 * mean_z)))
+        else:
+            parts["r_run_head_onset"] = 0.5
+    else:
+        parts["r_run_head_onset"] = 0.5
+
+    reward = (
+        0.25 * parts["r_sunny_sr"]
+        + 0.15 * parts["r_ln_ratio"]
+        + 0.15 * parts["r_hand_bal"]
+        + 0.15 * parts["r_gram4_band"]
+        + 0.10 * parts["r_variety_band"]
+        + 0.10 * parts["r_reciprocity"]
+        + 0.10 * parts["r_run_head_onset"]
+        + parts["p_bullet"]
+        + parts["p_micro_ln"]
+        + parts["p_loop_collapse"]
+    )
+    return float(reward), parts
+
+
+def critic_free_grpo_step(
+    policy_model: torch.nn.Module,
+    ref_model: torch.nn.Module,
+    optimizer: torch.optim.Optimizer,
+    audio_feat: torch.Tensor,
+    cond_vec: torch.Tensor,
+    *,
+    keycount: int = 4,
+    group_size: int = 4,
+    kl_beta: float = 0.04,
+    clip_eps: float = 0.2,
+    temperature: float = 0.9,
+    time_temperature: float = 0.5,
+    target_sunny_sr: float | None = None,
+    target_ln_ratio: float | None = None,
+    human_band: Mapping[str, Mapping[str, float]] | None = None,
+    grad_clip: float = 1.0,
+) -> dict[str, float]:
+    """Perform one Critic-Free Group Relative Policy Optimization (GRPO) step on a song.
+
+    Samples `group_size` complete charts under the current policy, scores them with
+    anti-hack Sunny+ChartGenEval rewards, normalizes group-relative advantages
+    `A_g = (r_g - mean(r)) / (std(r) + 1e-4)`, and updates policy lane log-probs with
+    KL regularization against the frozen Stage 2 reference checkpoint.
+    """
+    device = next(policy_model.parameters()).device
+    audio_dev = audio_feat.to(device=device, dtype=torch.float32)
+    cond_dev = cond_vec.to(device=device, dtype=torch.float32)
+    if audio_dev.ndim == 2:
+        audio_dev = audio_dev.unsqueeze(0)
+    if cond_dev.ndim == 1:
+        cond_dev = cond_dev.unsqueeze(0)
+
+    # Extract 100Hz global onset flux proxy for Run-Head Onset Support
+    flux_100 = (
+        audio_dev[0, :, 104:128].mean(dim=-1).detach().cpu().numpy()
+        if audio_dev.shape[-1] >= 128
+        else None
+    )
+
+    rollouts: list[dict[str, Any]] = []
+    rewards: list[float] = []
+    policy_model.eval()
+    with torch.no_grad():
+        for _ in range(max(2, int(group_size))):
+            gen = policy_model.generate_from_features(
+                audio_feat=audio_dev[0],
+                cond_vec=cond_dev[0] if cond_dev.ndim == 2 else cond_dev,
+                keycount=keycount,
+                temperature=temperature,
+                time_temperature=time_temperature,
+                cfg_scale=1.0,
+                snap_divisor=0,
+            )
+            ts = gen["timestamps_ms"].cpu().numpy()
+            ls = gen["lane_states"].cpu().numpy()
+            r, _ = compute_playability_reward(
+                ts,
+                ls,
+                target_sunny_sr=target_sunny_sr,
+                target_ln_ratio=target_ln_ratio,
+                onset_flux_100hz=flux_100,
+                human_band=human_band,
+                keycount=keycount,
+            )
+            rollouts.append(gen)
+            rewards.append(r)
+
+    r_arr = np.array(rewards, dtype=np.float64)
+    r_mean = float(np.mean(r_arr))
+    r_std = float(np.std(r_arr))
+    if r_std < 1e-5:
+        return {"grpo_loss": 0.0, "reward_mean": r_mean, "reward_std": r_std, "kl_mean": 0.0}
+    advantages = [(r - r_mean) / (r_std + 1e-4) for r in rewards]
+
+    policy_model.train()
+    ref_model.eval()
+    optimizer.zero_grad(set_to_none=True)
+
+    total_loss = torch.zeros((), device=device, dtype=torch.float32)
+    total_kl = 0.0
+    valid_g = 0
+    fps = float(getattr(getattr(policy_model, "pcfg", None), "fps", 100.0))
+
+    for gen, adv in zip(rollouts, advantages):
+        ts_t = gen["timestamps_ms"].to(device=device, dtype=torch.float32)
+        ls_t = gen["lane_states"].to(device=device, dtype=torch.long)
+        alm_t = gen["active_ln_mask"].to(device=device, dtype=torch.float32)
+        if ts_t.numel() < 4:
+            continue
+
+        t_sec = (ts_t / 1000.0).unsqueeze(0)
+        f_idx = torch.round(t_sec * fps).long().clamp(0, max(0, audio_dev.shape[1] - 1))
+        dt_sec = torch.ones_like(t_sec) * 0.1
+        if ts_t.numel() > 1:
+            dt_sec[:, 1:] = ((ts_t[1:] - ts_t[:-1]) / 1000.0).clamp(0.005, 4.0)
+        dt_beats = dt_sec * 2.0  # approximate 120bpm beats if redlines unused
+        ln_held = torch.zeros_like(alm_t).unsqueeze(0)
+        ev_mask = torch.ones(1, ts_t.numel(), device=device, dtype=torch.bool)
+        fr_mask = torch.ones(1, audio_dev.shape[1], device=device, dtype=torch.bool)
+        k_t = torch.tensor([keycount], device=device, dtype=torch.long)
+
+        out_pol = policy_model(
+            audio_feat=audio_dev,
+            frame_mask=fr_mask,
+            cond_vec=cond_dev,
+            keycount=k_t,
+            frame_idx=f_idx,
+            dt_sec=dt_sec,
+            dt_beats=dt_beats,
+            lane_states=ls_t.unsqueeze(0),
+            active_ln_mask=alm_t.unsqueeze(0),
+            ln_held_sec=ln_held,
+            event_mask=ev_mask,
+            event_time_sec=t_sec,
+        )
+        with torch.no_grad():
+            out_ref = ref_model(
+                audio_feat=audio_dev,
+                frame_mask=fr_mask,
+                cond_vec=cond_dev,
+                keycount=k_t,
+                frame_idx=f_idx,
+                dt_sec=dt_sec,
+                dt_beats=dt_beats,
+                lane_states=ls_t.unsqueeze(0),
+                active_ln_mask=alm_t.unsqueeze(0),
+                ln_held_sec=ln_held,
+                event_mask=ev_mask,
+                event_time_sec=t_sec,
+            )
+
+        pol_logits = apply_legality_mask(out_pol["lane_logits"].float(), alm_t.unsqueeze(0))
+        ref_logits = apply_legality_mask(out_ref["lane_logits"].float(), alm_t.unsqueeze(0))
+
+        log_p = F.log_softmax(pol_logits, dim=-1)
+        log_q = F.log_softmax(ref_logits, dim=-1)
+        p_prob = log_p.exp()
+
+        # Gather action log-probs
+        act_idx = ls_t.unsqueeze(0).unsqueeze(-1)
+        lp_act = torch.gather(log_p, -1, act_idx).squeeze(-1)
+        lq_act = torch.gather(log_q, -1, act_idx).squeeze(-1)
+
+        ratio = torch.exp((lp_act - lq_act.detach()).clamp(-4.0, 4.0))
+        adv_t = torch.tensor(float(adv), device=device, dtype=torch.float32)
+        surr1 = ratio * adv_t
+        surr2 = ratio.clamp(1.0 - clip_eps, 1.0 + clip_eps) * adv_t
+        pg_loss = -torch.minimum(surr1, surr2).mean()
+
+        # Token-level KL(policy || ref)
+        kl = (p_prob * (log_p - log_q)).sum(dim=-1).clamp(min=0.0).mean()
+        total_loss = total_loss + pg_loss + float(kl_beta) * kl
+        total_kl += float(kl.detach().item())
+        valid_g += 1
+
+    if valid_g == 0:
+        return {"grpo_loss": 0.0, "reward_mean": r_mean, "reward_std": r_std, "kl_mean": 0.0}
+
+    loss_avg = total_loss / float(valid_g)
+    loss_avg.backward()
+    torch.nn.utils.clip_grad_norm_(policy_model.parameters(), grad_clip)
+    optimizer.step()
+    optimizer.zero_grad(set_to_none=True)
+
+    return {
+        "grpo_loss": float(loss_avg.detach().item()),
+        "reward_mean": r_mean,
+        "reward_std": r_std,
+        "kl_mean": total_kl / float(valid_g),
+    }

@@ -19,6 +19,7 @@ from ..config import ProtocolConfig
 from ..protocol.audio_features import AudioFeatureExtractor, quantize_audio_int8
 from ..protocol.events import beatmap_to_events
 from ..protocol.osu_parser import parse_osu_file
+from ..protocol.pattern_taxonomy_v3 import detect_vibro_4layer, detect_vibro_metadata
 from ..protocol.state_machine import validate_event_sequence
 
 E_INDEXER_EXE = Path(r"E:\liquid_mania_4k_shards\_bin\LazerIndex.exe")
@@ -46,6 +47,16 @@ DEFAULT_MMA_BRIDGE = (
 
 BEAJK_RE = re.compile(r"beajek|baejek", re.I)
 LN_TOKEN_RE = re.compile(r"(?:^|[^a-z])ln(?:[^a-z]|$)", re.I)
+SINGLE_SONG_LN_PACK_RE = re.compile(
+    r"beajek|baejek|hylotl|nayeonie|felt\s*ln|\[full\s*ln\]|ln\s*pack|ln\s*master|"
+    r"ln\s*dan\s*(?:practice|courses?.*map\s*pack)|ln\s*practice\s*pack|"
+    r"dan[\s\-_]*tech\s*&\s*hybrid",
+    re.I,
+)
+MARATHON_COURSE_RE = re.compile(
+    r"\bmarathon\b|full\s*course|段位联考|全段位|compilation|\bmedley\b",
+    re.I,
+)
 DAN_PRACTICE_RE = re.compile(
     r"\bdan\b|dan\s*~|\bdan-|reform|\bmarathon\b|practice\s*pack|training\s*part|段位",
     re.I,
@@ -65,9 +76,38 @@ def is_beajek_ln_pack(title: str, version: str, creator: str) -> bool:
     return bool(BEAJK_RE.search(who) and LN_TOKEN_RE.search(f"{title} {version}"))
 
 
-def is_excluded_dan_or_practice(title: str, version: str, creator: str) -> bool:
-    """Exclude Dan/marathon/non-LN-Beajek practice packs while whitelisting Beajek LN."""
+def is_whitelisted_ln_pack(
+    title: str,
+    version: str,
+    creator: str,
+    duration_sec: float | None = None,
+) -> bool:
+    """Whitelist high-value single-song LN/HB packs (BUG-C fix) while excluding multi-song marathons."""
     if is_beajek_ln_pack(title, version, creator):
+        return True
+    haystack = f"{title} {version} {creator}"
+    if MARATHON_COURSE_RE.search(haystack):
+        return False
+    if duration_sec is not None and duration_sec > 360.0:
+        return False
+    if re.search(r"dan[\s\-_]*tech\s*&\s*hybrid", haystack, re.I):
+        return True
+    if SINGLE_SONG_LN_PACK_RE.search(haystack) and LN_TOKEN_RE.search(f"{title} {version}"):
+        # Exclude multi-song Dan exams explicitly titled "Dan ~" or "Reform"
+        if re.search(r"dan\s*~|\breform\b", haystack, re.I):
+            return False
+        return True
+    return False
+
+
+def is_excluded_dan_or_practice(
+    title: str,
+    version: str,
+    creator: str,
+    duration_sec: float | None = None,
+) -> bool:
+    """Exclude Dan exams, marathons, and non-LN practice packs while whitelisting single-song LN packs."""
+    if is_whitelisted_ln_pack(title, version, creator, duration_sec=duration_sec):
         return False
     who = f"{creator} {title}"
     if BEAJK_RE.search(who) and BEAJK_PACK_RE.search(f"{title} {version}"):
@@ -164,6 +204,8 @@ def run_mma_batch(
                         "beatmap_id": str(e.get("beatmap_id", "")),
                         "osu_hash": str(e.get("osu_hash", "")),
                         "osu_path": str(files_dir / e["osu_rel_path"]),
+                        "title": str(e.get("title", "")),
+                        "version": str(e.get("version", "")),
                     },
                     ensure_ascii=False,
                 )
@@ -285,8 +327,13 @@ def clean_and_shard_4k(
         title = str(entry.get("title", ""))
         version = str(entry.get("version", ""))
         creator = str(entry.get("creator", ""))
+        dur_sec = float(entry.get("length_ms", 0.0)) / 1000.0
 
-        if is_excluded_dan_or_practice(title, version, creator):
+        if detect_vibro_metadata(title, version, creator):
+            skip_reasons["filtered_vibro_metadata"] += 1
+            continue
+
+        if is_excluded_dan_or_practice(title, version, creator, duration_sec=dur_sec):
             skip_reasons["excluded_dan_or_practice"] += 1
             continue
 
@@ -306,7 +353,6 @@ def clean_and_shard_4k(
         if sr > cfg.max_star_rating:
             high_sr_ln_candidates += 1
 
-        dur_sec = float(entry.get("length_ms", 0.0)) / 1000.0
         if dur_sec < cfg.min_duration_sec or dur_sec > cfg.max_duration_sec:
             skip_reasons["filtered_duration"] += 1
             continue
@@ -316,7 +362,7 @@ def clean_and_shard_4k(
             skip_reasons["empty_audio_hash"] += 1
             continue
 
-        is_bln = is_beajek_ln_pack(title, version, creator)
+        is_bln = is_whitelisted_ln_pack(title, version, creator, duration_sec=dur_sec)
         is_tourn = detect_tournament_trait(title, version, creator)
         if is_bln:
             beajek_ln_count += 1
@@ -428,6 +474,20 @@ def clean_and_shard_4k(
             bid = str(entry.get("beatmap_id", ""))
             osu_h = str(entry.get("osu_hash", ""))
             mma_m = (mma_metrics_map.get(osu_h) if osu_h else None) or mma_metrics_map.get(bid)
+
+            # 4-Layer Joint Vibro Clearing (100% exclusion from train & val)
+            is_vibro, vibro_reasons = detect_vibro_4layer(
+                title=str(entry.get("title", "")),
+                version=str(entry.get("version", "")),
+                creator=str(entry.get("creator", "")),
+                mma_metrics=mma_m,
+                notes=bmap.notes,
+                keycount=bmap.keycount,
+            )
+            if is_vibro:
+                skip_reasons[f"filtered_vibro_{vibro_reasons[0]}"] += 1
+                continue
+
             traits = {
                 "tournament": bool(entry.get("_is_tournament", False)),
                 "ln_practice": bool(entry.get("_is_beajek_ln", False)),

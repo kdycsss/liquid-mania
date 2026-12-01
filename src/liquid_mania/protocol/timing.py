@@ -276,6 +276,136 @@ def _refine_peak_subframe(probs: np.ndarray, idx: int) -> float:
     return float(idx) + delta
 
 
+def apply_constant_scroll_compensation(
+    timing_points: Sequence[TimingPoint],
+    duration_ms: float | None = None,
+) -> list[TimingPoint]:
+    """Maintain 100% constant visual scroll speed across genuine multi-BPM redlines.
+
+    - Single-BPM charts (or redlines within 0.5 BPM of dominant BPM): emits redline(s) with 0 greenlines.
+    - Multi-BPM charts: computes duration-weighted dominant BPM (`BPM_dom`) and attaches a compensating
+      inherited greenline (`SV_i = BPM_dom / BPM_i`) immediately at each redline where `|SV_i - 1| > 1e-3`.
+    """
+    redlines = sorted(
+        (tp for tp in timing_points if tp.uninherited and tp.beat_length > 0),
+        key=lambda tp: tp.time_ms,
+    )
+    if not redlines:
+        return list(timing_points)
+
+    # Deduplicate/collapse nearly identical consecutive redlines (< 0.5 BPM diff)
+    bpms = [60000.0 / float(tp.beat_length) for tp in redlines]
+    if len(redlines) == 1 or (max(bpms) - min(bpms)) <= 0.5:
+        return list(redlines)
+
+    # Duration-weighted dominant BPM
+    end_ms = float(duration_ms) if (duration_ms is not None and duration_ms > redlines[-1].time_ms) else (redlines[-1].time_ms + 30_000.0)
+    bpm_dur: dict[float, float] = {}
+    for i, tp in enumerate(redlines):
+        nxt = redlines[i + 1].time_ms if i + 1 < len(redlines) else end_ms
+        seg_ms = max(0.0, float(nxt) - float(tp.time_ms))
+        b_key = round(60000.0 / float(tp.beat_length), 2)
+        bpm_dur[b_key] = bpm_dur.get(b_key, 0.0) + seg_ms
+    dom_bpm = max(bpm_dur.items(), key=lambda kv: kv[1])[0] if bpm_dur else bpms[0]
+
+    out: list[TimingPoint] = []
+    for tp in redlines:
+        out.append(tp)
+        local_bpm = 60000.0 / float(tp.beat_length)
+        sv_mult = max(0.1, min(10.0, float(dom_bpm) / max(1.0, local_bpm)))
+        if abs(sv_mult - 1.0) > 1e-3:
+            out.append(
+                TimingPoint(
+                    time_ms=round(float(tp.time_ms), 2),
+                    beat_length=round(-100.0 / sv_mult, 6),
+                    meter=int(tp.meter),
+                    uninherited=False,
+                )
+            )
+    return out
+
+
+def strip_model_sv_points(
+    timing_points: Sequence[TimingPoint],
+    duration_ms: float | None = None,
+    preserve_bpm_compensation: bool = True,
+) -> list[TimingPoint]:
+    """Strip all model-generated visual SV greenlines while optionally preserving multi-BPM constant scroll."""
+    redlines = sorted(
+        (tp for tp in timing_points if tp.uninherited and tp.beat_length > 0),
+        key=lambda tp: tp.time_ms,
+    )
+    if not redlines:
+        return []
+    if preserve_bpm_compensation:
+        return apply_constant_scroll_compensation(redlines, duration_ms=duration_ms)
+    return redlines
+
+
+def beats_to_smart_multi_timing_points(
+    beat_times_sec: Sequence[float] | np.ndarray,
+    downbeat_times_sec: Sequence[float] | np.ndarray | None = None,
+    default_bpm: float = 120.0,
+    bpm_change_threshold: float = 5.0,
+    min_bpm: float = 40.0,
+    max_bpm: float = 360.0,
+    min_secondary_share: float = 0.10,
+    duration_ms: float | None = None,
+) -> tuple[list[TimingPoint], bool]:
+    """v3 `smart_multi` timing resolver: constant-BPM single redline when steady, compensated multi-BPM when genuine.
+
+    Returns `(timing_points, is_multi_bpm)`.
+    """
+    dyn = beats_to_timing_points(
+        beat_times_sec=beat_times_sec,
+        downbeat_times_sec=downbeat_times_sec,
+        default_bpm=default_bpm,
+        bpm_change_threshold=bpm_change_threshold,
+        min_bpm=min_bpm,
+        max_bpm=max_bpm,
+        constant_bpm=False,
+    )
+    redlines = [tp for tp in dyn if tp.uninherited and tp.beat_length > 0]
+    if len(redlines) <= 1:
+        const_tps = beats_to_timing_points(
+            beat_times_sec=beat_times_sec,
+            downbeat_times_sec=downbeat_times_sec,
+            default_bpm=default_bpm,
+            min_bpm=min_bpm,
+            max_bpm=max_bpm,
+            constant_bpm=True,
+        )
+        return const_tps, False
+
+    # Check if secondary BPM segments cover >= min_secondary_share and differ by >= 4%
+    beats_arr = np.asarray(beat_times_sec, dtype=np.float64)
+    end_ms = float(duration_ms) if duration_ms is not None else (
+        (float(np.max(beats_arr)) * 1000.0 + 2000.0) if beats_arr.size > 0 else (redlines[-1].time_ms + 30_000.0)
+    )
+    total_dur = max(1.0, end_ms - float(redlines[0].time_ms))
+    bpm_dur: dict[int, float] = {}
+    for i, tp in enumerate(redlines):
+        nxt = redlines[i + 1].time_ms if i + 1 < len(redlines) else end_ms
+        b_round = int(round(60000.0 / float(tp.beat_length)))
+        bpm_dur[b_round] = bpm_dur.get(b_round, 0.0) + max(0.0, float(nxt) - float(tp.time_ms))
+    dom_b, dom_d = max(bpm_dur.items(), key=lambda kv: kv[1])
+    sec_d = sum(d for b, d in bpm_dur.items() if abs(b - dom_b) / max(1.0, float(dom_b)) >= 0.035)
+
+    if (sec_d / total_dur) < float(min_secondary_share):
+        const_tps = beats_to_timing_points(
+            beat_times_sec=beat_times_sec,
+            downbeat_times_sec=downbeat_times_sec,
+            default_bpm=default_bpm,
+            min_bpm=min_bpm,
+            max_bpm=max_bpm,
+            constant_bpm=True,
+        )
+        return const_tps, False
+
+    compensated = apply_constant_scroll_compensation(redlines, duration_ms=end_ms)
+    return compensated, True
+
+
 def estimate_timing_from_logits(
     beat_logits: torch.Tensor | np.ndarray,
     downbeat_logits: torch.Tensor | None = None,

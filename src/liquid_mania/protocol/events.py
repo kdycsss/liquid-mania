@@ -11,13 +11,22 @@ import torch
 from ..config import ProtocolConfig
 from .schema import (
     COND_DIM_V11,
+    COND_DIM_V3,
     COND_GROUPS,
+    COND_GROUPS_V3,
     CORE_PATTERN_NAMES,
+    METRICAL_BREAK_CLASS,
+    METRICAL_EOS_CLASS,
+    METRICAL_SLOT_TICKS,
+    METRICAL_TICKS_PER_BEAT,
     MODE_TAG_NAMES,
+    MODE_TAG_V3_NAMES,
+    SKILL_10D_NAMES,
     STATE_EMPTY,
     STATE_LN_HEAD,
     STATE_LN_TAIL,
     STATE_TAP,
+    SUBTYPE_20D_NAMES,
     SUBTYPE_PATTERN_NAMES,
     SV_MODE_NAMES,
     ConditionVector,
@@ -26,7 +35,62 @@ from .schema import (
     ManiaBeatmap,
     ManiaNote,
     TimingPoint,
+    physiological_feat_dim,
 )
+
+
+def compute_dominant_bpm(timing_points: list[TimingPoint], duration_ms: float | None = None) -> float:
+    """Return duration-weighted dominant BPM across uninherited redlines."""
+    redlines = sorted(
+        (tp for tp in timing_points if tp.uninherited and tp.beat_length > 0),
+        key=lambda tp: tp.time_ms,
+    )
+    if not redlines:
+        return 120.0
+    if len(redlines) == 1:
+        return float(60000.0 / redlines[0].beat_length)
+
+    end_ms = float(duration_ms) if (duration_ms is not None and duration_ms > 0) else (redlines[-1].time_ms + 30_000.0)
+    end_ms = max(end_ms, redlines[-1].time_ms + 1.0)
+    bpm_weights: dict[float, float] = {}
+    for i, tp in enumerate(redlines):
+        seg_start = max(0.0, float(tp.time_ms))
+        seg_end = float(redlines[i + 1].time_ms) if i + 1 < len(redlines) else end_ms
+        dur = max(0.0, seg_end - seg_start)
+        if dur <= 0.0:
+            continue
+        bpm = round(60000.0 / float(tp.beat_length), 2)
+        bpm_weights[bpm] = bpm_weights.get(bpm, 0.0) + dur
+    if not bpm_weights:
+        return float(60000.0 / redlines[0].beat_length)
+    return float(max(bpm_weights.items(), key=lambda kv: kv[1])[0])
+
+
+def detect_multi_bpm(
+    timing_points: list[TimingPoint],
+    duration_ms: float | None = None,
+    rel_threshold: float = 0.015,
+    min_segment_ms: float = 1500.0,
+) -> bool:
+    """Return True when the song has genuine multi-BPM sections differing by >1.5%."""
+    redlines = sorted(
+        (tp for tp in timing_points if tp.uninherited and tp.beat_length > 0),
+        key=lambda tp: tp.time_ms,
+    )
+    if len(redlines) < 2:
+        return False
+    end_ms = float(duration_ms) if (duration_ms is not None and duration_ms > 0) else (redlines[-1].time_ms + 10_000.0)
+    sig_bpms: list[float] = []
+    for i, tp in enumerate(redlines):
+        seg_start = max(0.0, float(tp.time_ms))
+        seg_end = float(redlines[i + 1].time_ms) if i + 1 < len(redlines) else end_ms
+        if (seg_end - seg_start) >= min_segment_ms:
+            sig_bpms.append(60000.0 / float(tp.beat_length))
+    if len(sig_bpms) < 2:
+        return False
+    b_min = min(sig_bpms)
+    b_max = max(sig_bpms)
+    return (b_max - b_min) / max(b_min, 1e-6) > rel_threshold
 
 
 def _compute_bpm_at_times(timing_points: list[TimingPoint], timestamps_ms: np.ndarray) -> np.ndarray:
@@ -43,16 +107,38 @@ def _compute_bpm_at_times(timing_points: list[TimingPoint], timestamps_ms: np.nd
 
 
 def _compute_sv_curve(timing_points: list[TimingPoint], num_frames: int, fps: float) -> torch.Tensor:
-    """Compute piecewise-constant log(sv_multiplier) curve at 100Hz."""
-    sv_log = np.zeros(num_frames, dtype=np.float32)
+    """Compute effective visual scroll velocity log-ratio curve at 100Hz (BUG-B fix).
+
+    In osu!mania, visual scroll speed is proportional to `BPM(t) * sv_mult(t)`.
+    A multi-BPM song with BPM-compensating greenlines (`sv_mult = BPM_base / BPM(t)`)
+    maintains constant visual scroll speed and therefore produces `sv_log == 0.0`
+    everywhere rather than false SV spikes.
+    """
+    if num_frames <= 0:
+        return torch.zeros(0, dtype=torch.float32)
+
     sorted_tps = sorted(timing_points, key=lambda tp: (tp.time_ms, 0 if tp.uninherited else 1))
+    redlines = [tp for tp in sorted_tps if tp.uninherited and tp.beat_length > 0]
+    init_bpm = float(60000.0 / redlines[0].beat_length) if redlines else 120.0
+
+    bpm_curve = np.full(num_frames, init_bpm, dtype=np.float64)
+    sv_mult_curve = np.ones(num_frames, dtype=np.float64)
     for tp in sorted_tps:
-        frame = int(np.clip(round(tp.time_ms * fps / 1000.0), 0, max(0, num_frames - 1)))
-        if tp.uninherited:
-            sv_log[frame:] = 0.0
-        elif tp.beat_length < 0:
-            sv_mult = max(0.1, min(10.0, -100.0 / tp.beat_length))
-            sv_log[frame:] = math.log(sv_mult)
+        frame = int(np.clip(round(tp.time_ms * fps / 1000.0), 0, num_frames - 1))
+        if tp.uninherited and tp.beat_length > 0:
+            bpm_curve[frame:] = 60000.0 / float(tp.beat_length)
+            sv_mult_curve[frame:] = 1.0
+        elif not tp.uninherited and tp.beat_length < 0:
+            sv_mult = max(0.1, min(10.0, -100.0 / float(tp.beat_length)))
+            sv_mult_curve[frame:] = sv_mult
+
+    eff_speed = np.maximum(1e-3, bpm_curve * sv_mult_curve)
+    # Normalize against median effective visual scroll speed so constant-scroll
+    # multi-BPM compensation maps cleanly to 0.0 everywhere.
+    baseline = float(np.median(eff_speed))
+    sv_log = np.log(np.clip(eff_speed / max(baseline, 1e-3), 0.1, 10.0)).astype(np.float32)
+    # Suppress tiny floating-point rounding residuals (<0.5% speed diff from integer ms rounding)
+    sv_log[np.abs(sv_log) < 0.005] = 0.0
     return torch.from_numpy(sv_log)
 
 
@@ -580,3 +666,398 @@ def mirror_event_sequence(seq: EventSequence) -> EventSequence:
         active_ln_mask=torch.flip(seq.active_ln_mask, dims=[-1]),
         ln_held_sec=torch.flip(seq.ln_held_sec, dims=[-1]),
     )
+
+
+# ---------------------------------------------------------------------------
+# Protocol v3: 74-dim Dual-Dan Conditions, 12-ch Metrical Phase, 48-tick Lattice,
+# and Sunny + Interlude Causal Four-Finger Physiological State Tracker
+# ---------------------------------------------------------------------------
+
+_METRICAL_SLOTS_NP = np.array(METRICAL_SLOT_TICKS, dtype=np.float32)
+
+
+def build_condition_vector_v3(
+    keycount: int = 4,
+    *,
+    osu_sr: float | None = None,
+    sunny_sr: float | None = None,
+    rc_dan: float | None = None,
+    ln_dan: float | None = None,
+    local_diff_delta: float = 0.0,
+    ln_ratio: float | None = None,
+    hb_row_ratio: float | None = None,
+    mode_tag: str | None = None,
+    skill_10d: Mapping[str, float] | np.ndarray | Sequence[float] | None = None,
+    sub_20d: Mapping[str, float] | np.ndarray | Sequence[float] | None = None,
+    sunny_phys_7d: np.ndarray | Sequence[float] | None = None,
+    nps: float | None = None,
+    chord_density: float | None = None,
+    sv_mode: str | None = None,
+    tournament: bool = False,
+    ln_practice: bool = False,
+    is_multi_bpm: bool = False,
+    has_trait: bool = True,
+    quality_score: float | None = None,
+    is_core: bool = False,
+    hand_bal_target: float = 0.0,
+    pr_polarity: float = 1.0,
+) -> torch.Tensor:
+    """Pack Protocol v3 controls into a 74-dim float32 vector with per-group presence flags."""
+    vec = torch.zeros(COND_DIM_V3, dtype=torch.float32)
+
+    # 1. difficulty [0:8]: [osu_sr/10, sunny_sr/10, has_sr, rc_dan/20, has_rc_dan, ln_dan/18, has_ln_dan, local_diff_delta]
+    if osu_sr is not None or sunny_sr is not None:
+        o_v = float(osu_sr) if osu_sr is not None else float(sunny_sr)
+        s_v = float(sunny_sr) if sunny_sr is not None else float(osu_sr)
+        vec[0] = max(0.0, min(15.0, o_v)) / 10.0
+        vec[1] = max(0.0, min(15.0, s_v)) / 10.0
+        vec[2] = 1.0
+    if rc_dan is not None and math.isfinite(float(rc_dan)):
+        vec[3] = max(-3.0, min(25.0, float(rc_dan))) / 20.0
+        vec[4] = 1.0
+    if ln_dan is not None and math.isfinite(float(ln_dan)):
+        vec[5] = max(0.0, min(22.0, float(ln_dan))) / 18.0
+        vec[6] = 1.0
+    vec[7] = float(max(-3.0, min(3.0, local_diff_delta))) / 3.0
+
+    # 2. mode_ln [8:14]: [ln_ratio, hb_row_ratio, RC, HB, LN, has_mode]
+    if ln_ratio is not None or mode_tag is not None:
+        lr = 0.0 if ln_ratio is None else max(0.0, min(1.0, float(ln_ratio)))
+        hb_r = 0.0 if hb_row_ratio is None else max(0.0, min(1.0, float(hb_row_ratio)))
+        vec[8] = lr
+        vec[9] = hb_r
+        mt = (mode_tag or "").strip().upper()
+        if mt == "MIX":
+            mt = "HB"
+        if mt in MODE_TAG_V3_NAMES:
+            vec[10 + MODE_TAG_V3_NAMES.index(mt)] = 1.0
+        else:
+            if lr <= 0.15:
+                vec[10] = 1.0
+            elif lr >= 0.90:
+                vec[12] = 1.0
+            else:
+                vec[11] = 1.0
+        vec[13] = 1.0
+
+    # 3. skill_10d [14:25]
+    if skill_10d is not None:
+        if isinstance(skill_10d, Mapping):
+            for i, name in enumerate(SKILL_10D_NAMES):
+                vec[14 + i] = max(0.0, min(1.0, float(skill_10d.get(name, 0.0) or 0.0)))
+        else:
+            arr = np.asarray(skill_10d, dtype=np.float32).ravel()
+            n_c = min(len(SKILL_10D_NAMES), arr.size)
+            vec[14 : 14 + n_c] = torch.from_numpy(np.clip(arr[:n_c], 0.0, 1.0))
+        vec[24] = 1.0
+
+    # 4. sub_20d [25:46]
+    if sub_20d is not None:
+        if isinstance(sub_20d, Mapping):
+            for i, name in enumerate(SUBTYPE_20D_NAMES):
+                vec[25 + i] = max(0.0, min(1.0, float(sub_20d.get(name, 0.0) or 0.0)))
+        else:
+            arr = np.asarray(sub_20d, dtype=np.float32).ravel()
+            n_c = min(len(SUBTYPE_20D_NAMES), arr.size)
+            vec[25 : 25 + n_c] = torch.from_numpy(np.clip(arr[:n_c], 0.0, 1.0))
+        vec[45] = 1.0
+
+    # 5. sunny_phys [46:54]: [log1p(J), log1p(X), log1p(P), A, log1p(R), T, D/10, has_sunny]
+    if sunny_phys_7d is not None:
+        arr = np.asarray(sunny_phys_7d, dtype=np.float32).ravel()
+        n_c = min(7, arr.size)
+        vec[46 : 46 + n_c] = torch.from_numpy(np.clip(arr[:n_c], -2.0, 10.0))
+        vec[53] = 1.0
+
+    # 6. density_sv_trait [54:65]
+    if nps is not None or chord_density is not None:
+        vec[54] = max(0.0, min(60.0, float(nps or 0.0))) / 30.0
+        vec[55] = max(0.0, min(1.0, float(chord_density or 0.0)))
+        vec[56] = 1.0
+    if sv_mode is not None:
+        s_low = sv_mode.strip().lower()
+        for i, name in enumerate(SV_MODE_NAMES):
+            if name == s_low:
+                vec[57 + i] = 1.0
+        vec[60] = 1.0
+    if has_trait:
+        vec[61] = 1.0 if tournament else 0.0
+        vec[62] = 1.0 if ln_practice else 0.0
+        vec[63] = 1.0 if is_multi_bpm else 0.0
+        vec[64] = 1.0
+
+    # 7. quality_pr [65:74]: [quality_score, is_core, hand_bal_target, pr_polarity (+1/-1), has_quality, 0,0,0,0]
+    if quality_score is not None:
+        vec[65] = max(0.0, min(1.0, float(quality_score)))
+        vec[66] = 1.0 if is_core else 0.0
+        vec[67] = max(0.0, min(1.0, float(hand_bal_target)))
+        vec[68] = 1.0 if float(pr_polarity) >= 0.0 else -1.0
+        vec[69] = 1.0
+    else:
+        vec[68] = 1.0 if float(pr_polarity) >= 0.0 else -1.0
+
+    return vec
+
+
+def apply_condition_dropout_v3(
+    cond_vec: torch.Tensor,
+    group_drop_prob: float = 0.2,
+    full_drop_prob: float = 0.1,
+    preserve_pr_polarity: bool = True,
+) -> torch.Tensor:
+    """Condition group dropout for 74-dim v3 (supports 1D or 2D/3D time-varying tensors).
+
+    Preserves `pr_polarity` (index 68) during partial group dropout so mirror augmentation
+    always remains consistent with audio pitch-to-lane direction unless fully unconditional.
+    """
+    out = cond_vec.clone()
+    if full_drop_prob > 0.0 and torch.rand(1).item() < full_drop_prob:
+        out.zero_()
+        return out
+
+    pr_pol = out[..., 68].clone() if preserve_pr_polarity and out.shape[-1] >= COND_DIM_V3 else None
+    if group_drop_prob > 0.0:
+        for name, (lo, hi) in COND_GROUPS_V3.items():
+            if name == "quality_pr":
+                # Drop quality_pr slightly less often to keep Core vs Low contrast sharp for Autoguidance
+                if torch.rand(1).item() < (group_drop_prob * 0.5):
+                    out[..., lo:hi] = 0.0
+            elif torch.rand(1).item() < group_drop_prob:
+                out[..., lo:hi] = 0.0
+    if pr_pol is not None:
+        out[..., 68] = pr_pol
+    return out
+
+
+def compute_metrical_phase_features(
+    timing_points: list[TimingPoint],
+    num_frames: int,
+    fps: float = 100.0,
+) -> torch.Tensor:
+    """Compute 12-channel multi-harmonic metrical phase features at 100Hz: (T, 12).
+
+    Channels:
+      [0:2]  sin/cos(2*pi * beat_phase)       (1/1 beat)
+      [2:4]  sin/cos(4*pi * beat_phase)       (1/2 beat)
+      [4:6]  sin/cos(6*pi * beat_phase)       (1/3 triplet)
+      [6:8]  sin/cos(8*pi * beat_phase)       (1/4 sixteenth)
+      [8:10] sin/cos(2*pi * bar_phase)        (measure / bar cycle)
+      [10]   log(bpm / 120.0)                 (local tempo)
+      [11]   exp(-(dist_to_downbeat / 0.05)^2)(downbeat proximity)
+    """
+    if num_frames <= 0:
+        return torch.zeros((0, 12), dtype=torch.float32)
+
+    redlines = sorted(
+        (tp for tp in timing_points if tp.uninherited and tp.beat_length > 0),
+        key=lambda tp: tp.time_ms,
+    )
+    if not redlines:
+        redlines = [TimingPoint(time_ms=0.0, beat_length=500.0, meter=4, uninherited=True)]
+
+    t_ms = np.arange(num_frames, dtype=np.float64) * (1000.0 / float(fps))
+    red_t = np.array([tp.time_ms for tp in redlines], dtype=np.float64)
+    red_bl = np.array([max(10.0, float(tp.beat_length)) for tp in redlines], dtype=np.float64)
+    red_meter = np.array([max(1, int(tp.meter)) for tp in redlines], dtype=np.float64)
+
+    idx = np.clip(np.searchsorted(red_t, t_ms, side="right") - 1, 0, len(redlines) - 1)
+    beat_pos = (t_ms - red_t[idx]) / red_bl[idx]
+    beat_phase = np.mod(beat_pos, 1.0)
+    bar_phase = np.mod(beat_pos / red_meter[idx], 1.0)
+    bpm = 60000.0 / red_bl[idx]
+
+    # Distance to nearest downbeat in seconds
+    bar_dist_beats = np.minimum(bar_phase, 1.0 - bar_phase) * red_meter[idx]
+    bar_dist_sec = bar_dist_beats * (red_bl[idx] / 1000.0)
+    downbeat_prox = np.exp(-((bar_dist_sec / 0.05) ** 2))
+
+    two_pi = 2.0 * math.pi
+    feats = np.empty((num_frames, 12), dtype=np.float32)
+    feats[:, 0] = np.sin(two_pi * beat_phase)
+    feats[:, 1] = np.cos(two_pi * beat_phase)
+    feats[:, 2] = np.sin(2.0 * two_pi * beat_phase)
+    feats[:, 3] = np.cos(2.0 * two_pi * beat_phase)
+    feats[:, 4] = np.sin(3.0 * two_pi * beat_phase)
+    feats[:, 5] = np.cos(3.0 * two_pi * beat_phase)
+    feats[:, 6] = np.sin(4.0 * two_pi * beat_phase)
+    feats[:, 7] = np.cos(4.0 * two_pi * beat_phase)
+    feats[:, 8] = np.sin(two_pi * bar_phase)
+    feats[:, 9] = np.cos(two_pi * bar_phase)
+    feats[:, 10] = np.clip(np.log(bpm / 120.0), -2.0, 2.0)
+    feats[:, 11] = downbeat_prox
+    return torch.from_numpy(feats)
+
+
+def quantize_dt_beats_to_metrical_slot(
+    dt_beats: torch.Tensor | np.ndarray,
+    max_ticks: float = 192.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize inter-event beat deltas into 58-class 48-tick metrical slots + residual beats.
+
+    Returns:
+        slot_idx: int64 tensor in [0..56] (0..55 = 48-tick slots, 56 = BREAK_JUMP > 4 beats)
+        residual_beats: float32 residual `(dt_beats - slot_ticks / 48.0)` (0 for BREAK_JUMP)
+    """
+    is_tensor = isinstance(dt_beats, torch.Tensor)
+    arr = dt_beats.detach().cpu().numpy().astype(np.float32) if is_tensor else np.asarray(dt_beats, dtype=np.float32)
+    ticks = arr * float(METRICAL_TICKS_PER_BEAT)
+
+    is_break = ticks > (max_ticks + 6.0)
+    # Find nearest candidate slot in METRICAL_SLOT_TICKS
+    diffs = np.abs(ticks[..., None] - _METRICAL_SLOTS_NP)
+    nearest = np.argmin(diffs, axis=-1).astype(np.int64)
+    slot_idx = np.where(is_break, METRICAL_BREAK_CLASS, nearest).astype(np.int64)
+
+    matched_beats = _METRICAL_SLOTS_NP[np.minimum(nearest, len(METRICAL_SLOT_TICKS) - 1)] / float(METRICAL_TICKS_PER_BEAT)
+    residual = np.where(is_break, 0.0, arr - matched_beats).astype(np.float32)
+
+    out_idx = torch.from_numpy(slot_idx)
+    out_res = torch.from_numpy(residual)
+    if is_tensor:
+        out_idx = out_idx.to(dt_beats.device)
+        out_res = out_res.to(dt_beats.device)
+    return out_idx, out_res
+
+
+class PhysiologicalStateTracker:
+    """Strictly causal four-finger Sunny + Interlude physiological state tracker.
+
+    Identical step-by-step state evolution is shared between batched training feature
+    extraction (`compute_physiological_features`) and autoregressive decoding so
+    train/inference drift is identically zero.
+    """
+
+    def __init__(self, keycount: int = 4) -> None:
+        self.keycount = int(keycount)
+        self.hand_split = self.keycount // 2
+        self.last_hit_ms = np.full(self.keycount, -10_000.0, dtype=np.float64)
+        self.last_tail_ms = np.full(self.keycount, -10_000.0, dtype=np.float64)
+        self.left_burst = 0.0
+        self.left_stamina = 0.0
+        self.right_burst = 0.0
+        self.right_stamina = 0.0
+        self.last_left_ms = -10_000.0
+        self.last_right_ms = -10_000.0
+        self._decay_burst = math.log(0.5) / 1575.0
+        self._decay_stam = math.log(0.5) / 60000.0
+
+    def observe(
+        self,
+        t_ms: float,
+        active_ln_mask: np.ndarray,
+        ln_held_sec: np.ndarray,
+    ) -> np.ndarray:
+        """Observe causal physiological state BEFORE deciding actions at `t_ms`."""
+        K = self.keycount
+        dt_hit_sec = np.maximum(0.0, (t_ms - self.last_hit_ms) / 1000.0)
+        dt_tail_sec = np.maximum(0.0, (t_ms - self.last_tail_ms) / 1000.0)
+
+        # 1. Per-lane 3 Sunny timescales: 80ms Jack Nerfer, 150ms Active Column, 500ms smooth
+        cool_80 = np.exp(-dt_hit_sec / 0.08)
+        cool_150 = np.exp(-dt_hit_sec / 0.15)
+        cool_500 = np.exp(-dt_hit_sec / 0.50)
+
+        # 2. Per-lane 3-zone LN hold state (Sunny: 0..120ms -> 1.3x, >120ms -> 1.0x)
+        held_ms = ln_held_sec * 1000.0
+        ln_zone = np.where(
+            active_ln_mask > 0.5,
+            np.where(held_ms <= 120.0, 1.3, 1.0),
+            0.0,
+        )
+
+        # 3. Per-lane release recency (150ms tail cooldown)
+        rel_cool = np.exp(-dt_tail_sec / 0.15)
+
+        # 4. Adjacent cross-column pressure (4K Sunny weights: 0.25 same-hand vs 0.05 cross-hand)
+        cross = np.zeros(max(1, K - 1), dtype=np.float64)
+        for k in range(K - 1):
+            w = 0.05 if (k + 1 == self.hand_split) else 0.25
+            cross[k] = w * (cool_150[k] + cool_150[k + 1])
+
+        # 5. Decayed Interlude dual half-life hand fatigue at current timestamp t_ms
+        dt_l = max(0.0, t_ms - self.last_left_ms)
+        dt_r = max(0.0, t_ms - self.last_right_ms)
+        lb_now = self.left_burst * math.exp(self._decay_burst * dt_l)
+        ls_now = self.left_stamina * math.exp(self._decay_stam * dt_l)
+        rb_now = self.right_burst * math.exp(self._decay_burst * dt_r)
+        rs_now = self.right_stamina * math.exp(self._decay_stam * dt_r)
+
+        hand_feats = np.array(
+            [
+                math.tanh(lb_now / 6.0),
+                math.tanh(rb_now / 6.0),
+                math.tanh((ls_now - rs_now) / 4.0),
+            ],
+            dtype=np.float64,
+        )
+        return np.concatenate([cool_80, cool_150, cool_500, ln_zone, rel_cool, cross, hand_feats]).astype(np.float32)
+
+    def update(self, t_ms: float, lane_row: np.ndarray) -> None:
+        """Advance physiological state AFTER applying `lane_row` at `t_ms`."""
+        K = self.keycount
+        left_inp = 0.0
+        right_inp = 0.0
+        for k in range(K):
+            act = int(lane_row[k])
+            if act == STATE_TAP or act == STATE_LN_HEAD:
+                dt_col = max(25.0, t_ms - self.last_hit_ms[k])
+                # Instantaneous finger load proportional to jack speed (capped at 15Hz)
+                load = min(15.0, 1000.0 / dt_col)
+                if k < self.hand_split:
+                    left_inp += load
+                else:
+                    right_inp += load
+                self.last_hit_ms[k] = t_ms
+            elif act == STATE_LN_TAIL:
+                self.last_tail_ms[k] = t_ms
+
+        if left_inp > 0.0:
+            dt_l = max(0.0, t_ms - self.last_left_ms)
+            cl = min(200.0, dt_l)
+            b_dec = math.exp(self._decay_burst * cl)
+            s_dec = math.exp(self._decay_stam * cl)
+            b_cap = math.exp(self._decay_burst * (dt_l - 200.0)) if dt_l > 200.0 else 1.0
+            s_cap = math.exp(self._decay_stam * (dt_l - 200.0)) if dt_l > 200.0 else 1.0
+            b_target = left_inp * left_inp * 0.04
+            self.left_burst = b_target - (b_target - self.left_burst * b_cap) * b_dec
+            self.left_stamina = b_target - (b_target - self.left_stamina * s_cap) * s_dec
+            self.last_left_ms = t_ms
+
+        if right_inp > 0.0:
+            dt_r = max(0.0, t_ms - self.last_right_ms)
+            cr = min(200.0, dt_r)
+            b_dec = math.exp(self._decay_burst * cr)
+            s_dec = math.exp(self._decay_stam * cr)
+            b_cap = math.exp(self._decay_burst * (dt_r - 200.0)) if dt_r > 200.0 else 1.0
+            s_cap = math.exp(self._decay_stam * (dt_r - 200.0)) if dt_r > 200.0 else 1.0
+            b_target = right_inp * right_inp * 0.04
+            self.right_burst = b_target - (b_target - self.right_burst * b_cap) * b_dec
+            self.right_stamina = b_target - (b_target - self.right_stamina * s_cap) * s_dec
+            self.last_right_ms = t_ms
+
+
+def compute_physiological_features(
+    timestamps_ms: torch.Tensor | np.ndarray,
+    lane_states: torch.Tensor | np.ndarray,
+    active_ln_mask: torch.Tensor | np.ndarray,
+    ln_held_sec: torch.Tensor | np.ndarray,
+    keycount: int = 4,
+) -> torch.Tensor:
+    """Compute strictly causal Sunny + Interlude physiological state tensor `(N, D_phys)`."""
+    ts = timestamps_ms.detach().cpu().numpy() if isinstance(timestamps_ms, torch.Tensor) else np.asarray(timestamps_ms)
+    ls = lane_states.detach().cpu().numpy() if isinstance(lane_states, torch.Tensor) else np.asarray(lane_states)
+    alm = active_ln_mask.detach().cpu().numpy() if isinstance(active_ln_mask, torch.Tensor) else np.asarray(active_ln_mask)
+    lhs = ln_held_sec.detach().cpu().numpy() if isinstance(ln_held_sec, torch.Tensor) else np.asarray(ln_held_sec)
+
+    n = int(ts.shape[0])
+    d_phys = physiological_feat_dim(keycount)
+    if n == 0:
+        return torch.zeros((0, d_phys), dtype=torch.float32)
+
+    tracker = PhysiologicalStateTracker(keycount=keycount)
+    out = np.empty((n, d_phys), dtype=np.float32)
+    for i in range(n):
+        t_cur = float(ts[i])
+        out[i] = tracker.observe(t_cur, alm[i], lhs[i])
+        tracker.update(t_cur, ls[i])
+    return torch.from_numpy(out)

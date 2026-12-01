@@ -105,14 +105,20 @@ class LiquidManiaLoss(nn.Module):
             )
             * f_mask_f
         ).sum() / f_denom
-        sv_loss = (
-            F.smooth_l1_loss(
-                outputs["sv_pred"].float(),
-                batch["sv_target"].float(),
-                reduction="none",
-            )
-            * f_mask_f
-        ).sum() / f_denom
+        sv_raw = F.smooth_l1_loss(
+            outputs["sv_pred"].float(),
+            batch["sv_target"].float(),
+            reduction="none",
+        )
+        if self.cfg.sv_loss_active_only and "sv_active_mask" in batch:
+            sv_w = torch.where(
+                batch["sv_active_mask"].unsqueeze(-1),
+                torch.ones_like(f_mask_f),
+                torch.full_like(f_mask_f, 0.1),
+            ) * f_mask_f
+            sv_loss = (sv_raw * sv_w).sum() / sv_w.sum().clamp(min=1.0)
+        else:
+            sv_loss = (sv_raw * f_mask_f).sum() / f_denom
 
         zero_scalar = onset_loss * 0.0
         beat_mask = frame_mask
@@ -142,6 +148,18 @@ class LiquidManiaLoss(nn.Module):
             ).sum() / f_denom
         else:
             local_diff_loss = zero_scalar
+
+        if "sunny_phys_pred" in outputs and "sunny_phys_target" in batch:
+            sunny_phys_loss = (
+                F.smooth_l1_loss(
+                    outputs["sunny_phys_pred"].float(),
+                    batch["sunny_phys_target"].float(),
+                    reduction="none",
+                ).mean(dim=-1)
+                * f_mask_f
+            ).sum() / f_denom
+        else:
+            sunny_phys_loss = zero_scalar
 
         if "section_energy_pred" in outputs and "section_energy_target" in batch:
             section_energy_loss = (
@@ -193,6 +211,64 @@ class LiquidManiaLoss(nn.Module):
             ce_per = lane_logits.sum() * 0.0
 
         tpp_loss = outputs["tpp_nll"].float() if "tpp_nll" in outputs else zero_scalar
+        metrical_time_loss = (
+            outputs["metrical_time_loss"].float() if "metrical_time_loss" in outputs else zero_scalar
+        )
+        metrical_slot_acc = (
+            outputs["metrical_slot_acc"].detach().float() if "metrical_slot_acc" in outputs else zero_scalar.detach()
+        )
+
+        # Differentiable v3 playability losses: anti-bullet, chord-size calibration, hand balance
+        w = self.cfg.loss_weights
+        need_probs = (w.anti_bullet > 0.0) or (w.chord_size > 0.0) or (w.hand_balance > 0.0)
+        if need_probs and event_mask.any():
+            lane_probs = F.softmax(masked_logits, dim=-1)  # (B, N, K, 4)
+            p_hit = (lane_probs[..., STATE_TAP] + lane_probs[..., STATE_LN_HEAD]) * valid_lane.float()
+            hit_tgt_f = ((lane_targets == STATE_TAP) | (lane_targets == STATE_LN_HEAD)) & valid_lane
+
+            # 1. Anti-bullet: penalize predicted <85ms same-lane hits where ground truth is NOT a jack
+            if w.anti_bullet > 0.0 and n_len > 1:
+                fast_pair = (batch["dt_sec"][:, 1:] < 0.085).unsqueeze(-1)
+                prev_hit = hit_tgt_f[:, :-1]
+                non_jack_tgt = ~hit_tgt_f[:, 1:]
+                bullet_mask = prev_hit & fast_pair & non_jack_tgt & valid_lane[:, 1:]
+                if bullet_mask.any():
+                    anti_bullet_loss = (p_hit[:, 1:] * bullet_mask.float()).sum() / bullet_mask.float().sum().clamp(min=1.0)
+                else:
+                    anti_bullet_loss = zero_scalar
+            else:
+                anti_bullet_loss = zero_scalar
+
+            # 2. Chord-size calibration: align expected simultaneous hits per event with human chord density
+            if w.chord_size > 0.0:
+                pred_chord_exp = p_hit.sum(dim=-1)
+                tgt_chord_cnt = hit_tgt_f.float().sum(dim=-1)
+                ev_f = event_mask.float()
+                chord_size_loss = (
+                    F.smooth_l1_loss(pred_chord_exp, tgt_chord_cnt, reduction="none") * ev_f
+                ).sum() / ev_f.sum().clamp(min=1.0)
+            else:
+                chord_size_loss = zero_scalar
+
+            # 3. Hand balance: match L/R hand hit balance across each chart
+            if w.hand_balance > 0.0 and max_k >= 2:
+                half_k = (keycount // 2).clamp(min=1)
+                left_mask = (lane_idx < half_k[:, None, None]) & valid_lane
+                right_mask = (lane_idx >= half_k[:, None, None]) & valid_lane
+                p_left = (p_hit * left_mask.float()).sum(dim=(1, 2))
+                p_right = (p_hit * right_mask.float()).sum(dim=(1, 2))
+                p_tot = (p_left + p_right).clamp(min=1.0)
+                pred_imb = (p_left - p_right).abs() / p_tot
+                t_left = (hit_tgt_f & left_mask).float().sum(dim=(1, 2))
+                t_right = (hit_tgt_f & right_mask).float().sum(dim=(1, 2))
+                tgt_imb = (t_left - t_right).abs() / (t_left + t_right).clamp(min=1.0)
+                hand_balance_loss = F.relu(pred_imb - tgt_imb.clamp(min=0.015)).mean()
+            else:
+                hand_balance_loss = zero_scalar
+        else:
+            anti_bullet_loss = zero_scalar
+            chord_size_loss = zero_scalar
+            hand_balance_loss = zero_scalar
 
         if "stem_focus_logits" in outputs and "stem_focus_target" in batch and event_mask.any():
             stem_logits = outputs["stem_focus_logits"].float()
@@ -220,7 +296,6 @@ class LiquidManiaLoss(nn.Module):
             stem_focus_loss = zero_scalar
             stem_consistency_loss = zero_scalar
 
-        w = self.cfg.loss_weights
         total = (
             w.onset * onset_loss
             + w.onset_count * onset_count_loss
@@ -231,6 +306,11 @@ class LiquidManiaLoss(nn.Module):
             + w.local_diff * local_diff_loss
             + w.lane * ce_per
             + w.tpp * tpp_loss
+            + w.metrical_time * metrical_time_loss
+            + w.sunny_phys * sunny_phys_loss
+            + w.anti_bullet * anti_bullet_loss
+            + w.chord_size * chord_size_loss
+            + w.hand_balance * hand_balance_loss
             + w.section_energy * section_energy_loss
             + w.section_boundary * section_boundary_loss
             + w.stem_focus * stem_focus_loss
@@ -262,13 +342,19 @@ class LiquidManiaLoss(nn.Module):
             "loss_beat": beat_loss.detach(),
             "loss_downbeat": downbeat_loss.detach(),
             "loss_local_diff": local_diff_loss.detach(),
+            "loss_sunny_phys": sunny_phys_loss.detach(),
             "loss_lane": ce_per.detach(),
             "loss_tpp": tpp_loss.detach(),
+            "loss_metrical_time": metrical_time_loss.detach(),
+            "loss_anti_bullet": anti_bullet_loss.detach(),
+            "loss_chord_size": chord_size_loss.detach(),
+            "loss_hand_balance": hand_balance_loss.detach(),
             "loss_section_energy": section_energy_loss.detach(),
             "loss_section_boundary": section_boundary_loss.detach(),
             "loss_stem_focus": stem_focus_loss.detach(),
             "loss_stem_consistency": stem_consistency_loss.detach(),
             "lane_acc": acc,
+            "metrical_slot_acc": metrical_slot_acc,
             "chord_mae": chord_err,
             "fast_jack_rate": same_jack,
         }

@@ -14,14 +14,39 @@ const SUBTYPE_NAMES = [
   "Column Lock", "Release", "Shield", "JS Density", "HS Density", "DS Density",
   "LCS Density", "DCS Density", "Inverse", "Jacky WC", "Speedy WC",
 ];
+const SUBTYPE_20D_NAMES = [
+  "Rolls", "Trills", "Minitrills", "Handstream", "Split Trill", "Jumptrill",
+  "Jumpstream", "Longjacks", "Quadstream", "Gluts", "Chordjacks", "Minijacks",
+  "Column Lock", "Release", "Shield", "JS Density", "HS Density", "Inverse",
+  "Jacky WC", "Speedy WC",
+];
 const MAX_CURVE_SEC = 600;
+const ETTERNA_VIBRO_RATIO = 0.95;
+const ETTERNA_MIN_OVERALL = 15.0;
+
+const GREEK_BASE_MAP = {
+  alpha: 11,
+  beta: 12,
+  gamma: 13,
+  delta: 14,
+  epsilon: 15,
+  zeta: 16,
+  eta: 17,
+  theta: 18,
+  iota: 19,
+  kappa: 20,
+};
+
+const VIBRO_POS_RE = /\bvibro\b|vibrojack|vibromania|震指|纯震/i;
+const VIBRO_NEG_RE = /(?:less|no|non|anti|without|un|de)[\s\-_]*vibro|去震|非震指|无震指/i;
 
 function parseArgs(argv) {
-  const out = {};
+  const out = { withEtterna: true };
   for (let i = 2; i < argv.length; i++) {
     if (argv[i] === "--mma-dir" && i + 1 < argv.length) out.mmaDir = argv[++i];
     else if (argv[i] === "--input-jsonl" && i + 1 < argv.length) out.inputJsonl = argv[++i];
     else if (argv[i] === "--output-jsonl" && i + 1 < argv.length) out.outputJsonl = argv[++i];
+    else if (argv[i] === "--no-etterna") out.withEtterna = false;
     else if (argv[i] === "--workers" && i + 1 < argv.length) {
       const w = Number.parseInt(argv[++i], 10);
       if (Number.isFinite(w) && w >= 1) out.workers = w;
@@ -33,6 +58,139 @@ function parseArgs(argv) {
 function resolveMmaRoot(mmaDir) {
   const candidate = path.join(mmaDir, "ManiaMapAnalyser by Leo_Black");
   return fs.existsSync(candidate) ? candidate : mmaDir;
+}
+
+function parseTierAdjustment(textLower) {
+  if (/\bmid\s*[/-]\s*high\b|\bmidhigh\b/i.test(textLower)) return 0.2;
+  if (/\bmid\s*[/-]\s*low\b|\bmidlow\b/i.test(textLower)) return -0.2;
+  if (/\blow\b/i.test(textLower)) return -0.4;
+  if (/\bhigh\b/i.test(textLower)) return 0.4;
+  if (/\bmid\b/i.test(textLower)) return 0.0;
+  return 0.0;
+}
+
+function parseRcDanPart(part) {
+  let text = String(part ?? "").replace(/\s+/g, " ").trim();
+  if (!text) return null;
+  let low = text.toLowerCase();
+  if (/\bln\s*\d/i.test(low)) return null;
+  if (/^(?:invalid|unknown|unsupported|n\/a|-)\b/i.test(low)) return null;
+
+  let boundAdj = 0.0;
+  if (low.startsWith("<")) {
+    boundAdj = -0.3;
+    low = low.slice(1).trim();
+  } else if (low.startsWith(">")) {
+    boundAdj = 0.3;
+    low = low.slice(1).trim();
+  }
+
+  let base = null;
+  const intro = low.match(/\bintro\s*([123])\b/i);
+  if (intro) base = Number(intro[1]) - 3;
+
+  if (base == null) {
+    const ref = low.match(/\b(?:reform|rework|regular)\s*(-?\d+(?:\.\d+)?)\b/i);
+    if (ref) base = Number(ref[1]);
+  }
+  if (base == null && /\bfinish\b|\bstellium\b/i.test(low)) {
+    base = 10;
+  }
+  if (base == null) {
+    for (const [word, val] of Object.entries(GREEK_BASE_MAP)) {
+      if (new RegExp(`\\b${word}\\b`, "i").test(low)) {
+        base = val;
+        break;
+      }
+    }
+  }
+  if (base == null) {
+    const plain = low.match(/(?:^|\s)(-?\d+(?:\.\d+)?)(?:\s|$)/);
+    if (plain) base = Number(plain[1]);
+  }
+  if (base == null || !Number.isFinite(base)) return null;
+  return Number((base + parseTierAdjustment(low) + boundAdj).toFixed(3));
+}
+
+function parseLnDanPart(part) {
+  const text = String(part ?? "").replace(/\s+/g, " ").trim();
+  if (!text) return null;
+  const low = text.toLowerCase();
+  const m = low.match(/\bln\s*(\d+(?:\.\d+)?)/i);
+  if (!m) return null;
+  let boundAdj = 0.0;
+  if (low.startsWith("<")) boundAdj = -0.3;
+  else if (low.startsWith(">")) boundAdj = 0.3;
+  const base = Number(m[1]);
+  if (!Number.isFinite(base)) return null;
+  return Number((base + parseTierAdjustment(low) + boundAdj).toFixed(3));
+}
+
+function parseDualDanLabel(estDiff, rawNumeric, lnRatio) {
+  const parts = String(estDiff ?? "")
+    .split("||")
+    .map((p) => p.trim())
+    .filter((p) => p.length > 0);
+  let rcLabel = "";
+  let lnLabel = "";
+  let rcNum = null;
+  let lnNum = null;
+
+  for (const part of parts) {
+    const lnVal = parseLnDanPart(part);
+    if (lnVal !== null) {
+      lnLabel = part;
+      lnNum = lnVal;
+    } else {
+      const rcVal = parseRcDanPart(part);
+      if (rcVal !== null) {
+        rcLabel = part;
+        rcNum = rcVal;
+      }
+    }
+  }
+
+  // Strictly avoid BUG-A: Number(null) === 0
+  if (
+    rcNum === null
+    && rawNumeric !== null
+    && rawNumeric !== undefined
+    && rawNumeric !== ""
+    && Number.isFinite(Number(rawNumeric))
+  ) {
+    const rv = Number(rawNumeric);
+    if (rv !== 0 || (lnRatio <= 0.15 && /intro\s*3/i.test(String(estDiff ?? "")))) {
+      if (lnNum === null || lnRatio <= 0.15) {
+        rcNum = Number(rv.toFixed(3));
+      }
+    }
+  }
+
+  return { rcLabel, rcNum, lnLabel, lnNum };
+}
+
+function extractOsuMeta(osuText) {
+  let title = "";
+  let version = "";
+  let inMeta = false;
+  for (const rawLine of osuText.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (line.startsWith("[") && line.endsWith("]")) {
+      inMeta = line === "[Metadata]";
+      continue;
+    }
+    if (!inMeta) continue;
+    if (line.startsWith("Title:")) title = line.slice(6).trim();
+    else if (line.startsWith("Version:")) version = line.slice(8).trim();
+  }
+  return { title, version };
+}
+
+function detectVibroMetadataSafe(title, version) {
+  const haystack = `${title ?? ""} ${version ?? ""}`;
+  if (!VIBRO_POS_RE.test(haystack)) return false;
+  const cleaned = haystack.replace(VIBRO_NEG_RE, " ");
+  return VIBRO_POS_RE.test(cleaned);
 }
 
 function extractPatternVectors(report) {
@@ -67,7 +225,14 @@ function extractPatternVectors(report) {
   if (subSum > 0) {
     for (const k of SUBTYPE_NAMES) sub[k] = Number((sub[k] / subSum).toFixed(6));
   }
-  return { core, sub };
+
+  // Valid 20D 4K-only projection (drops 8 dead 7K dimensions)
+  const sub20 = Object.fromEntries(SUBTYPE_20D_NAMES.map((n) => [n, sub[n] ?? 0.0]));
+  const sub20Sum = Object.values(sub20).reduce((a, b) => a + b, 0.0);
+  if (sub20Sum > 0) {
+    for (const k of SUBTYPE_20D_NAMES) sub20[k] = Number((sub20[k] / sub20Sum).toFixed(6));
+  }
+  return { core, sub, sub20 };
 }
 
 function downsampleGraphTo1Hz(graph) {
@@ -120,7 +285,7 @@ function downsampleGraphTo1Hz(graph) {
   return curve.map((v) => Number(v.toFixed(3)));
 }
 
-async function loadMmaModules(mmaRoot) {
+async function loadMmaModules(mmaRoot, withEtterna = true) {
   const { analyzePatternFromText } = await import(
     pathToFileURL(path.join(mmaRoot, "js", "patterns", "service.js")).href
   );
@@ -133,15 +298,27 @@ async function loadMmaModules(mmaRoot) {
   const { PATTERNS_CONFIG } = await import(
     pathToFileURL(path.join(mmaRoot, "js", "patterns", "config.js")).href
   );
+  let analyzeEtternaFromText = null;
+  if (withEtterna) {
+    try {
+      const ettMod = await import(
+        pathToFileURL(path.join(mmaRoot, "js", "ett", "index.js")).href
+      );
+      analyzeEtternaFromText = ettMod.analyzeEtternaFromText;
+    } catch {
+      analyzeEtternaFromText = null;
+    }
+  }
   return {
     analyzePatternFromText,
     runMixedEstimatorFromText,
     detectVibroFromLongjackPattern,
     PATTERNS_CONFIG,
+    analyzeEtternaFromText,
   };
 }
 
-function analyzeSingleItem(mods, item) {
+async function analyzeSingleItem(mods, item) {
   const beatmapId = String(item.beatmap_id ?? "");
   const osuHash = String(item.osu_hash ?? "");
   const osuPath = String(item.osu_path ?? "");
@@ -154,34 +331,107 @@ function analyzeSingleItem(mods, item) {
       extendedEstimationRange: true,
     });
 
-    const lnRatio = Number(mixRes?.lnRatio ?? report?.LNPercent ?? 0);
-    const danNumeric = Number(mixRes?.numericDifficulty);
-    const { core, sub } = extractPatternVectors(report);
+    const lnRatioRaw = Number(mixRes?.lnRatio ?? report?.LNPercent ?? 0);
+    const lnRatio = Number.isFinite(lnRatioRaw) ? lnRatioRaw : 0.0;
+    const hbRowRatioRaw = Number(report?.HBRowRatio ?? 0);
+    const hbRowRatio = Number.isFinite(hbRowRatioRaw) ? hbRowRatioRaw : 0.0;
+
+    // BUG-A FIX: strictly parse dual RC + LN Dan scales without Number(null) === 0
+    const danLabel = String(mixRes?.estDiff ?? "");
+    const { rcLabel, rcNum, lnLabel, lnNum } = parseDualDanLabel(
+      danLabel,
+      mixRes?.numericDifficulty,
+      lnRatio
+    );
+    const legacyDanNumeric = lnRatio > 0.15 ? (lnNum ?? rcNum) : (rcNum ?? lnNum);
+
+    const { core, sub, sub20 } = extractPatternVectors(report);
     const svAmount = Number(report?.SVAmount ?? 0);
-    const isVibro = Boolean(
+    const rawModeTag = String(report?.ModeTag ?? (lnRatio <= 0.15 ? "RC" : lnRatio >= 0.9 ? "LN" : "HB"));
+    const modeTagV3 = lnRatio <= 0.15 ? "RC" : lnRatio >= 0.9 ? "LN" : "HB";
+
+    // Layers 1-3 Vibro clearing (Layer 4 pure-Python physics runs on Python side)
+    const isVibroLongjack = Boolean(
       mods.detectVibroFromLongjackPattern(
         report,
         mods.PATTERNS_CONFIG.LONGJACK_VIBRO_RATIO_THRESHOLD,
         mods.PATTERNS_CONFIG.LONGJACK_VIBRO_MIN_BPM
       )
     );
+
+    const metaFromFile = extractOsuMeta(osuText);
+    const title = String(item.title ?? metaFromFile.title ?? "");
+    const version = String(item.version ?? metaFromFile.version ?? "");
+    const isVibroMetadata = detectVibroMetadataSafe(title, version);
+
+    let etterna8d = null;
+    let etternaJsRatio = null;
+    let isVibroEtterna = false;
+    if (mods.analyzeEtternaFromText) {
+      try {
+        const ettRes = await mods.analyzeEtternaFromText(osuText, { etternaVersion: "0.72.3" });
+        const v = ettRes?.values;
+        if (v && Number.isFinite(Number(v.Overall))) {
+          etterna8d = {
+            Overall: Number(Number(v.Overall ?? 0).toFixed(3)),
+            Stream: Number(Number(v.Stream ?? 0).toFixed(3)),
+            Jumpstream: Number(Number(v.Jumpstream ?? 0).toFixed(3)),
+            Handstream: Number(Number(v.Handstream ?? 0).toFixed(3)),
+            Stamina: Number(Number(v.Stamina ?? 0).toFixed(3)),
+            JackSpeed: Number(Number(v.JackSpeed ?? 0).toFixed(3)),
+            Chordjack: Number(Number(v.Chordjack ?? 0).toFixed(3)),
+            Technical: Number(Number(v.Technical ?? 0).toFixed(3)),
+          };
+          if (etterna8d.Overall > 0) {
+            etternaJsRatio = Number((etterna8d.JackSpeed / etterna8d.Overall).toFixed(4));
+            if (etterna8d.Overall >= ETTERNA_MIN_OVERALL && etternaJsRatio >= ETTERNA_VIBRO_RATIO) {
+              isVibroEtterna = true;
+            }
+          }
+        }
+      } catch {
+        // MinaCalc abort on extreme/malformed charts is handled cleanly by Python Layer 4
+      }
+    }
+
+    const vibroReasons = [];
+    if (isVibroEtterna) vibroReasons.push("etterna_msd");
+    if (isVibroLongjack) vibroReasons.push("mma_longjack");
+    if (isVibroMetadata) vibroReasons.push("metadata");
+    const isVibro = vibroReasons.length > 0;
+
     const diffCurve1Hz = downsampleGraphTo1Hz(mixRes?.graph);
+    const sunnyStarRaw = Number(mixRes?.star);
 
     return JSON.stringify({
       beatmap_id: beatmapId,
       osu_hash: osuHash,
       ok: true,
-      dan_label: String(mixRes?.estDiff ?? ""),
-      dan_numeric: Number.isFinite(danNumeric) ? danNumeric : null,
-      dan_is_ln: Number.isFinite(lnRatio) ? lnRatio > 0.15 : false,
+      dan_label: danLabel,
+      dan_numeric: legacyDanNumeric,
+      rc_dan_label: rcLabel,
+      rc_dan_numeric: rcNum,
+      ln_dan_label: lnLabel,
+      ln_dan_numeric: lnNum,
+      dan_is_ln: lnRatio > 0.15,
       estimator_algo: String(mixRes?.actualEstimatorAlgorithm ?? ""),
-      mode_tag: String(report?.ModeTag ?? "RC"),
+      sunny_star: Number.isFinite(sunnyStarRaw) ? Number(sunnyStarRaw.toFixed(4)) : null,
+      mode_tag: rawModeTag,
+      mode_tag_v3: modeTagV3,
+      hb_row_ratio: Number(hbRowRatio.toFixed(6)),
       category: String(report?.Category ?? ""),
-      ln_ratio: Number.isFinite(lnRatio) ? Number(lnRatio.toFixed(6)) : 0.0,
+      ln_ratio: Number(lnRatio.toFixed(6)),
       sv_amount: Number.isFinite(svAmount) ? Number(svAmount.toFixed(2)) : 0.0,
       is_vibro: isVibro,
+      is_vibro_etterna: isVibroEtterna,
+      is_vibro_longjack: isVibroLongjack,
+      is_vibro_metadata: isVibroMetadata,
+      vibro_reasons: vibroReasons,
+      etterna_js_ratio: etternaJsRatio,
+      etterna_8d: etterna8d,
       core_6d: core,
       subtype_28d: sub,
+      subtype_20d: sub20,
       diff_curve_1hz: diffCurve1Hz,
     });
   } catch (err) {
@@ -194,15 +444,15 @@ function analyzeSingleItem(mods, item) {
   }
 }
 
-async function runPool(items, mmaRoot, numWorkers) {
+async function runPool(items, mmaRoot, numWorkers, withEtterna) {
   if (items.length === 0) return [];
   const results = new Array(items.length);
   const actualWorkers = Math.min(numWorkers, items.length);
 
   if (actualWorkers <= 1) {
-    const mods = await loadMmaModules(mmaRoot);
+    const mods = await loadMmaModules(mmaRoot, withEtterna);
     for (let i = 0; i < items.length; i++) {
-      results[i] = analyzeSingleItem(mods, items[i]);
+      results[i] = await analyzeSingleItem(mods, items[i]);
     }
     return results;
   }
@@ -224,7 +474,7 @@ async function runPool(items, mmaRoot, numWorkers) {
 
     for (let w = 0; w < actualWorkers; w++) {
       const worker = new Worker(new URL(import.meta.url), {
-        workerData: { mmaRoot },
+        workerData: { mmaRoot, withEtterna },
       });
       workers.push(worker);
       worker.on("message", (msg) => {
@@ -254,13 +504,13 @@ async function runPool(items, mmaRoot, numWorkers) {
 
 async function main() {
   if (!isMainThread) {
-    const mods = await loadMmaModules(workerData.mmaRoot);
-    parentPort.on("message", (msg) => {
+    const mods = await loadMmaModules(workerData.mmaRoot, workerData.withEtterna);
+    parentPort.on("message", async (msg) => {
       if (msg === null) {
         parentPort.close();
         return;
       }
-      const line = analyzeSingleItem(mods, msg.item);
+      const line = await analyzeSingleItem(mods, msg.item);
       parentPort.postMessage({ idx: msg.idx, line });
     });
     return;
@@ -268,7 +518,7 @@ async function main() {
 
   const args = parseArgs(process.argv);
   if (!args.mmaDir || !args.inputJsonl || !args.outputJsonl) {
-    console.error("Usage: analyze_batch.mjs --mma-dir <dir> --input-jsonl <in.jsonl> --output-jsonl <out.jsonl> [--workers N]");
+    console.error("Usage: analyze_batch.mjs --mma-dir <dir> --input-jsonl <in.jsonl> --output-jsonl <out.jsonl> [--workers N] [--no-etterna]");
     process.exit(1);
   }
 
@@ -289,9 +539,9 @@ async function main() {
     items.push(JSON.parse(trimmed));
   }
 
-  const defaultWorkers = Math.max(1, Math.min(Math.max(1, os.cpus().length - 2), 24));
+  const defaultWorkers = Math.max(1, Math.min(Math.max(1, os.cpus().length - 2), 16));
   const numWorkers = args.workers ?? defaultWorkers;
-  const results = await runPool(items, mmaRoot, numWorkers);
+  const results = await runPool(items, mmaRoot, numWorkers, args.withEtterna);
 
   fs.mkdirSync(path.dirname(path.resolve(args.outputJsonl)), { recursive: true });
   const outStream = fs.createWriteStream(args.outputJsonl, { encoding: "utf8" });

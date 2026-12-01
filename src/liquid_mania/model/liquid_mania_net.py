@@ -10,8 +10,8 @@ import torch
 import torch.nn as nn
 
 from ..config import ModelConfig, ProtocolConfig
-from ..protocol.events import _compute_beat_targets
-from ..protocol.schema import TimingPoint
+from ..protocol.events import _compute_beat_targets, compute_metrical_phase_features
+from ..protocol.schema import COND_DIM_V3, TimingPoint
 from ..protocol.timing import compute_dt_beats, estimate_timing_from_logits, snap_timestamps_to_timing_points
 from .cfc_decoder import EventCfCDecoder
 from .conditioning import ConditionEncoder
@@ -122,13 +122,17 @@ class HybridLiquidManiaNet(nn.Module):
             n_kv_heads=self.mcfg.n_kv_heads,
             dropout=self.mcfg.dropout,
             use_timing_input=self.mcfg.use_timing_input,
+            timing_in_dim=self.mcfg.timing_in_dim,
+            use_acoustic_enricher=self.mcfg.use_acoustic_enricher,
             encoder_bicfc=self.mcfg.encoder_bicfc,
+            encoder_macro_type=self.mcfg.encoder_macro_type,
         )
         self.onset_head = OnsetSVHead(
             d_model=self.mcfg.d_model,
             d_cond=self.mcfg.d_cond,
             dropout=self.mcfg.dropout,
             use_section_heads=self.mcfg.use_section_heads,
+            use_sunny_heads=self.mcfg.use_sunny_heads,
         )
         self.decoder = EventCfCDecoder(
             d_model=self.mcfg.d_model,
@@ -144,11 +148,16 @@ class HybridLiquidManiaNet(nn.Module):
             event_gqa_kv_heads=self.mcfg.event_gqa_kv_heads,
             motif_top_k=self.mcfg.motif_top_k,
             motif_min_gap=self.mcfg.motif_min_gap,
+            motif_min_gap_sec=self.mcfg.motif_min_gap_sec,
             motif_heads=self.mcfg.motif_heads,
             d_lane_ar=self.mcfg.d_lane_ar,
             dropout=self.mcfg.dropout,
             use_continuous_time=self.mcfg.use_continuous_time,
+            timing_head_type=self.mcfg.timing_head_type,
             use_section_heads=self.mcfg.use_section_heads,
+            use_physiological_state=self.mcfg.use_physiological_state,
+            use_anticipatory_cond=self.mcfg.use_anticipatory_cond,
+            use_action_aware_motif=self.mcfg.use_action_aware_motif,
             hawkes_dim=self.mcfg.hawkes_dim,
             hawkes_quad_points=self.mcfg.hawkes_quad_points,
             fps=self.pcfg.fps,
@@ -181,6 +190,7 @@ class HybridLiquidManiaNet(nn.Module):
         scheduled_sampling_prob: float = 0.0,
         event_time_sec: torch.Tensor | None = None,
         timing_in: torch.Tensor | None = None,
+        phys_feat: torch.Tensor | None = None,
         ss_logit_bias: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         cond_emb = self.cond_encoder(cond_vec, keycount)
@@ -201,6 +211,7 @@ class HybridLiquidManiaNet(nn.Module):
             scheduled_sampling_prob=scheduled_sampling_prob,
             event_time_sec=event_time_sec,
             section_ctx=section_ctx,
+            phys_feat=phys_feat,
             ss_logit_bias=ss_logit_bias,
             return_aux=self.mcfg.use_continuous_time,
         )
@@ -208,6 +219,19 @@ class HybridLiquidManiaNet(nn.Module):
             lane_logits, aux = dec_out
             return {**stage_a, "lane_logits": lane_logits, **aux}
         return {**stage_a, "lane_logits": dec_out}
+
+    @staticmethod
+    def _make_negative_cond(cond_in: torch.Tensor, guidance_mode: str) -> torch.Tensor:
+        """Build paired negative condition for CFG (all-zero) or Quality Autoguidance (Core vs Low)."""
+        mode = str(guidance_mode or "cfg").strip().lower()
+        if mode == "autoguidance" and cond_in.shape[-1] >= COND_DIM_V3:
+            neg = cond_in.clone()
+            neg[..., 65] = 0.20  # low quality_score
+            neg[..., 66] = 0.0   # is_core = False
+            neg[..., 67] = 0.10  # relaxed hand balance
+            neg[..., 69] = 1.0   # has_quality = True
+            return neg
+        return torch.zeros_like(cond_in)
 
     @torch.no_grad()
     def generate_from_features(
@@ -228,13 +252,14 @@ class HybridLiquidManiaNet(nn.Module):
         onset_mode: str = "grid",
         adaptive_delta: float = 0.02,
         cfg_scale: float = 1.5,
+        guidance_mode: str = "cfg",
         time_temperature: float = 0.5,
         min_event_gap_ms: float = 45.0,
         min_same_lane_gap_ms: float = 0.0,
         section_cond_vecs: list[tuple[float, float, torch.Tensor]] | None = None,
         constant_bpm: bool = True,
     ) -> dict[str, Any]:
-        """Run two-stage (v1) or continuous Liquid Neural Hawkes (v2) inference."""
+        """Run two-stage (v1), continuous Hawkes (v2), or Grid-Anchored 48-tick Metrical LNN (v3) inference."""
         was_training = self.training
         self.eval()
         try:
@@ -252,15 +277,23 @@ class HybridLiquidManiaNet(nn.Module):
             def _make_timing_in(tps: list[TimingPoint] | None, bsz: int) -> torch.Tensor | None:
                 if not self.mcfg.use_timing_input:
                     return None
+                t_dim = int(self.mcfg.timing_in_dim)
                 if not tps:
-                    return torch.zeros(bsz, t_len, 3, device=device, dtype=torch.float32)
-                b_t, db_t = _compute_beat_targets(tps, t_len, self.pcfg.fps)
-                one_song = torch.stack([b_t, db_t, torch.ones_like(b_t)], dim=-1).to(device=device, dtype=torch.float32)
+                    return torch.zeros(bsz, t_len, t_dim, device=device, dtype=torch.float32)
+                if t_dim >= 12:
+                    one_song = compute_metrical_phase_features(tps, t_len, self.pcfg.fps).to(device=device, dtype=torch.float32)
+                    if t_dim > 12:
+                        pad = torch.zeros(t_len, t_dim - 12, device=device, dtype=torch.float32)
+                        one_song = torch.cat([one_song, pad], dim=-1)
+                else:
+                    b_t, db_t = _compute_beat_targets(tps, t_len, self.pcfg.fps)
+                    one_song = torch.stack([b_t, db_t, torch.ones_like(b_t)], dim=-1).to(device=device, dtype=torch.float32)
                 return one_song.unsqueeze(0).expand(bsz, -1, -1)
 
             use_cfg = self.mcfg.use_continuous_time and abs(float(cfg_scale) - 1.0) > 1e-4
             if use_cfg:
-                cond_batch = torch.cat([cond_in.float(), torch.zeros_like(cond_in.float())], dim=0)
+                neg_cond = self._make_negative_cond(cond_in.float(), guidance_mode)
+                cond_batch = torch.cat([cond_in.float(), neg_cond], dim=0)
                 audio_batch = audio_in.float().expand(2, -1, -1)
                 k_tensor = torch.full((2,), keycount, device=device, dtype=torch.long)
             else:
@@ -296,7 +329,7 @@ class HybridLiquidManiaNet(nn.Module):
                     if sv.ndim == 1:
                         sv = sv.unsqueeze(0)
                     if use_cfg:
-                        sv_batch = torch.cat([sv, torch.zeros_like(sv)], dim=0)
+                        sv_batch = torch.cat([sv, self._make_negative_cond(sv, guidance_mode)], dim=0)
                     else:
                         sv_batch = sv
                     compiled_sections.append((float(s_t0), float(s_t1), self.cond_encoder(sv_batch, k_tensor)))
@@ -355,6 +388,7 @@ class HybridLiquidManiaNet(nn.Module):
                     min_event_gap_ms=min_event_gap_ms,
                     min_same_lane_gap_ms=min_same_lane_gap_ms,
                     cond_emb_fn=cond_emb_fn,
+                    stage_a_onset_sec=(first_peaks.astype(np.float64) / 1000.0) if len(first_peaks) > 0 else None,
                 )
                 ts_np = cont["timestamps_ms"].numpy()
                 if snap_divisor > 0 and len(ts_np) > 0 and resolved_tps:
@@ -368,6 +402,7 @@ class HybridLiquidManiaNet(nn.Module):
                     "onset_probs": onset_probs.cpu(),
                     "local_diff_pred": stage_a["local_diff_pred"][0].cpu(),
                     "section_energy_pred": stage_a["section_energy_pred"][0].cpu() if "section_energy_pred" in stage_a else None,
+                    "sunny_phys_pred": stage_a["sunny_phys_pred"][0].cpu() if "sunny_phys_pred" in stage_a else None,
                     "timing_points": resolved_tps,
                 }
             if onset_mode.strip().lower() == "grid" and snap_divisor > 0 and resolved_tps:

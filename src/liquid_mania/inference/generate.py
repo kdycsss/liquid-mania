@@ -10,10 +10,10 @@ import torch
 from ..config import ProjectConfig, load_yaml_config
 from ..model.liquid_mania_net import HybridLiquidManiaNet
 from ..protocol.audio_features import AudioFeatureExtractor
-from ..protocol.events import build_condition_vector, events_to_beatmap
+from ..protocol.events import build_condition_vector, build_condition_vector_v3, events_to_beatmap
 from ..protocol.osu_parser import write_osu_file
-from ..protocol.schema import CORE_PATTERN_NAMES, SUBTYPE_PATTERN_NAMES
-from .timing import resolve_timing_points
+from ..protocol.schema import COND_DIM_V3, CORE_PATTERN_NAMES, SUBTYPE_PATTERN_NAMES
+from .timing import resolve_timing_points, strip_model_sv_points
 
 
 _PATTERN_ALIASES: dict[str, tuple[dict[str, float], dict[str, float]]] = {
@@ -80,7 +80,9 @@ def build_argparser() -> argparse.ArgumentParser:
 
     # All stylistic/difficulty parameters are optional (None => model infers from audio)
     parser.add_argument("--star-rating", type=float, default=None, help="Optional target star rating.")
-    parser.add_argument("--dan", type=str, default=None, help="Optional Dan/段位 value: number 0-18 or a name such as Reform5 / Alpha / Delta / Theta.")
+    parser.add_argument("--dan", type=str, default=None, help="Optional legacy Dan/段位 value: number 0-18 or a name such as Reform5 / Alpha / Delta / Theta.")
+    parser.add_argument("--rc-dan", type=str, default=None, help="v3 independent RC Dan value (2-Theta-, e.g. 14 / Delta / Gamma).")
+    parser.add_argument("--ln-dan", type=str, default=None, help="v3 independent LN Dan value (1-18, e.g. 12 / 14.5).")
     parser.add_argument("--dan-track", choices=["rc", "ln"], default=None, help="Optional Dan track type.")
     parser.add_argument("--ln-ratio", type=float, default=None, help="Optional target LN ratio in [0, 1].")
     parser.add_argument("--mode", choices=["rc", "hb", "mix", "ln"], default=None, help="Optional mode tag.")
@@ -91,18 +93,21 @@ def build_argparser() -> argparse.ArgumentParser:
     parser.add_argument("--trait", nargs="*", choices=["tournament", "ln_practice", "vibro_or_sv"], default=None, help="Optional special style traits.")
 
     # Sampling & timing post-process
-    parser.add_argument("--timing-mode", choices=["auto", "beat_this", "native", "manual"], default="auto", help="Timing estimation strategy (auto tries Beat This!, falls back to native Stage A head).")
-    parser.add_argument("--allow-dynamic-bpm", action="store_true", help="Allow multiple BPM redlines (default locks a single constant BPM redline).")
+    parser.add_argument("--timing-mode", choices=["smart_multi", "auto", "beat_this", "native", "manual"], default="smart_multi", help="Timing estimation strategy (smart_multi keeps constant visual scroll across genuine multi-BPM changes).")
+    parser.add_argument("--allow-dynamic-bpm", action="store_true", help="Allow multiple BPM redlines (default locks a single constant BPM redline outside smart_multi).")
     parser.add_argument("--export-sv", action="store_true", help="Export greenline SV points from predicted SV curve (default disabled).")
+    parser.add_argument("--keep-model-sv", action="store_true", help="Keep model-generated SV greenlines (default strips model SV while preserving constant-scroll multi-BPM).")
     parser.add_argument("--bpm", type=float, default=None, help="Optional manual song BPM override (implies manual timing).")
     parser.add_argument("--offset-ms", type=float, default=0.0, help="Manual first beat offset in ms (used with --bpm or manual mode).")
-    parser.add_argument("--snap-divisor", type=int, default=4, help="Beat snap divisor (4=1/4, 12=1/4+1/3, 24=1/4+1/3+1/8, 0 disables).")
+    parser.add_argument("--snap-divisor", type=int, default=4, help="Beat snap divisor (4=1/4, 12=1/4+1/3, 24=1/4+1/3+1/8, 48=v3, 0 disables).")
     parser.add_argument("--onset-mode", choices=["grid", "raw"], default="grid", help="Onset selection strategy (grid=hierarchical beat-grid prominence, raw=legacy peaks+snap).")
     parser.add_argument("--onset-threshold", type=float, default=0.35, help="Stage A onset threshold.")
     parser.add_argument("--adaptive-delta", type=float, default=0.02, help="Local prominence delta over baseline for grid onset picking.")
     parser.add_argument("--temperature", type=float, default=0.9, help="Lane sampling temperature (0 for greedy).")
-    parser.add_argument("--time-temperature", type=float, default=0.5, help="Continuous inter-event timing temperature (v2 Liquid Hawkes).")
-    parser.add_argument("--cfg-scale", type=float, default=1.5, help="Classifier-Free Guidance scale (v2 models, 1.0 disables).")
+    parser.add_argument("--time-temperature", type=float, default=0.5, help="Continuous inter-event timing temperature (v2 Hawkes / v3 Metrical).")
+    parser.add_argument("--cfg-scale", type=float, default=1.5, help="Guidance scale (v2 CFG / v3 Quality Autoguidance, 1.0 disables).")
+    parser.add_argument("--guidance-mode", choices=["auto", "cfg", "autoguidance"], default="auto", help="Guidance strategy (auto uses Quality Autoguidance on v3, CFG on v2).")
+    parser.add_argument("--rerank-n", type=int, default=1, help="Best-of-N first-principles Sunny + playability reranking (1/2/4).")
     parser.add_argument("--min-event-gap-ms", type=float, default=48.0, help="Minimum inter-event interval (ms) in v2 continuous sampling.")
     parser.add_argument("--min-same-lane-gap-ms", type=float, default=90.0, help="Anti-bullet cooldown per lane in ms (0 disables).")
     parser.add_argument("--debias-strength", type=float, default=1.0, help="Log-class-weight prior debias strength (1.0 cancels training class_weights).")
@@ -116,10 +121,12 @@ def build_argparser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> Path:
-    from .service import parse_dan_value  # local import: service imports _parse_patterns from this module
+    from .service import _clean_micro_lns, _parse_v3_skills_and_subtypes, parse_dan_value
 
     args = build_argparser().parse_args(argv)
     args.dan = parse_dan_value(args.dan)
+    rc_dan_val = parse_dan_value(args.rc_dan) if args.rc_dan else None
+    ln_dan_val = parse_dan_value(args.ln_dan) if args.ln_dan else None
     cfg = load_yaml_config(args.config) if args.config else ProjectConfig()
 
     device_str = ("cuda" if torch.cuda.is_available() else "cpu") if args.device == "auto" else args.device
@@ -132,7 +139,7 @@ def main(argv: list[str] | None = None) -> Path:
     if args.checkpoint is not None:
         ckpt = torch.load(args.checkpoint, map_location=device, weights_only=False)
         if isinstance(ckpt, dict) and "project_config" in ckpt and args.config is None:
-            from ..config import LossWeightsConfig, ModelConfig, ProtocolConfig, TrainConfig, _merge_dataclass
+            from ..config import ModelConfig, ProtocolConfig, TrainConfig, _merge_dataclass
             raw_pc = ckpt["project_config"]
             cfg = ProjectConfig(
                 protocol=_merge_dataclass(ProtocolConfig, raw_pc.get("protocol")),
@@ -147,24 +154,58 @@ def main(argv: list[str] | None = None) -> Path:
         model.load_state_dict(state)
     model.eval()
 
-    core_p, sub_p = _parse_patterns(args.patterns)
-    traits = {t: True for t in args.trait} if args.trait else None
-    dan_is_ln = (args.dan_track == "ln") if args.dan_track is not None else ((args.ln_ratio or 0.0) > 0.15 if args.dan is not None else None)
-
-    cond = build_condition_vector(
-        keycount=args.keycount,
-        star_rating=args.star_rating,
-        dan_numeric=args.dan,
-        dan_is_ln=dan_is_ln,
-        ln_ratio=args.ln_ratio,
-        mode_tag=args.mode,
-        core_patterns=core_p,
-        subtype_patterns=sub_p,
-        sv_mode=args.sv_mode,
-        nps=args.nps,
-        chord_density=args.chord_density,
-        traits=traits,
+    is_v3 = bool(
+        str(cfg.protocol.protocol_version).lower().startswith("v3")
+        or int(cfg.protocol.cond_dim) >= COND_DIM_V3
+        or str(cfg.model.timing_head_type).lower() == "metrical"
     )
+    eff_guidance = ("autoguidance" if is_v3 else "cfg") if args.guidance_mode == "auto" else args.guidance_mode
+    traits_list = list(args.trait or [])
+
+    if is_v3:
+        sk_d, sb_d = _parse_v3_skills_and_subtypes(args.patterns)
+        v3_mode = "HB" if (args.mode and args.mode.lower() == "mix") else args.mode
+        if args.dan is not None and rc_dan_val is None and ln_dan_val is None:
+            if args.dan_track == "ln" or (args.ln_ratio or 0.0) > 0.15:
+                ln_dan_val = args.dan
+            else:
+                rc_dan_val = args.dan
+        cond_vec = build_condition_vector_v3(
+            osu_sr=args.star_rating,
+            sunny_sr=args.star_rating,
+            rc_dan=rc_dan_val,
+            ln_dan=ln_dan_val,
+            ln_ratio=args.ln_ratio,
+            mode_tag=v3_mode,
+            skill_10d=sk_d,
+            sub_20d=sb_d,
+            nps=args.nps,
+            chord_density=args.chord_density,
+            sv_mode=args.sv_mode or ("none" if not args.keep_model_sv else None),
+            tournament="tournament" in traits_list,
+            ln_practice="ln_practice" in traits_list,
+            quality_score=0.92,
+            is_core=True,
+        )
+    else:
+        core_p, sub_p = _parse_patterns(args.patterns)
+        traits = {t: True for t in traits_list} if traits_list else None
+        eff_dan = args.dan if args.dan is not None else (ln_dan_val if ln_dan_val is not None else rc_dan_val)
+        dan_is_ln = (args.dan_track == "ln") if args.dan_track is not None else ((args.ln_ratio or 0.0) > 0.15 if eff_dan is not None else None)
+        cond_vec = build_condition_vector(
+            keycount=args.keycount,
+            star_rating=args.star_rating,
+            dan_numeric=eff_dan,
+            dan_is_ln=dan_is_ln,
+            ln_ratio=args.ln_ratio,
+            mode_tag=args.mode,
+            core_patterns=core_p,
+            subtype_patterns=sub_p,
+            sv_mode=args.sv_mode,
+            nps=args.nps,
+            chord_density=args.chord_density,
+            traits=traits,
+        ).vector
 
     tps_in = resolve_timing_points(
         audio_path=args.audio,
@@ -181,27 +222,48 @@ def main(argv: list[str] | None = None) -> Path:
         cfg.train.ln_head_class_weight,
         cfg.train.ln_tail_class_weight,
     ]
-    gen = model.generate_from_features(
-        audio_feat=audio_feat,
-        cond_vec=cond.vector.to(device),
-        keycount=args.keycount,
-        onset_threshold=args.onset_threshold,
-        temperature=args.temperature,
-        bpm=args.bpm,
-        offset_ms=args.offset_ms,
-        snap_divisor=args.snap_divisor,
-        timing_points=tps_in,
-        enforce_non_empty=not args.allow_empty_veto,
-        class_weights=None if args.no_debias else class_weights,
-        debias_strength=0.0 if args.no_debias else args.debias_strength,
-        onset_mode=args.onset_mode,
-        adaptive_delta=args.adaptive_delta,
-        cfg_scale=args.cfg_scale,
-        time_temperature=args.time_temperature,
-        min_event_gap_ms=args.min_event_gap_ms,
-        min_same_lane_gap_ms=args.min_same_lane_gap_ms,
-        constant_bpm=not args.allow_dynamic_bpm,
-    )
+    from ..training.grpo_v3 import compute_playability_reward
+
+    best_gen = None
+    best_r = -1e9
+    for _ in range(max(1, min(4, int(args.rerank_n)))):
+        cand = model.generate_from_features(
+            audio_feat=audio_feat,
+            cond_vec=cond_vec.to(device),
+            keycount=args.keycount,
+            onset_threshold=args.onset_threshold,
+            temperature=args.temperature,
+            bpm=args.bpm,
+            offset_ms=args.offset_ms,
+            snap_divisor=args.snap_divisor,
+            timing_points=tps_in,
+            enforce_non_empty=not args.allow_empty_veto,
+            class_weights=None if args.no_debias else class_weights,
+            debias_strength=0.0 if args.no_debias else args.debias_strength,
+            onset_mode=args.onset_mode,
+            adaptive_delta=args.adaptive_delta,
+            cfg_scale=args.cfg_scale,
+            guidance_mode=eff_guidance,
+            time_temperature=args.time_temperature,
+            min_event_gap_ms=args.min_event_gap_ms,
+            min_same_lane_gap_ms=args.min_same_lane_gap_ms,
+            constant_bpm=not args.allow_dynamic_bpm,
+        )
+        if args.rerank_n <= 1:
+            best_gen = cand
+            break
+        r_sc, _ = compute_playability_reward(
+            cand["timestamps_ms"].numpy(),
+            cand["lane_states"].numpy(),
+            target_sunny_sr=args.star_rating,
+            target_ln_ratio=args.ln_ratio,
+            keycount=args.keycount,
+        )
+        if best_gen is None or r_sc > best_r:
+            best_gen = cand
+            best_r = r_sc
+    assert best_gen is not None
+    gen = best_gen
 
     tps = gen["timing_points"]
     sr_label = f" {args.star_rating:.1f}*" if args.star_rating is not None else ""
@@ -210,13 +272,20 @@ def main(argv: list[str] | None = None) -> Path:
         lane_states=gen["lane_states"],
         keycount=args.keycount,
         timing_points=tps,
-        sv_pred=gen["sv_pred"] if args.export_sv else None,
+        sv_pred=gen["sv_pred"] if (args.export_sv and args.keep_model_sv) else None,
         fps=cfg.protocol.fps,
         audio_filename=args.audio.name,
         title=args.title or args.audio.stem,
         artist=args.artist,
         version=f"{args.keycount}K Liquid-Mania{sr_label}",
     )
+    _clean_micro_lns(beatmap, min_ln_ms=40)
+    if not args.keep_model_sv:
+        beatmap.timing_points = strip_model_sv_points(
+            beatmap.timing_points,
+            duration_ms=float(audio_feat.shape[0]) * (1000.0 / float(cfg.protocol.fps)),
+            preserve_bpm_compensation=True,
+        )
     return write_osu_file(beatmap, args.output)
 
 
