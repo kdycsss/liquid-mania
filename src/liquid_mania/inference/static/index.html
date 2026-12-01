@@ -179,14 +179,17 @@
 
   /* Collapsible details */
   details.adv-box {
-    margin-top: 8px; border-top: 1px solid var(--border); padding-top: 8px;
+    margin-top: 10px;
   }
   details.adv-box > summary {
     cursor: pointer; list-style: none; font-size: 12px; font-weight: 600; color: var(--text-soft);
-    display: flex; align-items: center; justify-content: space-between; padding: 3px 0; user-select: none;
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 6px 10px; border-radius: 7px; user-select: none;
+    background: rgba(21, 29, 46, 0.7); border: 1px solid var(--border); transition: border-color 0.15s;
   }
+  details.adv-box > summary:hover { border-color: var(--accent); }
   details.adv-box > summary::-webkit-details-marker { display: none; }
-  details.adv-box > summary::after { content: "▾"; color: var(--muted); transition: transform 0.15s; }
+  details.adv-box > summary::after { content: "▾"; color: var(--muted); transition: transform 0.15s; margin-left: auto; }
   details.adv-box[open] > summary::after { transform: rotate(180deg); }
   details.adv-box .adv-inner { padding-top: 9px; }
 
@@ -413,9 +416,18 @@
         </div>
       </div>
 
+      <div class="field" style="margin-top:4px">
+        <label>核心键型 Core 6D（可多选，均分权重）</label>
+        <div id="coreChips" class="preset-row"></div>
+      </div>
+      <div class="field">
+        <label>细分键型 Subtype（高频代表项，可多选）</label>
+        <div id="subChips" class="preset-row"></div>
+      </div>
+
       <details class="adv-box" id="patternAdvDetails">
         <summary>
-          <span>键型分布、SV 与精细条件</span>
+          <span>更多精细条件（段位轨道 / SV / NPS / Traits）</span>
           <span class="pill" id="advFilterCount">未额外限制</span>
         </summary>
         <div class="adv-inner">
@@ -433,14 +445,6 @@
             <div class="field" style="justify-content:flex-end;padding-bottom:6px">
               <label class="inline-check"><input type="checkbox" id="exportSvCheck" /> 导出绿线 SV</label>
             </div>
-          </div>
-          <div class="field">
-            <label>核心键型 Core 6D（多选均分权重）</label>
-            <div id="coreChips" class="preset-row"></div>
-          </div>
-          <div class="field">
-            <label>细分键型 Subtype（高频代表项）</label>
-            <div id="subChips" class="preset-row"></div>
           </div>
           <div class="field">
             <label>特殊标签 Traits</label>
@@ -701,12 +705,12 @@ function updateDanPreview() {
 }
 
 function updateAdvFilterCount() {
-  let cnt = selectedCores.size + selectedSubs.size;
-  cnt += document.querySelectorAll(".trait-cb:checked").length;
+  let cnt = document.querySelectorAll(".trait-cb:checked").length;
   if ($("danTrackSelect").value) cnt++;
   if ($("svSelect").value) cnt++;
   if ($("npsInput").value !== "") cnt++;
   if ($("chordInput").value !== "") cnt++;
+  if ($("exportSvCheck").checked) cnt++;
   $("advFilterCount").textContent = cnt ? `已设 ${cnt} 项` : "未额外限制";
   $("advFilterCount").className = cnt ? "pill v1" : "pill";
 }
@@ -1310,6 +1314,7 @@ window.addEventListener("DOMContentLoaded", () => {
     $(id).addEventListener("input", updateAdvFilterCount);
     $(id).addEventListener("change", updateAdvFilterCount);
   });
+  $("exportSvCheck").addEventListener("change", updateAdvFilterCount);
   document.querySelectorAll(".trait-cb").forEach(cb => cb.addEventListener("change", updateAdvFilterCount));
 
   $("tempSlider").oninput = () => {
