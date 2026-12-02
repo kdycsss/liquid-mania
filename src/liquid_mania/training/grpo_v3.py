@@ -20,7 +20,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from ..protocol.events import compute_physiological_features
+from ..protocol.events import compute_metrical_phase_features, compute_physiological_features
 from ..protocol.schema import STATE_EMPTY, STATE_LN_HEAD, STATE_LN_TAIL, STATE_TAP, TimingPoint
 from ..protocol.state_machine import apply_legality_mask
 from ..protocol.sunny_rebirth import compute_sunny_from_events
@@ -376,9 +376,20 @@ def critic_free_grpo_step(
     if not eff_tps and dominant_bpm and dominant_bpm > 10.0:
         eff_tps = [TimingPoint(time_ms=0.0, beat_length=60000.0 / float(dominant_bpm), meter=4, uninherited=True)]
     mcfg = getattr(policy_model, "mcfg", None)
+    fps = float(getattr(getattr(policy_model, "pcfg", None), "fps", 100.0))
     use_metrical = str(getattr(mcfg, "timing_head_type", "hawkes")).lower() == "metrical"
     use_phys = bool(getattr(mcfg, "use_physiological_state", False))
     eff_snap = int(snap_divisor) if snap_divisor is not None else (48 if use_metrical else 0)
+
+    if timing_in_dev is None and bool(getattr(mcfg, "use_timing_input", False)) and eff_tps:
+        t_dim = int(getattr(mcfg, "timing_in_dim", 12))
+        if t_dim >= 12:
+            ti = compute_metrical_phase_features(eff_tps, int(audio_dev.shape[1]), fps).to(
+                device=device, dtype=torch.float32
+            )
+            if t_dim > 12:
+                ti = torch.cat([ti, torch.zeros(ti.shape[0], t_dim - 12, device=device, dtype=torch.float32)], dim=-1)
+            timing_in_dev = ti.unsqueeze(0)
 
     # Extract 100Hz global onset flux proxy for Run-Head Onset Support
     flux_100 = (
@@ -435,7 +446,6 @@ def critic_free_grpo_step(
     total_loss = torch.zeros((), device=device, dtype=torch.float32)
     total_kl = 0.0
     valid_g = 0
-    fps = float(getattr(getattr(policy_model, "pcfg", None), "fps", 100.0))
 
     for gen, adv in zip(rollouts, advantages):
         ts_t = gen["timestamps_ms"].to(device=device, dtype=torch.float32)
@@ -517,12 +527,12 @@ def critic_free_grpo_step(
         log_q = F.log_softmax(ref_logits, dim=-1)
         p_prob = log_p.exp()
 
-        # Gather action log-probs
+        # Gather action log-probs (single-step on-policy GRPO: pi_old = detached current policy,
+        # while explicit kl_beta * KL(policy || ref) anchors to frozen Stage 2 reference)
         act_idx = ls_t.unsqueeze(0).unsqueeze(-1)
         lp_act = torch.gather(log_p, -1, act_idx).squeeze(-1)
-        lq_act = torch.gather(log_q, -1, act_idx).squeeze(-1)
 
-        ratio = torch.exp((lp_act - lq_act.detach()).clamp(-4.0, 4.0))
+        ratio = torch.exp((lp_act - lp_act.detach()).clamp(-4.0, 4.0))
         adv_t = torch.tensor(float(adv), device=device, dtype=torch.float32)
         surr1 = ratio * adv_t
         surr2 = ratio.clamp(1.0 - clip_eps, 1.0 + clip_eps) * adv_t

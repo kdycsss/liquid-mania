@@ -647,3 +647,204 @@ def test_grpo_with_timing_and_section_sr_delta_scale_guard(tmp_path: Path) -> No
     assert sec_vecs is not None and len(sec_sr) == 1
     expected_delta = sec_sr[0][2] - base_meta["expected_sunny_sr"]
     assert abs(expected_delta - 0.5) < 0.05, (base_meta["expected_sunny_sr"], sec_sr[0][2])
+
+
+def test_v3_architecture_audit_fixes_interleave_metrical_break_and_inpaint() -> None:
+    from liquid_mania.model.cfc_decoder import EventCfCDecoder, LiquidMetricalTimeHead
+    from liquid_mania.protocol.schema import METRICAL_BREAK_CLASS, METRICAL_EOS_CLASS, METRICAL_NUM_CLASSES
+    from liquid_mania.training.grpo_v3 import critic_free_grpo_step
+
+    # 1. V3 EventCfCDecoder interleaves 4 CausalEventGQA blocks 2-and-2 across 2 CfC layers,
+    #    while V2 (hawkes) preserves legacy checkpoint layout bit-identically.
+    dec_v3 = EventCfCDecoder(
+        d_model=32, d_cond=16, d_cfc=32, cfc_layers=2, event_gqa_layers=4,
+        event_gqa_heads=4, event_gqa_kv_heads=2, max_keycount=4,
+        use_continuous_time=True, timing_head_type="metrical",
+    )
+    assert dec_v3._gqa_after_cfc == {0: [0, 1], 1: [2, 3]}
+
+    dec_v2 = EventCfCDecoder(
+        d_model=32, d_cond=16, d_cfc=32, cfc_layers=2, event_gqa_layers=2,
+        event_gqa_heads=4, event_gqa_kv_heads=2, max_keycount=4,
+        use_continuous_time=True, timing_head_type="hawkes",
+    )
+    assert dec_v2._gqa_after_cfc == {0: [0, 1]}
+
+    # 2. build_metrical_slot_mask with forbid_triplets=True respects div=1 and div=2
+    m1 = build_metrical_slot_mask(snap_divisor=1, forbid_triplets=True)
+    m2 = build_metrical_slot_mask(snap_divisor=2, forbid_triplets=True)
+    assert all(METRICAL_SLOT_TICKS[i] % 48 == 0 for i, ok in enumerate(m1.tolist()) if ok)
+    assert all(METRICAL_SLOT_TICKS[i] % 24 == 0 for i, ok in enumerate(m2.tolist()) if ok)
+
+    # 3. LiquidMetricalTimeHead.compute_loss classifies a 6s break at 55 BPM (clamped dt_sec=4.0s,
+    #    dt_beats=3.67 < 4.0) as METRICAL_BREAK_CLASS using unclipped event_time_sec!
+    head = LiquidMetricalTimeHead(d_cfc=32, d_model=32, d_cond=16, max_keycount=4, slot_dim=16).eval()
+    beat_len_55 = 60.0 / 55.0  # 1.0909s
+    ev_t = torch.tensor([[1.0, 7.0]], dtype=torch.float32)  # 6.0s true gap = 5.5 beats -> BREAK!
+    dt_s = torch.tensor([[1.0, 4.0]], dtype=torch.float32)  # shard-clamped at 4.0s
+    dt_b = dt_s / beat_len_55                               # 3.667 < 4.0!
+    h_out = torch.zeros(1, 2, 32)
+    enc_out = torch.zeros(1, 800, 32)
+    ls_t = torch.tensor([[[1, 0, 0, 0], [0, 1, 0, 0]]], dtype=torch.long)
+    alm_t = torch.zeros(1, 2, 4)
+    st_t = torch.full((1, 2, 4), 0.25)
+    c_t = torch.zeros(1, 2, 16)
+
+    orig_chunk = head._compute_slot_logits_chunk
+    try:
+        # Force event 0 -> BREAK (56), event 1 -> EOS (57): must achieve 100% top-1 accuracy!
+        def _fake_logits(**kwargs):
+            b, c_len = kwargs["h_ev"].shape[:2]
+            out = torch.full((b, c_len, METRICAL_NUM_CLASSES), -5.0)
+            out[:, 0, METRICAL_BREAK_CLASS] = 10.0
+            if c_len > 1:
+                out[:, 1, METRICAL_EOS_CLASS] = 10.0
+            return out
+
+        head._compute_slot_logits_chunk = _fake_logits  # type: ignore[method-assign]
+        loss_val, acc_val = head.compute_loss(
+            h_out=h_out, enc_out=enc_out, event_time_sec=ev_t, dt_sec=dt_s, dt_beats=dt_b,
+            lane_states=ls_t, active_ln_mask=alm_t, stem_probs=st_t, cond_ev=c_t,
+        )
+        assert math.isfinite(float(loss_val.item()))
+        assert float(acc_val.item()) == 1.0
+
+        # 4. sample_next_time_sec: BREAK_JUMP without Stage A peaks mid-song jumps 1 bar instead of killing song;
+        #    and premature-EOS guard stays active during bounded inpainting when song_end_sec >> max_time_sec.
+        k_all = torch.zeros(1, 100, 16)
+        # (a) Mid-song BREAK_JUMP with no peaks -> returns jump_floor (10.0 + 4*0.5 = 12.0s)
+        nxt_mid = head.sample_next_time_sec(
+            h_i=torch.zeros(1, 32), cur_lanes_i=ls_t[:, 0], cur_active_ln_i=alm_t[:, 0],
+            stem_probs_i=st_t[:, 0], cond_i=c_t[:, 0], k_all=k_all,
+            t_cur_sec=10.0, beat_len_sec=0.5, max_time_sec=60.0, song_end_sec=60.0,
+            time_temperature=0.0, stage_a_onset_sec=np.zeros(0, dtype=np.float64),
+        )
+        assert nxt_mid is not None and abs(nxt_mid - 12.0) < 1e-4
+
+        # (b) Near true song end BREAK_JUMP with no peaks -> returns None cleanly
+        nxt_end = head.sample_next_time_sec(
+            h_i=torch.zeros(1, 32), cur_lanes_i=ls_t[:, 0], cur_active_ln_i=alm_t[:, 0],
+            stem_probs_i=st_t[:, 0], cond_i=c_t[:, 0], k_all=k_all,
+            t_cur_sec=57.0, beat_len_sec=0.5, max_time_sec=60.0, song_end_sec=60.0,
+            time_temperature=0.0, stage_a_onset_sec=np.zeros(0, dtype=np.float64),
+        )
+        assert nxt_end is None
+
+        # (c) Inpainting near inpaint_end_sec=20.0 of a 120s song: EOS logit slightly above slot 12 (+2.0 vs +0.0)
+        #     must be penalized by -4.0 -> chooses slot instead of terminating mid-chorus!
+        def _eos_vs_slot(**kwargs):
+            b, c_len = kwargs["h_ev"].shape[:2]
+            out = torch.full((b, c_len, METRICAL_NUM_CLASSES), -5.0)
+            out[:, :, METRICAL_SLOT_TICKS.index(12)] = 0.0
+            out[:, :, METRICAL_EOS_CLASS] = 2.0
+            return out
+
+        head._compute_slot_logits_chunk = _eos_vs_slot  # type: ignore[method-assign]
+        nxt_inp = head.sample_next_time_sec(
+            h_i=torch.zeros(1, 32), cur_lanes_i=ls_t[:, 0], cur_active_ln_i=alm_t[:, 0],
+            stem_probs_i=st_t[:, 0], cond_i=c_t[:, 0], k_all=k_all,
+            t_cur_sec=18.5, beat_len_sec=0.5, max_time_sec=20.0, song_end_sec=120.0,
+            time_temperature=0.0,
+        )
+        assert nxt_inp is not None and abs(nxt_inp - 18.625) < 1e-4
+    finally:
+        head._compute_slot_logits_chunk = orig_chunk  # type: ignore[method-assign]
+
+    # 5. compile_section_cond_sequence: no zero-dilution across inactive->active boundaries
+    base_rc, _ = resolve_v3_condition(star_rating=6.0, mode_tag="RC", rc_dan=12.0)
+    sec_hb, _ = resolve_v3_condition(
+        star_rating=7.0, mode_tag="HB", ln_dan=11.0,
+        stem_focus={"vocals": 0.8, "drums": 0.2},
+    )
+    seq = compile_section_cond_sequence(base_rc, duration_sec=20.0, sections=[(8.0, 14.0, sec_hb)], window_sec=2.0, crossfade_windows=1)
+    # Window 4 ([8s, 10s]) is the first window of sec_hb: ln_dan must stay 11.0/18 (NOT diluted by 0.0 from window 3!)
+    assert float(seq[4, 6].item()) == 1.0
+    assert abs(float(seq[4, 5].item()) * 18.0 - 11.0) < 1e-3
+    # Window 3 ([6s, 8s]) is still base_rc (has_ln_dan=0): ln_dan payload must stay exact 0.0!
+    assert float(seq[3, 6].item()) == 0.0
+    assert abs(float(seq[3, 5].item())) < 1e-6
+    # stem_focus active in window 4 stays exact [0.2, 0.0, 0.8, 0.0], auto (0.0) in window 3 stays exact 0.0!
+    assert float(seq[3, 70:74].abs().sum().item()) < 1e-6
+    assert abs(float(seq[4, 72].item()) - 0.8) < 1e-3
+    # Meanwhile active->active sunny_sr smoothly crossfades between 6.0 and 7.0 at boundary window 4!
+    assert 6.1 < float(seq[4, 1].item()) * 10.0 < 6.9
+
+    # 6. Inpainting end-boundary open LN never overflows > inpaint_end_sec into suffix
+    torch.manual_seed(9)
+    cfg = _tiny_v3_cfg()
+    model = HybridLiquidManiaNet(cfg.protocol, cfg.model).eval()
+    enc_fake = torch.zeros(1, 400, cfg.model.d_model)
+    cond_fake = torch.zeros(1, cfg.model.d_cond)
+    orig_sample = model.decoder.lane_head.sample_step
+    try:
+        # Force lane 0 to always emit STATE_LN_HEAD when idle so an LN is guaranteed open at end boundary
+        def _force_ln_head(hidden_i, active_ln_i, **kwargs):
+            b = hidden_i.shape[0]
+            act = torch.zeros(b, 4, dtype=torch.long, device=hidden_i.device)
+            if float(active_ln_i[0, 0].item()) < 0.5:
+                act[:, 0] = STATE_LN_HEAD
+            else:
+                act[:, 1] = STATE_TAP
+            return act
+
+        model.decoder.lane_head.sample_step = _force_ln_head  # type: ignore[method-assign]
+        res_mid = model.decoder.autoregressive_decode_continuous(
+            enc_out=enc_fake,
+            cond_emb=cond_fake,
+            keycount=4,
+            t_start_sec=1.96,  # 40ms before inpaint_end_sec=2.0 -> brand-new LN_HEAD must become TAP!
+            max_time_sec=4.0,
+            beat_lengths_fn=lambda _t: 0.5,
+            inpaint_end_sec=2.0,
+            time_temperature=0.0,
+        )
+        mts = res_mid["timestamps_ms"].numpy()
+        mls = res_mid["lane_states"].numpy()
+        assert mts.size >= 1
+        assert int(mts.max()) <= 2000
+        assert int((mls == STATE_LN_HEAD).sum()) == int((mls == STATE_LN_TAIL).sum())
+
+        # Also test earlier-opened LN still held at end boundary: must close at <= 2000ms
+        res_mid2 = model.decoder.autoregressive_decode_continuous(
+            enc_out=enc_fake,
+            cond_emb=cond_fake,
+            keycount=4,
+            t_start_sec=1.50,
+            max_time_sec=4.0,
+            beat_lengths_fn=lambda _t: 0.5,
+            inpaint_end_sec=2.0,
+            time_temperature=0.0,
+        )
+        mts2 = res_mid2["timestamps_ms"].numpy()
+        mls2 = res_mid2["lane_states"].numpy()
+        assert mts2.size >= 2
+        assert int(mts2.max()) <= 2000
+        assert int((mls2[:, 0] == STATE_LN_HEAD).sum()) == int((mls2[:, 0] == STATE_LN_TAIL).sum())
+    finally:
+        model.decoder.lane_head.sample_step = orig_sample  # type: ignore[method-assign]
+
+    # 7. critic_free_grpo_step without explicit timing_in auto-builds 12ch timing_in and updates weights
+    #    even when policy has drifted significantly from frozen ref_model!
+    torch.manual_seed(11)
+    pol = HybridLiquidManiaNet(cfg.protocol, cfg.model)
+    ref = HybridLiquidManiaNet(cfg.protocol, cfg.model)
+    with torch.no_grad():
+        for p_ref, p_pol in zip(ref.parameters(), pol.parameters()):
+            p_ref.copy_(p_pol + 0.35 * torch.randn_like(p_pol))
+    opt = torch.optim.AdamW(pol.parameters(), lr=1e-3)
+    w_before = pol.decoder.lane_head.out_proj.weight.detach().clone()
+    st = critic_free_grpo_step(
+        pol, ref, opt,
+        audio_feat=torch.randn(220, 128),
+        cond_vec=base_rc,
+        keycount=4,
+        group_size=2,
+        target_sunny_sr=6.0,
+        dominant_bpm=150.0,
+        timing_points=[TimingPoint(time_ms=0.0, beat_length=400.0, meter=4, uninherited=True)],
+        timing_in=None,
+    )
+    assert math.isfinite(st["grpo_loss"]) and math.isfinite(st["kl_mean"])
+    # Either rewards differed and weights updated, or identical rollout rewards returned 0 cleanly
+    if st["reward_std"] >= 1e-5:
+        assert not torch.allclose(w_before, pol.decoder.lane_head.out_proj.weight.detach())

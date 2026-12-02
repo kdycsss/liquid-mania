@@ -387,7 +387,14 @@ def build_metrical_slot_mask(
     for tick in METRICAL_SLOT_TICKS:
         t = int(tick)
         if forbid_triplets:
-            ok = (t % 12 == 0) if div == 4 else (t % 6 == 0)
+            if div == 1:
+                ok = (t % 48 == 0)
+            elif div == 2:
+                ok = (t % 24 == 0)
+            elif div == 4:
+                ok = (t % 12 == 0)
+            else:
+                ok = (t % 6 == 0)
         elif div in (0, 48):
             ok = True
         elif div == 4:
@@ -815,10 +822,18 @@ class LiquidMetricalTimeHead(nn.Module):
         # Local beat length per event: dt_sec / dt_beats clamped to musical range [0.15s, 2.0s]
         beat_len = (dt_sec.float() / dt_beats.float().clamp(min=1e-3)).clamp(0.15, 2.0)
 
-        # Target classes: 0..56 for i < last_valid, 57 (EOS) for the last valid event
+        # Target classes: 0..56 for i < last_valid, 57 (EOS) for the last valid event.
+        # Compute next_dt_b from unclipped inter-event timestamps divided by local beat_len[:, :-1]
+        # so slow-BPM breaks (>4 beats even when shard dt_sec is clamped at 4.0s) and multi-BPM
+        # redline boundaries receive exact 48-tick / BREAK_JUMP targets.
         targets = torch.full((bsz, n_len), METRICAL_EOS_CLASS, device=h_out.device, dtype=torch.long)
         if n_len > 1:
-            next_dt_b = dt_beats[:, 1:]
+            true_dt_sec = (event_time_sec[:, 1:].float() - event_time_sec[:, :-1].float()).clamp(min=0.0)
+            next_dt_b = torch.where(
+                true_dt_sec > 1e-4,
+                true_dt_sec / beat_len[:, :-1],
+                dt_beats[:, 1:].float(),
+            )
             slot_idx, _ = quantize_dt_beats_to_metrical_slot(next_dt_b)
             targets[:, :-1] = slot_idx.to(h_out.device)
 
@@ -890,6 +905,7 @@ class LiquidMetricalTimeHead(nn.Module):
         min_step_sec: float = 0.005,
         stage_a_onset_sec: np.ndarray | None = None,
         allowed_slot_mask: torch.Tensor | None = None,
+        song_end_sec: float | None = None,
     ) -> float | None:
         """Sample next exact 48-tick metrical timestamp (or jump across break / terminate at EOS)."""
         min_dt = max(0.005, float(min_step_sec))
@@ -921,8 +937,9 @@ class LiquidMetricalTimeHead(nn.Module):
             invalid_slots = invalid_slots | (~allowed_slot_mask.to(device=h_i.device, dtype=torch.bool))
         eff = eff.clone()
         eff[: self.num_slots] = eff[: self.num_slots].masked_fill(invalid_slots, -1e9)
-        # Prevent premature EOS well before song end unless no valid slots remain
-        if t_cur_sec < max(0.0, max_time_sec - 4.0) and not bool(invalid_slots.all().item()):
+        eff_song_end = float(song_end_sec) if song_end_sec is not None else float(max_time_sec)
+        # Prevent premature EOS well before true song end (including during bounded section inpainting)
+        if t_cur_sec < max(0.0, eff_song_end - 4.0) and not bool(invalid_slots.all().item()):
             eff[METRICAL_EOS_CLASS] = eff[METRICAL_EOS_CLASS] - 4.0
 
         temp = max(0.0, float(time_temperature))
@@ -943,7 +960,9 @@ class LiquidMetricalTimeHead(nn.Module):
                     nxt = float(stage_a_onset_sec[idx])
                     if nxt < max_time_sec:
                         return nxt
-            # Fallback if no Stage A peak remains
+            # Fallback: never terminate mid-song on a quiet bridge when well before song end
+            if jump_floor < max_time_sec and jump_floor < max(0.0, eff_song_end - 4.0):
+                return jump_floor
             return None
 
         dt_chosen = float(slot_dts[cls].item())
@@ -1403,7 +1422,12 @@ class EventCfCDecoder(nn.Module):
         self._gqa_after_cfc: dict[int, list[int]] = {}
         if cfc_layers > 0 and event_gqa_layers > 0:
             for g in range(event_gqa_layers):
-                idx = max(0, min(cfc_layers - 1, ((g + 1) * cfc_layers) // (event_gqa_layers + 1) - 1))
+                if self.timing_head_type == "metrical":
+                    # Interleave evenly across all CfC layers (e.g. v3 cfc=2, gqa=4 -> {0: [0, 1], 1: [2, 3]})
+                    idx = max(0, min(cfc_layers - 1, (g * cfc_layers) // event_gqa_layers))
+                else:
+                    # Preserve v1/v2 checkpoint layout bit-identically
+                    idx = max(0, min(cfc_layers - 1, ((g + 1) * cfc_layers) // (event_gqa_layers + 1) - 1))
                 self._gqa_after_cfc.setdefault(idx, []).append(g)
 
         self.motif_attn = CausalMotifAttention(
@@ -2202,6 +2226,7 @@ class EventCfCDecoder(nn.Module):
                         min_step_sec=max(min_gap_s, max(0.005, t_cur - t_prev)),
                         stage_a_onset_sec=stage_a_onset_sec,
                         allowed_slot_mask=allowed_slot_mask,
+                        song_end_sec=float(max_time_sec),
                     )
                     if cand_next is not None and cand_next >= t_cur - 0.005:
                         t_cur = cand_next
@@ -2308,6 +2333,7 @@ class EventCfCDecoder(nn.Module):
                     min_step_sec=step_min_sec,
                     stage_a_onset_sec=stage_a_onset_sec,
                     allowed_slot_mask=allowed_slot_mask,
+                    song_end_sec=float(max_time_sec),
                 )
             else:
                 t_next = self.hawkes_head.sample_next_time_sec(
@@ -2336,26 +2362,46 @@ class EventCfCDecoder(nn.Module):
             t_prev = t_cur
             t_cur = t_next
 
-        # When inpainting a bounded middle interval, close any still-open LNs cleanly before inpaint_end_sec
+        # When inpainting a bounded middle interval, close any still-open LNs cleanly at/before inpaint_end_sec
+        # without overflowing past end_ms into suffix events or creating <60ms micro-LN boundary stubs.
         if inpaint_end_sec is not None and out_ts_ms:
-            # Step LN state for the final emitted action so active_ln reflects post-last-event holds
-            last_act_b = out_actions[-1].unsqueeze(0).expand(bsz, -1)
-            end_dt = max(0.04, min(0.25, float(inpaint_end_sec) - (float(out_ts_ms[-1]) / 1000.0)))
+            end_ms = int(round(float(inpaint_end_sec) * 1000.0))
+            pre_last_ln = out_masks[-1].to(device=device, dtype=torch.float32)
+            last_act = out_actions[-1].clone()
+            # If the final middle event sits within <60ms of end_ms and opens a brand-new LN, turn it into TAP
+            if (end_ms - out_ts_ms[-1]) < 60:
+                changed = False
+                for k in range(keycount):
+                    if float(pre_last_ln[k].item()) < 0.5 and int(last_act[k].item()) == STATE_LN_HEAD:
+                        last_act[k] = STATE_TAP
+                        changed = True
+                if changed:
+                    out_actions[-1] = last_act
+
+            end_dt = max(0.01, min(0.25, max(0.01, float(end_ms - out_ts_ms[-1]) / 1000.0)))
             post_ln, _ = step_ln_state(
-                active_ln, ln_held, last_act_b, torch.full((bsz,), end_dt, device=device, dtype=torch.float32)
+                pre_last_ln.unsqueeze(0),
+                torch.zeros((1, keycount), device=device, dtype=torch.float32),
+                last_act.unsqueeze(0),
+                torch.full((1,), end_dt, device=device, dtype=torch.float32),
             )
             open_lanes = [k for k in range(keycount) if float(post_ln[0, k].item()) > 0.5]
             if open_lanes:
-                close_t_ms = max(out_ts_ms[-1] + 40, int(round(float(inpaint_end_sec) * 1000.0)) - 10)
-                if close_t_ms <= out_ts_ms[-1]:
-                    close_t_ms = out_ts_ms[-1] + 40
-                tail_row = torch.zeros(keycount, device=device, dtype=torch.long)
-                for k in open_lanes:
-                    tail_row[k] = STATE_LN_TAIL
-                out_ts_ms.append(close_t_ms)
-                out_actions.append(tail_row)
-                out_masks.append(post_ln[0].clone())
-                out_stems.append(out_stems[-1])
+                if out_ts_ms[-1] < end_ms:
+                    close_t_ms = min(end_ms, max(out_ts_ms[-1] + 20, end_ms - 10))
+                    tail_row = torch.zeros(keycount, device=device, dtype=torch.long)
+                    for k in open_lanes:
+                        tail_row[k] = STATE_LN_TAIL
+                    out_ts_ms.append(close_t_ms)
+                    out_actions.append(tail_row)
+                    out_masks.append(post_ln[0].clone())
+                    out_stems.append(out_stems[-1])
+                else:
+                    # Final event sits exactly at end_ms: close already-held LNs in place (strictly <= end_ms)
+                    for k in open_lanes:
+                        if float(pre_last_ln[k].item()) > 0.5 and int(last_act[k].item()) == STATE_EMPTY:
+                            last_act[k] = STATE_LN_TAIL
+                    out_actions[-1] = last_act
 
         if not out_ts_ms:
             return {

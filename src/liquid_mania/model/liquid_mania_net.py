@@ -485,6 +485,9 @@ class HybridLiquidManiaNet(nn.Module):
                 logit_bias = -float(debias_strength) * torch.log(cw)
 
             if self.mcfg.use_continuous_time:
+                max_time_sec = float(max(1, t_len - 1)) / float(self.pcfg.fps)
+                use_metrical = self.mcfg.timing_head_type == "metrical"
+
                 first_peaks, _ = extract_onset_peaks(
                     onset_probs=onset_probs,
                     threshold=max(0.15, float(onset_threshold) * 0.7),
@@ -492,15 +495,13 @@ class HybridLiquidManiaNet(nn.Module):
                     fps=self.pcfg.fps,
                     snap_divisor=0,
                 )
-                max_time_sec = float(max(1, t_len - 1)) / float(self.pcfg.fps)
-                use_metrical = self.mcfg.timing_head_type == "metrical"
 
-                # Anchor Stage A onset peaks & start timestamp cleanly onto the musical grid (0 phase drift!)
-                snapped_stage_a_sec: np.ndarray | None = None
-                if len(first_peaks) > 0:
-                    raw_peaks_sec = first_peaks.astype(np.float64) / 1000.0
+                def _snap_peaks_sec(peaks_ms: np.ndarray) -> np.ndarray | None:
+                    if len(peaks_ms) == 0:
+                        return None
+                    raw_s = peaks_ms.astype(np.float64) / 1000.0
                     if use_metrical and resolved_tps and snap_divisor > 0:
-                        snapped_stage_a_sec = np.unique(
+                        return np.unique(
                             np.array(
                                 [
                                     _snap_time_to_grid_sec(
@@ -509,13 +510,32 @@ class HybridLiquidManiaNet(nn.Module):
                                         snap_divisor=snap_divisor,
                                         forbid_triplets=forbid_triplets,
                                     )
-                                    for ts_s in raw_peaks_sec
+                                    for ts_s in raw_s
                                 ],
                                 dtype=np.float64,
                             )
                         )
+                    return raw_s
+
+                snapped_start_peaks_sec = _snap_peaks_sec(first_peaks)
+
+                # For v3 Metrical BREAK_JUMP recovery, use a more sensitive onset threshold so quiet
+                # bridges/verses after a silent break are never missed and cannot terminate the song early.
+                if use_metrical:
+                    break_thresh = min(0.20, max(0.12, float(onset_threshold) * 0.45))
+                    if break_thresh < max(0.15, float(onset_threshold) * 0.7) - 1e-4:
+                        break_peaks, _ = extract_onset_peaks(
+                            onset_probs=onset_probs,
+                            threshold=break_thresh,
+                            min_gap_frames=min_gap_frames,
+                            fps=self.pcfg.fps,
+                            snap_divisor=0,
+                        )
+                        snapped_stage_a_sec = _snap_peaks_sec(break_peaks)
                     else:
-                        snapped_stage_a_sec = raw_peaks_sec
+                        snapped_stage_a_sec = snapped_start_peaks_sec
+                else:
+                    snapped_stage_a_sec = snapped_start_peaks_sec
 
                 if inpaint_start_sec is not None:
                     t_start_sec = _snap_time_to_grid_sec(
@@ -524,6 +544,8 @@ class HybridLiquidManiaNet(nn.Module):
                         snap_divisor=snap_divisor if use_metrical else 0,
                         forbid_triplets=forbid_triplets,
                     )
+                elif snapped_start_peaks_sec is not None and snapped_start_peaks_sec.size > 0:
+                    t_start_sec = float(snapped_start_peaks_sec[0])
                 elif snapped_stage_a_sec is not None and snapped_stage_a_sec.size > 0:
                     t_start_sec = float(snapped_stage_a_sec[0])
                 elif resolved_tps:

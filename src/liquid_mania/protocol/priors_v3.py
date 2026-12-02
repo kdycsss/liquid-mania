@@ -555,26 +555,66 @@ def compile_section_cond_sequence(
             seq[:, 7] = delta
 
     # Smooth 1-window crossfade on continuous channels while preserving crisp presence flags
+    # and preventing zero-dilution across inactive->active group boundaries.
     if crossfade_windows >= 1 and s_len >= 3:
         k = 2 * int(crossfade_windows) + 1
         pad = k // 2
-        smoothed = torch.nn.functional.avg_pool1d(
-            torch.nn.functional.pad(seq.T.unsqueeze(0), (pad, pad), mode="replicate"),
-            kernel_size=k,
-            stride=1,
-        ).squeeze(0).T
+
+        def _pool_1d(x: torch.Tensor) -> torch.Tensor:
+            if x.ndim == 1:
+                return torch.nn.functional.avg_pool1d(
+                    torch.nn.functional.pad(x.view(1, 1, -1), (pad, pad), mode="replicate"),
+                    kernel_size=k,
+                    stride=1,
+                ).view(-1)
+            return torch.nn.functional.avg_pool1d(
+                torch.nn.functional.pad(x.T.unsqueeze(0), (pad, pad), mode="replicate"),
+                kernel_size=k,
+                stride=1,
+            ).squeeze(0).T
+
+        smoothed = _pool_1d(seq)
         if dim >= COND_DIM_V3:
-            # Keep binary presence flags crisp (union of neighbors so active groups never dim to 0.5)
-            flag_idxs = (2, 4, 6, 13, 24, 45, 53, 56, 60, 64, 66, 69)
-            out = smoothed
-            for fi in flag_idxs:
-                out[:, fi] = (seq[:, fi] > 0.5).float()
+            out = smoothed.clone()
+            # Flag-masked smoothing per presence-gated group: crossfade active<->active smoothly,
+            # never dilute active values with 0.0 from adjacent inactive sections, and keep inactive = 0.0.
+            gated_groups: tuple[tuple[tuple[int, int], int], ...] = (
+                ((0, 2), 2),    # osu_sr, sunny_sr | has_sr
+                ((3, 4), 4),    # rc_dan | has_rc_dan
+                ((5, 6), 6),    # ln_dan | has_ln_dan
+                ((8, 13), 13),  # mode_ln | has_mode
+                ((14, 24), 24), # skill_10d | has_skill
+                ((25, 45), 45), # sub_20d | has_sub
+                ((46, 53), 53), # sunny_phys | has_sunny
+                ((54, 56), 56), # density | has_density
+                ((57, 60), 60), # sv | has_sv
+                ((61, 64), 64), # trait | has_trait
+                ((65, 68), 69), # quality_score, is_core, hand_bal | has_quality
+            )
+            for (lo, hi), fi in gated_groups:
+                mask = (seq[:, fi] > 0.5).float()  # (S,)
+                denom = _pool_1d(mask).clamp(min=1e-6).unsqueeze(-1)  # (S, 1)
+                num = _pool_1d(seq[:, lo:hi] * mask.unsqueeze(-1))    # (S, C)
+                masked_avg = num / denom
+                out[:, lo:hi] = torch.where(mask.unsqueeze(-1) > 0.5, masked_avg, torch.zeros_like(masked_avg))
+                out[:, fi] = mask
+
+            # Keep binary is_core crisp when quality group is active
+            out[:, 66] = ((seq[:, 66] > 0.5) & (seq[:, 69] > 0.5)).float()
             # Keep pr_polarity crisp (+1 or -1)
             out[:, 68] = torch.where(seq[:, 68] >= 0.0, torch.ones_like(seq[:, 68]), -torch.ones_like(seq[:, 68]))
-            # Renormalize stem_focus simplex if active
-            sf = out[:, 70:74].clamp(min=0.0)
-            sf_sum = sf.sum(dim=-1, keepdim=True)
-            out[:, 70:74] = torch.where(sf_sum > 0.15, sf / sf_sum.clamp(min=1e-6), torch.zeros_like(sf))
+            # Flag-masked smoothing for stem_focus simplex [70:74] (all-0 = auto, sum=1 = guided)
+            sf_raw = seq[:, 70:74].clamp(min=0.0)
+            sf_active = (sf_raw.sum(dim=-1) > 1e-4).float()
+            sf_denom = _pool_1d(sf_active).clamp(min=1e-6).unsqueeze(-1)
+            sf_avg = (_pool_1d(sf_raw * sf_active.unsqueeze(-1)) / sf_denom).clamp(min=0.0)
+            sf_sum = sf_avg.sum(dim=-1, keepdim=True)
+            sf_norm = sf_avg / sf_sum.clamp(min=1e-6)
+            out[:, 70:74] = torch.where(
+                (sf_active.unsqueeze(-1) > 0.5) & (sf_sum > 1e-4),
+                sf_norm,
+                torch.zeros_like(sf_norm),
+            )
             return out
         return smoothed
     return seq
