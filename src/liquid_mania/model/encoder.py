@@ -406,30 +406,33 @@ class HybridLiquidEncoder(nn.Module):
         if ds_timespan is not None:
             ts = ds_timespan.clamp(0.04, 2.0).unsqueeze(-1).expand(bsz, t_ds, d_model).float()
         else:
-            ts = torch.full((bsz, t_ds, d_model), 0.16, device=global_feat.device, dtype=torch.float32)
+            step_sec = float(self.downsample_factor) / 100.0
+            ts = torch.full((bsz, t_ds, d_model), step_sec, device=global_feat.device, dtype=torch.float32)
 
-        def _run_cfc(mod: CfC, seq: torch.Tensor) -> torch.Tensor:
+        def _run_cfc(mod: CfC, seq: torch.Tensor, ts_in: torch.Tensor) -> torch.Tensor:
             if can_use_fast_cfc(mod):
-                out, _ = fast_cfc_forward(mod, seq, timespans=ts)
+                out, _ = fast_cfc_forward(mod, seq, timespans=ts_in)
             else:
-                out, _ = mod(seq, timespans=ts)
+                out, _ = mod(seq, timespans=ts_in)
             return out
 
         h_f32 = global_feat.float()
         with torch.amp.autocast(device_type=h_f32.device.type, enabled=False):
-            out_f = _run_cfc(self.macro_cfc_fwd, h_f32)
+            out_f = _run_cfc(self.macro_cfc_fwd, h_f32, ts)
             if ds_mask is None:
                 rev_in = torch.flip(h_f32, dims=[1])
-                out_b = torch.flip(_run_cfc(self.macro_cfc_bwd, rev_in), dims=[1])
+                ts_rev = torch.flip(ts, dims=[1])
+                out_b = torch.flip(_run_cfc(self.macro_cfc_bwd, rev_in, ts_rev), dims=[1])
             else:
                 lengths = ds_mask.long().sum(dim=1).clamp(min=1)
                 pos = torch.arange(t_ds, device=h_f32.device).unsqueeze(0)
                 rev_idx = (lengths.unsqueeze(1) - 1 - pos).clamp(min=0, max=t_ds - 1)
                 valid = pos < lengths.unsqueeze(1)
-                rev_in = torch.gather(h_f32, 1, rev_idx.unsqueeze(-1).expand(-1, -1, d_model))
-                rev_in = rev_in * valid.unsqueeze(-1).to(rev_in.dtype)
-                out_b_rev = _run_cfc(self.macro_cfc_bwd, rev_in)
-                out_b = torch.gather(out_b_rev, 1, rev_idx.unsqueeze(-1).expand(-1, -1, d_model))
+                rev_exp = rev_idx.unsqueeze(-1).expand(-1, -1, d_model)
+                rev_in = torch.gather(h_f32, 1, rev_exp) * valid.unsqueeze(-1).to(h_f32.dtype)
+                ts_rev = torch.gather(ts, 1, rev_exp)
+                out_b_rev = _run_cfc(self.macro_cfc_bwd, rev_in, ts_rev)
+                out_b = torch.gather(out_b_rev, 1, rev_exp)
                 out_b = out_b * ds_mask.unsqueeze(-1).to(out_b.dtype)
 
         fused = self.macro_cfc_proj(torch.cat([out_f.to(orig_dtype), out_b.to(orig_dtype)], dim=-1))
@@ -485,6 +488,8 @@ class HybridLiquidEncoder(nn.Module):
                         maybe_mark(x, 1)
                         if frame_mask is not None:
                             maybe_mark(frame_mask, 1)
+                    if cond_emb.ndim == 3 and cond_emb.shape[1] > 1:
+                        maybe_mark(cond_emb, 1)
                 except Exception:
                     pass
             local_feat = self._compiled_conv_blocks(x, cond_emb, frame_mask)

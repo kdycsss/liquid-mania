@@ -384,6 +384,12 @@ class Trainer:
         history: list[dict[str, float]] = []
 
         for epoch in range(start_epoch, n_epochs):
+            sampler = getattr(train_loader, "sampler", None)
+            if sampler is not None and hasattr(sampler, "set_epoch"):
+                sampler.set_epoch(epoch)
+            batch_sampler = getattr(train_loader, "batch_sampler", None)
+            if batch_sampler is not None and hasattr(batch_sampler, "set_epoch"):
+                batch_sampler.set_epoch(epoch)
             ss_prob = self._scheduled_sampling_for_epoch(epoch, n_epochs)
             train_metrics = self.train_epoch(train_loader, total_steps, scheduled_sampling_prob=ss_prob)
             record = {f"train_{k}": v for k, v in train_metrics.items()}
@@ -415,6 +421,9 @@ class Trainer:
             if record.get("val_loss_tpp", 0.0) > 0.0 or record.get("train_loss_tpp", 0.0) > 0.0:
                 tpp_v = record.get("val_loss_tpp", record.get("train_loss_tpp", 0.0))
                 summary_parts.append(f"tpp={tpp_v:.3f}")
+            if record.get("val_metrical_slot_acc", 0.0) > 0.0 or record.get("train_metrical_slot_acc", 0.0) > 0.0:
+                met_v = record.get("val_metrical_slot_acc", record.get("train_metrical_slot_acc", 0.0))
+                summary_parts.append(f"met_acc={met_v:.3f}")
             summary_parts.append(f"ss_prob={ss_prob:.3f}")
             if train_metrics.get("skipped_nonfinite", 0.0) > 0:
                 summary_parts.append(f"skipped={int(train_metrics['skipped_nonfinite'])}")

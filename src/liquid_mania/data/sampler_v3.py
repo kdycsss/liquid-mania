@@ -313,6 +313,7 @@ class InvertedUModeDanSampler(Sampler[int]):
     def __iter__(self) -> Iterator[int]:
         gen = torch.Generator()
         gen.manual_seed(self.seed + self._epoch * 1009)
+        self._epoch += 1
         weights = torch.from_numpy(self.probs).to(torch.float64)
         idx = torch.multinomial(weights, self.num_samples, replacement=True, generator=gen)
         return iter(idx.tolist())

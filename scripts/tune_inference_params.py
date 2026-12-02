@@ -35,9 +35,9 @@ from eval_playability import evaluate_beatmap_playability  # noqa: E402
 DEFAULT_GRID: dict[str, list[Any]] = {
     "temperature": [0.80, 0.90, 1.00],
     "time_temperature": [0.40, 0.60],
-    "cfg_scale": [1.3, 1.6, 2.0],
-    "guidance_mode": ["cfg", "autoguidance"],
-    "min_same_lane_gap_ms": [80.0, 95.0],
+    "cfg_scale": [1.3, 1.5, 1.8],
+    "guidance_mode": ["dual", "autoguidance", "cfg"],
+    "min_same_lane_gap_ms": [80.0, 90.0],
     "rerank_n": [1, 2],
 }
 
@@ -83,11 +83,15 @@ def run_best_of_n_decode(
     temperature: float = 0.9,
     time_temperature: float = 0.5,
     cfg_scale: float = 1.5,
-    guidance_mode: str = "autoguidance",
-    min_same_lane_gap_ms: float = 85.0,
+    style_cfg_scale: float = 1.25,
+    guidance_mode: str = "dual",
+    min_same_lane_gap_ms: float = 90.0,
+    anti_bullet_mode: str = "adaptive",
     rerank_n: int = 1,
     target_sunny_sr: float | None = None,
     target_ln_ratio: float | None = None,
+    target_mode: str | None = None,
+    dominant_bpm: float = 140.0,
     human_band: dict[str, dict[str, float]] | None = None,
 ) -> tuple[dict[str, Any], float]:
     """Decode `rerank_n` candidates and keep the best by first-principles Sunny + Playability."""
@@ -98,6 +102,7 @@ def run_best_of_n_decode(
         if audio_feat.shape[-1] >= 128
         else None
     )
+    eff_style = style_cfg_scale if str(guidance_mode).lower() == "dual" else 1.0
     n_tries = max(1, int(rerank_n))
     for _ in range(n_tries):
         out = model.generate_from_features(
@@ -107,8 +112,11 @@ def run_best_of_n_decode(
             temperature=temperature,
             time_temperature=time_temperature,
             cfg_scale=cfg_scale,
+            style_cfg_scale=eff_style,
             guidance_mode=guidance_mode,
+            min_event_gap_ms=25.0,
             min_same_lane_gap_ms=min_same_lane_gap_ms,
+            anti_bullet_mode=anti_bullet_mode,
             timing_points=timing_points,
             snap_divisor=48 if model.mcfg.timing_head_type == "metrical" else 12,
         )
@@ -117,7 +125,9 @@ def run_best_of_n_decode(
             out["lane_states"].numpy(),
             target_sunny_sr=target_sunny_sr,
             target_ln_ratio=target_ln_ratio,
+            target_mode=target_mode,
             onset_flux_100hz=flux_100,
+            dominant_bpm=dominant_bpm,
             human_band=human_band,
             keycount=keycount,
         )
@@ -170,12 +180,15 @@ def tune_per_mode(
         shard_dir=shard_dir,
         keycount_filter=4,
         sidecar_path=sidecar_path,
+        sidecar_filter_only=(sidecar_path is not None),
         expected_split="val" if sidecar_path is not None else None,
         protocol_version=pcfg.protocol_version,
         timing_in_dim=mcfg.timing_in_dim,
         use_physiological_state=mcfg.use_physiological_state,
         dynamic_cond_train=False,
-        max_frames=18000,
+        compute_section_and_stem_targets=True,
+        max_frames=36000,
+        max_events=7500,
     )
 
     # Pick representative validation samples per mode
@@ -194,8 +207,8 @@ def tune_per_mode(
             "temperature": [0.85, 0.95],
             "time_temperature": [0.45],
             "cfg_scale": [1.5],
-            "guidance_mode": ["cfg", "autoguidance"],
-            "min_same_lane_gap_ms": [85.0],
+            "guidance_mode": ["dual", "autoguidance"],
+            "min_same_lane_gap_ms": [90.0],
             "rerank_n": [1, 2],
         }
         if quick
@@ -214,9 +227,9 @@ def tune_per_mode(
 
     best_presets: dict[str, Any] = {}
     mode_defaults = {
-        "RC": {"mode_tag": "RC", "ln_ratio": 0.02, "rc_dan": 7.0, "ln_dan": None, "sunny_sr": 5.5},
-        "HB": {"mode_tag": "HB", "ln_ratio": 0.45, "rc_dan": 7.0, "ln_dan": 12.0, "sunny_sr": 6.0},
-        "LN": {"mode_tag": "LN", "ln_ratio": 0.95, "rc_dan": None, "ln_dan": 12.0, "sunny_sr": 6.0},
+        "RC": {"mode_tag": "RC", "ln_ratio": 0.008, "rc_dan": 7.0, "ln_dan": None, "sunny_sr": 5.5},
+        "HB": {"mode_tag": "HB", "ln_ratio": 0.391, "rc_dan": None, "ln_dan": 12.0, "sunny_sr": 6.0},
+        "LN": {"mode_tag": "LN", "ln_ratio": 0.962, "rc_dan": None, "ln_dan": 12.0, "sunny_sr": 6.5},
     }
 
     for mode, idxs in by_mode.items():
@@ -235,11 +248,10 @@ def tune_per_mode(
             bullets: list[float] = []
             for idx in idxs:
                 sample = ds[idx]
+                sc = ds._lookup_sidecar(ds.entries[idx])
                 audio = sample["audio_feat"].to(device)
                 cond = sample["cond_vec"]
-                if cond.ndim == 2:
-                    cond = cond.mean(dim=0)
-                if cond.numel() != pcfg.cond_dim:
+                if cond.shape[-1] != pcfg.cond_dim:
                     cond = build_condition_vector_v3(
                         mode_tag=mdef["mode_tag"],
                         sunny_sr=mdef["sunny_sr"],
@@ -249,7 +261,21 @@ def tune_per_mode(
                         is_core=True,
                     )
                 cond = cond.to(device)
-                tps = [TimingPoint(time_ms=0.0, beat_length=60000.0 / 150.0, meter=4, uninherited=True)]
+                dom_bpm = float(sc.get("dominant_bpm", 150.0)) if sc else 150.0
+                if sc and sc.get("redlines"):
+                    tps = [
+                        TimingPoint(
+                            time_ms=float(t_ms),
+                            beat_length=max(10.0, float(bl)),
+                            meter=int(m),
+                            uninherited=True,
+                        )
+                        for (t_ms, bl, m) in sc["redlines"]
+                    ]
+                else:
+                    tps = [TimingPoint(time_ms=0.0, beat_length=60000.0 / max(40.0, dom_bpm), meter=4, uninherited=True)]
+                tgt_sr = float(sc["sunny_sr"]) if (sc and sc.get("sunny_sr") is not None) else float(mdef["sunny_sr"])
+                tgt_lr = float(sc["ln_ratio"]) if (sc and sc.get("ln_ratio") is not None) else float(mdef["ln_ratio"])
                 out, _ = run_best_of_n_decode(
                     model,
                     audio,
@@ -258,23 +284,27 @@ def tune_per_mode(
                     temperature=temp,
                     time_temperature=t_temp,
                     cfg_scale=cfg_s,
+                    style_cfg_scale=1.25 if g_mode == "dual" else 1.0,
                     guidance_mode=g_mode,
                     min_same_lane_gap_ms=gap_ms,
+                    anti_bullet_mode="adaptive",
                     rerank_n=rn,
-                    target_sunny_sr=mdef["sunny_sr"],
-                    target_ln_ratio=mdef["ln_ratio"],
+                    target_sunny_sr=tgt_sr,
+                    target_ln_ratio=tgt_lr,
+                    target_mode=mode,
+                    dominant_bpm=dom_bpm,
                     human_band=band,
                 )
                 notes = events_to_notes(out["timestamps_ms"].numpy(), out["lane_states"].numpy())
                 bm = ManiaBeatmap(keycount=4, notes=notes, timing_points=out.get("timing_points", tps))
                 ev = evaluate_beatmap_playability(
                     bm,
-                    target_sunny_sr=mdef["sunny_sr"],
+                    target_sunny_sr=tgt_sr,
                     human_band=band,
                 )
-                ok, sc = _score_eval_dict(ev)
+                ok, sc_val = _score_eval_dict(ev)
                 pass_cnt += int(ok)
-                scores.append(sc)
+                scores.append(sc_val)
                 snaps.append(float(ev["feasibility"].get("snap_rate_6ms", 0.0)))
                 bullets.append(float(ev["feasibility"].get("bullet_85_rate", 1.0)))
 
@@ -287,8 +317,10 @@ def tune_per_mode(
                     "temperature": temp,
                     "time_temperature": t_temp,
                     "cfg_scale": cfg_s,
+                    "style_cfg_scale": 1.25 if g_mode == "dual" else 1.0,
                     "guidance_mode": g_mode,
                     "min_same_lane_gap_ms": gap_ms,
+                    "anti_bullet_mode": "adaptive",
                     "rerank_n": rn,
                 }
                 best_metrics = {

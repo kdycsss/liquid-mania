@@ -237,7 +237,7 @@ def _is_v3_checkpoint(ckpt: Any) -> bool:
             return True
     state = ckpt.get("model_state") or ckpt.get("ema_state")
     keys = state.keys() if isinstance(state, dict) else ckpt.keys()
-    return any(str(k).startswith(("decoder.metrical_head.", "onset_head.sunny_head.")) for k in keys)
+    return any(str(k).startswith(("decoder.metrical_head.", "onset_head.sunny_phys_proj.")) for k in keys)
 
 
 _V3_SKILL_ALIASES: dict[str, dict[str, float]] = {
@@ -720,7 +720,7 @@ class InferenceEngine:
                 model=_merge_dataclass(ModelConfig, raw_pc.get("model")),
                 train=_merge_dataclass(TrainConfig, raw_pc.get("train")),
             )
-        if any(k.startswith(("decoder.metrical_head.", "onset_head.sunny_head.")) for k in state):
+        if any(k.startswith(("decoder.metrical_head.", "onset_head.sunny_phys_proj.")) for k in state):
             v3_m = Path(__file__).resolve().parents[3] / "configs" / "model_4k_stems_v3.yaml"
             v3_t = Path(__file__).resolve().parents[3] / "configs" / "train_colab_ultra_v3.yaml"
             if v3_m.exists():
@@ -1234,6 +1234,7 @@ class InferenceEngine:
             nps_val: float | None,
             cd_val: float | None,
             ld_delta: float = 0.0,
+            sr_scale_override: str | None = None,
         ) -> tuple[torch.Tensor, dict[str, Any]]:
             if is_v3:
                 v3_mode = "HB" if (m_val and m_val.strip().lower() == "mix") else m_val
@@ -1253,7 +1254,7 @@ class InferenceEngine:
                 vec, meta = resolve_v3_condition(
                     keycount=keycount,
                     star_rating=sr_val,
-                    sr_scale=sr_scale,
+                    sr_scale=sr_scale_override or sr_scale,
                     rc_dan=eff_rc,
                     ln_dan=eff_ln,
                     local_diff_delta=ld_delta,
@@ -1334,9 +1335,14 @@ class InferenceEngine:
                     continue
                 s_sr = _opt_float(sec.get("star_rating"))
                 s_sr_delta = _opt_float(sec.get("sr_delta"))
+                sec_sr_scale = sr_scale
                 if s_sr is None and s_sr_delta is not None and abs(s_sr_delta) > 1e-3:
-                    # Apply relative section delta (+/- SR) on top of base song difficulty!
-                    s_sr = max(1.5, min(12.0, (star_rating if star_rating is not None else base_sun_ref) + s_sr_delta))
+                    # Apply relative section delta (+/- SR) in consistent scale (no osu/sunny double conversion!)
+                    if star_rating is not None:
+                        s_sr = max(1.5, min(12.0, float(star_rating) + s_sr_delta))
+                    else:
+                        s_sr = max(1.5, min(12.0, base_sun_ref + s_sr_delta))
+                        sec_sr_scale = "sunny"
                 s_dan_raw = sec.get("dan")
                 s_dan = parse_dan_value(s_dan_raw) if s_dan_raw not in (None, "") else dan
                 s_rc_dan = parse_dan_value(sec.get("rc_dan")) if sec.get("rc_dan") not in (None, "") else rc_dan
@@ -1366,13 +1372,14 @@ class InferenceEngine:
 
                 eff_sr_for_sec = s_sr if s_sr is not None else star_rating
                 ld_val = float(s_sr_delta or 0.0)
-                if ld_val == 0.0 and eff_sr_for_sec is not None:
-                    ld_val = float(eff_sr_for_sec) - base_sun_ref
 
                 s_vec, s_meta = _build_one(
                     eff_sr_for_sec, s_dan, s_rc_dan, s_ln_dan, s_ln, s_hb, s_mode,
-                    eff_pats, s_sf, s_rel, s_nps, s_cd, ld_val,
+                    eff_pats, s_sf, s_rel, s_nps, s_cd, ld_val, sec_sr_scale,
                 )
+                if ld_val == 0.0 and is_v3 and s_vec.shape[-1] >= COND_DIM_V3:
+                    sec_sun_v = float(s_meta.get("expected_sunny_sr") or base_sun_ref)
+                    s_vec[7] = float(max(-3.0, min(3.0, sec_sun_v - base_sun_ref))) / 3.0
                 sec_list.append((float(s_t0), float(s_t1), s_vec))
                 target_sec_sr.append((float(s_t0), float(s_t1), float(s_meta.get("expected_sunny_sr") or base_sun_ref)))
             if sec_list:
@@ -1688,6 +1695,8 @@ class InferenceEngine:
             if progress_cb:
                 progress_cb("loading_model", f"正在加载权重 {ckpt_path.name} ({'EMA' if use_ema else 'Raw'})...")
             model, ckpt_meta, ckpt_cfg = self._load_model(ckpt_path, use_ema=use_ema)
+            if audio_feat.shape[-1] > int(ckpt_cfg.protocol.audio_dim):
+                audio_feat = audio_feat[:, : int(ckpt_cfg.protocol.audio_dim)]
             is_v3 = bool(ckpt_meta.get("is_v3", False))
             eff_guidance = ("dual" if is_v3 else "cfg") if guidance_mode == "auto" else guidance_mode
             eff_style_scale = style_cfg_scale if eff_guidance == "dual" else 1.0
@@ -1948,6 +1957,8 @@ class InferenceEngine:
             if progress_cb:
                 progress_cb("loading_model", f"加载权重 {ckpt_path.name}...")
             model, ckpt_meta, ckpt_cfg = self._load_model(ckpt_path, use_ema=use_ema)
+            if audio_feat.shape[-1] > int(ckpt_cfg.protocol.audio_dim):
+                audio_feat = audio_feat[:, : int(ckpt_cfg.protocol.audio_dim)]
             is_v3 = bool(ckpt_meta.get("is_v3", False))
             if not bool(ckpt_cfg.model.use_continuous_time):
                 raise RuntimeError("区间局部重绘需要 V2 / V3 连续时间模型权重。")
@@ -1987,6 +1998,7 @@ class InferenceEngine:
                 keycount=keycount,
                 timing_points=tps_saved or None,
                 snap_divisor=snap_divisor,
+                enforce_non_empty=not bool(merged_p.get("allow_empty_veto", False)),
                 temperature=temperature,
                 time_temperature=time_temperature,
                 cfg_scale=cfg_scale,

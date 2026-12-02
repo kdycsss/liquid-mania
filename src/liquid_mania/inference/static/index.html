@@ -508,12 +508,12 @@
       <h2><span><span class="step-num">2</span>谱面设计意图（分层防过载 + 实时防冲突）</span></h2>
       <div class="preset-row" id="presetRow" role="group" aria-label="快捷风格预设">
         <button type="button" class="chip active" data-preset="auto" aria-pressed="true">全自动推断</button>
-        <button type="button" class="chip" data-preset="js" aria-pressed="false">5.5* JS</button>
-        <button type="button" class="chip" data-preset="cj" aria-pressed="false">6.5* CJ</button>
+        <button type="button" class="chip" data-preset="js" aria-pressed="false">6.2* JS</button>
+        <button type="button" class="chip" data-preset="cj" aria-pressed="false">7.5* CJ</button>
         <button type="button" class="chip" data-preset="delta_rc" aria-pressed="false">Delta RC</button>
         <button type="button" class="chip" data-preset="hb12" aria-pressed="false">HB · LN12</button>
         <button type="button" class="chip" data-preset="ln13" aria-pressed="false">LN · LN13.5</button>
-        <button type="button" class="chip" data-preset="easy" aria-pressed="false">4.0* 入门</button>
+        <button type="button" class="chip" data-preset="easy" aria-pressed="false">4.2* 入门</button>
       </div>
 
       <!-- 2A. Primary Difficulty Scale (Mutually exclusive visible radios prevent SR-vs-Dan contradiction!) -->
@@ -972,6 +972,7 @@ const TIER_OFFSETS = { low: -0.4, midlow: -0.2, mid: 0, midhigh: 0.2, high: 0.4 
 
 let sysInfo = null;
 let currentAnalysis = null;
+let origAnalysisRedlines = [];
 let confirmedRedlines = [];
 let currentResult = null;
 let sessionHistory = [];
@@ -1295,7 +1296,8 @@ async function runPreAnalysis() {
     const data = await resp.json();
     if (!resp.ok) throw new Error(data.detail || "音频预分析失败");
     currentAnalysis = data;
-    confirmedRedlines = (data.redlines || []).map(r => ({ t: Number(r.t), bpm: Number(r.bpm), meter: Number(r.meter || 4) }));
+    origAnalysisRedlines = (data.redlines || []).map(r => ({ t: Number(r.t), bpm: Number(r.bpm), meter: Number(r.meter || 4) }));
+    confirmedRedlines = origAnalysisRedlines.map(r => ({ ...r }));
     $("confirmedBpmInput").value = data.bpm_primary;
     $("confirmedOffsetInput").value = Math.round(data.offset_ms || 0);
     $("analysisPanel").classList.add("show");
@@ -1316,13 +1318,15 @@ async function runPreAnalysis() {
 
 function updateRedlineSummaryText() {
   if (!currentAnalysis) return;
-  const bpm = Number($("confirmedBpmInput").value || currentAnalysis.bpm_primary);
-  const off = Number($("confirmedOffsetInput").value || 0);
-  if (confirmedRedlines.length > 0) {
-    const orig0 = confirmedRedlines[0].bpm || bpm;
-    const scale = orig0 > 0 ? (bpm / orig0) : 1.0;
-    const dt = off - confirmedRedlines[0].t;
-    confirmedRedlines = confirmedRedlines.map((r, i) => ({
+  const rawBpm = Number($("confirmedBpmInput").value);
+  const bpm = (Number.isFinite(rawBpm) && rawBpm >= 20) ? rawBpm : Number(currentAnalysis.bpm_primary || 140);
+  const rawOff = Number($("confirmedOffsetInput").value);
+  const off = Number.isFinite(rawOff) ? rawOff : Number(currentAnalysis.offset_ms || 0);
+  if (origAnalysisRedlines.length > 0) {
+    const base0 = origAnalysisRedlines[0];
+    const scale = base0.bpm > 0 ? (bpm / base0.bpm) : 1.0;
+    const dt = off - base0.t;
+    confirmedRedlines = origAnalysisRedlines.map((r, i) => ({
       t: i === 0 ? off : Math.max(0, Number((r.t + dt).toFixed(1))),
       bpm: Number((r.bpm * scale).toFixed(2)),
       meter: r.meter || 4,
@@ -1632,7 +1636,7 @@ function setChosenFile(file) {
     $("fileLabel").textContent = "点击选择或拖拽音频 (.mp3 / .ogg / .wav / .flac)";
     $("selectedFilePill").classList.remove("show");
     $("analysisPanel").classList.remove("show");
-    currentAnalysis = null; confirmedRedlines = [];
+    currentAnalysis = null; origAnalysisRedlines = []; confirmedRedlines = [];
     $("analysisBadge").textContent = "未分析"; $("analysisBadge").className = "pill";
     return;
   }
@@ -1763,6 +1767,7 @@ async function startInpaint() {
   if (srRaw) {
     if (/^[+-]\d+(\.\d+)?$/.test(srRaw)) ov.sr_delta = Number(srRaw);
     else if (/^\d+(\.\d+)?\*?$/.test(srRaw)) ov.star_rating = Number(srRaw.replace("*", ""));
+    else if (/^ln\s*\d/i.test(srRaw)) ov.ln_dan = Number(srRaw.replace(/^ln\s*/i, ""));
     else ov.rc_dan = srRaw;
   }
 
@@ -2113,6 +2118,13 @@ function setupEventListeners() {
   $("clearFileBtn").onclick = () => setChosenFile(null);
   $("analyzeBtn").onclick = runPreAnalysis;
   $("analyzePathBtn").onclick = runPreAnalysis;
+  $("audioPathInput").addEventListener("input", () => {
+    if (currentAnalysis) {
+      currentAnalysis = null; origAnalysisRedlines = []; confirmedRedlines = [];
+      $("analysisPanel").classList.remove("show");
+      $("analysisBadge").textContent = "未分析"; $("analysisBadge").className = "pill";
+    }
+  });
 
   $("metroPlayBtn").onclick = toggleMetronome;
   $("applyAutoSecBtn").onclick = importDetectedSections;

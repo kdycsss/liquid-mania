@@ -20,9 +20,11 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from ..protocol.schema import STATE_EMPTY, STATE_LN_HEAD, STATE_LN_TAIL, STATE_TAP
+from ..protocol.events import compute_physiological_features
+from ..protocol.schema import STATE_EMPTY, STATE_LN_HEAD, STATE_LN_TAIL, STATE_TAP, TimingPoint
 from ..protocol.state_machine import apply_legality_mask
 from ..protocol.sunny_rebirth import compute_sunny_from_events
+from ..protocol.timing import compute_dt_beats
 
 
 def typicality_band_score(value: float, p10: float, p90: float) -> float:
@@ -297,6 +299,32 @@ def compute_playability_reward(
     return float(reward), parts
 
 
+def _compute_ln_held_from_events(
+    timestamps_ms: np.ndarray,
+    lane_states: np.ndarray,
+    max_dt_sec: float = 4.0,
+) -> np.ndarray:
+    """Compute per-event `(N, K)` LN hold durations (sec) matching `beatmap_to_events`."""
+    n_ev, k = lane_states.shape
+    held = np.zeros((n_ev, k), dtype=np.float32)
+    holding = np.zeros(k, dtype=bool)
+    start_ms = np.zeros(k, dtype=np.float64)
+    for i in range(n_ev):
+        t_cur = float(timestamps_ms[i])
+        for lane in range(k):
+            if holding[lane]:
+                held[i, lane] = min(max_dt_sec, max(0.0, (t_cur - start_ms[lane]) / 1000.0))
+        for lane in range(k):
+            act = int(lane_states[i, lane])
+            if act == STATE_LN_HEAD:
+                holding[lane] = True
+                start_ms[lane] = t_cur
+            elif act == STATE_LN_TAIL:
+                holding[lane] = False
+                start_ms[lane] = 0.0
+    return held
+
+
 def critic_free_grpo_step(
     policy_model: torch.nn.Module,
     ref_model: torch.nn.Module,
@@ -312,7 +340,12 @@ def critic_free_grpo_step(
     time_temperature: float = 0.5,
     target_sunny_sr: float | None = None,
     target_ln_ratio: float | None = None,
+    target_mode: str | None = None,
+    target_is_jack: bool = False,
     dominant_bpm: float = 140.0,
+    timing_points: list[TimingPoint] | None = None,
+    timing_in: torch.Tensor | None = None,
+    snap_divisor: int | None = None,
     human_band: Mapping[str, Mapping[str, float]] | None = None,
     grad_clip: float = 1.0,
 ) -> dict[str, float]:
@@ -333,6 +366,20 @@ def critic_free_grpo_step(
     elif cond_dev.ndim == 2 and cond_dev.shape[0] > 1:
         cond_dev = cond_dev.unsqueeze(0)        # (1, S, D) 3D time-varying condition
 
+    timing_in_dev: torch.Tensor | None = None
+    if timing_in is not None:
+        timing_in_dev = timing_in.to(device=device, dtype=torch.float32)
+        if timing_in_dev.ndim == 2:
+            timing_in_dev = timing_in_dev.unsqueeze(0)
+
+    eff_tps = timing_points
+    if not eff_tps and dominant_bpm and dominant_bpm > 10.0:
+        eff_tps = [TimingPoint(time_ms=0.0, beat_length=60000.0 / float(dominant_bpm), meter=4, uninherited=True)]
+    mcfg = getattr(policy_model, "mcfg", None)
+    use_metrical = str(getattr(mcfg, "timing_head_type", "hawkes")).lower() == "metrical"
+    use_phys = bool(getattr(mcfg, "use_physiological_state", False))
+    eff_snap = int(snap_divisor) if snap_divisor is not None else (48 if use_metrical else 0)
+
     # Extract 100Hz global onset flux proxy for Run-Head Onset Support
     flux_100 = (
         audio_dev[0, :, 104:128].mean(dim=-1).detach().cpu().numpy()
@@ -352,7 +399,10 @@ def critic_free_grpo_step(
                 temperature=temperature,
                 time_temperature=time_temperature,
                 cfg_scale=1.0,
-                snap_divisor=0,
+                timing_points=eff_tps,
+                snap_divisor=eff_snap,
+                anti_bullet_mode="adaptive",
+                target_is_jack=target_is_jack,
             )
             ts = gen["timestamps_ms"].cpu().numpy()
             ls = gen["lane_states"].cpu().numpy()
@@ -361,6 +411,8 @@ def critic_free_grpo_step(
                 ls,
                 target_sunny_sr=target_sunny_sr,
                 target_ln_ratio=target_ln_ratio,
+                target_is_jack=target_is_jack,
+                target_mode=target_mode,
                 onset_flux_100hz=flux_100,
                 dominant_bpm=dominant_bpm,
                 human_band=human_band,
@@ -392,13 +444,34 @@ def critic_free_grpo_step(
         if ts_t.numel() < 4:
             continue
 
+        ts_np = gen["timestamps_ms"].detach().cpu().numpy()
+        ls_np = gen["lane_states"].detach().cpu().numpy()
+        alm_np = gen["active_ln_mask"].detach().cpu().numpy()
+        gen_tps = gen.get("timing_points") or eff_tps or []
+        dt_sec_np, dt_beats_np = compute_dt_beats(
+            timestamps_ms=ts_np,
+            timing_points=gen_tps,
+            fallback_bpm=float(dominant_bpm or 140.0),
+            min_dt_sec=0.005,
+            max_dt_sec=4.0,
+        )
+        ln_held_np = _compute_ln_held_from_events(ts_np, ls_np, max_dt_sec=4.0)
+
         t_sec = (ts_t / 1000.0).unsqueeze(0)
         f_idx = torch.round(t_sec * fps).long().clamp(0, max(0, audio_dev.shape[1] - 1))
-        dt_sec = torch.ones_like(t_sec) * 0.1
-        if ts_t.numel() > 1:
-            dt_sec[:, 1:] = ((ts_t[1:] - ts_t[:-1]) / 1000.0).clamp(0.005, 4.0)
-        dt_beats = dt_sec * 2.0  # approximate 120bpm beats if redlines unused
-        ln_held = torch.zeros_like(alm_t).unsqueeze(0)
+        dt_sec = torch.from_numpy(dt_sec_np).to(device=device, dtype=torch.float32).unsqueeze(0)
+        dt_beats = torch.from_numpy(dt_beats_np).to(device=device, dtype=torch.float32).unsqueeze(0)
+        ln_held = torch.from_numpy(ln_held_np).to(device=device, dtype=torch.float32).unsqueeze(0)
+        phys_dev: torch.Tensor | None = None
+        if use_phys:
+            phys_dev = compute_physiological_features(
+                timestamps_ms=ts_np,
+                lane_states=ls_np,
+                active_ln_mask=alm_np,
+                ln_held_sec=ln_held_np,
+                keycount=keycount,
+            ).to(device=device, dtype=torch.float32).unsqueeze(0)
+
         ev_mask = torch.ones(1, ts_t.numel(), device=device, dtype=torch.bool)
         fr_mask = torch.ones(1, audio_dev.shape[1], device=device, dtype=torch.bool)
         k_t = torch.tensor([keycount], device=device, dtype=torch.long)
@@ -416,6 +489,8 @@ def critic_free_grpo_step(
             ln_held_sec=ln_held,
             event_mask=ev_mask,
             event_time_sec=t_sec,
+            timing_in=timing_in_dev,
+            phys_feat=phys_dev,
         )
         with torch.no_grad():
             out_ref = ref_model(
@@ -431,6 +506,8 @@ def critic_free_grpo_step(
                 ln_held_sec=ln_held,
                 event_mask=ev_mask,
                 event_time_sec=t_sec,
+                timing_in=timing_in_dev,
+                phys_feat=phys_dev,
             )
 
         pol_logits = apply_legality_mask(out_pol["lane_logits"].float(), alm_t.unsqueeze(0))

@@ -447,7 +447,7 @@ def test_v3_sidecar_dataset_sampler_and_pr_mirror(tmp_path: Path) -> None:
     assert len(ds_val_only) == 1
 
     item = ds[0]
-    assert item["cond_vec"].shape == (3, COND_DIM_V3)
+    assert item["cond_vec"].shape == (1, COND_DIM_V3)
     assert float(item["cond_vec"][0, 68]) == pytest.approx(-1.0, abs=1e-5)  # pr_polarity flipped!
     assert item["timing_in"].shape == (120, 12)
     assert item["sunny_phys_target"].shape == (120, 6)
@@ -455,7 +455,7 @@ def test_v3_sidecar_dataset_sampler_and_pr_mirror(tmp_path: Path) -> None:
     assert item["sv_active_mask"] is False
 
     batch = collate_mania_batch([ds[0], ds[1]])
-    assert batch["cond_vec"].shape == (2, 3, COND_DIM_V3)
+    assert batch["cond_vec"].shape == (2, 1, COND_DIM_V3)
     assert batch["timing_in"].shape == (2, 120, 12)
     assert batch["sunny_phys_target"].shape == (2, 120, 6)
     assert batch["phys_feat"].shape == (2, 16, physiological_feat_dim(4))

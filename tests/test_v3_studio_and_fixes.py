@@ -474,3 +474,176 @@ def test_web_studio_preanalysis_validate_generate_and_inpaint(tmp_path: Path) ->
     assert ires is not None and ires["status"] == "done", ires
     assert ires["result"]["parent_job_id"] == job_id
     assert ires["result"]["inpaint_range"] == [1.0, 2.4]
+
+
+def test_sampler_epoch_advances_and_cond_seq_aligns_under_stretch_truncation(tmp_path: Path) -> None:
+    from liquid_mania.data.dataset import LiquidManiaDataset
+    from liquid_mania.data.sampler_v3 import InvertedUModeDanSampler
+    from liquid_mania.data.shard_io import write_song_shards
+
+    # 1. Sampler must advance epoch automatically and when set_epoch is called
+    recs = [{"mode_tag": "RC", "rc_dan": 6.0 + (i % 8), "is_core": (i % 2 == 0)} for i in range(40)]
+    sampler = InvertedUModeDanSampler(recs, num_samples=40, seed=42)
+    ep0 = list(sampler)
+    ep1 = list(sampler)
+    assert ep0 != ep1, "InvertedUModeDanSampler must not repeat identical epoch draws!"
+    sampler.set_epoch(0)
+    assert list(sampler) == ep0, "set_epoch(0) must remain deterministically reproducible!"
+
+    # 2. v3 Dataset cond_seq must stay aligned to ceil(cur_t_len / 200) under max_frames truncation & time_stretch
+    t_orig = 1200  # 12s -> 6 windows in sidecar
+    n_ev = 24
+    ts = torch.arange(0, n_ev, dtype=torch.int32) * 400
+    f_idx = (ts // 10).clamp(0, t_orig - 1)
+    ls = torch.zeros(n_ev, 4, dtype=torch.long)
+    ls[:, 0] = 1
+    song = {
+        "song_id": "s_trunc",
+        "duration_ms": t_orig * 10,
+        "audio_feat": torch.randn(t_orig, 192, dtype=torch.float32),
+        "charts": [
+            {
+                "beatmap_id": "999001",
+                "osu_hash": "hash_trunc_1",
+                "keycount": 4,
+                "tier": "core",
+                "star_rating": 6.0,
+                "mode_tag": "RC",
+                "cond_vec": torch.zeros(57, dtype=torch.float32),
+                "timestamps_ms": ts,
+                "frame_idx": f_idx,
+                "dt_sec": torch.full((n_ev,), 0.4, dtype=torch.float32),
+                "dt_beats": torch.full((n_ev,), 1.0, dtype=torch.float32),
+                "lane_states": ls,
+                "active_ln_mask": torch.zeros(n_ev, 4, dtype=torch.float32),
+                "ln_held_sec": torch.zeros(n_ev, 4, dtype=torch.float32),
+                "onset_target": torch.zeros(t_orig, dtype=torch.float32),
+                "density_target": torch.zeros(t_orig, dtype=torch.float32),
+                "sv_target": torch.zeros(t_orig, dtype=torch.float32),
+            }
+        ],
+    }
+    shard_dir = tmp_path / "shards"
+    write_song_shards([song], shard_dir)
+    # Sidecar has 12 windows (24s > truncated 8s = 800 frames)
+    s_sc = 12
+    sc_path = tmp_path / "sc.pt"
+    torch.save(
+        {
+            "version": "v3.0",
+            "num_charts": 1,
+            "by_osu_hash": {
+                "hash_trunc_1": {
+                    "osu_hash": "hash_trunc_1",
+                    "beatmap_id": "999001",
+                    "split": "train",
+                    "mode_tag": "RC",
+                    "ln_ratio": 0.01,
+                    "hb_row_ratio": 0.0,
+                    "osu_sr": 5.5,
+                    "sunny_sr": 6.2,
+                    "rc_dan": 10.0,
+                    "ln_dan": None,
+                    "is_core": True,
+                    "dominant_bpm": 150.0,
+                    "sv_mode_eff": "none",
+                    "sv_has_true_effect": False,
+                    "quality_score": 0.9,
+                    "hand_imbalance": 0.01,
+                    "skill_10d": torch.zeros(10),
+                    "sub_20d": torch.zeros(20),
+                    "sunny_global_7d": torch.zeros(7),
+                    "mode_2s": torch.tensor([[1.0, 0.0, 0.0]] * s_sc),
+                    "ln_ratio_2s": torch.zeros(s_sc),
+                    "hb_row_ratio_2s": torch.zeros(s_sc),
+                    "skill_10d_2s": torch.zeros(s_sc, 10),
+                    "sub_20d_2s": torch.zeros(s_sc, 20),
+                    "sunny_2s": torch.zeros(s_sc, 7),
+                    "nps_2s": torch.full((s_sc,), 12.0),
+                    "chord_density_2s": torch.full((s_sc,), 0.2),
+                    "local_diff_delta_2s": torch.zeros(s_sc),
+                    "redlines": [(0.0, 400.0, 4)],
+                    "window_sec": 2.0,
+                }
+            },
+            "bid_to_osu_hash": {"999001": "hash_trunc_1"},
+        },
+        sc_path,
+    )
+    ds = LiquidManiaDataset(
+        shard_dir,
+        keycount_filter=4,
+        sidecar_path=sc_path,
+        protocol_version="v3",
+        timing_in_dim=12,
+        use_physiological_state=True,
+        compute_section_and_stem_targets=True,
+        time_stretch_prob=1.0,
+        max_frames=800,
+    )
+    item = ds[0]
+    t_cur = int(item["audio_feat"].shape[0])
+    s_exp = max(1, int(math.ceil(t_cur / 200.0)))
+    assert item["cond_vec"].shape == (s_exp, COND_DIM_V3), (t_cur, item["cond_vec"].shape)
+    assert item["sunny_phys_target"].shape == (t_cur, 6)
+
+
+def test_grpo_with_timing_and_section_sr_delta_scale_guard(tmp_path: Path) -> None:
+    from liquid_mania.inference.service import InferenceEngine, _is_v3_checkpoint
+    from liquid_mania.protocol.events import compute_metrical_phase_features
+    from liquid_mania.training.grpo_v3 import critic_free_grpo_step
+
+    # 1. _is_v3_checkpoint detects onset_head.sunny_phys_proj.* even without project_config
+    assert _is_v3_checkpoint({"model_state": {"onset_head.sunny_phys_proj.weight": torch.zeros(1)}})
+
+    # 2. GRPO step works end-to-end with real timing_points, timing_in, phys_state, and 3D cond_seq
+    torch.manual_seed(7)
+    cfg = _tiny_v3_cfg()
+    pol = HybridLiquidManiaNet(cfg.protocol, cfg.model)
+    ref = HybridLiquidManiaNet(cfg.protocol, cfg.model)
+    ref.load_state_dict(pol.state_dict())
+    opt = torch.optim.AdamW(pol.parameters(), lr=1e-4)
+
+    t_len = 250
+    audio = torch.randn(t_len, 128)
+    tps = [TimingPoint(time_ms=0.0, beat_length=60000.0 / 160.0, meter=4, uninherited=True)]
+    t_in = compute_metrical_phase_features(tps, t_len, fps=100.0)
+    cond_3d = build_condition_vector_v3(mode_tag="RC", sunny_sr=6.0, is_core=True).unsqueeze(0).expand(2, -1).clone()
+    st = critic_free_grpo_step(
+        pol,
+        ref,
+        opt,
+        audio,
+        cond_3d,
+        keycount=4,
+        group_size=2,
+        target_sunny_sr=6.0,
+        target_ln_ratio=0.01,
+        target_mode="RC",
+        dominant_bpm=160.0,
+        timing_points=tps,
+        timing_in=t_in,
+        snap_divisor=48,
+    )
+    assert math.isfinite(st["grpo_loss"]) and math.isfinite(st["kl_mean"])
+
+    # 3. Section sr_delta must NOT double-convert Sunny SR as osu! SR when sr_scale='osu' and star_rating is None
+    cfg_yaml = tmp_path / "v3.yaml"
+    cfg_yaml.write_text("protocol:\n  protocol_version: v3\n  cond_dim: 74\n", encoding="utf-8")
+    eng = InferenceEngine(cfg_yaml, tmp_path, tmp_path / "out", device="cpu")
+    base_v, sec_vecs, base_meta, sec_sr = eng._compile_v3_cond_and_sections(
+        {
+            "sr_scale": "osu",
+            "rc_dan": 14.0,
+            "mode": "RC",
+            "sections": [{"start_sec": 10.0, "end_sec": 30.0, "sr_delta": 0.5}],
+        },
+        is_v3=True,
+        keycount=4,
+        is_multi_bpm_detected=False,
+        eff_sv_mode="none",
+        audio_dur_sec=40.0,
+    )
+    assert sec_vecs is not None and len(sec_sr) == 1
+    expected_delta = sec_sr[0][2] - base_meta["expected_sunny_sr"]
+    assert abs(expected_delta - 0.5) < 0.05, (base_meta["expected_sunny_sr"], sec_sr[0][2])

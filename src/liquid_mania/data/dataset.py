@@ -270,8 +270,9 @@ class LiquidManiaDataset(Dataset[dict[str, Any]]):
         eff_rate: float = 1.0,
         stem_focus_target: torch.Tensor | None = None,
         event_time_sec: torch.Tensor | None = None,
+        pre_stretch_t_len: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, bool]:
-        """Build 74-dim v3 dynamic condition sequence `(S, 74)` and 100Hz Sunny target `(T, 6)`."""
+        """Build 74-dim v3 dynamic condition sequence `(S_aligned, 74)` and 100Hz Sunny target `(T, 6)`."""
         pr_pol = -1.0 if is_mirrored else 1.0
         has_stem_focus = bool(
             stem_focus_target is not None
@@ -280,6 +281,7 @@ class LiquidManiaDataset(Dataset[dict[str, Any]]):
             and stem_focus_target.shape[-1] == 4
             and float((stem_focus_target - 0.25).abs().max().item()) > 1e-4
         )
+        s_target_default = max(1, int(math.ceil(float(max(1, cur_t_len)) / 200.0)))
         if sc is None:
             # Graceful fallback if running v3 model on synthetic test shard without sidecar
             legacy = chart["cond_vec"].to(torch.float32)
@@ -299,17 +301,26 @@ class LiquidManiaDataset(Dataset[dict[str, Any]]):
             )
             sunny_100 = torch.zeros(cur_t_len, 6, dtype=torch.float32)
             sv_active = bool(chart["sv_target"].abs().max().item() > 0.03) if "sv_target" in chart else False
-            return cv.unsqueeze(0), sunny_100, sv_active
+            return cv.unsqueeze(0).expand(s_target_default, -1).clone(), sunny_100, sv_active
 
-        sunny_2s = sc["sunny_2s"].to(torch.float32)            # (S, 7)
-        skill_2s = sc["skill_10d_2s"].to(torch.float32)        # (S, 10)
-        sub_2s = sc["sub_20d_2s"].to(torch.float32)            # (S, 20)
-        mode_2s = sc["mode_2s"].to(torch.float32)              # (S, 3)
-        lr_2s = sc["ln_ratio_2s"].to(torch.float32)            # (S,)
-        hb_2s = sc["hb_row_ratio_2s"].to(torch.float32)        # (S,)
-        nps_2s = sc["nps_2s"].to(torch.float32) * eff_rate     # (S,)
-        cd_2s = sc["chord_density_2s"].to(torch.float32)       # (S,)
-        ld_2s = sc["local_diff_delta_2s"].to(torch.float32)    # (S,)
+        win_sec = max(0.5, float(sc.get("window_sec", 2.0)))
+        s_raw = int(sc["sunny_2s"].shape[0])
+        if pre_stretch_t_len is not None and pre_stretch_t_len > 0:
+            s_pre = max(1, int(math.ceil((float(pre_stretch_t_len) / 100.0) / win_sec)))
+            s_valid = max(1, min(s_raw, s_pre))
+        else:
+            s_pre = max(1, s_raw)
+            s_valid = s_pre
+
+        sunny_2s = sc["sunny_2s"][:s_valid].to(torch.float32)            # (S, 7)
+        skill_2s = sc["skill_10d_2s"][:s_valid].to(torch.float32)        # (S, 10)
+        sub_2s = sc["sub_20d_2s"][:s_valid].to(torch.float32)            # (S, 20)
+        mode_2s = sc["mode_2s"][:s_valid].to(torch.float32)              # (S, 3)
+        lr_2s = sc["ln_ratio_2s"][:s_valid].to(torch.float32)            # (S,)
+        hb_2s = sc["hb_row_ratio_2s"][:s_valid].to(torch.float32)        # (S,)
+        nps_2s = sc["nps_2s"][:s_valid].to(torch.float32) * eff_rate     # (S,)
+        cd_2s = sc["chord_density_2s"][:s_valid].to(torch.float32)       # (S,)
+        ld_2s = sc["local_diff_delta_2s"][:s_valid].to(torch.float32)    # (S,)
         S = int(sunny_2s.shape[0])
 
         # Aggregate event-level 4-stem focus onto the same S 2-second windows (zero sidecar rebuild!)
@@ -322,8 +333,8 @@ class LiquidManiaDataset(Dataset[dict[str, Any]]):
             stem_global = sf_g
             stem_2s = sf_g.unsqueeze(0).expand(S, -1).clone()
             if event_time_sec is not None and event_time_sec.numel() == sf_f.shape[0]:
-                win_sec = float(sc.get("window_sec", 2.0)) / max(0.25, float(eff_rate))
-                w_idx = torch.floor(event_time_sec.float() / max(0.25, win_sec)).long().clamp(0, S - 1)
+                eff_win_sec = win_sec / max(0.25, float(eff_rate))
+                w_idx = torch.floor(event_time_sec.float() / max(0.25, eff_win_sec)).long().clamp(0, S - 1)
                 sums = torch.zeros(S, 4, dtype=torch.float32)
                 cnts = torch.zeros(S, 1, dtype=torch.float32)
                 sums.index_add_(0, w_idx, sf_f)
@@ -430,8 +441,35 @@ class LiquidManiaDataset(Dataset[dict[str, Any]]):
         if stem_use is not None:
             cond_seq[:, 70:74] = stem_use.clamp(0.0, 1.0)
 
-        # Upsample 2s Sunny curves [J, X, P, A, R, D] to 100Hz (T, 6)
+        # 1. Right-pad trailing audio outro (past last note) to pre-stretch s_pre WITHOUT stretching timestamps!
+        if cond_seq.shape[0] < s_pre:
+            pad_n = s_pre - cond_seq.shape[0]
+            cond_seq = torch.cat([cond_seq, cond_seq[-1:].expand(pad_n, -1)], dim=0)
+
+        # 2. If time-stretch changed duration (`cur_t_len != pre_stretch_t_len`), resample linearly to exact s_target
+        #    so every item in a collated batch satisfies `S == ceil(T / (100 * win_sec))` with zero drift.
+        s_target = max(1, int(math.ceil(float(max(1, cur_t_len)) / (100.0 * win_sec))))
+        if cond_seq.shape[0] != s_target:
+            cond_rs = F.interpolate(
+                cond_seq.T.unsqueeze(0),
+                size=s_target,
+                mode="linear",
+                align_corners=False,
+            ).squeeze(0).T
+            # Keep binary presence flags & polarity crisp
+            for fi in (2, 4, 6, 13, 24, 45, 53, 56, 60, 64, 66, 69):
+                cond_rs[:, fi] = (cond_rs[:, fi] > 0.5).float()
+            cond_rs[:, 68] = pr_pol
+            if stem_use is not None:
+                sf_r = cond_rs[:, 70:74].clamp(min=0.0)
+                sf_s = sf_r.sum(dim=-1, keepdim=True)
+                cond_rs[:, 70:74] = torch.where(sf_s > 0.15, sf_r / sf_s.clamp(min=1e-6), torch.zeros_like(sf_r))
+            cond_seq = cond_rs
+
+        # Upsample 2s Sunny curves [J, X, P, A, R, D] to 100Hz (T, 6) with zero-padded trailing silence
         s6 = sunny_2s[:, [0, 1, 2, 3, 4, 6]]  # (S, 6)
+        if s6.shape[0] < s_pre:
+            s6 = torch.cat([s6, torch.zeros(s_pre - s6.shape[0], 6, dtype=torch.float32)], dim=0)
         sunny_100 = F.interpolate(
             s6.T.unsqueeze(0), size=max(1, cur_t_len), mode="linear", align_corners=False
         ).squeeze(0).T
@@ -677,6 +715,7 @@ class LiquidManiaDataset(Dataset[dict[str, Any]]):
                 eff_rate=eff_rate_total,
                 stem_focus_target=stem_focus_target if self.compute_section_and_stem_targets else None,
                 event_time_sec=event_time_sec,
+                pre_stretch_t_len=t_len,
             )
             if self.cond_dropout_prob > 0.0:
                 cond_vec = apply_condition_dropout_v3(

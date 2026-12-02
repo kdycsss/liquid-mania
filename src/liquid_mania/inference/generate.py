@@ -9,7 +9,7 @@ import torch
 
 from ..config import ProjectConfig, load_yaml_config
 from ..model.liquid_mania_net import HybridLiquidManiaNet
-from ..protocol.audio_features import AudioFeatureExtractor
+from ..protocol.audio_features import AudioFeatureExtractor, DemucsStemSeparator
 from ..protocol.events import build_condition_vector, events_to_beatmap
 from ..protocol.osu_parser import write_osu_file
 from ..protocol.priors_v3 import resolve_v3_condition
@@ -81,6 +81,7 @@ def build_argparser() -> argparse.ArgumentParser:
 
     # All stylistic/difficulty parameters are optional (None => model infers from audio)
     parser.add_argument("--star-rating", type=float, default=None, help="Optional target star rating.")
+    parser.add_argument("--sr-scale", choices=["sunny", "osu"], default="sunny", help="Star rating scale for --star-rating (default: sunny).")
     parser.add_argument("--dan", type=str, default=None, help="Optional legacy Dan/段位 value: number 0-18 or a name such as Reform5 / Alpha / Delta / Theta.")
     parser.add_argument("--rc-dan", type=str, default=None, help="v3 independent RC Dan value (2-Theta-, e.g. 14 / Delta / Gamma).")
     parser.add_argument("--ln-dan", type=str, default=None, help="v3 independent LN Dan value (1-18, e.g. 12 / 14.5).")
@@ -139,13 +140,12 @@ def main(argv: list[str] | None = None) -> Path:
     device_str = ("cuda" if torch.cuda.is_available() else "cpu") if args.device == "auto" else args.device
     device = torch.device(device_str)
 
-    extractor = AudioFeatureExtractor(cfg.protocol).to(device)
-    audio_feat = extractor.extract_from_file(args.audio, as_fp16=False).to(device)
-
-    model = HybridLiquidManiaNet(cfg.protocol, cfg.model).to(device)
+    # Load checkpoint FIRST so its embedded project_config (audio_dim=192/use_stems, M_BAL layers, v3 class_weights=1.0)
+    # drives both audio feature extraction and model instantiation accurately.
+    ckpt = None
     if args.checkpoint is not None:
         ckpt = torch.load(args.checkpoint, map_location=device, weights_only=False)
-        if isinstance(ckpt, dict) and "project_config" in ckpt and args.config is None:
+        if isinstance(ckpt, dict) and isinstance(ckpt.get("project_config"), dict):
             from ..config import ModelConfig, ProtocolConfig, TrainConfig, _merge_dataclass
             raw_pc = ckpt["project_config"]
             cfg = ProjectConfig(
@@ -153,7 +153,13 @@ def main(argv: list[str] | None = None) -> Path:
                 model=_merge_dataclass(ModelConfig, raw_pc.get("model")),
                 train=_merge_dataclass(TrainConfig, raw_pc.get("train")),
             )
-            model = HybridLiquidManiaNet(cfg.protocol, cfg.model).to(device)
+
+    extractor = AudioFeatureExtractor(cfg.protocol).to(device).eval()
+    stem_sep = DemucsStemSeparator(device=device_str) if cfg.protocol.use_stems else None
+    audio_feat = extractor.extract_from_file(args.audio, as_fp16=False, stem_separator=stem_sep).to(device)
+
+    model = HybridLiquidManiaNet(cfg.protocol, cfg.model).to(device)
+    if ckpt is not None:
         if isinstance(ckpt, dict) and ("ema_state" in ckpt or "model_state" in ckpt):
             state = ckpt["model_state"] if (args.no_ema or "ema_state" not in ckpt) else ckpt["ema_state"]
         else:
@@ -185,6 +191,7 @@ def main(argv: list[str] | None = None) -> Path:
         cond_vec, resolved_meta = resolve_v3_condition(
             keycount=args.keycount,
             star_rating=args.star_rating,
+            sr_scale=args.sr_scale,
             rc_dan=rc_dan_val,
             ln_dan=ln_dan_val,
             ln_ratio=args.ln_ratio,
