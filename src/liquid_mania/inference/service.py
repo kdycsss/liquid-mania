@@ -24,21 +24,29 @@ import torch
 
 from ..config import ModelConfig, ProjectConfig, ProtocolConfig, TrainConfig, _merge_dataclass, load_yaml_config
 from ..model.liquid_mania_net import HybridLiquidManiaNet
-from ..protocol.audio_features import AudioFeatureExtractor, DemucsStemSeparator
+from ..protocol.audio_features import AudioFeatureExtractor, DemucsStemSeparator, decode_audio_ffmpeg
 from ..protocol.events import build_condition_vector, build_condition_vector_v3, events_to_beatmap
 from ..protocol.osu_parser import write_osu_file
+from ..protocol.priors_v3 import (
+    V3_DATASET_COVERAGE_SUMMARY,
+    compile_section_cond_sequence,
+    resolve_v3_condition,
+    validate_v3_controls,
+)
 from ..protocol.schema import (
     COND_DIM_V3,
     CORE_PATTERN_NAMES,
     MODE_TAG_NAMES,
     MODE_TAG_V3_NAMES,
     SKILL_10D_NAMES,
+    STEM_FOCUS_NAMES,
     SUBTYPE_20D_NAMES,
     SUBTYPE_PATTERN_NAMES,
     SV_MODE_NAMES,
     TRAIT_NAMES,
     ManiaBeatmap,
     ManiaNote,
+    TimingPoint,
 )
 from ..protocol.sunny_rebirth import analyze_beatmap_sunny
 from ..training.grpo_v3 import compute_playability_reward
@@ -64,91 +72,8 @@ def _resolve_mma_dir(candidate: Path | None = None) -> Path:
             return Path(p)
     return Path(candidate) if candidate is not None else DEFAULT_MMA_DIR
 
-# Exact statistics computed across the 22 packed 4K tar archives (10,783 songs / 13,151 charts)
-# and the final deduplicated 4-stem shard split (12,736 sharded charts: 12,077 train + 659 val).
-DATASET_COVERAGE_SUMMARY: dict[str, Any] = {
-    "packed_songs": 10783,
-    "packed_charts": 13151,
-    "sharded_total": 12736,
-    "sharded_train": 12077,
-    "sharded_val": 659,
-    "tiers": {"core": 4422, "extended": 8729},
-    "statuses": {
-        "ranked": 2194,
-        "loved": 709,
-        "graveyard": 7394,
-        "unsubmitted": 2781,
-        "wip": 59,
-        "pending": 14,
-    },
-    "star_rating": {
-        "min": 2.51,
-        "p5": 3.33,
-        "p25": 5.05,
-        "p50": 6.20,
-        "p75": 7.38,
-        "p95": 8.85,
-        "max": 10.47,
-        "histogram": [
-            {"bucket": "2-3*", "count": 301},
-            {"bucket": "3-4*", "count": 991},
-            {"bucket": "4-5*", "count": 1886},
-            {"bucket": "5-6*", "count": 2724},
-            {"bucket": "6-7*", "count": 3081},
-            {"bucket": "7-8*", "count": 2146},
-            {"bucket": "8-9*", "count": 1552},
-            {"bucket": "9-10*", "count": 461},
-            {"bucket": "10+*", "count": 9},
-        ],
-    },
-    "mode_tags": {"RC": 11088, "Mix": 992, "HB": 761, "LN": 291},
-    "mma_ok_count": 13132,
-    "ln_ratio": {"min": 0.0, "p50": 0.01, "p75": 0.06, "p95": 0.73, "max": 1.0},
-    "dan_rc": {"n": 11088, "min": 0.0, "p5": 3.60, "p25": 9.86, "p50": 13.55, "p75": 15.04, "p95": 16.89, "max": 18.61},
-    "dan_ln": {"n": 2044, "p95": 4.24, "max": 18.93},
-    "bpm": {"min": 15.0, "p5": 128.0, "p25": 161.5, "p50": 185.0, "p75": 222.0, "p95": 300.0, "max": 2023.0},
-    "duration_sec": {
-        "min": 30.26,
-        "p5": 86.01,
-        "p25": 119.85,
-        "p50": 152.56,
-        "p75": 208.96,
-        "p95": 295.99,
-        "max": 359.84,
-        "train_max_frames": 18000,
-        "train_max_events": 2500,
-    },
-    "sv": {"nonzero": 392, "dynamic": 323, "total_mma": 13132},
-    "traits": {"tournament": 1454, "ln_practice": 66},
-    "core_6d_dominant": {
-        "Jacks": 5147,
-        "Chordstream": 3912,
-        "Stream": 2351,
-        "Density": 744,
-        "Wildcard": 557,
-        "Coordination": 421,
-    },
-    "top_subtypes_28d": [
-        {"name": "Jumpstream", "count": 5128},
-        {"name": "Chordjacks", "count": 4202},
-        {"name": "Jacky WC", "count": 858},
-        {"name": "Longjacks", "count": 544},
-        {"name": "Minijacks", "count": 514},
-        {"name": "Handstream", "count": 455},
-        {"name": "Minitrills", "count": 420},
-        {"name": "Speedy WC", "count": 237},
-        {"name": "Jumptrill", "count": 227},
-        {"name": "Rolls", "count": 185},
-        {"name": "JS Density", "count": 179},
-        {"name": "Inverse", "count": 65},
-    ],
-    "notes": [
-        "主力甜蜜区间：SR 4.0* ~ 8.5*，RC 为主（84.4%），Mix/HB/LN 合计约 15.6%。",
-        "RC 段位覆盖广泛（p25=9.86 ~ p95=16.89，即高 Reform 到 Alpha/Beta/Gamma），LN 专项高段样本较少但可用 ln_ratio / mode=LN 引导。",
-        "训练集单曲截断上限为 180 秒（18000 帧）与 2500 事件，超长曲目推理前建议控制在 3 分钟内体验更佳。",
-        "SV 变变速谱仅占约 3%（多数谱面无绿线 SV），默认建议 sv_mode 留空或 none。",
-    ],
-}
+# Exact statistics computed across the final zero-leak, Vibro-free, rate-deduped v3 corpus (9,231 unique charts).
+DATASET_COVERAGE_SUMMARY: dict[str, Any] = V3_DATASET_COVERAGE_SUMMARY
 
 
 def detect_audio_extension(path: Path) -> str:
@@ -584,7 +509,7 @@ def compute_chart_stats(
     if total_notes >= 8:
         try:
             sunny = analyze_beatmap_sunny(beatmap, with_interlude=True)
-            s_curve = sunny.to_2s_curve(window_sec=2.0)
+            s_curve = sunny.to_2s_curve(window_sec=2.0, normalized=False)
             d_2s = [round(float(x), 3) for x in s_curve[:, 6].tolist()] if s_curve.size > 0 else []
             sunny_info = {
                 "star_rating": round(float(sunny.star_rating), 3),
@@ -917,11 +842,768 @@ class InferenceEngine:
                 "subtype_patterns": list(SUBTYPE_PATTERN_NAMES),
                 "v3_skills_10d": list(SKILL_10D_NAMES),
                 "v3_subtypes_20d": list(SUBTYPE_20D_NAMES),
+                "stem_focus": list(STEM_FOCUS_NAMES),
                 "sv_modes": list(SV_MODE_NAMES),
                 "traits": list(TRAIT_NAMES),
             },
             "dataset_coverage": DATASET_COVERAGE_SUMMARY,
         }
+
+    @staticmethod
+    def _parse_stem_focus(raw: Any) -> dict[str, float] | None:
+        if raw is None or raw == "" or raw == "auto":
+            return None
+        if isinstance(raw, str):
+            key = raw.strip().lower()
+            presets: dict[str, dict[str, float]] = {
+                "drums": {"drums": 0.65, "bass": 0.15, "vocals": 0.05, "other": 0.15},
+                "bass": {"drums": 0.25, "bass": 0.55, "vocals": 0.05, "other": 0.15},
+                "vocals": {"drums": 0.15, "bass": 0.05, "vocals": 0.65, "other": 0.15},
+                "melody": {"drums": 0.15, "bass": 0.05, "vocals": 0.20, "other": 0.60},
+                "other": {"drums": 0.15, "bass": 0.05, "vocals": 0.15, "other": 0.65},
+                "rhythm": {"drums": 0.55, "bass": 0.30, "vocals": 0.05, "other": 0.10},
+                "balanced": {"drums": 0.25, "bass": 0.25, "vocals": 0.25, "other": 0.25},
+            }
+            return presets.get(key)
+        if isinstance(raw, dict):
+            vals = {k: max(0.0, float(raw.get(k, 0.0) or 0.0)) for k in STEM_FOCUS_NAMES}
+            s = sum(vals.values())
+            if s <= 1e-6:
+                return None
+            return {k: round(v / s, 4) for k, v in vals.items()}
+        if isinstance(raw, (list, tuple)) and len(raw) >= 4:
+            vals = {STEM_FOCUS_NAMES[i]: max(0.0, float(raw[i] or 0.0)) for i in range(4)}
+            s = sum(vals.values())
+            if s <= 1e-6:
+                return None
+            return {k: round(v / s, 4) for k, v in vals.items()}
+        return None
+
+    @staticmethod
+    def _load_mono_waveform(audio_path: Path, target_sr: int = 24000) -> tuple[np.ndarray, int]:
+        """Load mono float32 waveform quickly (torchaudio -> ffmpeg fallback -> stdlib wave)."""
+        try:
+            import torchaudio
+
+            wav, sr = torchaudio.load(str(audio_path))
+            if wav.ndim == 2 and wav.shape[0] > 1:
+                wav = wav.mean(dim=0, keepdim=True)
+            if sr != target_sr:
+                wav = torchaudio.functional.resample(wav, sr, target_sr)
+            return wav.squeeze(0).float().cpu().numpy(), target_sr
+        except Exception:
+            pass
+        try:
+            wav = decode_audio_ffmpeg(audio_path, target_sr=target_sr)
+            return wav.squeeze(0).float().cpu().numpy(), target_sr
+        except Exception:
+            import wave
+
+            with wave.open(str(audio_path), "rb") as wf:
+                sr = wf.getframerate()
+                n_ch = wf.getnchannels()
+                sw = wf.getsampwidth()
+                raw = wf.readframes(wf.getnframes())
+            dtype = np.int16 if sw == 2 else np.int32
+            arr = np.frombuffer(raw, dtype=dtype).astype(np.float32) / float(2 ** (8 * sw - 1))
+            if n_ch > 1:
+                arr = arr.reshape(-1, n_ch).mean(axis=1)
+            return arr, sr
+
+    @staticmethod
+    def _estimate_fast_bpm_and_sections(
+        wav: np.ndarray,
+        sr: int,
+        redlines: list[dict[str, Any]] | None = None,
+    ) -> tuple[float, float, list[float], list[dict[str, Any]]]:
+        """Compute 1Hz RMS energy curve, fallback BPM/offset, and musical auto-sections."""
+        dur_sec = max(1.0, float(wav.size) / float(max(1, sr)))
+        hop = max(1, int(round(sr / 100.0)))  # 100Hz envelope
+        n_frames = max(1, wav.size // hop)
+        trimmed = wav[: n_frames * hop].reshape(n_frames, hop)
+        rms_100 = np.sqrt(np.mean(trimmed * trimmed, axis=1) + 1e-10).astype(np.float32)
+
+        # Normalize 1Hz energy curve to [0, 1]
+        n_sec = max(1, int(math.ceil(n_frames / 100.0)))
+        energy_1hz = np.zeros(n_sec, dtype=np.float32)
+        for s in range(n_sec):
+            seg = rms_100[s * 100 : min(n_frames, (s + 1) * 100)]
+            energy_1hz[s] = float(np.mean(seg)) if seg.size > 0 else 0.0
+        p95 = float(np.percentile(energy_1hz, 95)) if energy_1hz.size >= 4 else float(np.max(energy_1hz))
+        energy_norm = np.clip(energy_1hz / max(1e-5, p95), 0.0, 1.0)
+
+        # Fallback autocorrelation BPM on onset flux (used only when Beat This! is unavailable)
+        flux = np.maximum(0.0, np.diff(rms_100, prepend=rms_100[0]))
+        est_bpm = 140.0
+        est_offset_ms = 0.0
+        if flux.size >= 300:
+            f_z = flux - float(np.mean(flux))
+            ac = np.correlate(f_z[: min(6000, f_z.size)], f_z[: min(6000, f_z.size)], mode="full")
+            ac = ac[ac.size // 2 :]
+            # Search BPM in [80, 220] -> lag in [27, 75] frames @ 100Hz
+            lo_lag, hi_lag = 27, min(75, ac.size - 1)
+            if hi_lag > lo_lag:
+                best_lag = int(lo_lag + np.argmax(ac[lo_lag : hi_lag + 1]))
+                est_bpm = round(6000.0 / float(best_lag), 1)
+                first_hi = np.where(flux > float(np.percentile(flux, 85)))[0]
+                if first_hi.size > 0:
+                    est_offset_ms = round(float(first_hi[0]) * 10.0, 1)
+
+        # Automatic musical section segmentation via smoothed energy novelty snapped to 4-bar downbeats
+        bpm_ref = float(redlines[0]["bpm"]) if (redlines and redlines[0].get("bpm")) else est_bpm
+        off_ref_s = float(redlines[0]["t"]) / 1000.0 if (redlines and redlines[0].get("t") is not None) else (est_offset_ms / 1000.0)
+        bar4_sec = max(4.0, 16.0 * (60.0 / max(60.0, min(320.0, bpm_ref))))
+
+        def _snap_bar(t_s: float) -> float:
+            if t_s <= 1.0:
+                return 0.0
+            if t_s >= dur_sec - 2.0:
+                return round(dur_sec, 1)
+            # Snap to nearest 2-bar or 4-bar boundary
+            step = bar4_sec / 2.0 if dur_sec < 90.0 else bar4_sec
+            n = round((t_s - off_ref_s) / step)
+            cand = max(0.0, min(dur_sec, off_ref_s + n * step))
+            return round(cand, 1)
+
+        boundaries: list[float] = [0.0]
+        if n_sec >= 24:
+            win = min(8, max(4, n_sec // 18))
+            nov = np.zeros(n_sec, dtype=np.float32)
+            for i in range(win, n_sec - win):
+                past = float(np.mean(energy_norm[i - win : i]))
+                fut = float(np.mean(energy_norm[i : i + win]))
+                nov[i] = abs(fut - past)
+            min_gap_s = max(12.0, min(22.0, dur_sec / 7.0))
+            max_cuts = max(2, min(6, int(round(dur_sec / 28.0))))
+            peaks = [
+                (float(nov[i]), float(i))
+                for i in range(win, n_sec - win)
+                if nov[i] >= 0.14 and nov[i] >= nov[i - 1] and nov[i] >= nov[i + 1]
+            ]
+            peaks.sort(reverse=True)
+            chosen: list[float] = []
+            for _, t_pk in peaks:
+                if len(chosen) >= max_cuts:
+                    break
+                snapped = _snap_bar(t_pk)
+                if snapped < 8.0 or snapped > dur_sec - 8.0:
+                    continue
+                if all(abs(snapped - c) >= min_gap_s for c in chosen):
+                    chosen.append(snapped)
+            boundaries.extend(sorted(chosen))
+        elif n_sec >= 12:
+            boundaries.append(_snap_bar(dur_sec * 0.5))
+        boundaries.append(round(dur_sec, 1))
+        # Deduplicate & enforce monotonic spacing
+        clean_b: list[float] = [0.0]
+        for b in boundaries[1:]:
+            if b - clean_b[-1] >= 4.0:
+                clean_b.append(b)
+        if len(clean_b) == 1:
+            clean_b.append(round(dur_sec, 1))
+        elif clean_b[-1] < dur_sec - 1.0:
+            clean_b[-1] = round(dur_sec, 1)
+
+        sections: list[dict[str, Any]] = []
+        seg_energies: list[float] = []
+        for idx in range(len(clean_b) - 1):
+            t0, t1 = clean_b[idx], clean_b[idx + 1]
+            i0 = max(0, min(n_sec - 1, int(math.floor(t0))))
+            i1 = max(i0 + 1, min(n_sec, int(math.ceil(t1))))
+            seg_energies.append(float(np.mean(energy_norm[i0:i1])))
+        e_med = float(np.median(seg_energies)) if seg_energies else 0.5
+        e_max = max(seg_energies) if seg_energies else 1.0
+
+        chorus_cnt = 0
+        verse_cnt = 0
+        for idx, e_val in enumerate(seg_energies):
+            t0, t1 = clean_b[idx], clean_b[idx + 1]
+            is_first = idx == 0
+            is_last = idx == len(seg_energies) - 1
+            if is_first and e_val < e_med * 0.88 and len(seg_energies) >= 3:
+                label = "Intro"
+                sr_delta = -0.6
+                stem_hint = "melody"
+            elif is_last and e_val < e_med * 0.88 and len(seg_energies) >= 3:
+                label = "Outro"
+                sr_delta = -0.5
+                stem_hint = "melody"
+            elif e_val >= max(0.62, e_max * 0.82):
+                chorus_cnt += 1
+                label = f"Chorus {chorus_cnt}" if chorus_cnt > 1 else "Chorus / Drop"
+                sr_delta = 0.5
+                stem_hint = "drums"
+            elif idx >= 2 and e_val < e_med * 0.80:
+                label = "Bridge / Break"
+                sr_delta = -0.7
+                stem_hint = "vocals"
+            else:
+                verse_cnt += 1
+                label = f"Verse {verse_cnt}" if verse_cnt > 1 else "Verse"
+                sr_delta = 0.0
+                stem_hint = "auto"
+            sections.append(
+                {
+                    "label": label,
+                    "start_sec": round(float(t0), 1),
+                    "end_sec": round(float(t1), 1),
+                    "energy": round(float(e_val), 3),
+                    "sr_delta": sr_delta,
+                    "stem_hint": stem_hint,
+                }
+            )
+        return est_bpm, est_offset_ms, [round(float(x), 3) for x in energy_norm.tolist()], sections
+
+    def analyze_audio(
+        self,
+        audio_path: str | Path,
+        *,
+        timing_mode: str = "smart_multi",
+        lock_constant_bpm: bool = False,
+        analysis_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Step 1 Pre-Analysis: extract BPM/Offset/Multi-BPM redlines, energy curve, and musical auto-sections."""
+        src = Path(audio_path)
+        if not src.exists():
+            raise FileNotFoundError(f"Audio file not found: {src}")
+
+        aid = analysis_id or uuid.uuid4().hex[:12]
+        a_dir = self.output_dir / f"analysis_{aid}"
+        a_dir.mkdir(parents=True, exist_ok=True)
+        ext = detect_audio_extension(src)
+        safe_stem = sanitize_filename_stem(src.stem, fallback="audio")
+        copied = a_dir / f"{safe_stem}{ext}"
+        if src.resolve() != copied.resolve():
+            shutil.copy2(src, copied)
+
+        with self._lock:
+            audio_hash = self._file_sha256(copied)
+            wav, sr = self._load_mono_waveform(copied, target_sr=self.cfg.protocol.sample_rate)
+            dur_sec = max(1.0, float(wav.size) / float(max(1, sr)))
+            dur_ms = dur_sec * 1000.0
+
+            tps: list[TimingPoint] | None = None
+            timing_source = timing_mode
+            is_multi = False
+            if timing_mode in ("smart_multi", "auto", "beat_this"):
+                raw_beats = raw_dbs = None
+                cached_bt = False
+                if audio_hash in self._beat_this_cache:
+                    raw_beats, raw_dbs = self._beat_this_cache[audio_hash]
+                    self._beat_this_cache.move_to_end(audio_hash)
+                    cached_bt = True
+                else:
+                    try:
+                        raw_beats, raw_dbs = extract_raw_beats_beat_this(copied, device=self.device_str)
+                        self._beat_this_cache[audio_hash] = (raw_beats, raw_dbs)
+                        while len(self._beat_this_cache) > self.max_feature_cache:
+                            self._beat_this_cache.popitem(last=False)
+                    except Exception:
+                        raw_beats = None
+                if raw_beats is not None:
+                    if timing_mode == "smart_multi" and not lock_constant_bpm:
+                        tps, is_multi = beats_to_smart_multi_timing_points(
+                            raw_beats, downbeat_times_sec=raw_dbs, duration_ms=dur_ms
+                        )
+                        timing_source = "beat_this_smart_multi" if is_multi else "beat_this_smart_const"
+                    else:
+                        tps = beats_to_timing_points(
+                            raw_beats, downbeat_times_sec=raw_dbs, bpm_change_threshold=4.0, constant_bpm=lock_constant_bpm
+                        )
+                        is_multi = sum(1 for tp in tps if tp.uninherited) > 1
+                        timing_source = "beat_this_const" if lock_constant_bpm else "beat_this_dyn"
+                    if cached_bt:
+                        timing_source += "_cached"
+
+            redlines_out: list[dict[str, Any]] = []
+            if tps:
+                redlines_out = [
+                    {
+                        "t": round(float(tp.time_ms), 2),
+                        "bpm": round(float(60000.0 / tp.beat_length), 2),
+                        "meter": int(tp.meter),
+                    }
+                    for tp in tps
+                    if tp.uninherited and tp.beat_length > 0
+                ]
+
+            est_bpm, est_offset_ms, energy_1hz, auto_sections = self._estimate_fast_bpm_and_sections(
+                wav, sr, redlines=redlines_out or None
+            )
+            if not redlines_out:
+                redlines_out = [{"t": est_offset_ms, "bpm": est_bpm, "meter": 4}]
+                timing_source = "energy_autocorr_fallback"
+
+            bpm_primary = float(redlines_out[0]["bpm"])
+            offset_primary = float(redlines_out[0]["t"])
+
+        return {
+            "analysis_id": aid,
+            "audio_path": str(copied),
+            "audio_filename": copied.name,
+            "audio_hash": audio_hash,
+            "duration_sec": round(dur_sec, 2),
+            "bpm_primary": round(bpm_primary, 2),
+            "offset_ms": round(offset_primary, 1),
+            "is_multi_bpm": bool(len(redlines_out) > 1),
+            "timing_source": timing_source,
+            "redlines": redlines_out,
+            "energy_curve_1hz": energy_1hz,
+            "auto_sections": auto_sections,
+        }
+
+    def validate_params(self, params: dict[str, Any]) -> dict[str, Any]:
+        """Validate user controls and return resolved priors + any OOD contradiction warnings."""
+        p = dict(params or {})
+        star_rating = _opt_float(p.get("star_rating"))
+        sr_scale = (_opt_str(p.get("sr_scale")) or "sunny").lower()
+        rc_dan = parse_dan_value(p.get("rc_dan")) if p.get("rc_dan") not in (None, "") else None
+        ln_dan = parse_dan_value(p.get("ln_dan")) if p.get("ln_dan") not in (None, "") else None
+        mode_tag = _opt_str(p.get("mode"))
+        ln_ratio = _opt_float(p.get("ln_ratio"))
+        nps = _opt_float(p.get("nps"))
+        chord_density = _opt_float(p.get("chord_density"))
+        patterns_raw = p.get("patterns") or []
+        if isinstance(patterns_raw, str):
+            patterns_raw = [x.strip() for x in patterns_raw.replace(",", " ").split() if x.strip()]
+        sk_d, sb_d = _parse_v3_skills_and_subtypes(patterns_raw)
+        _, meta = resolve_v3_condition(
+            star_rating=star_rating,
+            sr_scale=sr_scale,
+            rc_dan=rc_dan,
+            ln_dan=ln_dan,
+            ln_ratio=ln_ratio,
+            mode_tag=mode_tag,
+            skill_10d=sk_d,
+            sub_20d=sb_d,
+            nps=nps,
+            chord_density=chord_density,
+            sunny_rel=p.get("sunny_rel") if isinstance(p.get("sunny_rel"), dict) else None,
+            sunny_axes_raw=p.get("sunny_axes") if isinstance(p.get("sunny_axes"), dict) else None,
+            stem_focus=self._parse_stem_focus(p.get("stem_focus")),
+        )
+        return {
+            "ok": len(meta["warnings"]) == 0,
+            "resolved": {k: v for k, v in meta.items() if k != "warnings"},
+            "warnings": meta["warnings"],
+        }
+
+    def _compile_v3_cond_and_sections(
+        self,
+        p: dict[str, Any],
+        *,
+        is_v3: bool,
+        keycount: int,
+        is_multi_bpm_detected: bool,
+        eff_sv_mode: str | None,
+        audio_dur_sec: float,
+    ) -> tuple[torch.Tensor, list[tuple[float, float, torch.Tensor]] | None, dict[str, Any], list[tuple[float, float, float]]]:
+        """Build global condition + optional section conditions with zero hidden-zero pollution."""
+        star_rating = _opt_float(p.get("star_rating"))
+        sr_scale = (_opt_str(p.get("sr_scale")) or "sunny").lower()
+        dan = parse_dan_value(p.get("dan"))
+        rc_dan = parse_dan_value(p.get("rc_dan")) if p.get("rc_dan") not in (None, "") else None
+        ln_dan = parse_dan_value(p.get("ln_dan")) if p.get("ln_dan") not in (None, "") else None
+        dan_track = _opt_str(p.get("dan_track"))
+        ln_ratio = _opt_float(p.get("ln_ratio"))
+        hb_row_ratio = _opt_float(p.get("hb_row_ratio"))
+        mode_tag = _opt_str(p.get("mode"))
+        nps = _opt_float(p.get("nps"))
+        chord_density = _opt_float(p.get("chord_density"))
+        sunny_rel = p.get("sunny_rel") if isinstance(p.get("sunny_rel"), dict) else None
+        sunny_axes_raw = p.get("sunny_axes") if isinstance(p.get("sunny_axes"), dict) else None
+        stem_focus = self._parse_stem_focus(p.get("stem_focus"))
+        patterns_raw = p.get("patterns") or []
+        if isinstance(patterns_raw, str):
+            patterns_raw = [x.strip() for x in patterns_raw.replace(",", " ").split() if x.strip()]
+        traits_raw = p.get("traits") or []
+        if isinstance(traits_raw, str):
+            traits_raw = [x.strip() for x in traits_raw.replace(",", " ").split() if x.strip()]
+
+        def _build_one(
+            sr_val: float | None,
+            dan_val: float | None,
+            rc_dan_val: float | None,
+            ln_dan_val: float | None,
+            lr_val: float | None,
+            hb_val: float | None,
+            m_val: str | None,
+            pats: list[str],
+            sf_val: dict[str, float] | None,
+            s_rel_val: dict[str, float] | None,
+            nps_val: float | None,
+            cd_val: float | None,
+            ld_delta: float = 0.0,
+        ) -> tuple[torch.Tensor, dict[str, Any]]:
+            if is_v3:
+                v3_mode = "HB" if (m_val and m_val.strip().lower() == "mix") else m_val
+                eff_rc = rc_dan_val
+                eff_ln = ln_dan_val
+                if dan_val is not None and eff_rc is None and eff_ln is None:
+                    is_ln_tr = (
+                        (dan_track == "ln")
+                        if dan_track is not None
+                        else ((lr_val or 0.0) > 0.15 or (v3_mode or "").upper() in ("HB", "LN"))
+                    )
+                    if is_ln_tr:
+                        eff_ln = dan_val
+                    else:
+                        eff_rc = dan_val
+                sk_d, sb_d = _parse_v3_skills_and_subtypes(pats)
+                vec, meta = resolve_v3_condition(
+                    keycount=keycount,
+                    star_rating=sr_val,
+                    sr_scale=sr_scale,
+                    rc_dan=eff_rc,
+                    ln_dan=eff_ln,
+                    local_diff_delta=ld_delta,
+                    ln_ratio=lr_val,
+                    hb_row_ratio=hb_val,
+                    mode_tag=v3_mode,
+                    skill_10d=sk_d,
+                    sub_20d=sb_d,
+                    sunny_rel=s_rel_val,
+                    sunny_axes_raw=sunny_axes_raw,
+                    nps=nps_val,
+                    chord_density=cd_val,
+                    sv_mode=eff_sv_mode,
+                    tournament="tournament" in traits_raw,
+                    ln_practice="ln_practice" in traits_raw,
+                    is_multi_bpm=is_multi_bpm_detected,
+                    quality_score=0.92,
+                    is_core=True,
+                    hand_bal_target=0.008,
+                    pr_polarity=1.0,
+                    stem_focus=sf_val,
+                )
+                meta["skill_10d"] = sk_d
+                meta["sub_20d"] = sb_d
+                return vec, meta
+
+            core_p, sub_p = _parse_patterns(pats)
+            traits_map = {t: True for t in traits_raw} if traits_raw else None
+            eff_dan = dan_val if dan_val is not None else (ln_dan_val if ln_dan_val is not None else rc_dan_val)
+            dan_is_ln_v1 = (
+                (dan_track == "ln")
+                if dan_track is not None
+                else (
+                    ln_dan_val is not None
+                    if (ln_dan_val is not None or rc_dan_val is not None)
+                    else ((lr_val or 0.0) > 0.15 if eff_dan is not None else None)
+                )
+            )
+            cv = build_condition_vector(
+                keycount=keycount,
+                star_rating=sr_val,
+                dan_numeric=eff_dan,
+                dan_is_ln=dan_is_ln_v1,
+                ln_ratio=lr_val,
+                mode_tag=m_val,
+                core_patterns=core_p,
+                subtype_patterns=sub_p,
+                sv_mode=eff_sv_mode,
+                nps=nps_val,
+                chord_density=cd_val,
+                traits=traits_map,
+            ).vector
+            return cv, {
+                "effective_mode": (m_val or "RC").upper(),
+                "expected_sunny_sr": sr_val or 5.5,
+                "ln_ratio": lr_val,
+                "warnings": [],
+                "skill_10d": None,
+            }
+
+        base_vec, base_meta = _build_one(
+            star_rating, dan, rc_dan, ln_dan, ln_ratio, hb_row_ratio, mode_tag,
+            list(patterns_raw), stem_focus, sunny_rel, nps, chord_density, 0.0,
+        )
+
+        section_cond_vecs: list[tuple[float, float, torch.Tensor]] | None = None
+        target_sec_sr: list[tuple[float, float, float]] = []
+        raw_sections = p.get("sections") or []
+        if isinstance(raw_sections, list) and raw_sections:
+            sec_list: list[tuple[float, float, torch.Tensor]] = []
+            base_sun_ref = float(base_meta.get("expected_sunny_sr") or 5.5)
+            for sec in raw_sections:
+                if not isinstance(sec, dict):
+                    continue
+                s_t0 = _opt_float(sec.get("start_sec"))
+                s_t1 = _opt_float(sec.get("end_sec"))
+                if s_t0 is None or s_t1 is None or s_t1 <= s_t0:
+                    continue
+                s_sr = _opt_float(sec.get("star_rating"))
+                s_sr_delta = _opt_float(sec.get("sr_delta"))
+                if s_sr is None and s_sr_delta is not None and abs(s_sr_delta) > 1e-3:
+                    # Apply relative section delta (+/- SR) on top of base song difficulty!
+                    s_sr = max(1.5, min(12.0, (star_rating if star_rating is not None else base_sun_ref) + s_sr_delta))
+                s_dan_raw = sec.get("dan")
+                s_dan = parse_dan_value(s_dan_raw) if s_dan_raw not in (None, "") else dan
+                s_rc_dan = parse_dan_value(sec.get("rc_dan")) if sec.get("rc_dan") not in (None, "") else rc_dan
+                s_ln_dan = parse_dan_value(sec.get("ln_dan")) if sec.get("ln_dan") not in (None, "") else ln_dan
+                s_mode = _opt_str(sec.get("mode")) or mode_tag
+                s_ln = _opt_float(sec.get("ln_ratio"))
+                if s_ln is None and s_mode != mode_tag:
+                    # Do not carry old mode's ln_ratio into a section with a different mode!
+                    s_ln = None
+                elif s_ln is None:
+                    s_ln = ln_ratio
+                s_hb = _opt_float(sec.get("hb_row_ratio"))
+                s_pats = sec.get("patterns")
+                if isinstance(s_pats, str):
+                    s_pats = [x.strip() for x in s_pats.replace(",", " ").split() if x.strip()]
+                eff_pats = list(s_pats) if s_pats else list(patterns_raw)
+                s_sf = self._parse_stem_focus(sec.get("stem_focus")) or stem_focus
+                s_rel = sec.get("sunny_rel") if isinstance(sec.get("sunny_rel"), dict) else sunny_rel
+                s_nps = _opt_float(sec.get("nps")) if sec.get("nps") not in (None, "") else nps
+                s_cd = _opt_float(sec.get("chord_density")) if sec.get("chord_density") not in (None, "") else chord_density
+
+                # Clear incompatible Dan if section explicitly switched mode
+                if s_mode and s_mode.upper() == "RC":
+                    s_ln_dan = None
+                elif s_mode and s_mode.upper() == "LN" and sec.get("rc_dan") in (None, ""):
+                    s_rc_dan = None
+
+                eff_sr_for_sec = s_sr if s_sr is not None else star_rating
+                ld_val = float(s_sr_delta or 0.0)
+                if ld_val == 0.0 and eff_sr_for_sec is not None:
+                    ld_val = float(eff_sr_for_sec) - base_sun_ref
+
+                s_vec, s_meta = _build_one(
+                    eff_sr_for_sec, s_dan, s_rc_dan, s_ln_dan, s_ln, s_hb, s_mode,
+                    eff_pats, s_sf, s_rel, s_nps, s_cd, ld_val,
+                )
+                sec_list.append((float(s_t0), float(s_t1), s_vec))
+                target_sec_sr.append((float(s_t0), float(s_t1), float(s_meta.get("expected_sunny_sr") or base_sun_ref)))
+            if sec_list:
+                section_cond_vecs = sec_list
+        _ = audio_dur_sec
+        return base_vec, section_cond_vecs, base_meta, target_sec_sr
+
+    def _resolve_timing_points_for_job(
+        self,
+        copied_audio: Path,
+        audio_hash: str,
+        audio_dur_ms: float,
+        p: dict[str, Any],
+    ) -> tuple[list[TimingPoint] | None, str, bool]:
+        """Resolve TimingPoints honoring Step 1 user-confirmed redlines first, then manual BPM, then Beat This!."""
+        timing_mode = (_opt_str(p.get("timing_mode")) or "smart_multi").lower()
+        lock_constant_bpm = bool(p.get("lock_constant_bpm", timing_mode != "smart_multi"))
+        bpm = _opt_float(p.get("bpm"))
+        offset_ms = float(p.get("offset_ms") or 0.0)
+
+        confirmed = p.get("confirmed_redlines")
+        if isinstance(confirmed, list) and confirmed:
+            tps_conf: list[TimingPoint] = []
+            for item in confirmed:
+                if not isinstance(item, dict):
+                    continue
+                b_val = _opt_float(item.get("bpm"))
+                t_val = _opt_float(item.get("t"))
+                if b_val is None or b_val <= 10.0:
+                    continue
+                tps_conf.append(
+                    TimingPoint(
+                        time_ms=float(t_val or 0.0),
+                        beat_length=60000.0 / float(b_val),
+                        meter=max(1, int(item.get("meter") or 4)),
+                        uninherited=True,
+                    )
+                )
+            if tps_conf:
+                tps_conf.sort(key=lambda x: x.time_ms)
+                if lock_constant_bpm:
+                    tps_conf = [tps_conf[0]]
+                is_multi = len(tps_conf) > 1
+                if is_multi:
+                    tps_conf = apply_constant_scroll_compensation(tps_conf, duration_ms=audio_dur_ms)
+                return tps_conf, "user_confirmed_redlines", is_multi
+
+        if bpm is not None and bpm > 0:
+            tps_in = resolve_timing_points(
+                copied_audio, timing_mode="manual", bpm=bpm, offset_ms=offset_ms, device=self.device_str, constant_bpm=True
+            )
+            return tps_in, "manual_bpm", False
+
+        if timing_mode in ("smart_multi", "auto", "beat_this"):
+            raw_beats = raw_dbs = None
+            cached_bt = False
+            if audio_hash in self._beat_this_cache:
+                raw_beats, raw_dbs = self._beat_this_cache[audio_hash]
+                self._beat_this_cache.move_to_end(audio_hash)
+                cached_bt = True
+            else:
+                try:
+                    raw_beats, raw_dbs = extract_raw_beats_beat_this(copied_audio, device=self.device_str)
+                    self._beat_this_cache[audio_hash] = (raw_beats, raw_dbs)
+                    while len(self._beat_this_cache) > self.max_feature_cache:
+                        self._beat_this_cache.popitem(last=False)
+                except Exception:
+                    if timing_mode == "beat_this":
+                        raise
+                    raw_beats = None
+            if raw_beats is not None:
+                if timing_mode == "smart_multi" and not bool(p.get("lock_constant_bpm", False)):
+                    tps_in, is_multi = beats_to_smart_multi_timing_points(
+                        raw_beats, downbeat_times_sec=raw_dbs, duration_ms=audio_dur_ms
+                    )
+                    tag = "smart_multi_bpm" if is_multi else "smart_const_bpm"
+                    return tps_in, (f"beat_this_cached_{tag}" if cached_bt else f"beat_this_{tag}"), is_multi
+                tps_in = beats_to_timing_points(
+                    raw_beats, downbeat_times_sec=raw_dbs, bpm_change_threshold=4.0, constant_bpm=lock_constant_bpm
+                )
+                is_multi = False
+                if not lock_constant_bpm:
+                    tps_in = apply_constant_scroll_compensation(tps_in, duration_ms=audio_dur_ms)
+                    is_multi = sum(1 for tp in tps_in if tp.uninherited) > 1
+                tag = "const" if lock_constant_bpm else "dyn_const_scroll"
+                return tps_in, (f"beat_this_cached_{tag}" if cached_bt else f"beat_this_{tag}"), is_multi
+            return None, "native_head", False
+
+        tps_in = resolve_timing_points(
+            copied_audio,
+            timing_mode=timing_mode,
+            bpm=bpm,
+            offset_ms=offset_ms,
+            device=self.device_str,
+            constant_bpm=lock_constant_bpm,
+        )
+        is_multi = bool(tps_in and sum(1 for tp in tps_in if tp.uninherited) > 1)
+        return tps_in, timing_mode, is_multi
+
+    def _export_and_evaluate(
+        self,
+        *,
+        job_id: str,
+        job_dir: Path,
+        copied_audio: Path,
+        audio_filename: str,
+        audio_dur_ms: float,
+        gen: dict[str, Any],
+        keycount: int,
+        title: str,
+        artist: str,
+        ver_label: str,
+        export_sv: bool,
+        strip_model_sv: bool,
+        run_mma: bool,
+        ckpt_meta: dict[str, Any],
+        ckpt_path: Path,
+        params_saved: dict[str, Any],
+        resolved_meta: dict[str, Any],
+        timing_source: str,
+        feat_cached: bool,
+        eff_guidance: str,
+        rerank_n: int,
+        infer_sec: float,
+        t_start: float,
+        progress_cb: Callable[[str, str], None] | None = None,
+        extra_fields: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Export .osu/.osz, persist compact state.pt for instant inpainting, and compute Sunny + MMA."""
+        beatmap = events_to_beatmap(
+            timestamps_ms=gen["timestamps_ms"],
+            lane_states=gen["lane_states"],
+            keycount=keycount,
+            timing_points=gen["timing_points"],
+            sv_pred=gen["sv_pred"] if export_sv else None,
+            fps=self.cfg.protocol.fps,
+            audio_filename=audio_filename,
+            title=title,
+            artist=artist,
+            creator="Liquid-Mania",
+            version=ver_label,
+        )
+        cleaned_micro_lns = _clean_micro_lns(beatmap, min_ln_ms=40)
+        if strip_model_sv:
+            beatmap.timing_points = strip_model_sv_points(
+                beatmap.timing_points,
+                duration_ms=audio_dur_ms,
+                preserve_bpm_compensation=True,
+            )
+
+        if progress_cb:
+            progress_cb("packaging", "正在写入 .osu / 打包 .osz 并计算 Sunny 物理与谱面统计...")
+
+        base_name = sanitize_filename_stem(f"{artist} - {title} [{ver_label}]", fallback="beatmap")
+        osu_path = job_dir / f"{base_name}.osu"
+        osz_path = job_dir / f"{base_name}.osz"
+        write_osu_file(beatmap, osu_path)
+        package_osz(osu_path, copied_audio, osz_path, audio_arcname=audio_filename)
+
+        # Save lightweight state.pt (~50KB) to power instant causal section inpainting later!
+        state_payload = {
+            "job_id": job_id,
+            "audio_path": str(copied_audio),
+            "audio_filename": audio_filename,
+            "checkpoint_path": str(ckpt_path),
+            "keycount": keycount,
+            "title": title,
+            "artist": artist,
+            "version": ver_label,
+            "params": params_saved,
+            "timestamps_ms": gen["timestamps_ms"].detach().cpu(),
+            "lane_states": gen["lane_states"].detach().cpu(),
+            "timing_points": [
+                {
+                    "time_ms": float(tp.time_ms),
+                    "beat_length": float(tp.beat_length),
+                    "meter": int(tp.meter),
+                    "uninherited": bool(tp.uninherited),
+                }
+                for tp in beatmap.timing_points
+            ],
+        }
+        torch.save(state_payload, job_dir / "state.pt")
+
+        stats = compute_chart_stats(beatmap, gen=gen, fps=self.cfg.protocol.fps)
+        stats["cleaned_micro_lns"] = cleaned_micro_lns
+        stats["strip_model_sv"] = strip_model_sv
+        stats["guidance_mode"] = eff_guidance
+        stats["rerank_n"] = rerank_n
+        if "inpaint_stats" in gen:
+            stats["inpaint_stats"] = gen["inpaint_stats"]
+
+        mma_result = None
+        if run_mma:
+            if progress_cb:
+                progress_cb("mma", "正在运行 osumania_map_analyser (MMA) 独立评测...")
+            mma_result = run_mma_analysis(osu_path, mma_dir=self.mma_dir)
+
+        total_sec = time.perf_counter() - t_start
+        out = {
+            "job_id": job_id,
+            "checkpoint": ckpt_meta,
+            "use_ema": bool(params_saved.get("use_ema", True)),
+            "debias_strength": float(params_saved.get("debias_strength", 1.0)),
+            "onset_mode": str(params_saved.get("onset_mode", "grid")),
+            "adaptive_delta": float(params_saved.get("adaptive_delta", 0.02)),
+            "allow_empty_veto": bool(params_saved.get("allow_empty_veto", False)),
+            "strip_model_sv": strip_model_sv,
+            "guidance_mode": eff_guidance,
+            "rerank_n": rerank_n,
+            "timing_source": timing_source,
+            "feature_cached": feat_cached,
+            "resolved_priors": {k: v for k, v in resolved_meta.items() if k not in ("warnings", "skill_10d", "sub_20d")},
+            "warnings": resolved_meta.get("warnings") or [],
+            "infer_sec": round(infer_sec, 2),
+            "total_sec": round(total_sec, 2),
+            "title": title,
+            "artist": artist,
+            "version": ver_label,
+            "osu_filename": osu_path.name,
+            "osz_filename": osz_path.name,
+            "audio_filename": copied_audio.name,
+            "osu_path": str(osu_path),
+            "osz_path": str(osz_path),
+            "audio_path": str(copied_audio),
+            "stats": stats,
+            "mma": mma_result,
+        }
+        if extra_fields:
+            out.update(extra_fields)
+        return out
 
     def generate(
         self,
@@ -953,45 +1635,37 @@ class InferenceEngine:
 
         keycount = int(p.get("keycount") or 4)
         star_rating = _opt_float(p.get("star_rating"))
-        dan = parse_dan_value(p.get("dan"))
-        rc_dan = parse_dan_value(p.get("rc_dan")) if p.get("rc_dan") not in (None, "") else None
-        ln_dan = parse_dan_value(p.get("ln_dan")) if p.get("ln_dan") not in (None, "") else None
-        dan_track = _opt_str(p.get("dan_track"))
-        ln_ratio = _opt_float(p.get("ln_ratio"))
-        mode_tag = _opt_str(p.get("mode"))
         sv_mode = _opt_str(p.get("sv_mode"))
-        nps = _opt_float(p.get("nps"))
-        chord_density = _opt_float(p.get("chord_density"))
-        sunny_axes_raw = p.get("sunny_axes") if isinstance(p.get("sunny_axes"), dict) else None
         patterns_raw = p.get("patterns") or []
         if isinstance(patterns_raw, str):
             patterns_raw = [x.strip() for x in patterns_raw.replace(",", " ").split() if x.strip()]
-        traits_raw = p.get("traits") or []
-        if isinstance(traits_raw, str):
-            traits_raw = [x.strip() for x in traits_raw.replace(",", " ").split() if x.strip()]
 
         timing_mode = (_opt_str(p.get("timing_mode")) or "smart_multi").lower()
         lock_constant_bpm = bool(p.get("lock_constant_bpm", timing_mode != "smart_multi"))
-        # User Q4: prominent 「清除模型产出的 SV 效果」 toggle (default ON; preserves constant-scroll multi-BPM)
         strip_model_sv = bool(p.get("strip_model_sv", p.get("disable_sv", True)))
         disable_sv = bool(p.get("disable_sv", strip_model_sv))
         bpm = _opt_float(p.get("bpm"))
         offset_ms = float(p.get("offset_ms") or 0.0)
-        snap_divisor = int(p.get("snap_divisor") if p.get("snap_divisor") not in (None, "") else 24)
+        snap_divisor = int(p.get("snap_divisor") if p.get("snap_divisor") not in (None, "") else 48)
         onset_mode = (_opt_str(p.get("onset_mode")) or "grid").lower()
         onset_threshold = float(p.get("onset_threshold") if p.get("onset_threshold") not in (None, "") else 0.50)
         adaptive_delta = float(p.get("adaptive_delta") if p.get("adaptive_delta") not in (None, "") else 0.02)
         min_gap_frames = int(p.get("min_gap_frames") if p.get("min_gap_frames") not in (None, "") else 3)
-        min_event_gap_ms = float(p.get("min_event_gap_ms") if p.get("min_event_gap_ms") not in (None, "") else 48.0)
+        min_event_gap_ms = float(p.get("min_event_gap_ms") if p.get("min_event_gap_ms") not in (None, "") else 25.0)
         raw_pat_lower = {str(x).split("=", 1)[0].strip().lower() for x in patterns_raw}
         is_jack_style = bool(raw_pat_lower & {"jack", "jacks", "rc_jack", "chordjacks", "longjacks", "minijacks", "gluts"})
         default_lane_gap = 60.0 if is_jack_style else 90.0
         min_same_lane_gap_ms = float(
             p.get("min_same_lane_gap_ms") if p.get("min_same_lane_gap_ms") not in (None, "") else default_lane_gap
         )
+        anti_bullet_mode = (_opt_str(p.get("anti_bullet_mode")) or "adaptive").lower()
+        forbid_triplets = bool(p.get("forbid_triplets", False))
+        max_chord_size = _opt_int(p.get("max_chord_size"))
+        forbid_ln = bool(p.get("forbid_ln", False))
         temperature = float(p.get("temperature") if p.get("temperature") not in (None, "") else 0.9)
         time_temperature = float(p.get("time_temperature") if p.get("time_temperature") not in (None, "") else 0.5)
         cfg_scale = float(p.get("cfg_scale") if p.get("cfg_scale") not in (None, "") else 1.5)
+        style_cfg_scale = float(p.get("style_cfg_scale") if p.get("style_cfg_scale") not in (None, "") else 1.25)
         guidance_mode = (_opt_str(p.get("guidance_mode")) or "auto").lower()
         rerank_n = max(1, min(4, int(p.get("rerank_n") or 1)))
         debias_strength = float(p.get("debias_strength") if p.get("debias_strength") not in (None, "") else 1.0)
@@ -1015,187 +1689,23 @@ class InferenceEngine:
                 progress_cb("loading_model", f"正在加载权重 {ckpt_path.name} ({'EMA' if use_ema else 'Raw'})...")
             model, ckpt_meta, ckpt_cfg = self._load_model(ckpt_path, use_ema=use_ema)
             is_v3 = bool(ckpt_meta.get("is_v3", False))
-            eff_guidance = ("autoguidance" if is_v3 else "cfg") if guidance_mode == "auto" else guidance_mode
+            eff_guidance = ("dual" if is_v3 else "cfg") if guidance_mode == "auto" else guidance_mode
+            eff_style_scale = style_cfg_scale if eff_guidance == "dual" else 1.0
 
             if progress_cb:
-                progress_cb("timing", f"正在分析节拍对齐 (timing={timing_mode}, strip_model_sv={strip_model_sv})...")
-            tps_in = None
-            timing_source = timing_mode
-            is_multi_bpm_detected = False
-            if bpm is not None and bpm > 0:
-                tps_in = resolve_timing_points(
-                    copied_audio, timing_mode="manual", bpm=bpm, offset_ms=offset_ms, device=self.device_str, constant_bpm=True
-                )
-                timing_source = "manual_bpm"
-            elif timing_mode in ("smart_multi", "auto", "beat_this"):
-                raw_beats = raw_dbs = None
-                cached_bt = False
-                if audio_hash in self._beat_this_cache:
-                    raw_beats, raw_dbs = self._beat_this_cache[audio_hash]
-                    self._beat_this_cache.move_to_end(audio_hash)
-                    cached_bt = True
-                else:
-                    try:
-                        raw_beats, raw_dbs = extract_raw_beats_beat_this(copied_audio, device=self.device_str)
-                        self._beat_this_cache[audio_hash] = (raw_beats, raw_dbs)
-                        while len(self._beat_this_cache) > self.max_feature_cache:
-                            self._beat_this_cache.popitem(last=False)
-                    except Exception:
-                        if timing_mode == "beat_this":
-                            raise
-                        raw_beats = None
-                if raw_beats is not None:
-                    if timing_mode == "smart_multi" and not bool(p.get("lock_constant_bpm", False)):
-                        tps_in, is_multi_bpm_detected = beats_to_smart_multi_timing_points(
-                            raw_beats,
-                            downbeat_times_sec=raw_dbs,
-                            duration_ms=audio_dur_ms,
-                        )
-                        tag = "smart_multi_bpm" if is_multi_bpm_detected else "smart_const_bpm"
-                        timing_source = f"beat_this_cached_{tag}" if cached_bt else f"beat_this_{tag}"
-                    else:
-                        tps_in = beats_to_timing_points(
-                            raw_beats,
-                            downbeat_times_sec=raw_dbs,
-                            bpm_change_threshold=4.0,
-                            constant_bpm=lock_constant_bpm,
-                        )
-                        if not lock_constant_bpm:
-                            tps_in = apply_constant_scroll_compensation(tps_in, duration_ms=audio_dur_ms)
-                            is_multi_bpm_detected = sum(1 for tp in tps_in if tp.uninherited) > 1
-                        tag = "const" if lock_constant_bpm else "dyn_const_scroll"
-                        timing_source = f"beat_this_cached_{tag}" if cached_bt else f"beat_this_{tag}"
-                else:
-                    tps_in = None
-                    timing_source = "native_head"
-            else:
-                tps_in = resolve_timing_points(
-                    copied_audio,
-                    timing_mode=timing_mode,
-                    bpm=bpm,
-                    offset_ms=offset_ms,
-                    device=self.device_str,
-                    constant_bpm=lock_constant_bpm,
-                )
+                progress_cb("timing", f"正在对齐节拍红线 (timing={timing_mode}, strip_model_sv={strip_model_sv})...")
+            tps_in, timing_source, is_multi_bpm_detected = self._resolve_timing_points_for_job(
+                copied_audio, audio_hash, audio_dur_ms, p
+            )
 
-            def _build_cond_tensor(
-                sr_val: float | None,
-                dan_val: float | None,
-                rc_dan_val: float | None,
-                ln_dan_val: float | None,
-                lr_val: float | None,
-                m_val: str | None,
-                pats: list[str],
-            ) -> torch.Tensor:
-                if is_v3:
-                    v3_mode = "HB" if (m_val and m_val.strip().lower() == "mix") else m_val
-                    eff_rc = rc_dan_val
-                    eff_ln = ln_dan_val
-                    if dan_val is not None and eff_rc is None and eff_ln is None:
-                        is_ln_tr = (dan_track == "ln") if dan_track is not None else ((lr_val or 0.0) > 0.15 or (v3_mode or "").upper() in ("HB", "LN"))
-                        if is_ln_tr:
-                            eff_ln = dan_val
-                        else:
-                            eff_rc = dan_val
-                    sk_d, sb_d = _parse_v3_skills_and_subtypes(pats)
-                    sunny_7d = None
-                    if sunny_axes_raw:
-                        j_v = float(sunny_axes_raw.get("J", 20.0))
-                        x_v = float(sunny_axes_raw.get("X", 6.5))
-                        p_v = float(sunny_axes_raw.get("P", 20.0))
-                        a_v = float(sunny_axes_raw.get("A", 0.96))
-                        r_v = float(sunny_axes_raw.get("R", 2.0))
-                        t_v = float(sunny_axes_raw.get("T", 0.25))
-                        d_v = float(sr_val or 6.0)
-                        sunny_7d = [
-                            math.log1p(max(0.0, j_v)),
-                            math.log1p(max(0.0, x_v)),
-                            math.log1p(max(0.0, p_v)),
-                            a_v,
-                            math.log1p(max(0.0, r_v)),
-                            t_v,
-                            d_v / 10.0,
-                        ]
-                    return build_condition_vector_v3(
-                        osu_sr=sr_val,
-                        sunny_sr=sr_val,
-                        rc_dan=eff_rc,
-                        ln_dan=eff_ln,
-                        ln_ratio=lr_val,
-                        mode_tag=v3_mode,
-                        skill_10d=sk_d,
-                        sub_20d=sb_d,
-                        sunny_phys_7d=sunny_7d,
-                        nps=nps,
-                        chord_density=chord_density,
-                        sv_mode=eff_sv_mode,
-                        tournament="tournament" in traits_raw,
-                        ln_practice="ln_practice" in traits_raw,
-                        is_multi_bpm=is_multi_bpm_detected,
-                        quality_score=0.92,
-                        is_core=True,
-                        hand_bal_target=0.008,
-                        pr_polarity=1.0,
-                    )
-                core_p, sub_p = _parse_patterns(pats)
-                traits_map = {t: True for t in traits_raw} if traits_raw else None
-                eff_dan = dan_val if dan_val is not None else (ln_dan_val if ln_dan_val is not None else rc_dan_val)
-                dan_is_ln_v1 = (
-                    (dan_track == "ln")
-                    if dan_track is not None
-                    else (ln_dan_val is not None if (ln_dan_val is not None or rc_dan_val is not None) else ((lr_val or 0.0) > 0.15 if eff_dan is not None else None))
-                )
-                return build_condition_vector(
-                    keycount=keycount,
-                    star_rating=sr_val,
-                    dan_numeric=eff_dan,
-                    dan_is_ln=dan_is_ln_v1,
-                    ln_ratio=lr_val,
-                    mode_tag=m_val,
-                    core_patterns=core_p,
-                    subtype_patterns=sub_p,
-                    sv_mode=eff_sv_mode,
-                    nps=nps,
-                    chord_density=chord_density,
-                    traits=traits_map,
-                ).vector
-
-            cond_vec_t = _build_cond_tensor(star_rating, dan, rc_dan, ln_dan, ln_ratio, mode_tag, list(patterns_raw))
-
-            section_cond_vecs: list[tuple[float, float, torch.Tensor]] | None = None
-            raw_sections = p.get("sections") or []
-            if isinstance(raw_sections, list) and raw_sections:
-                sec_list: list[tuple[float, float, torch.Tensor]] = []
-                for sec in raw_sections:
-                    if not isinstance(sec, dict):
-                        continue
-                    s_t0 = _opt_float(sec.get("start_sec"))
-                    s_t1 = _opt_float(sec.get("end_sec"))
-                    if s_t0 is None or s_t1 is None or s_t1 <= s_t0:
-                        continue
-                    s_sr = _opt_float(sec.get("star_rating"))
-                    s_dan_raw = sec.get("dan")
-                    s_dan = parse_dan_value(s_dan_raw) if s_dan_raw not in (None, "") else dan
-                    s_rc_dan = parse_dan_value(sec.get("rc_dan")) if sec.get("rc_dan") not in (None, "") else rc_dan
-                    s_ln_dan = parse_dan_value(sec.get("ln_dan")) if sec.get("ln_dan") not in (None, "") else ln_dan
-                    s_mode = _opt_str(sec.get("mode")) or mode_tag
-                    s_ln = _opt_float(sec.get("ln_ratio"))
-                    s_pats = sec.get("patterns")
-                    if isinstance(s_pats, str):
-                        s_pats = [x.strip() for x in s_pats.replace(",", " ").split() if x.strip()]
-                    eff_pats = list(s_pats) if s_pats else list(patterns_raw)
-                    s_vec = _build_cond_tensor(
-                        s_sr if s_sr is not None else star_rating,
-                        s_dan,
-                        s_rc_dan,
-                        s_ln_dan,
-                        s_ln if s_ln is not None else ln_ratio,
-                        s_mode,
-                        eff_pats,
-                    )
-                    sec_list.append((float(s_t0), float(s_t1), s_vec))
-                if sec_list:
-                    section_cond_vecs = sec_list
+            cond_vec_t, section_cond_vecs, resolved_meta, target_sec_sr = self._compile_v3_cond_and_sections(
+                p,
+                is_v3=is_v3,
+                keycount=keycount,
+                is_multi_bpm_detected=is_multi_bpm_detected,
+                eff_sv_mode=eff_sv_mode,
+                audio_dur_sec=audio_dur_ms / 1000.0,
+            )
 
             if seed is not None:
                 torch.manual_seed(seed)
@@ -1216,7 +1726,7 @@ class InferenceEngine:
                 ckpt_cfg.train.ln_head_class_weight,
                 ckpt_cfg.train.ln_tail_class_weight,
             ]
-            eff_snap = 48 if (is_v3 and snap_divisor == 24) else snap_divisor
+            eff_snap = snap_divisor
 
             best_gen: dict[str, Any] | None = None
             best_rerank_score = -1e9
@@ -1226,11 +1736,14 @@ class InferenceEngine:
                 else None
             )
             bands_map = _load_human_baseline_bands() if rerank_n > 1 else {}
-            m_band_key = (mode_tag or "RC").upper()
-            if m_band_key == "MIX":
-                m_band_key = "HB"
+            eff_mode_key = str(resolved_meta.get("effective_mode") or "RC").upper()
+            dom_bpm = 140.0
+            if tps_in:
+                reds = [tp for tp in tps_in if tp.uninherited and tp.beat_length > 0]
+                if reds:
+                    dom_bpm = 60000.0 / float(reds[0].beat_length)
 
-            for cand_i in range(rerank_n):
+            for _ in range(rerank_n):
                 cand_gen = model.generate_from_features(
                     audio_feat=audio_feat,
                     cond_vec=cond_vec_t.to(self.device),
@@ -1248,10 +1761,16 @@ class InferenceEngine:
                     onset_mode=onset_mode,
                     adaptive_delta=adaptive_delta,
                     cfg_scale=cfg_scale,
+                    style_cfg_scale=eff_style_scale,
                     guidance_mode=eff_guidance,
                     time_temperature=time_temperature,
                     min_event_gap_ms=min_event_gap_ms,
                     min_same_lane_gap_ms=min_same_lane_gap_ms,
+                    anti_bullet_mode=anti_bullet_mode,
+                    target_is_jack=is_jack_style,
+                    forbid_triplets=forbid_triplets,
+                    max_chord_size=max_chord_size,
+                    forbid_ln=forbid_ln,
                     section_cond_vecs=section_cond_vecs,
                     constant_bpm=lock_constant_bpm,
                 )
@@ -1261,11 +1780,15 @@ class InferenceEngine:
                 r_sc, _ = compute_playability_reward(
                     cand_gen["timestamps_ms"].numpy(),
                     cand_gen["lane_states"].numpy(),
-                    target_sunny_sr=star_rating,
-                    target_ln_ratio=ln_ratio,
+                    target_sunny_sr=resolved_meta.get("sunny_sr") or resolved_meta.get("expected_sunny_sr"),
+                    target_ln_ratio=resolved_meta.get("ln_ratio"),
                     target_is_jack=is_jack_style,
+                    target_mode=eff_mode_key if (p.get("mode") or p.get("ln_ratio") is not None) else None,
+                    target_skill_10d=resolved_meta.get("skill_10d"),
+                    target_sections=target_sec_sr or None,
                     onset_flux_100hz=flux_100,
-                    human_band=bands_map.get(m_band_key),
+                    dominant_bpm=dom_bpm,
+                    human_band=bands_map.get(eff_mode_key),
                     keycount=keycount,
                 )
                 if best_gen is None or r_sc > best_rerank_score:
@@ -1276,75 +1799,237 @@ class InferenceEngine:
             gen = best_gen
             infer_sec = time.perf_counter() - t_infer0
 
-        sr_tag = f" {star_rating:.1f}*" if star_rating is not None else ""
+        sr_disp = star_rating if star_rating is not None else resolved_meta.get("sunny_sr")
+        sr_tag = f" {float(sr_disp):.1f}*" if sr_disp is not None else ""
         ver_label = version or f"{keycount}K Liquid-Mania{sr_tag}".strip()
-        beatmap = events_to_beatmap(
-            timestamps_ms=gen["timestamps_ms"],
-            lane_states=gen["lane_states"],
-            keycount=keycount,
-            timing_points=gen["timing_points"],
-            sv_pred=gen["sv_pred"] if export_sv else None,
-            fps=self.cfg.protocol.fps,
+
+        return self._export_and_evaluate(
+            job_id=job_id,
+            job_dir=job_dir,
+            copied_audio=copied_audio,
             audio_filename=audio_filename,
+            audio_dur_ms=audio_dur_ms,
+            gen=gen,
+            keycount=keycount,
             title=title,
             artist=artist,
-            creator="Liquid-Mania",
-            version=ver_label,
+            ver_label=ver_label,
+            export_sv=export_sv,
+            strip_model_sv=strip_model_sv,
+            run_mma=run_mma,
+            ckpt_meta=ckpt_meta,
+            ckpt_path=ckpt_path,
+            params_saved=p,
+            resolved_meta=resolved_meta,
+            timing_source=timing_source,
+            feat_cached=feat_cached,
+            eff_guidance=eff_guidance,
+            rerank_n=rerank_n,
+            infer_sec=infer_sec,
+            t_start=t_start,
+            progress_cb=progress_cb,
         )
-        # Post-decode hygiene: clean <40ms accidental micro-LNs and strip model SV while keeping multi-BPM constant scroll
-        cleaned_micro_lns = _clean_micro_lns(beatmap, min_ln_ms=40)
-        if strip_model_sv:
-            beatmap.timing_points = strip_model_sv_points(
-                beatmap.timing_points,
-                duration_ms=audio_dur_ms,
-                preserve_bpm_compensation=True,
+
+    def inpaint(
+        self,
+        source_job_id: str,
+        start_sec: float,
+        end_sec: float,
+        override_params: dict[str, Any] | None = None,
+        progress_cb: Callable[[str, str], None] | None = None,
+        new_job_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Step 3 Causal Section Inpainting: regenerate ONLY `[start_sec, end_sec]` preserving prefix & suffix."""
+        src_state_p = self.output_dir / str(source_job_id) / "state.pt"
+        if not src_state_p.exists():
+            raise FileNotFoundError(f"Source job state not found for inpainting: {source_job_id}")
+        if end_sec <= start_sec + 0.25:
+            raise ValueError("局部重绘区间长度至少需大于 0.25 秒。")
+
+        t_start = time.perf_counter()
+        st = torch.load(src_state_p, map_location="cpu", weights_only=False)
+        src_audio = Path(st["audio_path"])
+        if not src_audio.exists():
+            raise FileNotFoundError(f"Source audio missing: {src_audio}")
+
+        job_id = new_job_id or uuid.uuid4().hex[:12]
+        job_dir = self.output_dir / job_id
+        job_dir.mkdir(parents=True, exist_ok=True)
+        audio_filename = str(st["audio_filename"])
+        copied_audio = job_dir / audio_filename
+        if src_audio.resolve() != copied_audio.resolve():
+            shutil.copy2(src_audio, copied_audio)
+
+        base_p = dict(st.get("params") or {})
+        ov = dict(override_params or {})
+        merged_p = dict(base_p)
+        # Merge sampling/constraint/seed overrides globally while placing style/mode/SR overrides into [start_sec, end_sec]
+        for k in (
+            "temperature", "time_temperature", "cfg_scale", "style_cfg_scale", "guidance_mode",
+            "snap_divisor", "min_event_gap_ms", "min_same_lane_gap_ms", "anti_bullet_mode",
+            "forbid_triplets", "max_chord_size", "forbid_ln", "seed", "run_mma", "strip_model_sv",
+        ):
+            if k in ov and ov[k] not in (None, ""):
+                merged_p[k] = ov[k]
+
+        sec_override = {
+            "start_sec": float(start_sec),
+            "end_sec": float(end_sec),
+            "star_rating": ov.get("star_rating"),
+            "sr_delta": ov.get("sr_delta"),
+            "rc_dan": ov.get("rc_dan"),
+            "ln_dan": ov.get("ln_dan"),
+            "mode": ov.get("mode"),
+            "ln_ratio": ov.get("ln_ratio"),
+            "patterns": ov.get("patterns"),
+            "stem_focus": ov.get("stem_focus"),
+            "sunny_rel": ov.get("sunny_rel"),
+        }
+        prev_secs = list(base_p.get("sections") or [])
+        merged_p["sections"] = prev_secs + [sec_override]
+
+        keycount = int(st.get("keycount") or 4)
+        title = str(st.get("title") or "Untitled")
+        artist = str(st.get("artist") or "Unknown")
+        base_ver = str(st.get("version") or "4K Liquid-Mania")
+        ver_label = _opt_str(ov.get("version")) or f"{base_ver} (Edit {int(start_sec)}-{int(end_sec)}s)"
+
+        orig_ts = st["timestamps_ms"]
+        orig_ls = st["lane_states"]
+        tps_saved = [
+            TimingPoint(
+                time_ms=float(x["time_ms"]),
+                beat_length=float(x["beat_length"]),
+                meter=int(x.get("meter", 4)),
+                uninherited=bool(x.get("uninherited", True)),
+            )
+            for x in (st.get("timing_points") or [])
+        ]
+
+        ckpt_path = self.resolve_checkpoint_path(_opt_str(ov.get("checkpoint")) or str(st.get("checkpoint_path") or ""))
+        use_ema = bool(merged_p.get("use_ema", True))
+        strip_model_sv = bool(merged_p.get("strip_model_sv", True))
+        eff_sv_mode = "none" if strip_model_sv else _opt_str(merged_p.get("sv_mode"))
+        is_multi = sum(1 for tp in tps_saved if tp.uninherited) > 1
+        snap_divisor = int(merged_p.get("snap_divisor") if merged_p.get("snap_divisor") not in (None, "") else 48)
+        min_event_gap_ms = float(merged_p.get("min_event_gap_ms") if merged_p.get("min_event_gap_ms") not in (None, "") else 25.0)
+        pats_ov = ov.get("patterns") or merged_p.get("patterns") or []
+        if isinstance(pats_ov, str):
+            pats_ov = [x.strip() for x in pats_ov.replace(",", " ").split() if x.strip()]
+        is_jack_style = bool(
+            {str(x).split("=", 1)[0].strip().lower() for x in pats_ov}
+            & {"jack", "jacks", "rc_jack", "chordjacks", "longjacks", "minijacks", "gluts"}
+        )
+        min_same_lane_gap_ms = float(
+            merged_p.get("min_same_lane_gap_ms")
+            if merged_p.get("min_same_lane_gap_ms") not in (None, "")
+            else (60.0 if is_jack_style else 90.0)
+        )
+        anti_bullet_mode = (_opt_str(merged_p.get("anti_bullet_mode")) or "adaptive").lower()
+        forbid_triplets = bool(merged_p.get("forbid_triplets", False))
+        max_chord_size = _opt_int(merged_p.get("max_chord_size"))
+        forbid_ln = bool(merged_p.get("forbid_ln", False))
+        temperature = float(merged_p.get("temperature") if merged_p.get("temperature") not in (None, "") else 0.9)
+        time_temperature = float(merged_p.get("time_temperature") if merged_p.get("time_temperature") not in (None, "") else 0.5)
+        cfg_scale = float(merged_p.get("cfg_scale") if merged_p.get("cfg_scale") not in (None, "") else 1.5)
+        style_cfg_scale = float(merged_p.get("style_cfg_scale") if merged_p.get("style_cfg_scale") not in (None, "") else 1.25)
+        guidance_mode = (_opt_str(merged_p.get("guidance_mode")) or "auto").lower()
+        debias_strength = float(merged_p.get("debias_strength") if merged_p.get("debias_strength") not in (None, "") else 1.0)
+        run_mma = bool(merged_p.get("run_mma", True))
+        seed = _opt_int(ov.get("seed"))
+
+        with self._lock:
+            if progress_cb:
+                progress_cb("audio_features", "复用同曲音频特征缓存...")
+            audio_hash = self._file_sha256(copied_audio)
+            audio_feat, feat_cached = self._extract_features_cached(copied_audio, audio_hash)
+            audio_dur_ms = float(audio_feat.shape[0]) * (1000.0 / float(self.cfg.protocol.fps))
+
+            if progress_cb:
+                progress_cb("loading_model", f"加载权重 {ckpt_path.name}...")
+            model, ckpt_meta, ckpt_cfg = self._load_model(ckpt_path, use_ema=use_ema)
+            is_v3 = bool(ckpt_meta.get("is_v3", False))
+            if not bool(ckpt_cfg.model.use_continuous_time):
+                raise RuntimeError("区间局部重绘需要 V2 / V3 连续时间模型权重。")
+            eff_guidance = ("dual" if is_v3 else "cfg") if guidance_mode == "auto" else guidance_mode
+            eff_style_scale = style_cfg_scale if eff_guidance == "dual" else 1.0
+
+            cond_vec_t, section_cond_vecs, resolved_meta, _ = self._compile_v3_cond_and_sections(
+                merged_p,
+                is_v3=is_v3,
+                keycount=keycount,
+                is_multi_bpm_detected=is_multi,
+                eff_sv_mode=eff_sv_mode,
+                audio_dur_sec=audio_dur_ms / 1000.0,
             )
 
-        if progress_cb:
-            progress_cb("packaging", "正在写入 .osu / 打包 .osz 并计算 Sunny 物理与谱面统计...")
+            if seed is not None:
+                torch.manual_seed(seed)
+                if torch.cuda.is_available():
+                    torch.cuda.manual_seed_all(seed)
 
-        base_name = sanitize_filename_stem(f"{artist} - {title} [{ver_label}]", fallback="beatmap")
-        osu_path = job_dir / f"{base_name}.osu"
-        osz_path = job_dir / f"{base_name}.osz"
-        write_osu_file(beatmap, osu_path)
-        package_osz(osu_path, copied_audio, osz_path, audio_arcname=audio_filename)
-
-        stats = compute_chart_stats(beatmap, gen=gen, fps=self.cfg.protocol.fps)
-        stats["cleaned_micro_lns"] = cleaned_micro_lns
-        stats["strip_model_sv"] = strip_model_sv
-        stats["guidance_mode"] = eff_guidance
-        stats["rerank_n"] = rerank_n
-        mma_result = None
-        if run_mma:
             if progress_cb:
-                progress_cb("mma", "正在运行 osumania_map_analyser (MMA) 独立评测...")
-            mma_result = run_mma_analysis(osu_path, mma_dir=self.mma_dir)
+                progress_cb("generating", f"正在因果回放前缀并局部重绘 {start_sec:.1f}s ~ {end_sec:.1f}s...")
+            t_infer0 = time.perf_counter()
+            class_weights = [
+                ckpt_cfg.train.empty_class_weight,
+                1.0,
+                ckpt_cfg.train.ln_head_class_weight,
+                ckpt_cfg.train.ln_tail_class_weight,
+            ]
+            gen = model.inpaint_range_from_features(
+                audio_feat=audio_feat,
+                cond_vec=cond_vec_t.to(self.device),
+                orig_timestamps_ms=orig_ts,
+                orig_lane_states=orig_ls,
+                inpaint_start_sec=float(start_sec),
+                inpaint_end_sec=float(end_sec),
+                keycount=keycount,
+                timing_points=tps_saved or None,
+                snap_divisor=snap_divisor,
+                temperature=temperature,
+                time_temperature=time_temperature,
+                cfg_scale=cfg_scale,
+                style_cfg_scale=eff_style_scale,
+                guidance_mode=eff_guidance,
+                class_weights=class_weights,
+                debias_strength=debias_strength,
+                min_event_gap_ms=min_event_gap_ms,
+                min_same_lane_gap_ms=min_same_lane_gap_ms,
+                anti_bullet_mode=anti_bullet_mode,
+                target_is_jack=is_jack_style,
+                forbid_triplets=forbid_triplets,
+                max_chord_size=max_chord_size,
+                forbid_ln=forbid_ln,
+                section_cond_vecs=section_cond_vecs,
+                constant_bpm=not is_multi,
+            )
+            infer_sec = time.perf_counter() - t_infer0
 
-        total_sec = time.perf_counter() - t_start
-        return {
-            "job_id": job_id,
-            "checkpoint": ckpt_meta,
-            "use_ema": use_ema,
-            "debias_strength": debias_strength,
-            "onset_mode": onset_mode,
-            "adaptive_delta": adaptive_delta,
-            "allow_empty_veto": allow_empty_veto,
-            "strip_model_sv": strip_model_sv,
-            "guidance_mode": eff_guidance,
-            "rerank_n": rerank_n,
-            "timing_source": timing_source,
-            "feature_cached": feat_cached,
-            "infer_sec": round(infer_sec, 2),
-            "total_sec": round(total_sec, 2),
-            "title": title,
-            "artist": artist,
-            "version": ver_label,
-            "osu_filename": osu_path.name,
-            "osz_filename": osz_path.name,
-            "audio_filename": copied_audio.name,
-            "osu_path": str(osu_path),
-            "osz_path": str(osz_path),
-            "audio_path": str(copied_audio),
-            "stats": stats,
-            "mma": mma_result,
-        }
+        return self._export_and_evaluate(
+            job_id=job_id,
+            job_dir=job_dir,
+            copied_audio=copied_audio,
+            audio_filename=audio_filename,
+            audio_dur_ms=audio_dur_ms,
+            gen=gen,
+            keycount=keycount,
+            title=title,
+            artist=artist,
+            ver_label=ver_label,
+            export_sv=False,
+            strip_model_sv=strip_model_sv,
+            run_mma=run_mma,
+            ckpt_meta=ckpt_meta,
+            ckpt_path=ckpt_path,
+            params_saved=merged_p,
+            resolved_meta=resolved_meta,
+            timing_source="inpaint_preserved_timing",
+            feat_cached=feat_cached,
+            eff_guidance=eff_guidance,
+            rerank_n=1,
+            infer_sec=infer_sec,
+            t_start=t_start,
+            progress_cb=progress_cb,
+            extra_fields={"parent_job_id": source_job_id, "inpaint_range": [round(float(start_sec), 2), round(float(end_sec), 2)]},
+        )

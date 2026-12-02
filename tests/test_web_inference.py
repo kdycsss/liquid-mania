@@ -81,7 +81,7 @@ def test_inspect_checkpoint_and_detect_audio_ext(tmp_path: Path) -> None:
     ogg_blob = tmp_path / "abcdef1234"
     ogg_blob.write_bytes(b"OggS\x00\x02")
     assert detect_audio_extension(ogg_blob) == ".ogg"
-    assert DATASET_COVERAGE_SUMMARY["sharded_total"] == 12736
+    assert DATASET_COVERAGE_SUMMARY["sharded_total"] == 9231
 
 
 def test_web_app_generate_end_to_end_mocked(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

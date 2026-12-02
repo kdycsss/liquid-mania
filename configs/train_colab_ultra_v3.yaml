@@ -1,5 +1,5 @@
 # Liquid-Mania v3 Colab Ultra Training Config (RTX PRO 6000 96GB / H100 / A100-80G)
-# Zero L4 compromises: full-song 360s (36000 frames / 5000 events), full RAM preload, no encoder checkpointing.
+# Zero L4 compromises: full-song 360s (36000 frames / 7500 events), full RAM preload, no encoder checkpointing.
 
 train:
   seed: 42
@@ -36,9 +36,9 @@ train:
   onset_focal_alpha: 0.55
   compute_section_and_stem_targets: true
 
-  # Full-song context (no 180s / 2500-event truncation!)
+  # Full-song context (no 180s / 2500-event truncation; supports long Ranked HB/LN charts up to 7500 events!)
   max_frames: 36000
-  max_events: 5000
+  max_events: 7500
   num_workers: 4
   cache_shards: 256
   save_every_epochs: 1

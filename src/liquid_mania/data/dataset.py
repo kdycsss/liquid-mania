@@ -245,6 +245,7 @@ class LiquidManiaDataset(Dataset[dict[str, Any]]):
                 "rc_dan": sc.get("rc_dan"),
                 "ln_dan": sc.get("ln_dan"),
                 "sunny_sr": sc.get("sunny_sr", 5.0),
+                "dominant_bpm": float(sc.get("dominant_bpm", 140.0)),
                 "is_core": bool(sc.get("is_core", False)),
                 "quality_score": float(sc.get("quality_score", 0.6)),
                 "tier": "core" if sc.get("is_core") else "extended",
@@ -267,14 +268,24 @@ class LiquidManiaDataset(Dataset[dict[str, Any]]):
         cur_t_len: int,
         is_mirrored: bool,
         eff_rate: float = 1.0,
+        stem_focus_target: torch.Tensor | None = None,
+        event_time_sec: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, bool]:
         """Build 74-dim v3 dynamic condition sequence `(S, 74)` and 100Hz Sunny target `(T, 6)`."""
         pr_pol = -1.0 if is_mirrored else 1.0
+        has_stem_focus = bool(
+            stem_focus_target is not None
+            and stem_focus_target.ndim == 2
+            and stem_focus_target.shape[0] > 0
+            and stem_focus_target.shape[-1] == 4
+            and float((stem_focus_target - 0.25).abs().max().item()) > 1e-4
+        )
         if sc is None:
             # Graceful fallback if running v3 model on synthetic test shard without sidecar
             legacy = chart["cond_vec"].to(torch.float32)
             sr = float(legacy[0].item() * 10.0) if legacy.numel() >= 2 and legacy[1] > 0.5 else float(chart.get("star_rating", 5.0))
             lr = float(legacy[5].item()) if legacy.numel() >= 11 and legacy[10] > 0.5 else 0.0
+            sf_mean = stem_focus_target.float().mean(dim=0) if has_stem_focus else None
             cv = build_condition_vector_v3(
                 keycount=int(chart["keycount"]),
                 osu_sr=sr * (eff_rate ** 0.65),
@@ -284,6 +295,7 @@ class LiquidManiaDataset(Dataset[dict[str, Any]]):
                 quality_score=0.8 if str(chart.get("tier", "core")) == "core" else 0.55,
                 is_core=(str(chart.get("tier", "core")) == "core"),
                 pr_polarity=pr_pol,
+                stem_focus=sf_mean,
             )
             sunny_100 = torch.zeros(cur_t_len, 6, dtype=torch.float32)
             sv_active = bool(chart["sv_target"].abs().max().item() > 0.03) if "sv_target" in chart else False
@@ -300,6 +312,28 @@ class LiquidManiaDataset(Dataset[dict[str, Any]]):
         ld_2s = sc["local_diff_delta_2s"].to(torch.float32)    # (S,)
         S = int(sunny_2s.shape[0])
 
+        # Aggregate event-level 4-stem focus onto the same S 2-second windows (zero sidecar rebuild!)
+        stem_2s: torch.Tensor | None = None
+        stem_global: torch.Tensor | None = None
+        if has_stem_focus and S > 0:
+            sf_f = stem_focus_target.float()
+            sf_g = sf_f.mean(dim=0)
+            sf_g = sf_g / sf_g.sum().clamp(min=1e-6)
+            stem_global = sf_g
+            stem_2s = sf_g.unsqueeze(0).expand(S, -1).clone()
+            if event_time_sec is not None and event_time_sec.numel() == sf_f.shape[0]:
+                win_sec = float(sc.get("window_sec", 2.0)) / max(0.25, float(eff_rate))
+                w_idx = torch.floor(event_time_sec.float() / max(0.25, win_sec)).long().clamp(0, S - 1)
+                sums = torch.zeros(S, 4, dtype=torch.float32)
+                cnts = torch.zeros(S, 1, dtype=torch.float32)
+                sums.index_add_(0, w_idx, sf_f)
+                cnts.index_add_(0, w_idx, torch.ones(sf_f.shape[0], 1, dtype=torch.float32))
+                occ = cnts.squeeze(-1) > 0.5
+                if bool(occ.any().item()):
+                    w_mean = sums[occ] / cnts[occ].clamp(min=1.0)
+                    w_mean = w_mean / w_mean.sum(dim=-1, keepdim=True).clamp(min=1e-6)
+                    stem_2s[occ] = w_mean
+
         # Multi-granularity dynamic conditioning: 60% 2s fine, 25% 8-16s section-smoothed, 15% chart-global
         gran_r = float(torch.rand(1).item()) if self.dynamic_cond_train else 0.0
         if gran_r >= 0.85 or S <= 1:
@@ -315,6 +349,7 @@ class LiquidManiaDataset(Dataset[dict[str, Any]]):
             nps_use = torch.full((S,), float(nps_2s.mean().item()), dtype=torch.float32)
             cd_use = torch.full((S,), float(cd_2s.mean().item()), dtype=torch.float32)
             ld_use = torch.zeros(S, dtype=torch.float32)
+            stem_use = stem_global.unsqueeze(0).expand(S, -1) if stem_global is not None else None
         elif gran_r >= 0.60 and S >= 4:
             # 8-16s section-smoothed trajectories (pool kernel 5..8 windows)
             k_pool = min(S, int(torch.randint(4, 9, (1,)).item()))
@@ -335,10 +370,16 @@ class LiquidManiaDataset(Dataset[dict[str, Any]]):
             nps_use = _sm(nps_2s)
             cd_use = _sm(cd_2s)
             ld_use = _sm(ld_2s)
+            if stem_2s is not None:
+                stem_sm = _sm(stem_2s).clamp(min=0.0)
+                stem_use = stem_sm / stem_sm.sum(dim=-1, keepdim=True).clamp(min=1e-6)
+            else:
+                stem_use = None
         else:
             skill_use, sub_use, sunny_use = skill_2s, sub_2s, sunny_2s
             lr_use, hb_use, mode_use = lr_2s, hb_2s, mode_2s
             nps_use, cd_use, ld_use = nps_2s, cd_2s, ld_2s
+            stem_use = stem_2s
 
         # Build (S, 74) vectorized tensor matching schema.COND_GROUPS_V3
         cond_seq = torch.zeros(S, COND_DIM_V3, dtype=torch.float32)
@@ -386,6 +427,8 @@ class LiquidManiaDataset(Dataset[dict[str, Any]]):
         cond_seq[:, 67] = min(1.0, float(sc.get("hand_imbalance", 0.0)))
         cond_seq[:, 68] = pr_pol
         cond_seq[:, 69] = 1.0
+        if stem_use is not None:
+            cond_seq[:, 70:74] = stem_use.clamp(0.0, 1.0)
 
         # Upsample 2s Sunny curves [J, X, P, A, R, D] to 100Hz (T, 6)
         s6 = sunny_2s[:, [0, 1, 2, 3, 4, 6]]  # (S, 6)
@@ -632,6 +675,8 @@ class LiquidManiaDataset(Dataset[dict[str, Any]]):
                 cur_t_len=cur_t_len,
                 is_mirrored=is_mirrored,
                 eff_rate=eff_rate_total,
+                stem_focus_target=stem_focus_target if self.compute_section_and_stem_targets else None,
+                event_time_sec=event_time_sec,
             )
             if self.cond_dropout_prob > 0.0:
                 cond_vec = apply_condition_dropout_v3(

@@ -44,6 +44,9 @@ def compute_playability_reward(
     target_sunny_sr: float | None = None,
     target_ln_ratio: float | None = None,
     target_is_jack: bool = False,
+    target_mode: str | None = None,
+    target_skill_10d: Mapping[str, float] | None = None,
+    target_sections: Sequence[tuple[float, float, float]] | None = None,
     onset_flux_100hz: np.ndarray | None = None,
     dominant_bpm: float = 140.0,
     human_band: Mapping[str, Mapping[str, float]] | None = None,
@@ -208,7 +211,65 @@ def compute_playability_reward(
     else:
         parts["r_run_head_onset"] = 0.5
 
-    reward = (
+    # 8. Optional Style / Mode adherence & Section Pacing adherence (for Best-of-N reranking)
+    r_style: float | None = None
+    style_scores: list[float] = []
+    if target_mode:
+        mt = target_mode.strip().upper()
+        # Measure real simultaneous tap+LN rows for HB verification
+        tap_mask = ls == STATE_TAP
+        head_mask = ls == STATE_LN_HEAD
+        hit_rows = (tap_mask | head_mask).any(axis=1)
+        hb_rows = tap_mask.any(axis=1) & head_mask.any(axis=1)
+        hb_row_ratio = float(hb_rows.sum()) / float(max(1, int(hit_rows.sum())))
+        if mt == "RC":
+            style_scores.append(1.0 if sunny.ln_ratio <= 0.12 else math.exp(-(((sunny.ln_ratio - 0.12) / 0.15) ** 2)))
+        elif mt == "LN":
+            style_scores.append(1.0 if sunny.ln_ratio >= 0.85 else math.exp(-(((0.85 - sunny.ln_ratio) / 0.20) ** 2)))
+        elif mt == "HB":
+            in_hb_lr = 1.0 if 0.16 <= sunny.ln_ratio <= 0.85 else math.exp(-((min(abs(sunny.ln_ratio - 0.16), abs(sunny.ln_ratio - 0.85)) / 0.15) ** 2))
+            has_hb_mix = min(1.0, hb_row_ratio / 0.08)
+            style_scores.append(0.65 * in_hb_lr + 0.35 * has_hb_mix)
+
+    if target_skill_10d:
+        j_v = float(sunny.p90_j)
+        x_v = float(sunny.p90_x)
+        r_v = float(sunny.p90_r)
+        a_v = float(sunny.mean_a)
+        if float(target_skill_10d.get("rc_jack", 0.0)) >= 0.35:
+            # Reward strong J relative to X
+            style_scores.append(float(1.0 / (1.0 + math.exp(-0.25 * (j_v / max(1.0, x_v) - 2.6)))))
+        if float(target_skill_10d.get("rc_speed", 0.0)) + float(target_skill_10d.get("rc_stamina", 0.0)) >= 0.45:
+            style_scores.append(float(1.0 / (1.0 + math.exp(-0.4 * (x_v - 4.5)))))
+        if float(target_skill_10d.get("rc_tech", 0.0)) >= 0.35:
+            # Tech charts sit in lower A_bar (0.84..0.95)
+            style_scores.append(typicality_band_score(a_v, 0.82, 0.95))
+        if sum(float(target_skill_10d.get(k, 0.0)) for k in ("ln_release", "ln_wall", "ln_inverse")) >= 0.35:
+            style_scores.append(float(1.0 / (1.0 + math.exp(-0.8 * (r_v - 2.2)))))
+    if style_scores:
+        r_style = float(np.mean(style_scores))
+        parts["r_style"] = r_style
+
+    r_sec_pacing: float | None = None
+    if target_sections:
+        s_curve = sunny.to_2s_curve(window_sec=2.0, normalized=False)
+        if s_curve.size > 0 and s_curve.shape[0] >= 2:
+            d_curve = s_curve[:, 6]
+            sec_errs: list[float] = []
+            for t0_s, t1_s, tgt_sr in target_sections:
+                if tgt_sr is None or tgt_sr <= 0.5 or t1_s <= t0_s:
+                    continue
+                i0 = max(0, int(math.floor(float(t0_s) / 2.0)))
+                i1 = min(len(d_curve), int(math.ceil(float(t1_s) / 2.0)))
+                if i1 > i0:
+                    sec_d = float(np.percentile(d_curve[i0:i1], 80))
+                    # Sunny D_local correlates roughly linearly with Sunny SR (~1.0x)
+                    sec_errs.append(float(math.exp(-((abs(sec_d - float(tgt_sr)) / 1.4) ** 2))))
+            if sec_errs:
+                r_sec_pacing = float(np.mean(sec_errs))
+                parts["r_section_pacing"] = r_sec_pacing
+
+    base_pos = (
         0.25 * parts["r_sunny_sr"]
         + 0.15 * parts["r_ln_ratio"]
         + 0.15 * parts["r_hand_bal"]
@@ -216,6 +277,19 @@ def compute_playability_reward(
         + 0.10 * parts["r_variety_band"]
         + 0.10 * parts["r_reciprocity"]
         + 0.10 * parts["r_run_head_onset"]
+    )
+    extra_w = 0.0
+    extra_sum = 0.0
+    if r_style is not None:
+        extra_w += 0.16
+        extra_sum += 0.16 * r_style
+    if r_sec_pacing is not None:
+        extra_w += 0.12
+        extra_sum += 0.12 * r_sec_pacing
+    pos_total = (base_pos + extra_sum) / (1.0 + extra_w)
+
+    reward = (
+        pos_total
         + parts["p_bullet"]
         + parts["p_micro_ln"]
         + parts["p_loop_collapse"]
@@ -238,6 +312,7 @@ def critic_free_grpo_step(
     time_temperature: float = 0.5,
     target_sunny_sr: float | None = None,
     target_ln_ratio: float | None = None,
+    dominant_bpm: float = 140.0,
     human_band: Mapping[str, Mapping[str, float]] | None = None,
     grad_clip: float = 1.0,
 ) -> dict[str, float]:
@@ -254,7 +329,9 @@ def critic_free_grpo_step(
     if audio_dev.ndim == 2:
         audio_dev = audio_dev.unsqueeze(0)
     if cond_dev.ndim == 1:
-        cond_dev = cond_dev.unsqueeze(0)
+        cond_dev = cond_dev.unsqueeze(0)        # (1, D)
+    elif cond_dev.ndim == 2 and cond_dev.shape[0] > 1:
+        cond_dev = cond_dev.unsqueeze(0)        # (1, S, D) 3D time-varying condition
 
     # Extract 100Hz global onset flux proxy for Run-Head Onset Support
     flux_100 = (
@@ -270,7 +347,7 @@ def critic_free_grpo_step(
         for _ in range(max(2, int(group_size))):
             gen = policy_model.generate_from_features(
                 audio_feat=audio_dev[0],
-                cond_vec=cond_dev[0] if cond_dev.ndim == 2 else cond_dev,
+                cond_vec=cond_dev[0],
                 keycount=keycount,
                 temperature=temperature,
                 time_temperature=time_temperature,
@@ -285,6 +362,7 @@ def critic_free_grpo_step(
                 target_sunny_sr=target_sunny_sr,
                 target_ln_ratio=target_ln_ratio,
                 onset_flux_100hz=flux_100,
+                dominant_bpm=dominant_bpm,
                 human_band=human_band,
                 keycount=keycount,
             )

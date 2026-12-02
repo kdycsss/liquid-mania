@@ -10,8 +10,9 @@ import torch
 from ..config import ProjectConfig, load_yaml_config
 from ..model.liquid_mania_net import HybridLiquidManiaNet
 from ..protocol.audio_features import AudioFeatureExtractor
-from ..protocol.events import build_condition_vector, build_condition_vector_v3, events_to_beatmap
+from ..protocol.events import build_condition_vector, events_to_beatmap
 from ..protocol.osu_parser import write_osu_file
+from ..protocol.priors_v3 import resolve_v3_condition
 from ..protocol.schema import COND_DIM_V3, CORE_PATTERN_NAMES, SUBTYPE_PATTERN_NAMES
 from .timing import resolve_timing_points, strip_model_sv_points
 
@@ -99,16 +100,22 @@ def build_argparser() -> argparse.ArgumentParser:
     parser.add_argument("--keep-model-sv", action="store_true", help="Keep model-generated SV greenlines (default strips model SV while preserving constant-scroll multi-BPM).")
     parser.add_argument("--bpm", type=float, default=None, help="Optional manual song BPM override (implies manual timing).")
     parser.add_argument("--offset-ms", type=float, default=0.0, help="Manual first beat offset in ms (used with --bpm or manual mode).")
-    parser.add_argument("--snap-divisor", type=int, default=4, help="Beat snap divisor (4=1/4, 12=1/4+1/3, 24=1/4+1/3+1/8, 48=v3, 0 disables).")
+    parser.add_argument("--snap-divisor", type=int, default=48, help="Beat snap divisor (4=1/4, 12=1/4+1/3, 24=1/4+1/3+1/6+1/8, 48=v3, 0 disables).")
     parser.add_argument("--onset-mode", choices=["grid", "raw"], default="grid", help="Onset selection strategy (grid=hierarchical beat-grid prominence, raw=legacy peaks+snap).")
     parser.add_argument("--onset-threshold", type=float, default=0.35, help="Stage A onset threshold.")
     parser.add_argument("--adaptive-delta", type=float, default=0.02, help="Local prominence delta over baseline for grid onset picking.")
     parser.add_argument("--temperature", type=float, default=0.9, help="Lane sampling temperature (0 for greedy).")
     parser.add_argument("--time-temperature", type=float, default=0.5, help="Continuous inter-event timing temperature (v2 Hawkes / v3 Metrical).")
-    parser.add_argument("--cfg-scale", type=float, default=1.5, help="Guidance scale (v2 CFG / v3 Quality Autoguidance, 1.0 disables).")
-    parser.add_argument("--guidance-mode", choices=["auto", "cfg", "autoguidance"], default="auto", help="Guidance strategy (auto uses Quality Autoguidance on v3, CFG on v2).")
+    parser.add_argument("--cfg-scale", type=float, default=1.5, help="Quality/CFG guidance scale (1.0 disables).")
+    parser.add_argument("--style-cfg-scale", type=float, default=1.25, help="Style adherence CFG scale in v3 dual guidance (1.0 = pure Autoguidance).")
+    parser.add_argument("--guidance-mode", choices=["auto", "dual", "cfg", "autoguidance"], default="auto", help="Guidance strategy (auto uses Dual Quality+Style on v3, CFG on v2).")
+    parser.add_argument("--stem-focus", type=str, default=None, help="Optional 4-stem focus preset (drums/bass/vocals/melody/rhythm/balanced).")
+    parser.add_argument("--forbid-triplets", action="store_true", help="Disallow 1/3 and 1/6 triplet subdivisions.")
+    parser.add_argument("--max-chord-size", type=int, default=None, help="Hard cap on simultaneous note hits per row (e.g. 3 forbids 4K walls).")
+    parser.add_argument("--forbid-ln", action="store_true", help="Hard guarantee zero LN heads (pure RC).")
+    parser.add_argument("--anti-bullet-mode", choices=["adaptive", "strict"], default="adaptive", help="Anti-bullet guard mode (adaptive allows 1/4-beat 2-jacks at high BPM while blocking Vibro streaks).")
     parser.add_argument("--rerank-n", type=int, default=1, help="Best-of-N first-principles Sunny + playability reranking (1/2/4).")
-    parser.add_argument("--min-event-gap-ms", type=float, default=48.0, help="Minimum inter-event interval (ms) in v2 continuous sampling.")
+    parser.add_argument("--min-event-gap-ms", type=float, default=25.0, help="Minimum inter-event interval (ms) in continuous sampling.")
     parser.add_argument("--min-same-lane-gap-ms", type=float, default=90.0, help="Anti-bullet cooldown per lane in ms (0 disables).")
     parser.add_argument("--debias-strength", type=float, default=1.0, help="Log-class-weight prior debias strength (1.0 cancels training class_weights).")
     parser.add_argument("--no-debias", action="store_true", help="Disable Bayes prior debiasing against training class_weights.")
@@ -159,9 +166,14 @@ def main(argv: list[str] | None = None) -> Path:
         or int(cfg.protocol.cond_dim) >= COND_DIM_V3
         or str(cfg.model.timing_head_type).lower() == "metrical"
     )
-    eff_guidance = ("autoguidance" if is_v3 else "cfg") if args.guidance_mode == "auto" else args.guidance_mode
+    eff_guidance = ("dual" if is_v3 else "cfg") if args.guidance_mode == "auto" else args.guidance_mode
+    eff_style_scale = args.style_cfg_scale if eff_guidance == "dual" else 1.0
     traits_list = list(args.trait or [])
 
+    from .service import InferenceEngine
+
+    resolved_meta: dict = {}
+    sk_d = None
     if is_v3:
         sk_d, sb_d = _parse_v3_skills_and_subtypes(args.patterns)
         v3_mode = "HB" if (args.mode and args.mode.lower() == "mix") else args.mode
@@ -170,9 +182,9 @@ def main(argv: list[str] | None = None) -> Path:
                 ln_dan_val = args.dan
             else:
                 rc_dan_val = args.dan
-        cond_vec = build_condition_vector_v3(
-            osu_sr=args.star_rating,
-            sunny_sr=args.star_rating,
+        cond_vec, resolved_meta = resolve_v3_condition(
+            keycount=args.keycount,
+            star_rating=args.star_rating,
             rc_dan=rc_dan_val,
             ln_dan=ln_dan_val,
             ln_ratio=args.ln_ratio,
@@ -186,6 +198,7 @@ def main(argv: list[str] | None = None) -> Path:
             ln_practice="ln_practice" in traits_list,
             quality_score=0.92,
             is_core=True,
+            stem_focus=InferenceEngine._parse_stem_focus(args.stem_focus),
         )
     else:
         core_p, sub_p = _parse_patterns(args.patterns)
@@ -224,6 +237,8 @@ def main(argv: list[str] | None = None) -> Path:
     ]
     from ..training.grpo_v3 import compute_playability_reward
 
+    raw_pat_lower = {str(x).split("=", 1)[0].strip().lower() for x in (args.patterns or [])}
+    is_jack_style = bool(raw_pat_lower & {"jack", "jacks", "rc_jack", "chordjacks", "longjacks", "minijacks", "gluts"})
     best_gen = None
     best_r = -1e9
     for _ in range(max(1, min(4, int(args.rerank_n)))):
@@ -243,10 +258,16 @@ def main(argv: list[str] | None = None) -> Path:
             onset_mode=args.onset_mode,
             adaptive_delta=args.adaptive_delta,
             cfg_scale=args.cfg_scale,
+            style_cfg_scale=eff_style_scale,
             guidance_mode=eff_guidance,
             time_temperature=args.time_temperature,
             min_event_gap_ms=args.min_event_gap_ms,
             min_same_lane_gap_ms=args.min_same_lane_gap_ms,
+            anti_bullet_mode=args.anti_bullet_mode,
+            target_is_jack=is_jack_style,
+            forbid_triplets=args.forbid_triplets,
+            max_chord_size=args.max_chord_size,
+            forbid_ln=args.forbid_ln,
             constant_bpm=not args.allow_dynamic_bpm,
         )
         if args.rerank_n <= 1:
@@ -255,8 +276,11 @@ def main(argv: list[str] | None = None) -> Path:
         r_sc, _ = compute_playability_reward(
             cand["timestamps_ms"].numpy(),
             cand["lane_states"].numpy(),
-            target_sunny_sr=args.star_rating,
-            target_ln_ratio=args.ln_ratio,
+            target_sunny_sr=resolved_meta.get("sunny_sr") or args.star_rating,
+            target_ln_ratio=resolved_meta.get("ln_ratio") if resolved_meta else args.ln_ratio,
+            target_is_jack=is_jack_style,
+            target_mode=resolved_meta.get("effective_mode") if args.mode else None,
+            target_skill_10d=sk_d,
             keycount=args.keycount,
         )
         if best_gen is None or r_sc > best_r:

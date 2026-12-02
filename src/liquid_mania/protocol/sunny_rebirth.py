@@ -190,11 +190,17 @@ class SunnyRebirthResult:
         # Drop T (index 5) -> [J, X, P, A, R, D]
         return grid7[:, [0, 1, 2, 3, 4, 6]].astype(np.float32)
 
-    def to_2s_curve(self, num_windows: int | None = None) -> np.ndarray:
-        """7-channel 2-second dynamic curve [log1p(J), log1p(X), log1p(P), A, log1p(R), T, D/10]."""
+    def to_2s_curve(
+        self,
+        num_windows: int | None = None,
+        window_sec: float = 2.0,
+        normalized: bool = True,
+    ) -> np.ndarray:
+        """7-channel dynamic curve [J, X, P, A, R, T, D] (normalized [log1p..., D/10] by default)."""
+        step_ms = max(100.0, float(window_sec) * 1000.0)
         if num_windows is None:
-            num_windows = max(1, int(math.ceil(max(self.duration_ms, 2000.0) / 2000.0)))
-        return self.resample_grid(num_windows, step_ms=2000.0, normalized=True)
+            num_windows = max(1, int(math.ceil(max(self.duration_ms, step_ms) / step_ms)))
+        return self.resample_grid(num_windows, step_ms=step_ms, normalized=normalized)
 
 
 def _bin_average_piecewise(x: np.ndarray, y: np.ndarray, edges: np.ndarray) -> np.ndarray:

@@ -115,6 +115,8 @@ SUBTYPE_20D_NAMES: tuple[str, ...] = (
     "Speedy WC",
 )
 
+STEM_FOCUS_NAMES: tuple[str, ...] = ("drums", "bass", "vocals", "other")
+
 COND_DIM_V3: int = 74
 COND_GROUPS_V3: dict[str, tuple[int, int]] = {
     "difficulty": (0, 8),        # [osu_sr/10, sunny_sr/10, has_sr, rc_dan/20, has_rc_dan, ln_dan/18, has_ln_dan, local_diff_delta]
@@ -122,8 +124,11 @@ COND_GROUPS_V3: dict[str, tuple[int, int]] = {
     "skill_10d": (14, 25),       # [10D community skill, has_skill]
     "sub_20d": (25, 46),         # [20D valid 4K subtype, has_sub]
     "sunny_phys": (46, 54),      # [log1p(J), log1p(X), log1p(P), A, log1p(R), T, D/10, has_sunny]
-    "density_sv_trait": (54, 65),# [nps/30, chord_density, has_density, sv_none, sv_subtle, sv_dynamic, has_sv, tournament, ln_practice, is_multi_bpm, has_trait]
-    "quality_pr": (65, 74),      # [quality_score, is_core, hand_bal_target, pr_polarity (+1/-1), has_quality, 0, 0, 0, 0]
+    "density": (54, 57),         # [nps/30, chord_density, has_density]
+    "sv": (57, 61),              # [sv_none, sv_subtle, sv_dynamic, has_sv]
+    "trait": (61, 65),           # [tournament, ln_practice, is_multi_bpm, has_trait]
+    "quality_pr": (65, 70),      # [quality_score, is_core, hand_bal_target, pr_polarity (+1/-1), has_quality]
+    "stem_focus": (70, 74),      # [drums, bass, vocals, other] simplex sum=1 when active; all-0 = auto
 }
 
 # 48-tick/beat metrical candidate slots (up to 4 beats) + BREAK_JUMP + EOS = 58 classes

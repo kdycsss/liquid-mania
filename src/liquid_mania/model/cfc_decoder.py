@@ -350,6 +350,145 @@ def _split_lane_phys_features(
     return lane_p, hand_g
 
 
+def _blend_guided_logits(
+    logits: torch.Tensor,
+    cfg_scale: float = 1.0,
+    style_cfg_scale: float = 1.0,
+) -> torch.Tensor:
+    """Blend guided logits for bsz=1 (unguided), bsz=2 (CFG/Autoguidance), or bsz=3 (Dual: Quality + Style).
+
+    Row conventions:
+      - bsz == 1: [pos]
+      - bsz == 2: [pos, neg]
+      - bsz == 3: [pos, low_quality, uncond]
+        eff = pos + (cfg_scale - 1)*(pos - low_quality) + (style_cfg_scale - 1)*(pos - uncond)
+    """
+    bsz = int(logits.shape[0])
+    if bsz == 3:
+        pos = logits[0:1]
+        eff = pos
+        if abs(float(cfg_scale) - 1.0) > 1e-4:
+            eff = eff + (float(cfg_scale) - 1.0) * (pos - logits[1:2])
+        if abs(float(style_cfg_scale) - 1.0) > 1e-4:
+            eff = eff + (float(style_cfg_scale) - 1.0) * (pos - logits[2:3])
+        return eff
+    if bsz == 2 and abs(float(cfg_scale) - 1.0) > 1e-4:
+        return logits[1:2] + float(cfg_scale) * (logits[0:1] - logits[1:2])
+    return logits[0:1]
+
+
+def build_metrical_slot_mask(
+    snap_divisor: int = 48,
+    forbid_triplets: bool = False,
+) -> torch.Tensor:
+    """Build boolean mask `(56,)` over `METRICAL_SLOT_TICKS` (48 ticks = 1 beat)."""
+    div = int(snap_divisor)
+    allowed: list[bool] = []
+    for tick in METRICAL_SLOT_TICKS:
+        t = int(tick)
+        if forbid_triplets:
+            ok = (t % 12 == 0) if div == 4 else (t % 6 == 0)
+        elif div in (0, 48):
+            ok = True
+        elif div == 4:
+            ok = (t % 12 == 0)
+        elif div == 8:
+            ok = (t % 6 == 0)
+        elif div == 12:
+            ok = (t % 12 == 0) or (t % 16 == 0)
+        elif div == 24:
+            ok = (t % 6 == 0) or (t % 8 == 0)
+        elif div == 3:
+            ok = (t % 16 == 0)
+        elif div == 6:
+            ok = (t % 8 == 0)
+        elif div == 2:
+            ok = (t % 24 == 0)
+        elif div == 1:
+            ok = (t % 48 == 0)
+        else:
+            ok = True
+        allowed.append(ok)
+    mask = torch.tensor(allowed, dtype=torch.bool)
+    if not bool(mask.any().item()):
+        mask[:] = True
+    return mask
+
+
+def sanitize_stitched_events(
+    timestamps_ms: np.ndarray,
+    lane_states: np.ndarray,
+    keycount: int = 4,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Guarantee 100% legal osu!mania LN state-machine invariants after inpainting/stitching.
+
+    Fixes any orphaned LN_TAIL (whose head was removed), prevents TAP/LN_HEAD while a lane
+    is already holding an LN, and closes any LN left open at the end of the sequence.
+    """
+    ts = np.asarray(timestamps_ms, dtype=np.int32).reshape(-1)
+    ls = np.asarray(lane_states, dtype=np.int64).copy()
+    if ts.size == 0 or ls.size == 0:
+        return np.zeros(0, dtype=np.int32), np.zeros((0, keycount), dtype=np.int64)
+
+    # Sort strictly by timestamp (merge any duplicate timestamps cleanly)
+    order = np.argsort(ts, kind="stable")
+    ts = ts[order]
+    ls = ls[order]
+
+    holding = [False] * keycount
+    out_ts: list[int] = []
+    out_ls: list[np.ndarray] = []
+
+    for i in range(ts.size):
+        t_i = int(ts[i])
+        row = ls[i].copy()
+        for k in range(keycount):
+            act = int(row[k])
+            if holding[k]:
+                if act == STATE_LN_TAIL:
+                    holding[k] = False
+                elif act in (STATE_TAP, STATE_LN_HEAD):
+                    # Convert colliding hit on held lane into clean release first? Keep safe EMPTY
+                    row[k] = STATE_EMPTY
+            else:
+                if act == STATE_LN_HEAD:
+                    holding[k] = True
+                elif act == STATE_LN_TAIL:
+                    # Orphaned tail from deleted middle segment -> drop
+                    row[k] = STATE_EMPTY
+        if not np.any(row != STATE_EMPTY):
+            continue
+        if out_ts and t_i <= out_ts[-1]:
+            # Merge into previous row if distinct lanes, else nudge +1ms
+            prev = out_ls[-1]
+            can_merge = True
+            for k in range(keycount):
+                if row[k] != STATE_EMPTY and prev[k] != STATE_EMPTY:
+                    can_merge = False
+                    break
+            if can_merge:
+                for k in range(keycount):
+                    if row[k] != STATE_EMPTY:
+                        prev[k] = row[k]
+                continue
+            t_i = out_ts[-1] + 1
+        out_ts.append(t_i)
+        out_ls.append(row)
+
+    # Close any still-open LNs cleanly +100ms after last event
+    if any(holding) and out_ts:
+        tail_row = np.zeros(keycount, dtype=np.int64)
+        for k in range(keycount):
+            if holding[k]:
+                tail_row[k] = STATE_LN_TAIL
+        out_ts.append(out_ts[-1] + 100)
+        out_ls.append(tail_row)
+
+    if not out_ts:
+        return np.zeros(0, dtype=np.int32), np.zeros((0, keycount), dtype=np.int64)
+    return np.asarray(out_ts, dtype=np.int32), np.stack(out_ls, axis=0).astype(np.int64)
+
+
 class IntraStepLaneARHead(nn.Module):
     """Arbitrary-keycount intra-step column-autoregressive output head with optional Sunny/Interlude physiology."""
 
@@ -448,16 +587,22 @@ class IntraStepLaneARHead(nn.Module):
         enforce_non_empty: bool = True,
         logit_bias: torch.Tensor | None = None,
         cfg_scale: float = 1.0,
+        style_cfg_scale: float = 1.0,
         blocked_hit_mask: torch.Tensor | None = None,
         phys_feat_i: torch.Tensor | None = None,
+        max_chord_size: int | None = None,
+        forbid_ln: bool = False,
     ) -> torch.Tensor:
         """Autoregressively sample legal lane actions for all K lanes at one event step.
 
-        Supports both CFG (`row 0 = cond, row 1 = uncond`) and Quality Autoguidance
-        (`row 0 = Core, row 1 = Low`) seamlessly via paired 2-row logit blending.
+        Supports:
+          - bsz=1 unguided
+          - bsz=2 CFG (`[cond, uncond]`) or Quality Autoguidance (`[Core, Low]`)
+          - bsz=3 Dual-Factor Guidance (`[Core+Style, Low+Style, Uncond]`)
+          - Mapper hard constraints: `max_chord_size` (e.g. <=3 forbids 4K walls), `forbid_ln`.
         """
         bsz = hidden_i.shape[0]
-        use_cfg = bsz == 2 and abs(float(cfg_scale) - 1.0) > 1e-4
+        use_guided = (bsz == 3) or (bsz == 2 and abs(float(cfg_scale) - 1.0) > 1e-4)
         lane_phys_i: torch.Tensor | None = None
         if self.use_phys:
             if phys_feat_i is not None:
@@ -477,6 +622,9 @@ class IntraStepLaneARHead(nn.Module):
         prev_act = torch.full((bsz,), self.bos_token, device=hidden_i.device, dtype=torch.long)
         bias_t = logit_bias.to(device=hidden_i.device, dtype=hidden_i.dtype) if logit_bias is not None else None
         neg_val = -1e4 if hidden_i.dtype == torch.float16 else -1e9
+        eff_rows = 1 if use_guided else bsz
+        hits_in_row = torch.zeros(eff_rows, device=hidden_i.device, dtype=torch.long)
+        max_ch = int(max_chord_size) if (max_chord_size is not None and int(max_chord_size) > 0) else None
 
         for k in range(keycount):
             pos_b = self._lane_pos_feat(k, k_tensor, hidden_i.device, hidden_i.dtype)
@@ -491,19 +639,30 @@ class IntraStepLaneARHead(nn.Module):
             if bias_t is not None:
                 raw_logits = raw_logits + bias_t
             masked_logits = apply_legality_mask(raw_logits, active_ln_i[:, k])
-            if use_cfg:
-                eff_logits = masked_logits[1:2] + float(cfg_scale) * (masked_logits[0:1] - masked_logits[1:2])
+            if use_guided:
+                eff_logits = _blend_guided_logits(masked_logits, cfg_scale=cfg_scale, style_cfg_scale=style_cfg_scale)
                 eff_logits = apply_legality_mask(eff_logits, active_ln_i[0:1, k])
             else:
                 eff_logits = masked_logits
 
+            # Apply mapper constraints & anti-bullet mask cleanly (preserving LN_TAIL & EMPTY)
+            need_clone = False
+            blk_hit = torch.zeros(eff_rows, device=hidden_i.device, dtype=torch.bool)
             if blocked_hit_mask is not None:
-                eff_rows = 1 if use_cfg else bsz
-                blk_k = blocked_hit_mask[:eff_rows, k] & (active_ln_i[:eff_rows, k] < 0.5)
-                if bool(blk_k.any().item()):
-                    eff_logits = eff_logits.clone()
-                    eff_logits[blk_k, STATE_TAP] = neg_val
-                    eff_logits[blk_k, STATE_LN_HEAD] = neg_val
+                blk_hit = blk_hit | (blocked_hit_mask[:eff_rows, k] & (active_ln_i[:eff_rows, k] < 0.5))
+            if max_ch is not None:
+                blk_hit = blk_hit | ((hits_in_row >= max_ch) & (active_ln_i[:eff_rows, k] < 0.5))
+            if bool(blk_hit.any().item()) or forbid_ln:
+                eff_logits = eff_logits.clone()
+                need_clone = True
+                if bool(blk_hit.any().item()):
+                    eff_logits[blk_hit, STATE_TAP] = neg_val
+                    eff_logits[blk_hit, STATE_LN_HEAD] = neg_val
+                if forbid_ln:
+                    not_holding = active_ln_i[:eff_rows, k] < 0.5
+                    if bool(not_holding.any().item()):
+                        eff_logits[not_holding, STATE_LN_HEAD] = neg_val
+            _ = need_clone
 
             masked_logits_list.append(eff_logits)
 
@@ -513,27 +672,27 @@ class IntraStepLaneARHead(nn.Module):
                 probs = F.softmax(eff_logits.float() / temperature, dim=-1)
                 act_k = torch.multinomial(probs, num_samples=1).squeeze(-1)
 
-            if use_cfg:
-                act_k = act_k.expand(2)
+            hits_in_row = hits_in_row + ((act_k == STATE_TAP) | (act_k == STATE_LN_HEAD)).long()
+            if use_guided:
+                act_k = act_k.expand(bsz)
             chosen_list.append(act_k)
             prev_act = act_k
 
         actions = torch.stack(chosen_list, dim=-1)  # (B, K)
         if enforce_non_empty:
-            eff_b = 1 if use_cfg else bsz
-            check_actions = actions[:eff_b]
+            check_actions = actions[:eff_rows]
             all_empty = (check_actions == STATE_EMPTY).all(dim=-1)
             if all_empty.any():
-                stacked = torch.stack(masked_logits_list, dim=1)  # (eff_b, K, 4)
-                non_empty_scores = stacked[:, :, 1:]  # (eff_b, K, 3)
-                for b in range(eff_b):
+                stacked = torch.stack(masked_logits_list, dim=1)  # (eff_rows, K, 4)
+                non_empty_scores = stacked[:, :, 1:]  # (eff_rows, K, 3)
+                for b in range(eff_rows):
                     if all_empty[b]:
                         best_flat = int(non_empty_scores[b].reshape(-1).argmax().item())
                         best_k = best_flat // 3
                         best_act = (best_flat % 3) + 1
                         actions[b, best_k] = best_act
-                        if use_cfg:
-                            actions[1, best_k] = best_act
+                        if use_guided:
+                            actions[:, best_k] = best_act
         return actions
 
 
@@ -726,9 +885,11 @@ class LiquidMetricalTimeHead(nn.Module):
         max_time_sec: float,
         fps: float = 100.0,
         cfg_scale: float = 1.0,
+        style_cfg_scale: float = 1.0,
         time_temperature: float = 0.5,
         min_step_sec: float = 0.005,
         stage_a_onset_sec: np.ndarray | None = None,
+        allowed_slot_mask: torch.Tensor | None = None,
     ) -> float | None:
         """Sample next exact 48-tick metrical timestamp (or jump across break / terminate at EOS)."""
         min_dt = max(0.005, float(min_step_sec))
@@ -736,7 +897,6 @@ class LiquidMetricalTimeHead(nn.Module):
             return None
 
         bsz = h_i.shape[0]
-        use_cfg = bsz == 2 and abs(float(cfg_scale) - 1.0) > 1e-4
         t_base = torch.full((bsz, 1), float(t_cur_sec), device=h_i.device, dtype=torch.float32)
         bl_t = torch.full((bsz, 1), float(beat_len_sec), device=h_i.device, dtype=torch.float32)
 
@@ -752,14 +912,13 @@ class LiquidMetricalTimeHead(nn.Module):
             fps=fps,
         )[:, 0, :]  # (B, 58)
 
-        if use_cfg:
-            eff = logits[1] + float(cfg_scale) * (logits[0] - logits[1])
-        else:
-            eff = logits[0]
+        eff = _blend_guided_logits(logits, cfg_scale=cfg_scale, style_cfg_scale=style_cfg_scale)[0]
 
-        # Mask slots that violate min_step_sec or overshoot max_time_sec
+        # Mask slots that violate min_step_sec, overshoot max_time_sec, or are disallowed by snap/forbid_triplets
         slot_dts = self.slot_beats.to(device=h_i.device, dtype=torch.float32) * float(beat_len_sec)
         invalid_slots = (slot_dts < min_dt) | ((float(t_cur_sec) + slot_dts) > float(max_time_sec))
+        if allowed_slot_mask is not None:
+            invalid_slots = invalid_slots | (~allowed_slot_mask.to(device=h_i.device, dtype=torch.bool))
         eff = eff.clone()
         eff[: self.num_slots] = eff[: self.num_slots].masked_fill(invalid_slots, -1e9)
         # Prevent premature EOS well before song end unless no valid slots remain
@@ -1077,10 +1236,50 @@ def _build_blocked_hit_mask(
     enforce_non_empty: bool,
     bsz: int,
     device: torch.device,
+    *,
+    anti_bullet_mode: str = "adaptive",
+    beat_len_sec: float = 0.4,
+    same_lane_streak: list[int] | None = None,
+    target_is_jack: bool = False,
 ) -> torch.Tensor | None:
+    """Compute per-lane anti-bullet hit mask.
+
+    In `"adaptive"` mode (default for v3):
+      - Hard-blocks sub-55ms Vibro bullets regardless of BPM/style.
+      - Allows clean single 1/4-beat 2-note minijacks at high BPM (e.g. 170-210 BPM JS/Tech/HB)
+        so normal human minijacks are not destroyed by a rigid 90ms wall.
+      - Blocks 1/8-beat accidental same-lane double-taps (< 0.72 * quarter_beat) and blocks
+        unintended 3+ consecutive rapid jack streaks on non-Jack charts.
+    In `"strict"` mode: enforces `dt < min_same_lane_gap_ms` verbatim.
+    """
     if min_same_lane_gap_ms <= 0.0:
         return None
-    blocked = [(t_ms - last_hit_ms[l]) < min_same_lane_gap_ms for l in range(keycount)]
+
+    mode = (anti_bullet_mode or "adaptive").strip().lower()
+    if mode != "adaptive":
+        blocked = [(t_ms - last_hit_ms[l]) < min_same_lane_gap_ms for l in range(keycount)]
+    else:
+        quarter_ms = max(45.0, float(beat_len_sec) * 250.0)
+        vibro_floor = min(55.0, float(min_same_lane_gap_ms))
+        streaks = same_lane_streak or [0] * keycount
+        blocked = []
+        for l in range(keycount):
+            dt = t_ms - last_hit_ms[l]
+            if dt < vibro_floor:
+                blocked.append(True)
+            elif target_is_jack:
+                # Jack charts: allow 1/4-beat jacks down to min_same_lane_gap_ms (e.g. 58-62ms)
+                lim = min(float(min_same_lane_gap_ms), max(55.0, 0.72 * quarter_ms))
+                blocked.append(dt < lim)
+            elif streaks[l] >= 2:
+                # Prevent 3rd+ consecutive rapid jack on non-Jack charts (Vibro/chordjack leak guard)
+                lim = max(float(min_same_lane_gap_ms), 1.05 * quarter_ms)
+                blocked.append(dt < lim)
+            else:
+                # Allow clean single 1/4-beat minijacks (>= max(62ms, 0.85*quarter_ms)), block 1/8 bullets
+                lim = min(float(min_same_lane_gap_ms), max(62.0, 0.85 * quarter_ms))
+                blocked.append(dt < lim)
+
     if not any(blocked):
         return None
     if enforce_non_empty and all(blocked) and not bool((active_ln_row > 0.5).any().item()):
@@ -1765,22 +1964,47 @@ class EventCfCDecoder(nn.Module):
         temperature: float = 0.85,
         time_temperature: float = 0.5,
         cfg_scale: float = 1.5,
+        style_cfg_scale: float = 1.0,
         enforce_non_empty: bool = False,
         logit_bias: torch.Tensor | None = None,
         max_events: int = 8000,
-        min_event_gap_ms: float = 45.0,
-        min_same_lane_gap_ms: float = 0.0,
+        min_event_gap_ms: float = 25.0,
+        min_same_lane_gap_ms: float = 90.0,
+        anti_bullet_mode: str = "adaptive",
+        target_is_jack: bool = False,
+        snap_divisor: int = 48,
+        forbid_triplets: bool = False,
+        max_chord_size: int | None = None,
+        forbid_ln: bool = False,
         cond_emb_fn: Callable[[float], torch.Tensor] | None = None,
         stage_a_onset_sec: np.ndarray | None = None,
+        redline_snap_fn: Callable[[float, float], float] | None = None,
+        prefix_timestamps_ms: np.ndarray | torch.Tensor | None = None,
+        prefix_lane_states: np.ndarray | torch.Tensor | None = None,
+        inpaint_end_sec: float | None = None,
     ) -> dict[str, torch.Tensor]:
-        """Jointly decode timestamps & 4K actions via Liquid Hawkes (v2) or 48-tick Liquid Metrical Time Head (v3)."""
+        """Jointly decode timestamps & 4K actions via Liquid Hawkes (v2) or 48-tick Liquid Metrical Time Head (v3).
+
+        Supports:
+          - Dual-Factor Guidance (`bsz=3`: Quality Autoguidance + Style CFG) as well as CFG/Autoguidance (`bsz=2`).
+          - Exact 48-tick metrical slot masking (`snap_divisor`, `forbid_triplets`) preserving 1/6 & 1/12 subdivisions.
+          - BPM & streak-aware adaptive anti-bullet guard (`anti_bullet_mode="adaptive"`).
+          - Hard mapper constraints (`max_chord_size`, `forbid_ln`).
+          - Causal prefix replay + bounded section inpainting (`prefix_timestamps_ms`, `prefix_lane_states`, `inpaint_end_sec`).
+        """
         if not self.use_continuous_time:
             raise RuntimeError("autoregressive_decode_continuous requires use_continuous_time=True")
 
         bsz = enc_out.shape[0]
         device = enc_out.device
-        use_cfg = bsz == 2 and abs(float(cfg_scale) - 1.0) > 1e-4
+        use_guided = (bsz == 3) or (bsz == 2 and abs(float(cfg_scale) - 1.0) > 1e-4)
         use_metrical = self.timing_head_type == "metrical"
+
+        allowed_slot_mask = (
+            build_metrical_slot_mask(snap_divisor=snap_divisor, forbid_triplets=forbid_triplets).to(device=device)
+            if use_metrical
+            else None
+        )
 
         k_all_f32 = (
             self.metrical_head.k_proj(enc_out).float()
@@ -1791,6 +2015,7 @@ class EventCfCDecoder(nn.Module):
         active_ln = torch.zeros(bsz, keycount, device=device, dtype=torch.float32)
         ln_held = torch.zeros(bsz, keycount, device=device, dtype=torch.float32)
         last_hit_ms = [-1e9] * keycount
+        same_lane_streak = [0] * keycount
         phys_tracker = PhysiologicalStateTracker(keycount=keycount) if self.use_physiological_state else None
 
         hx_list: list[object | None] = [None] * len(self.cfc_stack)
@@ -1800,51 +2025,47 @@ class EventCfCDecoder(nn.Module):
         past_actions_buf: list[torch.Tensor] = []
         past_times_buf: list[float] = []
 
-        out_ts_ms: list[int] = []
-        out_actions: list[torch.Tensor] = []
-        out_masks: list[torch.Tensor] = []
-        out_stems: list[torch.Tensor] = []
-
-        t_cur = max(0.0, float(t_start_sec))
-        t_prev = 0.0
-        for step_idx in range(max_events):
-            if t_cur >= max_time_sec:
-                break
-
-            beat_len_sec = float(beat_lengths_fn(t_cur)) if callable(beat_lengths_fn) else 0.5
-            beat_len_sec = max(0.15, min(2.0, beat_len_sec))
-            dt_sec_val = max(0.005, min(2.0 if step_idx == 0 else 4.0, t_cur - t_prev))
-            dt_beats_val = dt_sec_val / beat_len_sec
-
-            t_cur_t = torch.full((bsz, 1), t_cur, device=device, dtype=torch.float32)
-            dt_sec_t = torch.full((bsz, 1), dt_sec_val, device=device, dtype=torch.float32)
-            dt_beats_t = torch.full((bsz, 1), dt_beats_val, device=device, dtype=torch.float32)
-            dummy_frame = (t_cur_t * self.fps).long()
-
+        def _resolve_cond(t_s: float, dt_s_t: torch.Tensor, dt_b_t: torch.Tensor, bl_s: float) -> tuple[torch.Tensor, torch.Tensor | None]:
             if cond_emb_fn is not None:
-                step_cond = cond_emb_fn(t_cur)
-                ant_c = (
+                sc = cond_emb_fn(t_s)
+                ac = (
                     torch.cat(
-                        [cond_emb_fn(t_cur + 2.0 * beat_len_sec), cond_emb_fn(t_cur + 4.0 * beat_len_sec)],
+                        [cond_emb_fn(t_s + 2.0 * bl_s), cond_emb_fn(t_s + 4.0 * bl_s)],
                         dim=-1,
                     ).unsqueeze(1)
                     if self.use_anticipatory_cond
                     else None
                 )
-            elif cond_emb.ndim == 3:
-                step_cond_3d, ant_c = self._gather_cond_at_events(
-                    cond_emb, t_cur_t, dt_sec=dt_sec_t, dt_beats=dt_beats_t, t_len_frames=enc_out.shape[1]
+                return sc, ac
+            if cond_emb.ndim == 3:
+                t_one = torch.full((bsz, 1), t_s, device=device, dtype=torch.float32)
+                sc_3d, ac = self._gather_cond_at_events(
+                    cond_emb, t_one, dt_sec=dt_s_t, dt_beats=dt_b_t, t_len_frames=enc_out.shape[1]
                 )
-                step_cond = step_cond_3d[:, 0, :]
-            else:
-                step_cond = cond_emb
-                ant_c = torch.cat([step_cond, step_cond], dim=-1).unsqueeze(1) if self.use_anticipatory_cond else None
+                return sc_3d[:, 0, :], ac
+            sc = cond_emb
+            ac = torch.cat([sc, sc], dim=-1).unsqueeze(1) if self.use_anticipatory_cond else None
+            return sc, ac
 
-            t_cur_ms = float(round(t_cur * 1000.0))
+        def _run_step_backbone(
+            t_s: float,
+            dt_s_val: float,
+            bl_s: float,
+            pos_idx: int,
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
+            dt_b_val = dt_s_val / bl_s
+            t_cur_t = torch.full((bsz, 1), t_s, device=device, dtype=torch.float32)
+            dt_sec_t = torch.full((bsz, 1), dt_s_val, device=device, dtype=torch.float32)
+            dt_beats_t = torch.full((bsz, 1), dt_b_val, device=device, dtype=torch.float32)
+            dummy_frame = (t_cur_t * self.fps).long()
+
+            step_cond, ant_c = _resolve_cond(t_s, dt_sec_t, dt_beats_t, bl_s)
+
+            t_cur_ms_loc = float(round(t_s * 1000.0))
             phys_i_t: torch.Tensor | None = None
             if phys_tracker is not None:
                 p_np = phys_tracker.observe(
-                    t_cur_ms,
+                    t_cur_ms_loc,
                     active_ln[0].detach().cpu().numpy(),
                     ln_held[0].detach().cpu().numpy(),
                 )
@@ -1881,7 +2102,7 @@ class EventCfCDecoder(nn.Module):
                     h_gqa = h_cfc.to(enc_out.dtype)
                     for g_idx in self._gqa_after_cfc[layer_idx]:
                         h_gqa, kv_caches[g_idx] = self.event_gqa_blocks[g_idx].step(
-                            h_gqa, step_cond, kv_caches[g_idx], pos_offset=step_idx
+                            h_gqa, step_cond, kv_caches[g_idx], pos_offset=pos_idx
                         )
                     h_cfc = h_gqa.float() if (layer_idx + 1) < len(self.cfc_stack) else h_gqa
 
@@ -1893,12 +2114,122 @@ class EventCfCDecoder(nn.Module):
                     past_audio_ctx=torch.stack(past_audio, dim=1),
                     past_hidden=torch.stack(past_hidden, dim=1),
                     past_actions=torch.stack(past_actions_buf, dim=1) if (self.use_action_aware_motif and past_actions_buf) else None,
-                    cur_time_sec=t_cur,
+                    cur_time_sec=t_s,
                     past_times_sec=torch.tensor(past_times_buf, device=device, dtype=torch.float32),
                 )
             else:
                 h_i = self.motif_attn.norm(h_pre_motif)
+            return h_i, h_pre_motif, audio_i, step_cond, phys_i_t
 
+        def _update_lane_streaks(act_list: list[int], t_ms_val: float, bl_s: float) -> None:
+            rapid_thresh = max(135.0, bl_s * 300.0)
+            for l in range(keycount):
+                if act_list[l] in (STATE_TAP, STATE_LN_HEAD):
+                    if (t_ms_val - last_hit_ms[l]) <= rapid_thresh:
+                        same_lane_streak[l] += 1
+                    else:
+                        same_lane_streak[l] = 1
+                    last_hit_ms[l] = t_ms_val
+
+        # Optional causal prefix replay for seamless section inpainting
+        pos_offset_base = 0
+        t_prev = 0.0
+        t_cur = max(0.0, float(t_start_sec))
+        if prefix_timestamps_ms is not None and prefix_lane_states is not None:
+            p_ts = (
+                prefix_timestamps_ms.detach().cpu().numpy()
+                if isinstance(prefix_timestamps_ms, torch.Tensor)
+                else np.asarray(prefix_timestamps_ms)
+            ).astype(np.float64).reshape(-1)
+            p_ls = (
+                prefix_lane_states.detach().cpu().numpy()
+                if isinstance(prefix_lane_states, torch.Tensor)
+                else np.asarray(prefix_lane_states)
+            ).astype(np.int64)
+            n_pre = int(min(p_ts.size, p_ls.shape[0] if p_ls.ndim >= 2 else 0))
+            last_pre_h: torch.Tensor | None = None
+            last_pre_act: torch.Tensor | None = None
+            last_pre_cond: torch.Tensor | None = None
+            last_pre_stem: torch.Tensor | None = None
+            last_pre_bl = 0.5
+            for p_idx in range(n_pre):
+                t_p = max(0.0, float(p_ts[p_idx]) / 1000.0)
+                bl_p = float(beat_lengths_fn(t_p)) if callable(beat_lengths_fn) else 0.5
+                bl_p = max(0.15, min(2.0, bl_p))
+                dt_p = max(0.005, min(2.0 if p_idx == 0 else 4.0, t_p - t_prev))
+                h_i, h_pre_motif, audio_i, step_cond, _ = _run_step_backbone(t_p, dt_p, bl_p, p_idx)
+                act_row = torch.tensor(p_ls[p_idx, :keycount], device=device, dtype=torch.long)
+                actions_p = act_row.unsqueeze(0).expand(bsz, -1)
+                act0_p = act_row.tolist()
+                _update_lane_streaks(act0_p, float(p_ts[p_idx]), bl_p)
+                if phys_tracker is not None:
+                    phys_tracker.update(float(p_ts[p_idx]), np.asarray(act0_p, dtype=np.int64))
+                past_audio.append(audio_i.squeeze(1))
+                past_hidden.append(h_pre_motif)
+                past_actions_buf.append(actions_p)
+                past_times_buf.append(t_p)
+                prev_actions = actions_p
+                last_pre_h = h_i
+                last_pre_act = actions_p
+                last_pre_cond = step_cond
+                last_pre_stem = F.softmax(self.stem_focus_head(h_i).float(), dim=-1)
+                last_pre_bl = bl_p
+
+                if p_idx + 1 < n_pre:
+                    dt_next_p = max(0.005, min(4.0, (float(p_ts[p_idx + 1]) - float(p_ts[p_idx])) / 1000.0))
+                    dt_next_t = torch.full((bsz,), dt_next_p, device=device, dtype=torch.float32)
+                    active_ln, ln_held = step_ln_state(active_ln, ln_held, actions_p, dt_next_t)
+                t_prev = t_p
+
+            if n_pre > 0 and last_pre_h is not None and last_pre_act is not None and last_pre_cond is not None and last_pre_stem is not None:
+                pos_offset_base = n_pre
+                min_gap_s = max(0.005, float(min_event_gap_ms) / 1000.0)
+                if use_metrical and (t_cur - t_prev) <= max(0.5, 1.5 * last_pre_bl):
+                    cand_next = self.metrical_head.sample_next_time_sec(
+                        h_i=last_pre_h,
+                        cur_lanes_i=last_pre_act,
+                        cur_active_ln_i=active_ln,
+                        stem_probs_i=last_pre_stem,
+                        cond_i=last_pre_cond,
+                        k_all=k_all_f32,
+                        t_cur_sec=t_prev,
+                        beat_len_sec=last_pre_bl,
+                        max_time_sec=min(max_time_sec, float(inpaint_end_sec)) if inpaint_end_sec is not None else max_time_sec,
+                        fps=self.fps,
+                        cfg_scale=cfg_scale,
+                        style_cfg_scale=style_cfg_scale,
+                        time_temperature=time_temperature,
+                        min_step_sec=max(min_gap_s, max(0.005, t_cur - t_prev)),
+                        stage_a_onset_sec=stage_a_onset_sec,
+                        allowed_slot_mask=allowed_slot_mask,
+                    )
+                    if cand_next is not None and cand_next >= t_cur - 0.005:
+                        t_cur = cand_next
+                if t_cur <= t_prev + 0.005:
+                    t_cur = t_prev + max(min_gap_s, last_pre_bl / 4.0)
+                dt_bridge = torch.full((bsz,), max(0.005, min(4.0, t_cur - t_prev)), device=device, dtype=torch.float32)
+                active_ln, ln_held = step_ln_state(active_ln, ln_held, last_pre_act, dt_bridge)
+
+        eff_max_time = min(float(max_time_sec), float(inpaint_end_sec)) if inpaint_end_sec is not None else float(max_time_sec)
+
+        out_ts_ms: list[int] = []
+        out_actions: list[torch.Tensor] = []
+        out_masks: list[torch.Tensor] = []
+        out_stems: list[torch.Tensor] = []
+
+        for step_idx in range(max_events):
+            if t_cur >= eff_max_time - 1e-4:
+                break
+
+            beat_len_sec = float(beat_lengths_fn(t_cur)) if callable(beat_lengths_fn) else 0.5
+            beat_len_sec = max(0.15, min(2.0, beat_len_sec))
+            dt_sec_val = max(0.005, min(2.0 if (pos_offset_base + step_idx) == 0 else 4.0, t_cur - t_prev))
+
+            h_i, h_pre_motif, audio_i, step_cond, phys_i_t = _run_step_backbone(
+                t_cur, dt_sec_val, beat_len_sec, pos_offset_base + step_idx
+            )
+
+            t_cur_ms = float(round(t_cur * 1000.0))
             blocked_mask = _build_blocked_hit_mask(
                 t_cur_ms,
                 last_hit_ms,
@@ -1908,6 +2239,10 @@ class EventCfCDecoder(nn.Module):
                 enforce_non_empty,
                 bsz,
                 device,
+                anti_bullet_mode=anti_bullet_mode,
+                beat_len_sec=beat_len_sec,
+                same_lane_streak=same_lane_streak,
+                target_is_jack=target_is_jack,
             )
             actions_i = self.lane_head.sample_step(
                 hidden_i=h_i,
@@ -1918,13 +2253,14 @@ class EventCfCDecoder(nn.Module):
                 enforce_non_empty=enforce_non_empty,
                 logit_bias=logit_bias,
                 cfg_scale=cfg_scale,
+                style_cfg_scale=style_cfg_scale,
                 blocked_hit_mask=blocked_mask,
                 phys_feat_i=phys_i_t,
+                max_chord_size=max_chord_size,
+                forbid_ln=forbid_ln,
             )
             act0 = actions_i[0].tolist()
-            for l in range(keycount):
-                if act0[l] in (STATE_TAP, STATE_LN_HEAD):
-                    last_hit_ms[l] = t_cur_ms
+            _update_lane_streaks(act0, t_cur_ms, beat_len_sec)
             if phys_tracker is not None:
                 phys_tracker.update(t_cur_ms, np.asarray(act0, dtype=np.int64))
 
@@ -1940,9 +2276,20 @@ class EventCfCDecoder(nn.Module):
             out_actions.append(actions_i[0])
             out_masks.append(active_ln[0].clone())
             out_stems.append(stem_out_row)
-            prev_actions = actions_i[:1].expand(bsz, -1) if use_cfg else actions_i
+            prev_actions = actions_i[:1].expand(bsz, -1) if use_guided else actions_i
 
-            step_min_sec = max(0.005, float(min_event_gap_ms) / 1000.0, beat_len_sec / 12.0 if min_event_gap_ms > 0 else 0.005)
+            # Adaptive minimum event step: preserve 1/6 & 1/8 subdivisions at high BPM and tight LN releases
+            has_open_ln = bool(
+                (active_ln[0] > 0.5).any().item()
+                or any(a == STATE_LN_HEAD for a in act0)
+            )
+            base_min_s = max(0.005, float(min_event_gap_ms) / 1000.0)
+            if use_metrical:
+                beat_floor = beat_len_sec / 16.0 if min_event_gap_ms > 0 else 0.005
+                step_min_sec = min(base_min_s, max(0.015, beat_floor)) if has_open_ln else max(base_min_s, beat_floor)
+            else:
+                step_min_sec = max(base_min_s, beat_len_sec / 12.0 if min_event_gap_ms > 0 else 0.005)
+
             if use_metrical:
                 t_next = self.metrical_head.sample_next_time_sec(
                     h_i=h_i,
@@ -1953,12 +2300,14 @@ class EventCfCDecoder(nn.Module):
                     k_all=k_all_f32,
                     t_cur_sec=t_cur,
                     beat_len_sec=beat_len_sec,
-                    max_time_sec=max_time_sec,
+                    max_time_sec=eff_max_time,
                     fps=self.fps,
                     cfg_scale=cfg_scale,
+                    style_cfg_scale=style_cfg_scale,
                     time_temperature=time_temperature,
                     min_step_sec=step_min_sec,
                     stage_a_onset_sec=stage_a_onset_sec,
+                    allowed_slot_mask=allowed_slot_mask,
                 )
             else:
                 t_next = self.hawkes_head.sample_next_time_sec(
@@ -1969,7 +2318,7 @@ class EventCfCDecoder(nn.Module):
                     cond_emb=step_cond,
                     k_all_f32=k_all_f32,
                     t_cur_sec=t_cur,
-                    max_time_sec=max_time_sec,
+                    max_time_sec=eff_max_time,
                     fps=self.fps,
                     cfg_scale=cfg_scale,
                     time_temperature=time_temperature,
@@ -1977,11 +2326,36 @@ class EventCfCDecoder(nn.Module):
                 )
             if t_next is None:
                 break
+            if redline_snap_fn is not None:
+                t_next = float(redline_snap_fn(t_cur, t_next))
+                if t_next <= t_cur + 0.004 or t_next >= eff_max_time:
+                    break
 
             dt_next_t = torch.full((bsz,), max(0.005, min(4.0, t_next - t_cur)), device=device, dtype=torch.float32)
             active_ln, ln_held = step_ln_state(active_ln, ln_held, actions_i, dt_next_t)
             t_prev = t_cur
             t_cur = t_next
+
+        # When inpainting a bounded middle interval, close any still-open LNs cleanly before inpaint_end_sec
+        if inpaint_end_sec is not None and out_ts_ms:
+            # Step LN state for the final emitted action so active_ln reflects post-last-event holds
+            last_act_b = out_actions[-1].unsqueeze(0).expand(bsz, -1)
+            end_dt = max(0.04, min(0.25, float(inpaint_end_sec) - (float(out_ts_ms[-1]) / 1000.0)))
+            post_ln, _ = step_ln_state(
+                active_ln, ln_held, last_act_b, torch.full((bsz,), end_dt, device=device, dtype=torch.float32)
+            )
+            open_lanes = [k for k in range(keycount) if float(post_ln[0, k].item()) > 0.5]
+            if open_lanes:
+                close_t_ms = max(out_ts_ms[-1] + 40, int(round(float(inpaint_end_sec) * 1000.0)) - 10)
+                if close_t_ms <= out_ts_ms[-1]:
+                    close_t_ms = out_ts_ms[-1] + 40
+                tail_row = torch.zeros(keycount, device=device, dtype=torch.long)
+                for k in open_lanes:
+                    tail_row[k] = STATE_LN_TAIL
+                out_ts_ms.append(close_t_ms)
+                out_actions.append(tail_row)
+                out_masks.append(post_ln[0].clone())
+                out_stems.append(out_stems[-1])
 
         if not out_ts_ms:
             return {

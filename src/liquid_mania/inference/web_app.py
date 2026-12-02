@@ -14,7 +14,7 @@ import time
 from typing import Any
 import uuid
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import Body, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse
 import uvicorn
 
@@ -36,8 +36,9 @@ class _JobState:
 
 def create_app(engine: InferenceEngine) -> FastAPI:
     """Create the FastAPI Web GUI application wrapping an InferenceEngine."""
-    app = FastAPI(title="Liquid-Mania 4K Studio", version="0.1.0")
+    app = FastAPI(title="Liquid-Mania 4K Studio", version="0.3.0")
     jobs: dict[str, _JobState] = {}
+    analyses: dict[str, dict[str, Any]] = {}
     jobs_lock = threading.Lock()
     executor = ThreadPoolExecutor(max_workers=1)
 
@@ -52,10 +53,62 @@ def create_app(engine: InferenceEngine) -> FastAPI:
     def api_info() -> dict[str, Any]:
         return engine.get_system_info()
 
+    @app.post("/api/validate_params")
+    def api_validate_params(payload: dict[str, Any] = Body(default={})) -> dict[str, Any]:
+        try:
+            return engine.validate_params(payload)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/analyze_audio")
+    async def api_analyze_audio(
+        audio: UploadFile | None = File(default=None),
+        audio_path: str = Form(default=""),
+        timing_mode: str = Form(default="smart_multi"),
+        lock_constant_bpm: bool = Form(default=False),
+    ) -> dict[str, Any]:
+        aid = uuid.uuid4().hex[:12]
+        a_dir = engine.output_dir / f"analysis_{aid}"
+        a_dir.mkdir(parents=True, exist_ok=True)
+        if audio is not None and audio.filename:
+            raw_name = Path(audio.filename).name
+            src_path = a_dir / f"upload_{raw_name}"
+            with src_path.open("wb") as f:
+                shutil.copyfileobj(audio.file, f)
+        elif audio_path.strip():
+            src_path = Path(audio_path.strip().strip('"'))
+            if not src_path.exists():
+                raise HTTPException(status_code=400, detail=f"Local audio file not found: {src_path}")
+        else:
+            raise HTTPException(status_code=400, detail="Please upload an audio file or provide audio_path.")
+        try:
+            res = engine.analyze_audio(
+                src_path,
+                timing_mode=timing_mode,
+                lock_constant_bpm=bool(lock_constant_bpm),
+                analysis_id=aid,
+            )
+            if src_path.name.startswith("upload_") and src_path.resolve() != Path(res["audio_path"]).resolve():
+                src_path.unlink(missing_ok=True)
+            with jobs_lock:
+                analyses[aid] = res
+            return {**res, "audio_url": f"/api/analysis/{aid}/audio"}
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Audio analysis failed: {exc}") from exc
+
+    @app.get("/api/analysis/{analysis_id}/audio")
+    def api_stream_analysis_audio(analysis_id: str) -> FileResponse:
+        with jobs_lock:
+            a = analyses.get(analysis_id)
+        if a is None or not Path(a["audio_path"]).exists():
+            raise HTTPException(status_code=404, detail="Analysis audio not found")
+        return FileResponse(a["audio_path"], filename=a["audio_filename"])
+
     @app.post("/api/generate")
     async def api_generate(
         audio: UploadFile | None = File(default=None),
         audio_path: str = Form(default=""),
+        analysis_id: str = Form(default=""),
         params_json: str = Form(default="{}"),
     ) -> dict[str, Any]:
         try:
@@ -85,6 +138,14 @@ def create_app(engine: InferenceEngine) -> FastAPI:
                 shutil.copyfileobj(audio.file, f)
             if not params.get("title"):
                 params["title"] = Path(raw_name).stem
+        elif analysis_id.strip():
+            with jobs_lock:
+                a_rec = analyses.get(analysis_id.strip())
+            if a_rec is None or not Path(a_rec["audio_path"]).exists():
+                raise HTTPException(status_code=400, detail=f"Analysis session not found: {analysis_id}")
+            src_path = Path(a_rec["audio_path"])
+            if not params.get("title"):
+                params["title"] = Path(a_rec["audio_filename"]).stem
         elif audio_path.strip():
             src_path = Path(audio_path.strip().strip('"'))
             if not src_path.exists():
@@ -116,6 +177,67 @@ def create_app(engine: InferenceEngine) -> FastAPI:
                     j.status = "done"
                     j.stage = "done"
                     j.message = f"生成完成（耗时 {res['total_sec']}s）"
+                    j.result = res
+            except Exception as exc:
+                with jobs_lock:
+                    j = jobs[job_id]
+                    j.status = "error"
+                    j.stage = "error"
+                    j.message = str(exc)
+                    j.error = str(exc)
+
+        executor.submit(_worker)
+        return {"job_id": job_id, "status": "queued"}
+
+    @app.post("/api/inpaint")
+    async def api_inpaint(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        source_job_id = str(payload.get("source_job_id") or "").strip()
+        if not source_job_id:
+            raise HTTPException(status_code=400, detail="source_job_id is required")
+        try:
+            start_sec = float(payload["start_sec"])
+            end_sec = float(payload["end_sec"])
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid start_sec/end_sec: {exc}") from exc
+        if end_sec <= start_sec + 0.25:
+            raise HTTPException(status_code=400, detail="end_sec must be at least 0.25s after start_sec")
+        override_params = payload.get("override_params") if isinstance(payload.get("override_params"), dict) else {}
+        try:
+            if override_params.get("rc_dan") not in (None, ""):
+                override_params["rc_dan"] = parse_dan_value(override_params["rc_dan"])
+            if override_params.get("ln_dan") not in (None, ""):
+                override_params["ln_dan"] = parse_dan_value(override_params["ln_dan"])
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        job_id = uuid.uuid4().hex[:12]
+        job = _JobState(job_id=job_id, status="queued", stage="queued", message="已进入局部重绘队列...")
+        with jobs_lock:
+            jobs[job_id] = job
+
+        def _update(stage: str, msg: str) -> None:
+            with jobs_lock:
+                j = jobs[job_id]
+                j.status = "running"
+                j.stage = stage
+                j.message = msg
+
+        def _worker() -> None:
+            try:
+                _update("starting", f"准备局部重绘 {start_sec:.1f}s ~ {end_sec:.1f}s...")
+                res = engine.inpaint(
+                    source_job_id=source_job_id,
+                    start_sec=start_sec,
+                    end_sec=end_sec,
+                    override_params=override_params,
+                    progress_cb=_update,
+                    new_job_id=job_id,
+                )
+                with jobs_lock:
+                    j = jobs[job_id]
+                    j.status = "done"
+                    j.stage = "done"
+                    j.message = f"局部重绘完成（耗时 {res['total_sec']}s）"
                     j.result = res
             except Exception as exc:
                 with jobs_lock:
@@ -169,8 +291,10 @@ def create_app(engine: InferenceEngine) -> FastAPI:
 
 
 def build_argparser() -> argparse.ArgumentParser:
+    v3_def = Path("configs/model_4k_stems_v3.yaml")
+    default_cfg = v3_def if v3_def.exists() else Path("configs/model_4k_stems.yaml")
     p = argparse.ArgumentParser(description="Run the Liquid-Mania 4K Web GUI inference studio.")
-    p.add_argument("--config", type=Path, default=Path("configs/model_4k_stems.yaml"))
+    p.add_argument("--config", type=Path, default=default_cfg)
     p.add_argument(
         "--checkpoint-dir",
         type=Path,

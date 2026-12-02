@@ -569,7 +569,7 @@ def test_v3_configs_yaml_load_cleanly() -> None:
     assert cfg.model.use_sunny_heads is True
     assert cfg.model.use_physiological_state is True
     assert cfg.train.max_frames == 36000
-    assert cfg.train.max_events == 5000
+    assert cfg.train.max_events == 7500
     assert cfg.train.preload_all_shards is True
     assert cfg.train.grad_checkpoint_encoder is False
     assert cfg.train.mode_targets["RC"] == pytest.approx(0.45)

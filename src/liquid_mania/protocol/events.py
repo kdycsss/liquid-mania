@@ -26,6 +26,7 @@ from .schema import (
     STATE_LN_HEAD,
     STATE_LN_TAIL,
     STATE_TAP,
+    STEM_FOCUS_NAMES,
     SUBTYPE_20D_NAMES,
     SUBTYPE_PATTERN_NAMES,
     SV_MODE_NAMES,
@@ -701,11 +702,25 @@ def build_condition_vector_v3(
     is_core: bool = False,
     hand_bal_target: float = 0.0,
     pr_polarity: float = 1.0,
+    stem_focus: Mapping[str, float] | np.ndarray | Sequence[float] | None = None,
 ) -> torch.Tensor:
-    """Pack Protocol v3 controls into a 74-dim float32 vector with per-group presence flags."""
+    """Pack Protocol v3 controls into a 74-dim float32 vector with per-group presence flags.
+
+    Layout matches `schema.COND_GROUPS_V3`:
+      [0:8]   difficulty  [osu_sr/10, sunny_sr/10, has_sr, rc_dan/20, has_rc_dan, ln_dan/18, has_ln_dan, local_diff_delta]
+      [8:14]  mode_ln     [ln_ratio, hb_row_ratio, RC, HB, LN, has_mode]
+      [14:25] skill_10d   [10D skill, has_skill]
+      [25:46] sub_20d     [20D subtype, has_sub]
+      [46:54] sunny_phys  [log1p(J), log1p(X), log1p(P), A, log1p(R), T, D/10, has_sunny]
+      [54:57] density     [nps/30, chord_density, has_density]
+      [57:61] sv          [sv_none, sv_subtle, sv_dynamic, has_sv]
+      [61:65] trait       [tournament, ln_practice, is_multi_bpm, has_trait]
+      [65:70] quality_pr  [quality_score, is_core, hand_bal_target, pr_polarity (+1/-1), has_quality]
+      [70:74] stem_focus  [drums, bass, vocals, other] simplex sum=1 when specified; all-0 = auto
+    """
     vec = torch.zeros(COND_DIM_V3, dtype=torch.float32)
 
-    # 1. difficulty [0:8]: [osu_sr/10, sunny_sr/10, has_sr, rc_dan/20, has_rc_dan, ln_dan/18, has_ln_dan, local_diff_delta]
+    # 1. difficulty [0:8]
     if osu_sr is not None or sunny_sr is not None:
         o_v = float(osu_sr) if osu_sr is not None else float(sunny_sr)
         s_v = float(sunny_sr) if sunny_sr is not None else float(osu_sr)
@@ -722,22 +737,30 @@ def build_condition_vector_v3(
 
     # 2. mode_ln [8:14]: [ln_ratio, hb_row_ratio, RC, HB, LN, has_mode]
     if ln_ratio is not None or mode_tag is not None:
-        lr = 0.0 if ln_ratio is None else max(0.0, min(1.0, float(ln_ratio)))
-        hb_r = 0.0 if hb_row_ratio is None else max(0.0, min(1.0, float(hb_row_ratio)))
-        vec[8] = lr
-        vec[9] = hb_r
         mt = (mode_tag or "").strip().upper()
         if mt == "MIX":
             mt = "HB"
-        if mt in MODE_TAG_V3_NAMES:
-            vec[10 + MODE_TAG_V3_NAMES.index(mt)] = 1.0
+        # Prevent zero-pollution when user picks Mode=HB/LN and leaves ln_ratio/hb_row_ratio blank
+        if mt not in MODE_TAG_V3_NAMES:
+            lr_tmp = 0.0 if ln_ratio is None else max(0.0, min(1.0, float(ln_ratio)))
+            mt = "RC" if lr_tmp <= 0.15 else ("LN" if lr_tmp >= 0.90 else "HB")
+        if ln_ratio is None:
+            lr = 0.008 if mt == "RC" else (0.962 if mt == "LN" else 0.391)
         else:
-            if lr <= 0.15:
-                vec[10] = 1.0
-            elif lr >= 0.90:
-                vec[12] = 1.0
+            lr = max(0.0, min(1.0, float(ln_ratio)))
+        if hb_row_ratio is None:
+            if mt == "RC":
+                hb_r = 0.002
+            elif mt == "LN":
+                hb_r = 0.011
             else:
-                vec[11] = 1.0
+                # Realistic HB simultaneous tap+LN row density derived from 9,231-chart v3 corpus
+                hb_r = max(0.06, min(0.30, 0.35 * min(lr, 1.0 - lr) + 0.04))
+        else:
+            hb_r = max(0.0, min(1.0, float(hb_row_ratio)))
+        vec[8] = lr
+        vec[9] = hb_r
+        vec[10 + MODE_TAG_V3_NAMES.index(mt)] = 1.0
         vec[13] = 1.0
 
     # 3. skill_10d [14:25]
@@ -769,24 +792,28 @@ def build_condition_vector_v3(
         vec[46 : 46 + n_c] = torch.from_numpy(np.clip(arr[:n_c], -2.0, 10.0))
         vec[53] = 1.0
 
-    # 6. density_sv_trait [54:65]
+    # 6a. density [54:57]
     if nps is not None or chord_density is not None:
-        vec[54] = max(0.0, min(60.0, float(nps or 0.0))) / 30.0
-        vec[55] = max(0.0, min(1.0, float(chord_density or 0.0)))
+        eff_nps = float(nps) if nps is not None else max(3.0, 2.7 * float(sunny_sr or osu_sr or 5.5) - 0.8)
+        eff_cd = float(chord_density) if chord_density is not None else 0.20
+        vec[54] = max(0.0, min(60.0, eff_nps)) / 30.0
+        vec[55] = max(0.0, min(1.0, eff_cd))
         vec[56] = 1.0
+    # 6b. sv [57:61]
     if sv_mode is not None:
         s_low = sv_mode.strip().lower()
         for i, name in enumerate(SV_MODE_NAMES):
             if name == s_low:
                 vec[57 + i] = 1.0
         vec[60] = 1.0
+    # 6c. trait [61:65]
     if has_trait:
         vec[61] = 1.0 if tournament else 0.0
         vec[62] = 1.0 if ln_practice else 0.0
         vec[63] = 1.0 if is_multi_bpm else 0.0
         vec[64] = 1.0
 
-    # 7. quality_pr [65:74]: [quality_score, is_core, hand_bal_target, pr_polarity (+1/-1), has_quality, 0,0,0,0]
+    # 7. quality_pr [65:70]: [quality_score, is_core, hand_bal_target, pr_polarity (+1/-1), has_quality]
     if quality_score is not None:
         vec[65] = max(0.0, min(1.0, float(quality_score)))
         vec[66] = 1.0 if is_core else 0.0
@@ -795,6 +822,22 @@ def build_condition_vector_v3(
         vec[69] = 1.0
     else:
         vec[68] = 1.0 if float(pr_polarity) >= 0.0 else -1.0
+
+    # 8. stem_focus [70:74]: [drums, bass, vocals, other] simplex sum=1 when specified; all-0 = auto
+    if stem_focus is not None:
+        if isinstance(stem_focus, Mapping):
+            sf_vals = np.array(
+                [max(0.0, float(stem_focus.get(name, 0.0) or 0.0)) for name in STEM_FOCUS_NAMES],
+                dtype=np.float32,
+            )
+        else:
+            arr = np.asarray(stem_focus, dtype=np.float32).ravel()
+            sf_vals = np.zeros(4, dtype=np.float32)
+            n_sf = min(4, arr.size)
+            sf_vals[:n_sf] = np.maximum(0.0, arr[:n_sf])
+        sf_sum = float(sf_vals.sum())
+        if sf_sum > 1e-6:
+            vec[70:74] = torch.from_numpy(sf_vals / sf_sum)
 
     return vec
 
@@ -807,8 +850,14 @@ def apply_condition_dropout_v3(
 ) -> torch.Tensor:
     """Condition group dropout for 74-dim v3 (supports 1D or 2D/3D time-varying tensors).
 
-    Preserves `pr_polarity` (index 68) during partial group dropout so mirror augmentation
-    always remains consistent with audio pitch-to-lane direction unless fully unconditional.
+    Features:
+      - Preserves `pr_polarity` (index 68) during partial group dropout so mirror augmentation
+        always remains consistent with audio pitch-to-lane direction unless fully unconditional.
+      - Independently drops atomic groups (`density`, `sv`, `trait`, `stem_focus`, etc.).
+      - Uses ~50% dropout on `stem_focus` so both auto-focus (`[0,0,0,0]`) and explicit
+        4-stem layering (`[drums, bass, vocals, other]`) are well-calibrated in-distribution.
+      - Applies light sub-dropout inside `difficulty` (SR-only vs Dan-only) so single-scale
+        user inputs remain 100% in-distribution.
     """
     out = cond_vec.clone()
     if full_drop_prob > 0.0 and torch.rand(1).item() < full_drop_prob:
@@ -822,6 +871,22 @@ def apply_condition_dropout_v3(
                 # Drop quality_pr slightly less often to keep Core vs Low contrast sharp for Autoguidance
                 if torch.rand(1).item() < (group_drop_prob * 0.5):
                     out[..., lo:hi] = 0.0
+            elif name == "stem_focus":
+                # Drop stem_focus ~50% so auto-stem (all-0) and guided-stem (simplex) both stay sharp
+                sf_drop = min(0.65, max(0.45, group_drop_prob * 2.5))
+                if torch.rand(1).item() < sf_drop:
+                    out[..., lo:hi] = 0.0
+            elif name == "difficulty":
+                if torch.rand(1).item() < group_drop_prob:
+                    out[..., lo:hi] = 0.0
+                else:
+                    # Sub-dropout: occasionally keep Dan-only or SR-only so single-scale queries stay in-distribution
+                    r_sub = torch.rand(1).item()
+                    has_any_dan = bool((out[..., 4] > 0.5).any().item() or (out[..., 6] > 0.5).any().item())
+                    if r_sub < 0.15 and has_any_dan:
+                        out[..., 0:3] = 0.0  # drop SR, keep Dan
+                    elif r_sub < 0.30:
+                        out[..., 3:7] = 0.0  # drop Dan, keep SR
             elif torch.rand(1).item() < group_drop_prob:
                 out[..., lo:hi] = 0.0
     if pr_pol is not None:

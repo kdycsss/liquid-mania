@@ -3,20 +3,20 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>Liquid-Mania 4K Studio · v3</title>
+<title>Liquid-Mania 4K Studio · v3 谱师工作台</title>
 <style>
   :root {
     color-scheme: dark;
     --bg: #070a11;
     --bg-elev: #0c111d;
-    --panel: rgba(15, 21, 34, 0.90);
+    --panel: rgba(15, 21, 34, 0.92);
     --panel-2: #151d2e;
     --panel-3: #1c263b;
-    --border: rgba(148, 163, 184, 0.16);
-    --border-strong: rgba(56, 189, 248, 0.42);
+    --border: rgba(148, 163, 184, 0.18);
+    --border-strong: rgba(56, 189, 248, 0.45);
     --text: #e8eef8;
     --text-soft: #b8c4d9;
-    --muted: #7f8ea8;
+    --muted: #8a99b4;
     --accent: #38bdf8;
     --accent-2: #a855f7;
     --good: #10b981;
@@ -37,18 +37,31 @@
     color: var(--text);
     font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
     font-size: 13.5px;
-    line-height: 1.45;
+    line-height: 1.48;
   }
   .mono, .stat-tile .v, #playTimeBadge, .bar-val {
     font-family: var(--mono);
     font-variant-numeric: tabular-nums;
   }
+  .visually-hidden:where(:not(:focus-within, :active)) {
+    position: absolute !important;
+    clip-path: inset(50%) !important;
+    overflow: hidden !important;
+    width: 1px !important; height: 1px !important;
+    margin: -1px !important; padding: 0 !important; border: 0 !important;
+    white-space: nowrap !important;
+  }
+  .skip-link {
+    position: fixed; top: 8px; left: 8px; z-index: 100;
+    background: var(--accent); color: #050a12; font-weight: 700;
+    padding: 8px 14px; border-radius: 8px; text-decoration: none;
+  }
 
   /* Header */
   header {
     display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
-    gap: 12px; padding: 12px 22px;
-    background: rgba(9, 13, 22, 0.88);
+    gap: 12px; padding: 11px 22px;
+    background: rgba(9, 13, 22, 0.90);
     border-bottom: 1px solid var(--border);
     position: sticky; top: 0; z-index: 30;
     backdrop-filter: blur(14px);
@@ -59,31 +72,31 @@
     background: linear-gradient(135deg, var(--accent), var(--accent-2));
     box-shadow: 0 0 22px rgba(56, 189, 248, 0.28);
     display: grid; place-items: center; font-weight: 800; font-size: 14px; color: #050a12;
-    letter-spacing: -0.5px;
   }
-  .title-wrap h1 { margin: 0; font-size: 16.5px; font-weight: 700; letter-spacing: 0.2px; display: flex; align-items: center; gap: 8px; }
+  .title-wrap h1 { margin: 0; font-size: 16px; font-weight: 700; display: flex; align-items: center; gap: 8px; }
   .title-wrap .sub { font-size: 11.5px; color: var(--muted); }
   .header-right { display: flex; flex-wrap: wrap; align-items: center; gap: 9px; }
 
   .pill {
     display: inline-flex; align-items: center; gap: 6px;
-    padding: 4px 10px; border-radius: 999px; font-size: 11.5px; font-weight: 500;
+    padding: 3px 10px; border-radius: 999px; font-size: 11.5px; font-weight: 500;
     background: var(--panel-2); border: 1px solid var(--border); color: var(--text-soft);
     white-space: nowrap;
   }
-  .pill.gpu { border-color: rgba(16, 185, 129, 0.45); color: #6ee7b7; background: rgba(16, 185, 129, 0.10); }
+  .pill.gpu, .pill.good { border-color: rgba(16, 185, 129, 0.45); color: #6ee7b7; background: rgba(16, 185, 129, 0.12); }
   .pill.v3 { border-color: rgba(56, 189, 248, 0.60); color: #7dd3fc; background: linear-gradient(135deg, rgba(14,165,233,0.18), rgba(168,85,247,0.18)); font-weight: 700; }
   .pill.v2 { border-color: rgba(168, 85, 247, 0.55); color: #d8b4fe; background: rgba(168, 85, 247, 0.14); font-weight: 600; }
   .pill.v1 { border-color: rgba(56, 189, 248, 0.45); color: #7dd3fc; background: rgba(56, 189, 248, 0.10); font-weight: 600; }
-  .pill.good { border-color: rgba(16, 185, 129, 0.45); color: #6ee7b7; background: rgba(16, 185, 129, 0.12); }
-  .pill.warn { border-color: rgba(245, 158, 11, 0.45); color: #fcd34d; background: rgba(245, 158, 11, 0.10); }
+  .pill.warn { border-color: rgba(245, 158, 11, 0.50); color: #fcd34d; background: rgba(245, 158, 11, 0.12); }
   .pill.bad { border-color: rgba(239, 68, 68, 0.55); color: #fca5a5; background: rgba(239, 68, 68, 0.14); }
   .dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; display: inline-block; }
 
   .btn {
     border: 1px solid var(--border); background: var(--panel-2); color: var(--text);
-    padding: 7px 12px; border-radius: 8px; cursor: pointer; font-size: 12.5px; font-weight: 500;
-    transition: all 0.15s ease; text-decoration: none; display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    padding: 6px 12px; min-block-size: 30px; border-radius: 8px; cursor: pointer;
+    font: inherit; font-size: 12.5px; font-weight: 500;
+    transition: all 0.15s ease; text-decoration: none;
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
   }
   .btn:hover:not(:disabled) { border-color: var(--accent); background: var(--panel-3); }
   .btn:focus-visible, input:focus-visible, select:focus-visible, summary:focus-visible {
@@ -91,27 +104,33 @@
     outline-offset: 2px;
   }
   .btn:disabled { opacity: 0.45; cursor: not-allowed; }
-  .btn.sm { padding: 4px 9px; font-size: 11.5px; border-radius: 6px; }
-  .btn.icon { padding: 6px 10px; }
+  .btn.sm { padding: 3px 9px; min-block-size: 26px; font-size: 11.5px; border-radius: 6px; }
   .btn.primary {
     background: linear-gradient(135deg, #0ea5e9, #7c3aed);
     border: none; color: #fff; font-weight: 700; padding: 11px 18px; width: 100%;
     font-size: 14.5px; box-shadow: 0 6px 22px rgba(14, 165, 233, 0.25);
   }
   .btn.primary:hover:not(:disabled) { filter: brightness(1.08); transform: translateY(-1px); }
+  .btn.accent {
+    background: rgba(56, 189, 248, 0.16); border-color: rgba(56, 189, 248, 0.50); color: #bae6fd; font-weight: 600;
+  }
+  .btn.purple {
+    background: linear-gradient(135deg, rgba(168, 85, 247, 0.85), rgba(14, 165, 233, 0.85));
+    border: none; color: #fff; font-weight: 700;
+  }
   .btn.success {
     background: linear-gradient(135deg, #059669, #10b981); border: none; color: #03150e; font-weight: 700;
   }
-  .btn.success:hover:not(:disabled) { filter: brightness(1.06); }
-  .btn.active { border-color: var(--accent); background: rgba(56, 189, 248, 0.16); color: #7dd3fc; }
+  .btn.active, .btn[aria-pressed="true"] {
+    border-color: var(--accent); background: rgba(56, 189, 248, 0.18); color: #bae6fd; font-weight: 600;
+  }
 
   /* Layout */
-  .container {
-    max-width: 1580px; margin: 0 auto; padding: 18px 22px 28px;
-    display: grid; grid-template-columns: 460px minmax(0, 1fr); gap: 18px; align-items: start;
+  main.container {
+    max-width: 1620px; margin: 0 auto; padding: 16px 22px 28px;
+    display: grid; grid-template-columns: 500px minmax(0, 1fr); gap: 18px; align-items: start;
   }
-  @media (max-width: 1140px) { .container { grid-template-columns: 1fr; } }
-
+  @media (max-width: 1180px) { main.container { grid-template-columns: 1fr; } }
   .control-rail { display: flex; flex-direction: column; gap: 12px; }
   .right-stage { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
 
@@ -119,7 +138,7 @@
     background: var(--panel);
     border: 1px solid var(--border);
     border-radius: var(--radius);
-    padding: 15px 16px;
+    padding: 14px 16px;
     backdrop-filter: blur(10px);
     box-shadow: 0 10px 30px rgba(0, 0, 0, 0.25);
   }
@@ -128,14 +147,43 @@
     display: flex; align-items: center; justify-content: space-between; gap: 8px;
   }
   .step-num {
-    display: inline-grid; place-items: center; width: 20px; height: 20px; border-radius: 6px;
-    background: rgba(56, 189, 248, 0.15); border: 1px solid rgba(56, 189, 248, 0.35);
-    color: #7dd3fc; font-size: 11px; font-weight: 700; margin-right: 6px;
+    display: inline-grid; place-items: center; width: 21px; height: 21px; border-radius: 6px;
+    background: rgba(56, 189, 248, 0.15); border: 1px solid rgba(56, 189, 248, 0.40);
+    color: #7dd3fc; font-size: 11.5px; font-weight: 700; margin-inline-end: 6px;
   }
 
-  /* Dropzone */
+  /* Fieldsets & Visible Radio Segmented Controls (Forms Best Practice: 2-5 exclusive options -> visible radios!) */
+  fieldset.group-box {
+    border: 1px solid var(--border); border-radius: 9px; padding: 9px 10px 10px;
+    margin: 0 0 10px 0; background: rgba(12, 17, 29, 0.55);
+  }
+  fieldset.group-box legend {
+    font-size: 11.5px; font-weight: 600; color: var(--text-soft); padding: 0 6px;
+  }
+  .seg-radios {
+    display: flex; flex-wrap: wrap; gap: 5px;
+  }
+  .seg-radios label {
+    position: relative; display: inline-flex; align-items: center; gap: 5px;
+    padding: 5px 10px; min-block-size: 28px; border-radius: 7px; cursor: pointer;
+    background: var(--panel-2); border: 1px solid var(--border); color: var(--text-soft);
+    font-size: 12px; font-weight: 500; user-select: none; transition: all 0.12s;
+  }
+  .seg-radios label:hover { border-color: var(--accent); color: var(--text); }
+  .seg-radios input[type="radio"] {
+    position: absolute; opacity: 0; width: 1px; height: 1px; margin: 0;
+  }
+  .seg-radios label:has(input:checked) {
+    background: rgba(56, 189, 248, 0.18); border-color: var(--accent); color: #e0f2fe; font-weight: 700;
+    box-shadow: inset 0 -2px 0 var(--accent);
+  }
+  .seg-radios label:has(input:focus-visible) {
+    outline: 2.5px solid var(--accent); outline-offset: 2px;
+  }
+
+  /* Dropzone & Step 1 Analysis Panel */
   .dropzone {
-    border: 1.5px dashed rgba(148, 163, 184, 0.32); border-radius: 10px; padding: 14px;
+    border: 1.5px dashed rgba(148, 163, 184, 0.34); border-radius: 10px; padding: 13px;
     text-align: center; cursor: pointer; background: rgba(21, 29, 46, 0.55); transition: 0.15s;
   }
   .dropzone:hover, .dropzone.drag { border-color: var(--accent); background: rgba(56, 189, 248, 0.08); }
@@ -149,10 +197,24 @@
   .file-pill.show { display: flex; }
   .file-pill .fname { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #bae6fd; font-weight: 600; }
 
-  /* Form controls + Brand-consistent accent-color & Switch control */
-  .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
-  .grid-3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 9px; }
-  .field { display: flex; flex-direction: column; gap: 4px; margin-bottom: 9px; min-width: 0; }
+  .analysis-panel {
+    display: none; margin-top: 10px; padding: 10px 11px; border-radius: 9px;
+    background: rgba(12, 18, 32, 0.85); border: 1px solid rgba(56, 189, 248, 0.30);
+  }
+  .analysis-panel.show { display: block; }
+  canvas#structureStrip {
+    width: 100%; height: 64px; display: block; border-radius: 7px;
+    background: #060911; border: 1px solid var(--border); cursor: pointer; margin: 7px 0;
+  }
+  .timing-bar {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 6px;
+  }
+  .timing-bar input[type="number"] { width: 82px; padding: 4px 7px; }
+
+  /* Form controls */
+  .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 9px; }
+  .grid-3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; }
+  .field { display: flex; flex-direction: column; gap: 4px; margin-bottom: 8px; min-width: 0; }
   .field:last-child { margin-bottom: 0; }
   .field label {
     font-size: 11.5px; color: var(--muted); display: flex; align-items: center; justify-content: space-between; gap: 6px;
@@ -160,62 +222,71 @@
   .field label .val-tag { color: #7dd3fc; font-family: var(--mono); font-size: 11px; }
   input[type="text"], input[type="number"], select {
     width: 100%; background: var(--panel-2); border: 1px solid var(--border); color: var(--text);
-    border-radius: 7px; padding: 7px 9px; font-size: 12.5px; transition: border-color 0.15s;
+    border-radius: 7px; padding: 6px 9px; font: inherit; font-size: 12.5px; transition: border-color 0.15s;
   }
+  input[aria-invalid="true"] { border-color: var(--danger); }
   input[type="range"] { width: 100%; accent-color: var(--accent); cursor: pointer; }
-  .inline-check { display: inline-flex; align-items: center; gap: 7px; font-size: 12px; color: var(--text-soft); cursor: pointer; user-select: none; }
+  .inline-check { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-soft); cursor: pointer; user-select: none; }
   .inline-check input { accent-color: var(--accent); cursor: pointer; margin: 0; }
 
-  /* Accessible native switch with clean cross-browser pill fallback */
+  /* Switch */
   .sv-strip-banner {
     border: 1px solid rgba(16, 185, 129, 0.42);
     background: linear-gradient(135deg, rgba(16, 185, 129, 0.11), rgba(56, 189, 248, 0.06));
-    border-radius: 10px; padding: 10px 12px; margin-bottom: 10px;
+    border-radius: 10px; padding: 9px 11px; margin-bottom: 10px;
   }
   .switch-row {
-    display: flex; align-items: center; justify-content: space-between; gap: 12px;
-    cursor: pointer; user-select: none;
+    display: flex; align-items: center; justify-content: space-between; gap: 12px; cursor: pointer; user-select: none;
   }
-  .switch-row .sw-title { font-weight: 700; font-size: 13px; color: #6ee7b7; }
+  .switch-row .sw-title { font-weight: 700; font-size: 12.5px; color: #6ee7b7; }
   input[type="checkbox"][switch] {
     appearance: none; -webkit-appearance: none;
     width: 40px; height: 22px; border-radius: 999px; flex-shrink: 0;
     background: #273248; border: 1px solid rgba(148, 163, 184, 0.35);
-    position: relative; cursor: pointer; transition: background 0.18s ease, border-color 0.18s ease;
-    margin: 0;
+    position: relative; cursor: pointer; transition: background 0.18s ease, border-color 0.18s ease; margin: 0;
   }
   input[type="checkbox"][switch]::before {
     content: ""; position: absolute; top: 2px; left: 2px;
-    width: 16px; height: 16px; border-radius: 50%; background: #e2e8f0;
-    transition: transform 0.18s ease;
+    width: 16px; height: 16px; border-radius: 50%; background: #e2e8f0; transition: transform 0.18s ease;
   }
-  input[type="checkbox"][switch]:checked {
-    background: var(--good); border-color: #34d399;
-  }
-  input[type="checkbox"][switch]:checked::before {
-    transform: translateX(18px); background: #03150e;
-  }
+  input[type="checkbox"][switch]:checked { background: var(--good); border-color: #34d399; }
+  input[type="checkbox"][switch]:checked::before { transform: translateX(18px); background: #03150e; }
 
-  .dan-preview {
-    font-size: 11px; margin-top: 2px; min-height: 15px; color: var(--muted); font-family: var(--mono);
+  /* Warnings & Previews */
+  .warn-banner {
+    display: none; margin: 8px 0; padding: 8px 10px; border-radius: 8px;
+    background: rgba(245, 158, 11, 0.12); border: 1px solid rgba(245, 158, 11, 0.45);
+    color: #fde68a; font-size: 12px;
   }
+  .warn-banner.show { display: block; }
+  .warn-banner ul { margin: 4px 0 0 0; padding-left: 16px; }
+  .dan-preview { font-size: 11.5px; margin-top: 3px; min-height: 16px; color: var(--muted); font-family: var(--mono); }
   .dan-preview.ok { color: #6ee7b7; }
   .dan-preview.err { color: #fca5a5; }
 
-  /* Chips */
-  .preset-row { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+  /* Chips as semantic buttons with aria-pressed */
+  .preset-row { display: flex; flex-wrap: wrap; gap: 5px; margin-bottom: 8px; }
   .chip {
-    padding: 4px 10px; border-radius: 999px; font-size: 11.5px; cursor: pointer;
+    padding: 4px 9px; min-block-size: 26px; border-radius: 999px; font: inherit; font-size: 11.5px; cursor: pointer;
     background: var(--panel-2); border: 1px solid var(--border); color: var(--text-soft);
     user-select: none; transition: all 0.12s;
   }
   .chip:hover { border-color: var(--accent); color: var(--text); }
-  .chip.active {
-    background: rgba(56, 189, 248, 0.18); border-color: var(--accent); color: #7dd3fc; font-weight: 600;
+  .chip.active, .chip[aria-pressed="true"] {
+    background: rgba(56, 189, 248, 0.18); border-color: var(--accent); color: #e0f2fe; font-weight: 600;
   }
 
-  /* Modern accessible <details> disclosures with ::details-content animation */
-  details.adv-box { margin-top: 10px; }
+  /* Section cards inside Step 2 */
+  .sec-card {
+    background: rgba(21, 29, 46, 0.78); border: 1px solid var(--border); border-radius: 8px;
+    padding: 7px 8px; display: flex; flex-direction: column; gap: 6px;
+  }
+  .sec-card-top { display: grid; grid-template-columns: 76px 56px 56px 1fr 26px; gap: 5px; align-items: center; }
+  .sec-card-bot { display: grid; grid-template-columns: 78px 82px 92px 1fr; gap: 5px; align-items: center; }
+  .sec-card input, .sec-card select { padding: 4px 6px; font-size: 11.5px; }
+
+  /* Disclosures */
+  details.adv-box { margin-top: 9px; }
   details.adv-box > summary {
     cursor: pointer; list-style: none; font-size: 12px; font-weight: 600; color: var(--text-soft);
     display: flex; align-items: center; gap: 8px;
@@ -225,81 +296,72 @@
   details.adv-box > summary:hover { border-color: var(--accent); }
   details.adv-box > summary::-webkit-details-marker { display: none; }
   details.adv-box > summary::before {
-    content: "▸"; color: var(--accent); font-size: 12px; display: inline-block; flex-shrink: 0;
-    transition: rotate 0.18s ease;
+    content: "▸"; color: var(--accent); font-size: 12px; display: inline-block; flex-shrink: 0; transition: rotate 0.18s ease;
   }
   details.adv-box[open] > summary::before { rotate: 90deg; }
-  details.adv-box > summary .sum-right { margin-left: auto; }
-  details.adv-box::details-content {
-    interpolate-size: allow-keywords;
-    overflow: clip;
-    contain: layout;
-  }
-  details.adv-box:not([open])::details-content { block-size: 0; }
-  @media (prefers-reduced-motion: no-preference) {
-    details.adv-box::details-content {
-      transition: block-size 0.24s ease, content-visibility 0.24s allow-discrete;
-    }
-  }
+  details.adv-box > summary .sum-right { margin-inline-start: auto; }
   details.adv-box .adv-inner { padding-top: 9px; }
 
   .mode-highlight {
-    border: 1px solid rgba(168, 85, 247, 0.30); background: rgba(168, 85, 247, 0.07);
+    border: 1px solid rgba(168, 85, 247, 0.32); background: rgba(168, 85, 247, 0.07);
     border-radius: 9px; padding: 9px 10px; margin-bottom: 9px;
   }
-  .mode-dim { opacity: 0.58; transition: opacity 0.2s; }
+  .mode-dim { opacity: 0.55; transition: opacity 0.2s; }
   .mode-dim:hover { opacity: 1; }
 
-  /* Sticky Generate Dock */
+  /* Sticky Dock */
   .sticky-dock {
-    position: sticky; bottom: 12px; z-index: 15;
-    background: rgba(11, 16, 28, 0.94);
-    border: 1px solid rgba(56, 189, 248, 0.28);
+    position: sticky; bottom: 10px; z-index: 15;
+    background: rgba(11, 16, 28, 0.95);
+    border: 1px solid rgba(56, 189, 248, 0.30);
     border-radius: var(--radius);
     padding: 12px 14px;
     backdrop-filter: blur(14px);
     box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
   }
-  .stepper { display: none; grid-template-columns: repeat(4, 1fr); gap: 6px; margin-top: 10px; }
+  .stepper { display: none; grid-template-columns: repeat(4, 1fr); gap: 6px; margin-top: 9px; }
   .stepper.show { display: grid; }
   .step-item {
     background: var(--panel-2); border: 1px solid var(--border); border-radius: 7px;
-    padding: 5px 6px; font-size: 11px; color: var(--muted); text-align: center; transition: all 0.15s;
+    padding: 5px 6px; font-size: 11px; color: var(--muted); text-align: center;
   }
   .step-item.active { border-color: var(--accent); color: #bae6fd; background: rgba(56, 189, 248, 0.14); font-weight: 600; }
   .step-item.done { border-color: rgba(16, 185, 129, 0.45); color: #6ee7b7; background: rgba(16, 185, 129, 0.10); }
   .status-box {
-    margin-top: 9px; padding: 8px 11px; border-radius: 8px;
+    margin-top: 8px; padding: 8px 11px; border-radius: 8px;
     background: var(--panel-2); border: 1px solid var(--border); font-size: 12px; display: none;
     justify-content: space-between; align-items: center; gap: 8px;
   }
   .status-box.show { display: flex; }
   .status-box.error { border-color: rgba(239, 68, 68, 0.65); background: rgba(127, 29, 29, 0.25); color: #fca5a5; }
 
-  /* Session History Strip */
-  .history-strip { display: none; flex-wrap: wrap; gap: 8px; align-items: center; padding: 10px 14px; }
+  /* History Strip (Single-row horizontal scroll per tabs guide) */
+  .history-strip { display: none; flex-wrap: nowrap; overflow-x: auto; gap: 8px; align-items: center; padding: 10px 14px; }
   .history-strip.show { display: flex; }
   .hist-tab {
-    display: inline-flex; align-items: center; gap: 6px;
-    padding: 5px 11px; border-radius: 8px; font-size: 12px; cursor: pointer;
-    background: var(--panel-2); border: 1px solid var(--border); color: var(--text-soft); transition: all 0.15s;
+    flex: none; display: inline-flex; align-items: center; gap: 6px; position: relative;
+    padding: 6px 11px; border-radius: 8px; font: inherit; font-size: 12px; cursor: pointer;
+    background: var(--panel-2); border: 1px solid var(--border); color: var(--text-soft);
   }
   .hist-tab:hover { border-color: var(--accent); }
-  .hist-tab.active { border-color: var(--accent); background: rgba(56, 189, 248, 0.15); color: #e0f2fe; font-weight: 600; }
-
-  /* Stats, Bars & Feasibility Pills */
-  .stats-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(136px, 1fr)); gap: 10px; }
-  .stat-tile {
-    background: rgba(21, 29, 46, 0.72); border: 1px solid var(--border); border-radius: 9px; padding: 10px 12px;
+  .hist-tab[aria-selected="true"] {
+    border-color: var(--accent); background: rgba(56, 189, 248, 0.16); color: #e0f2fe; font-weight: 600;
   }
+  .hist-tab[aria-selected="true"]::after {
+    content: ""; position: absolute; inset: auto 8px 0; border-block-end: 2.5px solid var(--accent);
+  }
+
+  /* Stats & Bars */
+  .stats-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(136px, 1fr)); gap: 10px; }
+  .stat-tile { background: rgba(21, 29, 46, 0.72); border: 1px solid var(--border); border-radius: 9px; padding: 9px 11px; }
   .stat-tile .k { font-size: 11px; color: var(--muted); }
-  .stat-tile .v { font-size: 16.5px; font-weight: 700; margin-top: 3px; color: var(--text); }
+  .stat-tile .v { font-size: 16px; font-weight: 700; margin-top: 2px; color: var(--text); }
   .bar-row { display: grid; grid-template-columns: 98px 1fr 48px; align-items: center; gap: 8px; margin: 5px 0; font-size: 12px; }
   .bar-track { height: 7px; background: #090d16; border-radius: 999px; overflow: hidden; border: 1px solid rgba(148, 163, 184, 0.12); }
   .bar-fill { height: 100%; background: linear-gradient(90deg, var(--accent), var(--accent-2)); border-radius: 999px; }
   .diag-pills { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
 
-  /* Playfield & Minimap */
+  /* Playfield, Minimap & Inpaint Panel */
   .playfield-wrap { display: grid; grid-template-columns: 332px minmax(0, 1fr); gap: 16px; align-items: start; }
   @media (max-width: 860px) { .playfield-wrap { grid-template-columns: 1fr; } }
   canvas#playfield {
@@ -307,24 +369,32 @@
     border-radius: 10px; display: block; box-shadow: inset 0 0 24px rgba(0, 0, 0, 0.8);
   }
   canvas#minimap {
-    width: 100%; height: 96px; background: #070b14; border: 1px solid var(--border);
-    border-radius: 9px; cursor: crosshair; display: block; margin-top: 8px;
+    width: 100%; height: 102px; background: #070b14; border: 1px solid var(--border);
+    border-radius: 9px; cursor: crosshair; display: block; margin-top: 6px;
   }
   .player-toolbar {
     display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
-    margin-top: 10px; padding: 9px 11px; border-radius: 9px;
+    margin-top: 9px; padding: 8px 11px; border-radius: 9px;
     background: var(--panel-2); border: 1px solid var(--border);
   }
-  .minimap-wrap { position: relative; margin-top: 8px; }
+  .minimap-wrap { position: relative; margin-top: 6px; }
   .minimap-tip {
     position: absolute; top: 6px; padding: 2px 7px; border-radius: 5px;
     background: rgba(7, 10, 17, 0.92); border: 1px solid var(--border);
     font-size: 11px; font-family: var(--mono); color: #e2e8f0;
     pointer-events: none; display: none; transform: translateX(-50%);
   }
+  .inpaint-box {
+    margin-top: 12px; padding: 11px 12px; border-radius: 10px;
+    border: 1px solid rgba(168, 85, 247, 0.42);
+    background: linear-gradient(135deg, rgba(168, 85, 247, 0.09), rgba(56, 189, 248, 0.06));
+  }
+  .inpaint-box h3 {
+    margin: 0 0 8px 0; font-size: 12.5px; font-weight: 700; color: #e9d5ff;
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  }
 
-  /* Drawer */
-  .drawer { display: none; max-width: 1580px; margin: 14px auto 0 auto; padding: 0 22px; }
+  .drawer { display: none; max-width: 1620px; margin: 12px auto 0 auto; padding: 0 22px; }
   .drawer.open { display: block; }
   .cov-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 14px; }
   .note-list { margin: 6px 0 0 0; padding-left: 18px; color: var(--text-soft); font-size: 12px; }
@@ -337,55 +407,92 @@
 </style>
 </head>
 <body>
+<a href="#main-workspace" class="skip-link visually-hidden">跳至主工作台</a>
+
 <header>
   <div class="brand">
-    <div class="logo">LM3</div>
+    <div class="logo" aria-hidden="true">LM3</div>
     <div class="title-wrap">
       <h1>Liquid-Mania 4K Studio <span id="archBadge" class="pill v3">检测权重中</span></h1>
-      <div class="sub">v3 · 48-tick Metrical LNN · Sunny Rebirth 物理驱动 · 双段位 (RC + LN 1-18) 混合制谱台</div>
+      <div class="sub">v3 谱师工作台 · 红线/段落预审 · 4轨采音控制 · 双段位 (RC + 原速 LN 1~16.5) · 因果区间局部重绘</div>
     </div>
   </div>
   <div class="header-right">
-    <span id="gpuBadge" class="pill"><span class="dot"></span>检测硬件中...</span>
-    <select id="ckptSelect" aria-label="选择模型权重" style="width:auto;min-width:255px;max-width:360px"></select>
-    <button id="refreshInfoBtn" class="btn icon" title="重新扫描 checkpoint 目录">刷新权重</button>
+    <span id="gpuBadge" class="pill"><span class="dot" aria-hidden="true"></span>检测硬件中...</span>
+    <label for="ckptSelect" class="visually-hidden">选择模型权重</label>
+    <select id="ckptSelect" style="width:auto;min-width:240px;max-width:340px"></select>
+    <button type="button" id="refreshInfoBtn" class="btn sm">刷新权重</button>
     <label class="inline-check"><input type="checkbox" id="useEma" checked /> EMA 权重</label>
-    <button id="toggleCovBtn" class="btn">训练数据覆盖</button>
+    <button type="button" id="toggleCovBtn" class="btn sm" aria-expanded="false" aria-controls="covDrawer">训练数据覆盖</button>
   </div>
 </header>
 
-<div id="covDrawer" class="drawer">
+<div id="covDrawer" class="drawer" hidden>
   <div class="card">
     <h2>
-      <span>v3 清洗数据集覆盖（0% Vibro · RC 45% : HB 45% : LN 10% 倒U重采样 · 双段位）</span>
-      <span id="covSplitBadge" class="pill v1">11,904 张纯净 4K 谱</span>
+      <span>v3 纯净零泄漏数据集覆盖（0% Vibro · 0% 切分泄漏 · RC 45% : HB 45% : LN 10% 倒U重采样）</span>
+      <span id="covSplitBadge" class="pill v1">9,231 张唯一 4K 谱</span>
     </h2>
     <div id="covContent" class="cov-grid"></div>
   </div>
 </div>
 
-<div class="container">
-  <!-- Left Control Rail -->
-  <div class="control-rail">
-    <!-- 1. Audio & Metadata -->
-    <div class="card">
-      <h2><span><span class="step-num">1</span>音频与元数据</span><span class="muted">同曲复用特征缓存</span></h2>
-      <div id="dropzone" class="dropzone">
-        <div class="main-txt" id="fileLabel">点击选择或拖拽音频文件 (.mp3 / .ogg / .wav / .flac)</div>
-        <div class="hint">拖拽或选择文件后自动尝试解析「Artist - Title」</div>
-        <input type="file" id="audioFile" accept="audio/*,.mp3,.ogg,.wav,.flac,.m4a" style="display:none" />
+<main id="main-workspace" class="container" tabindex="-1">
+  <!-- Left 3-Step Mapper Control Rail -->
+  <form id="studioForm" class="control-rail" novalidate>
+    <!-- STEP 1: Audio, Redline Verification & Auto-Sections -->
+    <section class="card">
+      <h2>
+        <span><span class="step-num">1</span>导入音频 · 红线确认 &amp; 段落切分</span>
+        <span id="analysisBadge" class="pill">未分析</span>
+      </h2>
+      <div id="dropzone" class="dropzone" role="button" tabindex="0" aria-label="点击选择或拖拽音频文件">
+        <div class="main-txt" id="fileLabel">点击选择或拖拽音频 (.mp3 / .ogg / .wav / .flac)</div>
+        <div class="hint">导入后自动检测 BPM / Offset / 多BPM红线 与 音乐段落结构，支持先开节拍器听审！</div>
+        <input type="file" id="audioFile" name="audio" accept="audio/*,.mp3,.ogg,.wav,.flac,.m4a" class="visually-hidden" />
       </div>
       <div id="selectedFilePill" class="file-pill">
         <span class="fname" id="selectedFileName"></span>
-        <button type="button" id="clearFileBtn" class="btn sm">清除</button>
+        <div style="display:flex;gap:5px">
+          <button type="button" id="analyzeBtn" class="btn sm accent">分析红线/段落</button>
+          <button type="button" id="clearFileBtn" class="btn sm">清除</button>
+        </div>
+      </div>
+
+      <!-- Step 1 Pre-Analysis Interactive Panel -->
+      <div id="analysisPanel" class="analysis-panel">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap">
+          <strong style="font-size:12px;color:#bae6fd">红线与自动段落预审（点击波形跳转试听）</strong>
+          <div style="display:flex;gap:5px;align-items:center">
+            <button type="button" id="metroPlayBtn" class="btn sm accent" aria-pressed="false">▶ 节拍器试听</button>
+            <button type="button" id="applyAutoSecBtn" class="btn sm">导入自动段落 ↓</button>
+          </div>
+        </div>
+        <canvas id="structureStrip" width="460" height="64" aria-label="音频能量与段落切分预览"></canvas>
+        <audio id="preAudioPlayer" preload="metadata" style="width:100%;height:30px;margin-bottom:4px"></audio>
+
+        <div class="timing-bar">
+          <label for="confirmedBpmInput" class="muted">确认 BPM</label>
+          <input type="number" id="confirmedBpmInput" step="0.1" min="40" max="400" placeholder="自动" />
+          <button type="button" id="halfBpmBtn" class="btn sm" title="修正倍频误判">÷2</button>
+          <button type="button" id="doubleBpmBtn" class="btn sm" title="修正半频误判">×2</button>
+          <label for="confirmedOffsetInput" class="muted" style="margin-inline-start:4px">Offset(ms)</label>
+          <input type="number" id="confirmedOffsetInput" step="1" value="0" style="width:72px" />
+          <button type="button" id="nudgeOffMinusBtn" class="btn sm">-5</button>
+          <button type="button" id="nudgeOffPlusBtn" class="btn sm">+5</button>
+        </div>
+        <div id="redlineSummary" class="muted" style="margin-top:5px;font-family:var(--mono);font-size:11px"></div>
       </div>
 
       <details class="adv-box" id="audioMetaDetails">
-        <summary><span>本机路径 &amp; 谱面信息（可选）</span><span class="muted sum-right" id="metaSummary">自动填充</span></summary>
+        <summary><span>本机路径 &amp; 曲目元数据（可选）</span><span class="muted sum-right" id="metaSummary">自动填充</span></summary>
         <div class="adv-inner">
           <div class="field">
             <label for="audioPathInput">本机音频绝对路径（支持 osu!lazer 无后缀哈希音频）</label>
-            <input type="text" id="audioPathInput" placeholder="例如 E:\music\song.mp3" />
+            <div style="display:flex;gap:6px">
+              <input type="text" id="audioPathInput" name="audio_path" placeholder="例如 E:\music\song.mp3" autocomplete="off" spellcheck="false" />
+              <button type="button" id="analyzePathBtn" class="btn sm accent" style="flex-shrink:0">分析</button>
+            </div>
           </div>
           <div class="grid-3">
             <div class="field"><label for="titleInput">歌名 Title</label><input type="text" id="titleInput" placeholder="自动" /></div>
@@ -394,123 +501,158 @@
           </div>
         </div>
       </details>
-    </div>
+    </section>
 
-    <!-- 2. Style, Dual-Dan & Difficulty -->
-    <div class="card">
-      <h2><span><span class="step-num">2</span>风格、双段位与难度控制</span><span class="muted">留空 = 模型自动决定</span></h2>
-      <div class="preset-row" id="presetRow">
-        <span class="chip active" data-preset="auto">全自动推断</span>
-        <span class="chip" data-preset="js">5.5* JS</span>
-        <span class="chip" data-preset="cj">6.5* CJ</span>
-        <span class="chip" data-preset="delta_rc">Delta RC</span>
-        <span class="chip" data-preset="hb12">HB · LN12</span>
-        <span class="chip" data-preset="ln13">LN · LN13.5</span>
-        <span class="chip" data-preset="easy">4.0* 入门</span>
+    <!-- STEP 2: Layered Mapper Intent Design -->
+    <section class="card">
+      <h2><span><span class="step-num">2</span>谱面设计意图（分层防过载 + 实时防冲突）</span></h2>
+      <div class="preset-row" id="presetRow" role="group" aria-label="快捷风格预设">
+        <button type="button" class="chip active" data-preset="auto" aria-pressed="true">全自动推断</button>
+        <button type="button" class="chip" data-preset="js" aria-pressed="false">5.5* JS</button>
+        <button type="button" class="chip" data-preset="cj" aria-pressed="false">6.5* CJ</button>
+        <button type="button" class="chip" data-preset="delta_rc" aria-pressed="false">Delta RC</button>
+        <button type="button" class="chip" data-preset="hb12" aria-pressed="false">HB · LN12</button>
+        <button type="button" class="chip" data-preset="ln13" aria-pressed="false">LN · LN13.5</button>
+        <button type="button" class="chip" data-preset="easy" aria-pressed="false">4.0* 入门</button>
       </div>
 
-      <div class="grid-3">
-        <div class="field">
-          <label for="srInput">Sunny 目标星数</label>
-          <input type="number" id="srInput" step="0.1" min="1" max="12" placeholder="自动 (2.5~10)" />
+      <!-- 2A. Primary Difficulty Scale (Mutually exclusive visible radios prevent SR-vs-Dan contradiction!) -->
+      <fieldset class="group-box">
+        <legend>主难度标尺（单选主控，系统自动换算其余标尺防打架）</legend>
+        <div class="seg-radios" id="diffScaleRadios">
+          <label><input type="radio" name="diff_scale" value="auto" checked /> 自动</label>
+          <label><input type="radio" name="diff_scale" value="sunny" /> Sunny 星数</label>
+          <label><input type="radio" name="diff_scale" value="osu" /> osu! 星数</label>
+          <label><input type="radio" name="diff_scale" value="rc_dan" /> RC 段位</label>
+          <label><input type="radio" name="diff_scale" value="ln_dan" /> LN 段位 (原速)</label>
         </div>
-        <div class="field">
-          <label for="modeSelect">模式 Mode</label>
-          <select id="modeSelect">
-            <option value="">自动</option>
-            <option value="RC">RC (纯单)</option>
-            <option value="HB">HB (混条/半长条)</option>
-            <option value="LN">LN (全长条)</option>
-          </select>
+        <div id="diffInputRow" style="margin-top:8px;display:none">
+          <div id="srWrap" class="field" hidden>
+            <label for="srInput"><span id="srInputLabel">目标 Sunny 星数</span> <span id="srCrossHint" class="val-tag"></span></label>
+            <input type="number" id="srInput" step="0.1" min="1.2" max="12.5" placeholder="如 6.5 (v3 RC中位 8.0* / HB中位 5.7*)" />
+          </div>
+          <div id="rcDanWrap" class="field" hidden>
+            <label for="rcDanInput">RC 段位 (Reform 2 ~ Theta-)</label>
+            <input type="text" id="rcDanInput" list="rcDanOptions" placeholder="如 Reform 8 / Alpha / Delta / 14" autocomplete="off" spellcheck="false" />
+            <datalist id="rcDanOptions">
+              <option value="Reform 3"></option><option value="Reform 5"></option><option value="Reform 8"></option>
+              <option value="Reform 10"></option><option value="Alpha"></option><option value="Beta"></option>
+              <option value="Gamma"></option><option value="Delta"></option><option value="Delta high"></option>
+              <option value="Epsilon"></option><option value="Zeta"></option><option value="Eta"></option><option value="Theta low"></option>
+            </datalist>
+            <div id="rcDanPreview" class="dan-preview">自动 RC 段位</div>
+          </div>
+          <div id="lnDanWrap" class="field" hidden>
+            <label for="lnDanInput">LN 段位（原生 1.0× 标尺 1 ~ 16.5，HB 主力 10~13）</label>
+            <input type="number" id="lnDanInput" step="0.5" min="1" max="16.5" placeholder="如 10 ~ 14.5 (16.5+多为1.5x倍速)" />
+            <div id="lnDanPreview" class="dan-preview">原生 1.0× 人类上限 16.5</div>
+          </div>
         </div>
-        <div class="field">
-          <label for="lnRatioInput">LN 占比 (0~1)</label>
-          <input type="number" id="lnRatioInput" step="0.05" min="0" max="1" placeholder="自动" />
-        </div>
-      </div>
+      </fieldset>
 
-      <!-- Dual Independent Dan Inputs (RC 2~Theta- & LN 1~18) -->
-      <div class="grid-2">
-        <div class="field">
-          <label for="rcDanInput">RC 段位 (2 ~ Theta-)</label>
-          <input type="text" id="rcDanInput" list="rcDanOptions" placeholder="如 Reform 8 / Delta / 14" />
-          <datalist id="rcDanOptions">
-            <option value="Reform 3"></option>
-            <option value="Reform 5"></option>
-            <option value="Reform 8"></option>
-            <option value="Reform 10"></option>
-            <option value="Alpha"></option>
-            <option value="Beta"></option>
-            <option value="Gamma"></option>
-            <option value="Delta"></option>
-            <option value="Delta high"></option>
-            <option value="Epsilon"></option>
-            <option value="Zeta"></option>
-            <option value="Eta"></option>
-            <option value="Theta low"></option>
-          </datalist>
-          <div id="rcDanPreview" class="dan-preview">自动 RC 段位</div>
+      <!-- 2B. Mode & Auto-Prior LN Ratio -->
+      <fieldset class="group-box">
+        <legend>模式 Mode（留空 LN 占比将按真实 9,231 谱先验补全，绝不零值污染）</legend>
+        <div class="seg-radios" id="modeRadios">
+          <label><input type="radio" name="mode_radio" value="" checked /> 自动</label>
+          <label><input type="radio" name="mode_radio" value="RC" /> RC 纯单</label>
+          <label><input type="radio" name="mode_radio" value="HB" /> HB 混条</label>
+          <label><input type="radio" name="mode_radio" value="LN" /> LN 全长条</label>
         </div>
-        <div class="field">
-          <label for="lnDanInput">LN 段位 (1 ~ 16.5 原速)</label>
-          <input type="number" id="lnDanInput" step="0.5" min="1" max="16.5" placeholder="如 10 ~ 14.5 (HB主力，16.5+多为1.5x倍速)" />
-          <div id="lnDanPreview" class="dan-preview">自动 LN 段位（独立标尺，原速人类上限 16.5）</div>
+        <div id="lnRatioWrap" class="field" style="margin-top:8px" hidden>
+          <label for="lnRatioInput">自定义 LN 占比（留空 = 按模式自动先验）<span id="lnRatioPriorTag" class="val-tag"></span></label>
+          <input type="number" id="lnRatioInput" step="0.05" min="0" max="1" placeholder="留空自动" />
         </div>
-      </div>
+      </fieldset>
 
+      <!-- 2C. 4-Stem Layering Focus ([70:74]) -->
+      <fieldset class="group-box">
+        <legend>采音重心 Layering（74D [70:74] 4轨控制：决定谱面跟着哪条乐器写）</legend>
+        <div class="seg-radios" id="stemFocusRadios">
+          <label><input type="radio" name="stem_focus" value="auto" checked /> 自动采音</label>
+          <label><input type="radio" name="stem_focus" value="drums" /> 鼓点 Drums</label>
+          <label><input type="radio" name="stem_focus" value="bass" /> 贝斯 Bass</label>
+          <label><input type="radio" name="stem_focus" value="vocals" /> 人声 Vocals</label>
+          <label><input type="radio" name="stem_focus" value="melody" /> 旋律 Other</label>
+        </div>
+      </fieldset>
+
+      <!-- Live Contradiction Guard -->
+      <div id="warnBanner" class="warn-banner" role="status" aria-live="polite"></div>
+
+      <!-- 2D. 4K Community Pattern Chips + Hard Mapper Taboos -->
       <div class="field" style="margin-top:4px">
         <label>
           <span>4K 社区标准键型（10D 技能 + 20D 有效细分，多选）</span>
-          <button type="button" id="clearPatBtn" class="btn sm" style="padding:2px 7px;font-size:11px">清空键型</button>
+          <button type="button" id="clearPatBtn" class="btn sm">清空键型</button>
         </label>
-        <div class="muted" style="font-size:11px;margin:2px 0 4px">RC 纯单（Jack / Tech / Speed / Stamina + 细分）</div>
-        <div id="rcChips" class="preset-row" style="margin-bottom:6px"></div>
-        <div class="muted" style="font-size:11px;margin:2px 0 4px">HB 混条（Coordination / Wildcard / Density）</div>
-        <div id="hybridChips" class="preset-row" style="margin-bottom:6px"></div>
-        <div class="muted" style="font-size:11px;margin:2px 0 4px">LN 长条（Release / Wall / Inverse / Shield / Column Lock）</div>
+        <div class="muted" style="font-size:11px;margin:1px 0 3px">RC 纯单（Jack / Tech / Speed / Stamina + 细分）</div>
+        <div id="rcChips" class="preset-row" style="margin-bottom:5px"></div>
+        <div class="muted" style="font-size:11px;margin:1px 0 3px">HB 混条（Coordination / Wildcard / Density）</div>
+        <div id="hybridChips" class="preset-row" style="margin-bottom:5px"></div>
+        <div class="muted" style="font-size:11px;margin:1px 0 3px">LN 长条（Release / Wall / Inverse / Shield / Lock）</div>
         <div id="lnChips" class="preset-row" style="margin-bottom:4px"></div>
       </div>
 
-      <!-- Collapsible Sunny 5-Axis Physics Sliders -->
-      <details class="adv-box" id="sunnyAxesDetails">
-        <summary>
-          <span>Sunny Rebirth 五轴物理微调（可选）</span>
-          <span class="pill sum-right" id="sunnyAxisBadge">默认跟随星数/键型</span>
-        </summary>
-        <div class="adv-inner">
-          <label class="inline-check" style="margin-bottom:8px">
-            <input type="checkbox" id="enableSunnyAxes" /> 启用自定义五轴物理覆盖（J / X / P / A / R）
+      <fieldset class="group-box" style="margin-top:6px">
+        <legend>谱师硬禁忌约束（解码器列自回归 &amp; 48-tick 槽位级 100% 硬保证）</legend>
+        <div style="display:flex;gap:12px;flex-wrap:wrap;align-items:center">
+          <label class="inline-check"><input type="checkbox" id="forbidTripletsCheck" /> 禁止 1/3·1/6 三连音</label>
+          <label class="inline-check"><input type="checkbox" id="forbidLnCheck" /> 纯单零长条保证</label>
+          <label class="inline-check" for="maxChordSelect">最大同押:
+            <select id="maxChordSelect" style="width:auto;padding:3px 7px;font-size:11.5px">
+              <option value="">不限 (1-4K)</option>
+              <option value="3">禁 4K 墙 (≤3K)</option>
+              <option value="2">轻量双押 (≤2K)</option>
+            </select>
           </label>
-          <div class="grid-2">
-            <div class="field"><label>纵连 J <span id="axJTag" class="val-tag">20</span></label><input type="range" id="axJ" min="5" max="55" step="1" value="20" disabled /></div>
-            <div class="field"><label>交互 X <span id="axXTag" class="val-tag">7.0</span></label><input type="range" id="axX" min="1" max="16" step="0.5" value="7.0" disabled /></div>
-            <div class="field"><label>密度 P <span id="axPTag" class="val-tag">22</span></label><input type="range" id="axP" min="8" max="38" step="1" value="22" disabled /></div>
-            <div class="field"><label>放条 R <span id="axRTag" class="val-tag">2.5</span></label><input type="range" id="axR" min="0" max="6" step="0.2" value="2.5" disabled /></div>
-          </div>
-          <div class="field"><label>错位/技术 A <span id="axATag" class="val-tag">0.96</span></label><input type="range" id="axA" min="0.82" max="1.00" step="0.01" value="0.96" disabled /></div>
         </div>
-      </details>
+      </fieldset>
 
-      <!-- Section Timeline -->
+      <!-- Visual Section Timeline (Full Mode / SR-delta / Stem-Focus / Patterns -> 3D cond_seq into Encoder+StageA+Decoder!) -->
       <details class="adv-box" id="sectionAdvDetails">
         <summary>
-          <span>分段难度 / 键型时间轴（按秒自定义段落，可选）</span>
+          <span>分段编排时间轴（3D 全链路调制：段落级 Mode / ±SR / 采音 / 键型）</span>
           <span class="pill sum-right" id="sectionCountBadge">全曲统一</span>
         </summary>
         <div class="adv-inner">
-          <div class="muted" style="margin-bottom:6px">按时间区间覆写星数 / 段位 / 模式 / 键型（例如副歌段切 High SR + Chordjacks，尾杀切 Speed/LN）。</div>
-          <div id="sectionList" style="display:flex;flex-direction:column;gap:6px;margin-bottom:8px"></div>
-          <div style="display:flex;gap:6px;flex-wrap:wrap">
-            <button type="button" id="addSectionBtn" class="btn sm">+ 添加时间段落</button>
-            <button type="button" id="autoSectionBtn" class="btn sm">自动填入 3 段结构模板</button>
+          <div class="muted" style="margin-bottom:6px">
+            每段可独立覆写 Mode（如主歌 HB → 副歌 RC → 桥段 LN）、难度偏移（如 <span class="mono">+0.8</span> / <span class="mono">-0.5</span> 或绝对星数 <span class="mono">7.0*</span>）、采音重心与键型，平滑过渡喂入 Encoder + Decoder。
           </div>
+          <div id="sectionList" style="display:flex;flex-direction:column;gap:7px;margin-bottom:8px"></div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
+            <button type="button" id="addSectionBtn" class="btn sm">+ 添加段落</button>
+            <button type="button" id="importDetectedSecBtn" class="btn sm accent">载入 Step 1 自动段落</button>
+            <button type="button" id="clearSectionBtn" class="btn sm">清空段落</button>
+          </div>
+        </div>
+      </details>
+
+      <!-- Relative Sunny 5-Axis Feel Sliders -->
+      <details class="adv-box" id="sunnyAxesDetails">
+        <summary>
+          <span>Sunny Rebirth 五轴相对手感微调（相对当前难度/模式 ± 倾向）</span>
+          <span class="pill sum-right" id="sunnyAxisBadge">默认平衡</span>
+        </summary>
+        <div class="adv-inner">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+            <span class="muted">0% = 当前模式/星数的人类真实中位；左拉柔和，右拉强化</span>
+            <button type="button" id="resetSunnyRelBtn" class="btn sm">归零</button>
+          </div>
+          <div class="grid-2">
+            <div class="field"><label for="relJ">纵连倾向 J <span id="relJTag" class="val-tag">0%</span></label><input type="range" id="relJ" min="-1" max="1" step="0.1" value="0" /></div>
+            <div class="field"><label for="relX">交互倾向 X <span id="relXTag" class="val-tag">0%</span></label><input type="range" id="relX" min="-1" max="1" step="0.1" value="0" /></div>
+            <div class="field"><label for="relP">密度压力 P <span id="relPTag" class="val-tag">0%</span></label><input type="range" id="relP" min="-1" max="1" step="0.1" value="0" /></div>
+            <div class="field"><label for="relA">技术错位 A <span id="relATag" class="val-tag">0%</span></label><input type="range" id="relA" min="-1" max="1" step="0.1" value="0" /></div>
+          </div>
+          <div class="field"><label for="relR">放条吃手 R <span id="relRTag" class="val-tag">0%</span></label><input type="range" id="relR" min="-1" max="1" step="0.1" value="0" /></div>
         </div>
       </details>
 
       <!-- Fine-grained NPS / Traits -->
       <details class="adv-box" id="patternAdvDetails">
         <summary>
-          <span>更多精细条件（NPS / 叠键 / Traits / SV 模式）</span>
+          <span>精细密度 &amp; 特殊标签（NPS / 叠键 / 赛事 / 双段位叠加）</span>
           <span class="pill sum-right" id="advFilterCount">未额外限制</span>
         </summary>
         <div class="adv-inner">
@@ -521,87 +663,70 @@
               <select id="svSelect"><option value="">自动</option><option value="none">none (无SV)</option><option value="subtle">subtle (微调)</option><option value="dynamic">dynamic (动态)</option></select>
             </div>
           </div>
-          <div class="field">
-            <label>特殊标签 Traits</label>
-            <div style="display:flex;gap:12px;flex-wrap:wrap">
-              <label class="inline-check"><input type="checkbox" class="trait-cb" value="tournament" /> 赛事图 tournament</label>
-              <label class="inline-check"><input type="checkbox" class="trait-cb" value="ln_practice" /> LN练习 ln_practice</label>
-            </div>
+          <div style="display:flex;gap:12px;flex-wrap:wrap;margin-top:4px">
+            <label class="inline-check"><input type="checkbox" class="trait-cb" value="tournament" /> 赛事图 tournament</label>
+            <label class="inline-check"><input type="checkbox" class="trait-cb" value="ln_practice" /> LN 练习 ln_practice</label>
           </div>
         </div>
       </details>
-    </div>
+    </section>
 
-    <!-- 3. Timing, Strip Model SV & Sampling -->
-    <div class="card">
-      <h2><span><span class="step-num">3</span>节拍、SV 清除与采样</span><span id="samplingModeBadge" class="pill v3">加载中</span></h2>
+    <!-- STEP 3: SV Strip, Timing, Guidance & Sampling -->
+    <section class="card">
+      <h2><span><span class="step-num">3</span>SV 清除、引导策略与采样</span><span id="samplingModeBadge" class="pill v3">加载中</span></h2>
 
-      <!-- Prominent User Q4 Toggle: 清除模型产出的 SV 效果 -->
       <div class="sv-strip-banner">
         <label class="switch-row" for="stripModelSvCheck">
           <span class="sw-title">清除模型产出的 SV 效果</span>
           <input type="checkbox" id="stripModelSvCheck" switch checked />
         </label>
-        <div class="muted" style="font-size:11.5px;margin-top:4px">
-          默认开启：彻底移除模型生成的视觉 SV 绿线；当曲目存在真实变 BPM（<span class="mono">smart_multi</span>）时，自动保留等速补偿绿线（<span class="mono">SV = BPM_dom / BPM_i</span>），确保视觉流速 100% 恒定。
+        <div class="muted" style="font-size:11.5px;margin-top:3px">
+          默认开启：彻底移除视觉 SV 绿线；存在真实变 BPM（<span class="mono">smart_multi</span>）时自动保留等速补偿绿线（<span class="mono">SV = BPM_dom / BPM_i</span>）。
         </div>
-      </div>
-
-      <div class="grid-3">
-        <div class="field"><label for="timingSelect">Timing 模式</label>
-          <select id="timingSelect">
-            <option value="smart_multi" selected>smart_multi (智能恒速多BPM)</option>
-            <option value="auto">auto (单红线恒定BPM)</option>
-            <option value="beat_this">beat_this (AI节拍)</option>
-            <option value="native">native (StageA自带)</option>
-            <option value="manual">manual (手动BPM)</option>
-          </select>
-        </div>
-        <div class="field" id="bpmField"><label for="bpmInput">手动 BPM</label><input type="number" id="bpmInput" step="0.1" min="40" max="400" placeholder="留空自动" /></div>
-        <div class="field"><label for="offsetInput">Offset (ms)</label><input type="number" id="offsetInput" step="1" value="0" /></div>
       </div>
 
       <div class="grid-2">
-        <div class="field"><label for="snapSelect">节拍吸附 Snap</label>
+        <div class="field"><label for="snapSelect">48-tick 节拍网格（槽位级硬掩码，保留 1/6·1/12）</label>
           <select id="snapSelect">
-            <option value="48" selected>48-tick v3 全细分（1/4+1/3+1/6+1/8+1/12）</option>
-            <option value="24">1/4优先 + 1/3 + 1/8 分级</option>
-            <option value="12">1/4优先 + 1/3 混合</option>
-            <option value="4">1/4 严格16分网格</option>
-            <option value="0">0 (不吸附 / 连续自由时值)</option>
+            <option value="48" selected>48-tick v3 全细分（含 1/4+1/3+1/6+1/8+1/12）</option>
+            <option value="24">24-tick（1/4 + 1/3 + 1/6 + 1/8）</option>
+            <option value="12">12-tick（1/4 + 1/3）</option>
+            <option value="8">8-tick（纯二元 1/4 + 1/8）</option>
+            <option value="4">4-tick（严格 16 分网格）</option>
           </select>
         </div>
-        <div class="field">
-          <label for="tempSlider">键位温度 Temp <span id="tempValTag" class="val-tag">0.90</span></label>
-          <input type="range" id="tempSlider" min="0" max="1.6" step="0.05" value="0.9" />
-          <input type="hidden" id="tempInput" value="0.9" />
+        <div class="field"><label for="rerankSelect">Best-of-N 全维度重排（SR/段位/键型/分段）</label>
+          <select id="rerankSelect">
+            <option value="1" selected>1x（单次极速）</option>
+            <option value="2">2x（物理+风格择优）</option>
+            <option value="4">4x（高质精选）</option>
+          </select>
         </div>
       </div>
 
-      <!-- V3 / V2 Guidance, Rerank & Timing Temperature -->
       <div id="v2SamplingBox" class="mode-highlight">
-        <div class="grid-2">
+        <div class="grid-3">
           <div class="field">
-            <label for="guidanceSelect">引导策略 Guidance</label>
+            <label for="guidanceSelect">引导策略</label>
             <select id="guidanceSelect">
-              <option value="auto" selected>自动（V3 Autoguidance / V2 CFG）</option>
-              <option value="autoguidance">Quality Autoguidance (Core vs Low)</option>
-              <option value="cfg">经典 CFG (条件 vs 无条件)</option>
+              <option value="auto" selected>Dual 双引导（质量+风格）</option>
+              <option value="autoguidance">纯 Quality Autoguidance</option>
+              <option value="cfg">纯 CFG（条件 vs 无条件）</option>
             </select>
           </div>
           <div class="field">
-            <label for="rerankSelect" title="低显存零增量，CPU毫秒级 Sunny 物理重排选优">Best-of-N Sunny 重排</label>
-            <select id="rerankSelect">
-              <option value="1" selected>1x（单次极速）</option>
-              <option value="2">2x（Sunny + 可玩性择优）</option>
-              <option value="4">4x（高质精选）</option>
-            </select>
+            <label for="cfgScaleInput">质量锐化 <span id="cfgValTag" class="val-tag">1.50</span></label>
+            <input type="range" id="cfgScaleInput" min="0.8" max="3.0" step="0.05" value="1.5" />
+          </div>
+          <div class="field">
+            <label for="styleCfgScaleInput">风格服从 <span id="styleCfgValTag" class="val-tag">1.25</span></label>
+            <input type="range" id="styleCfgScaleInput" min="1.0" max="2.5" step="0.05" value="1.25" />
           </div>
         </div>
-        <div class="grid-2">
+        <div class="grid-2" style="margin-top:4px">
           <div class="field">
-            <label for="cfgScaleInput">引导强度 Scale <span id="cfgValTag" class="val-tag">1.5</span></label>
-            <input type="range" id="cfgScaleInput" min="0.5" max="3.5" step="0.1" value="1.5" />
+            <label for="tempSlider">键位温度 Temp <span id="tempValTag" class="val-tag">0.90</span></label>
+            <input type="range" id="tempSlider" min="0" max="1.6" step="0.05" value="0.9" />
           </div>
           <div class="field">
             <label for="timeTempInput">时距温度 TimeT <span id="timeTempValTag" class="val-tag">0.50</span></label>
@@ -612,33 +737,36 @@
 
       <div class="grid-2">
         <div class="field">
-          <label for="minSameLaneGapInput" title="防止非纵连同轨子弹，0=关闭；选中 Jack 类自动切 60ms">防莫名子弹 同轨冷却 (ms)</label>
-          <input type="number" id="minSameLaneGapInput" step="5" min="0" max="300" value="90" />
+          <label for="antiBulletModeSelect">防子弹策略（高速曲不再误杀 1/4 小纵连）</label>
+          <select id="antiBulletModeSelect">
+            <option value="adaptive" selected>自适应（放行单下 1/4 2-jack，硬拦 3+ Vibro）</option>
+            <option value="strict">严格固定毫秒冷却</option>
+          </select>
         </div>
         <div class="field">
-          <label for="minEventGapInput" title="连续时间最小步间隔">最小步间隔 (ms)</label>
-          <input type="number" id="minEventGapInput" step="2" min="5" max="150" value="48" />
+          <label for="timingSelect">自动 Timing 引擎（未确认红线时）</label>
+          <select id="timingSelect">
+            <option value="smart_multi" selected>smart_multi (恒速多BPM)</option>
+            <option value="auto">auto (单红线恒定BPM)</option>
+            <option value="beat_this">beat_this (AI节拍)</option>
+            <option value="native">native (模型自带)</option>
+            <option value="manual">manual (手动BPM)</option>
+          </select>
         </div>
       </div>
 
       <details class="adv-box" id="lowLevelDetails">
-        <summary><span>底层采样、V1 兼容与 MMA 评测</span><span class="muted sum-right">Debias / Seed</span></summary>
+        <summary><span>底层冷却、V1 兼容、Seed 与 MMA 开关</span><span class="muted sum-right">25ms / Seed</span></summary>
         <div class="adv-inner">
-          <div id="v1SamplingBox" class="grid-2" style="margin-bottom:8px">
-            <div class="field"><label for="onsetModeSelect">V1 踩音策略</label>
-              <select id="onsetModeSelect">
-                <option value="grid" selected>层级网格踩音</option>
-                <option value="raw">原始峰值吸附</option>
-              </select>
-            </div>
-            <div class="field">
-              <label for="onsetInput">V1 Onset 阈值 <span id="onsetValTag" class="val-tag">0.50</span></label>
-              <input type="range" id="onsetInput" min="0.1" max="0.9" step="0.02" value="0.50" />
-            </div>
-          </div>
-          <div class="grid-2">
-            <div class="field"><label for="debiasInput" title="V3 校准权重已为 1.0，V1/V2 保留 1.0 去偏">先验去偏 Debias</label><input type="number" id="debiasInput" step="0.05" min="0" max="1.5" value="1.0" /></div>
+          <div class="grid-3">
+            <div class="field"><label for="minSameLaneGapInput">同轨基准冷却 (ms)</label><input type="number" id="minSameLaneGapInput" step="5" min="0" max="300" value="90" /></div>
+            <div class="field"><label for="minEventGapInput">最小步间隔 (ms)</label><input type="number" id="minEventGapInput" step="1" min="5" max="120" value="25" /></div>
             <div class="field"><label for="seedInput">随机种子 Seed</label><input type="number" id="seedInput" placeholder="留空随机" /></div>
+          </div>
+          <div id="v1SamplingBox" class="grid-3" style="margin-top:6px">
+            <div class="field"><label for="onsetModeSelect">V1 踩音</label><select id="onsetModeSelect"><option value="grid" selected>层级网格</option><option value="raw">原始峰值</option></select></div>
+            <div class="field"><label for="onsetInput">V1 阈值 <span id="onsetValTag" class="val-tag">0.50</span></label><input type="range" id="onsetInput" min="0.1" max="0.9" step="0.02" value="0.50" /></div>
+            <div class="field"><label for="debiasInput">先验去偏 Debias</label><input type="number" id="debiasInput" step="0.05" min="0" max="1.5" value="1.0" /></div>
           </div>
           <div style="display:flex;gap:14px;flex-wrap:wrap;margin-top:6px;align-items:center">
             <label class="inline-check"><input type="checkbox" id="lockConstBpmCheck" /> 强制单红线恒定 BPM</label>
@@ -647,14 +775,14 @@
           </div>
         </div>
       </details>
-    </div>
+    </section>
 
     <!-- Sticky Action Dock -->
     <div class="sticky-dock">
-      <button id="genBtn" class="btn primary">开始生成 4K 谱面 (.osu / .osz)</button>
-      <div id="stepper" class="stepper">
+      <button id="genBtn" type="submit" class="btn primary">开始生成 4K 谱面 (.osu / .osz)</button>
+      <div id="stepper" class="stepper" aria-hidden="true">
         <div class="step-item" data-step="0">1. 音频分轨</div>
-        <div class="step-item" data-step="1">2. 权重/节拍</div>
+        <div class="step-item" data-step="1">2. 红线/权重</div>
         <div class="step-item" data-step="2">3. LNN 制谱</div>
         <div class="step-item" data-step="3">4. 物理/打包</div>
       </div>
@@ -663,18 +791,17 @@
         <span id="elapsedTag" class="mono muted"></span>
       </div>
     </div>
-  </div>
+  </form>
 
-  <!-- Right Stage -->
+  <!-- Right Stage: Results, Physics Diagnostics, Live 4K Playfield & Section Inpainting -->
   <div class="right-stage">
-    <!-- History comparison strip -->
     <div id="historyStrip" class="card history-strip">
-      <span class="muted" style="font-weight:600">本次会话对比：</span>
-      <div id="historyTabs" style="display:flex;flex-wrap:wrap;gap:6px"></div>
+      <span class="muted" style="font-weight:600;flex:none">会话版本对比：</span>
+      <div id="historyTabs" role="tablist" aria-label="生成历史版本" style="display:flex;gap:6px"></div>
     </div>
 
     <!-- Result & Export Card -->
-    <div class="card">
+    <section class="card">
       <h2>
         <span>生成结果与导出</span>
         <span id="timingBadge" class="pill">等待生成</span>
@@ -684,7 +811,7 @@
         <a id="dlOsuBtn" class="btn" style="pointer-events:none;opacity:0.4" download>下载 .osu</a>
         <span id="outMeta" class="muted"></span>
       </div>
-      <div class="stats-grid" style="margin-top:12px" id="statsGrid">
+      <div class="stats-grid" style="margin-top:11px" id="statsGrid">
         <div class="stat-tile"><div class="k">总物量 Total</div><div class="v">-</div></div>
         <div class="stat-tile"><div class="k">Sunny Rebirth SR</div><div class="v">-</div></div>
         <div class="stat-tile"><div class="k">Tap / LN (占比)</div><div class="v">-</div></div>
@@ -692,66 +819,100 @@
         <div class="stat-tile"><div class="k">主 BPM / 红·绿线</div><div class="v">-</div></div>
         <div class="stat-tile"><div class="k">1K / 2K / 3K / 4K</div><div class="v" style="font-size:13.5px">-</div></div>
       </div>
-    </div>
+    </section>
 
-    <!-- Sunny Rebirth + ChartGenEval Non-Collapsed Diagnostics Card -->
-    <div class="card" id="sunnyDiagCard" style="display:none">
+    <!-- Sunny Rebirth + ChartGenEval Diagnostics -->
+    <section class="card" id="sunnyDiagCard" hidden>
       <h2>
         <span>Sunny Rebirth 第一性原理物理 &amp; ChartGenEval 诊断</span>
         <span id="feasBadge" class="pill"></span>
       </h2>
       <div id="feasPills" class="diag-pills"></div>
       <div class="grid-2" id="sunnyDiagBody"></div>
-    </div>
+    </section>
 
-    <!-- MMA Card -->
-    <div class="card" id="mmaCard" style="display:none">
+    <!-- MMA Community Dan -->
+    <section class="card" id="mmaCard" hidden>
       <h2>
         <span>osumania_map_analyser (MMA) 社区段位参考</span>
         <span id="mmaBadge" class="pill"></span>
       </h2>
       <div class="grid-2" id="mmaBody"></div>
-    </div>
+    </section>
 
-    <!-- Playfield & Minimap -->
-    <div class="card">
+    <!-- Playfield, Minimap & Causal Section Inpainting Workbench -->
+    <section class="card">
       <h2>
-        <span>4K 实时音轨同步预览</span>
+        <span>4K 实时音轨同步预览 &amp; 区间局部重绘</span>
         <span style="display:flex;align-items:center;gap:8px">
-          <span class="muted">快捷键 <span class="kbd">Space</span> 播放 <span class="kbd">←/→</span> ±3s <span class="kbd">↑/↓</span> 速度</span>
+          <span class="muted">快捷键 <span class="kbd">Space</span> 播放 <span class="kbd">←/→</span> ±3s <span class="kbd">↑/↓</span> 流速 <span class="kbd">Shift+拖</span> 框选重绘区间</span>
           <span id="playTimeBadge" class="pill">00:00.0</span>
         </span>
       </h2>
       <div class="playfield-wrap">
-        <canvas id="playfield" width="332" height="480"></canvas>
+        <canvas id="playfield" width="332" height="480" aria-label="4K 下落式实时谱面预览"></canvas>
         <div style="min-width:0">
           <audio id="audioPlayer" controls style="width:100%"></audio>
           <div class="player-toolbar">
-            <div style="flex:1;min-width:170px">
+            <div style="flex:1;min-width:165px">
               <div style="display:flex;justify-content:space-between;font-size:11.5px;color:var(--muted);margin-bottom:2px">
-                <span>下落速度 Scroll Speed</span>
+                <label for="scrollSlider">下落速度 Scroll Speed</label>
                 <span id="scrollVal" class="mono" style="color:#7dd3fc">900 px/s</span>
               </div>
               <input type="range" id="scrollSlider" min="350" max="1800" step="50" value="900" />
             </div>
-            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+            <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap">
               <span class="muted">倍速:</span>
               <button type="button" class="btn sm rate-btn" data-rate="0.75">0.75x</button>
               <button type="button" class="btn sm rate-btn active" data-rate="1">1.0x</button>
               <button type="button" class="btn sm rate-btn" data-rate="1.25">1.25x</button>
-              <label class="inline-check" style="margin-left:6px"><input type="checkbox" id="upscrollCheck" /> 上落 (<span class="kbd">U</span>)</label>
+              <label class="inline-check" style="margin-inline-start:6px"><input type="checkbox" id="upscrollCheck" /> 上落 (<span class="kbd">U</span>)</label>
             </div>
           </div>
-          <div class="muted" style="margin-top:9px">全曲动态曲线（蓝 = Onset，紫 = 预测难度，金 = Sunny D(s) 2s 呼吸曲线，点击/拖动跳转）</div>
+
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:9px;flex-wrap:wrap">
+            <span class="muted">全曲曲线（蓝=Onset，紫=预测难度，金=Sunny D(s) 2s 呼吸，紫框=局部重绘区）</span>
+            <button type="button" id="toggleSelectModeBtn" class="btn sm" aria-pressed="false">框选重绘模式</button>
+          </div>
           <div class="minimap-wrap">
-            <canvas id="minimap" width="600" height="96"></canvas>
+            <canvas id="minimap" width="640" height="102" aria-label="全曲动态难度与区间框选时间轴"></canvas>
             <div id="minimapTip" class="minimap-tip">00:00</div>
+          </div>
+
+          <!-- Step 3: Causal Section Inpainting Workbench -->
+          <div id="inpaintBox" class="inpaint-box">
+            <h3>
+              <span>因果区间局部重绘（保留满意前后段，仅重写选定区间）</span>
+              <span id="inpaintRangeBadge" class="pill v2">在上方时间轴 Shift+拖动 或手动填入起止秒数</span>
+            </h3>
+            <div class="grid-3">
+              <div class="field"><label for="inpStartSec">起始秒数 (s)</label><input type="number" id="inpStartSec" step="0.5" min="0" placeholder="如 48" /></div>
+              <div class="field"><label for="inpEndSec">结束秒数 (s)</label><input type="number" id="inpEndSec" step="0.5" min="1" placeholder="如 64" /></div>
+              <div class="field"><label for="inpSrDelta">区间难度覆写</label><input type="text" id="inpSrDelta" placeholder="如 +0.8 或 7.2*" /></div>
+            </div>
+            <div class="grid-3">
+              <div class="field"><label for="inpMode">区间 Mode</label>
+                <select id="inpMode"><option value="">保持原模式</option><option value="RC">RC 纯单</option><option value="HB">HB 混条</option><option value="LN">LN 全长条</option></select>
+              </div>
+              <div class="field"><label for="inpStem">区间采音重心</label>
+                <select id="inpStem"><option value="">保持原采音</option><option value="drums">鼓点 Drums</option><option value="bass">贝斯 Bass</option><option value="vocals">人声 Vocals</option><option value="melody">旋律 Other</option></select>
+              </div>
+              <div class="field"><label for="inpSeed">新 Seed（留空随机）</label><input type="number" id="inpSeed" placeholder="留空抽新变体" /></div>
+            </div>
+            <div class="field"><label for="inpPatterns">区间键型覆写（可选，逗号分隔，如 Chordjacks, rc_jack）</label>
+              <input type="text" id="inpPatterns" placeholder="留空继承当前谱面键型" />
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">
+              <button type="button" id="runInpaintBtn" class="btn purple" disabled>仅重绘所选区间（生成新版本对比）</button>
+              <button type="button" id="auditionInpaintBtn" class="btn sm" disabled>跳至区间起点试听</button>
+              <button type="button" id="clearInpaintBtn" class="btn sm">清除选区</button>
+            </div>
           </div>
         </div>
       </div>
-    </div>
+    </section>
   </div>
-</div>
+</main>
 
 <script>
 const RC_PATTERN_CHIPS = [
@@ -789,6 +950,14 @@ const LN_PATTERN_CHIPS = [
   { val: "HS Density", label: "HS Density" },
 ];
 const JACK_KEYS = new Set(["rc_jack", "Jack", "Jacks", "Chordjacks", "Longjacks", "Minijacks", "Gluts"]);
+const LN_ONLY_KEYS = new Set(["ln_release", "ln_wall", "ln_inverse", "Release", "Shield", "Inverse"]);
+
+// Empirical cross-scale regression constants from the 9,231 zero-leak v3 corpus
+const MODE_REG = {
+  RC: { s2o: [0.8268, 0.3428], o2s: [1.1051, 0.2126], s2nps: [2.8448, -0.6544], rc2s: [0.4233, 2.1916], rc2o: [0.3481, 2.1751], lr: 0.008 },
+  HB: { s2o: [1.0659, -0.9913], o2s: [0.8618, 1.3102], s2nps: [2.4844, -1.2352], ln2s: [0.4336, 2.0615], ln2o: [0.4693, 1.1476], lr: 0.391 },
+  LN: { s2o: [1.3037, -2.7542], o2s: [0.6822, 2.6004], s2nps: [3.6571, -10.1958], ln2s: [0.3498, 3.0124], ln2o: [0.4542, 1.1919], lr: 0.962 },
+};
 
 const DAN_BASE = {
   intro: 0, intro1: 0, intro2: 0, intro3: 0,
@@ -802,6 +971,8 @@ const DAN_GREEK = { "α":"alpha","β":"beta","γ":"gamma","δ":"delta","ε":"eps
 const TIER_OFFSETS = { low: -0.4, midlow: -0.2, mid: 0, midhigh: 0.2, high: 0.4 };
 
 let sysInfo = null;
+let currentAnalysis = null;
+let confirmedRedlines = [];
 let currentResult = null;
 let sessionHistory = [];
 let selectedPatterns = new Set();
@@ -809,28 +980,35 @@ let laneGapManuallyEdited = false;
 let pollTimer = null;
 let jobStartTs = 0;
 let scrubbingMinimap = false;
+let draggingInpaint = false;
+let inpaintDragAnchorSec = null;
+let inpaintSelectMode = false;
+let metroAudioCtx = null;
+let metroTimer = null;
+let metroActive = false;
+let metroLastBeatIdx = -1;
 
 function $(id) { return document.getElementById(id); }
-
 function esc(str) {
   return String(str ?? "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+function getRadioVal(name) {
+  const el = document.querySelector(`input[name="${name}"]:checked`);
+  return el ? el.value : "";
+}
+function setRadioVal(name, val) {
+  const el = document.querySelector(`input[name="${name}"][value="${CSS.escape(String(val))}"]`);
+  if (el) el.checked = true;
 }
 
 function previewDanClient(raw) {
   const s = String(raw || "").trim();
   if (!s) return { empty: true, text: "自动 RC 段位" };
   if (/^(nan|[+-]?inf(inity)?)$/i.test(s)) return { err: true, text: "段位不能为 NaN / Inf" };
-  if (/^[+-]?\d+(\.\d+)?$/.test(s)) {
-    const v = Number(s);
-    return { ok: true, val: v, text: `→ RC 数值 ${v}` };
-  }
-  let work = s.toLowerCase();
-  let off = 0;
+  if (/^[+-]?\d+(\.\d+)?$/.test(s)) return { ok: true, val: Number(s), text: `→ RC 数值 ${Number(s)}` };
+  let work = s.toLowerCase(), off = 0;
   const m = work.match(/(?:^|[\s_-])(mid\s*[/-]\s*high|midhigh|mid\s*[/-]\s*low|midlow|high|low|mid)$/i);
   if (m) {
     off = TIER_OFFSETS[m[1].toLowerCase().replace(/[^a-z]+/g, "")] || 0;
@@ -850,28 +1028,127 @@ function previewDanClient(raw) {
   return { err: true, text: "请输入 2~18 或 Reform 2~10 / Alpha~Theta" };
 }
 
-function updateDanPreviews() {
-  const rcEl = $("rcDanPreview");
+function getEffectiveMode() {
+  const m = getRadioVal("mode_radio");
+  if (m) return m;
+  const sc = getRadioVal("diff_scale");
+  if (sc === "ln_dan") return "HB";
+  const lr = $("lnRatioInput").value !== "" ? Number($("lnRatioInput").value) : null;
+  if (lr != null && Number.isFinite(lr)) return lr <= 0.15 ? "RC" : (lr >= 0.90 ? "LN" : "HB");
+  return "RC";
+}
+
+function syncDifficultyScaleUI() {
+  const sc = getRadioVal("diff_scale");
+  $("diffInputRow").style.display = sc === "auto" ? "none" : "block";
+  $("srWrap").hidden = !(sc === "sunny" || sc === "osu");
+  $("rcDanWrap").hidden = sc !== "rc_dan";
+  $("lnDanWrap").hidden = sc !== "ln_dan";
+  $("srInputLabel").textContent = sc === "osu" ? "目标 osu! 星数（自动换算 Sunny SR）" : "目标 Sunny 星数（自动换算 osu! SR）";
+  updateCrossScaleAndWarnings();
+}
+
+function syncModeUI() {
+  const m = getRadioVal("mode_radio");
+  const showLr = m === "HB" || m === "LN" || $("lnRatioInput").value !== "";
+  $("lnRatioWrap").hidden = !showLr;
+  const reg = MODE_REG[m || "RC"];
+  $("lnRatioPriorTag").textContent = m ? `默认先验 ${(reg.lr * 100).toFixed(1)}%` : "自动";
+  updateCrossScaleAndWarnings();
+}
+
+function updateCrossScaleAndWarnings() {
+  const sc = getRadioVal("diff_scale");
+  const m = getEffectiveMode();
+  const reg = MODE_REG[m] || MODE_REG.RC;
+  const warns = [];
+
+  if (sc === "sunny" || sc === "osu") {
+    const v = Number($("srInput").value);
+    if (Number.isFinite(v) && v > 0.5) {
+      const sun = sc === "sunny" ? v : (reg.o2s[0] * v + reg.o2s[1]);
+      const osu = sc === "osu" ? v : (reg.s2o[0] * v + reg.s2o[1]);
+      const nps = Math.max(3, reg.s2nps[0] * sun + reg.s2nps[1]);
+      $("srCrossHint").textContent = sc === "sunny"
+        ? `≈ osu! ${osu.toFixed(1)}* · ~${nps.toFixed(1)} NPS`
+        : `≈ Sunny ${sun.toFixed(1)}* · ~${nps.toFixed(1)} NPS`;
+    } else {
+      $("srCrossHint").textContent = "";
+    }
+  }
+
   const rcInfo = previewDanClient($("rcDanInput").value);
-  rcEl.textContent = rcInfo.text;
-  rcEl.className = "dan-preview" + (rcInfo.ok ? " ok" : rcInfo.err ? " err" : "");
+  const rcEl = $("rcDanPreview");
+  $("rcDanInput").setAttribute("aria-invalid", rcInfo.err ? "true" : "false");
+  if (rcInfo.ok) {
+    const sun = reg.rc2s ? (reg.rc2s[0] * rcInfo.val + reg.rc2s[1]) : (0.42 * rcInfo.val + 2.2);
+    const osu = reg.rc2o ? (reg.rc2o[0] * rcInfo.val + reg.rc2o[1]) : (0.35 * rcInfo.val + 2.1);
+    rcEl.textContent = `${rcInfo.text} → 预期 Sunny ~${sun.toFixed(1)}* / osu! ~${osu.toFixed(1)}*`;
+    rcEl.className = "dan-preview ok";
+  } else {
+    rcEl.textContent = rcInfo.text;
+    rcEl.className = "dan-preview" + (rcInfo.err ? " err" : "");
+  }
 
   const lnEl = $("lnDanPreview");
   const lnRaw = $("lnDanInput").value.trim();
   if (!lnRaw) {
-    lnEl.textContent = "自动 LN 段位（独立标尺 1~18）";
+    lnEl.textContent = "原生 1.0× 人类上限 16.5（HB 主力加强段 10~13）";
     lnEl.className = "dan-preview";
+    $("lnDanInput").setAttribute("aria-invalid", "false");
   } else {
     const v = Number(lnRaw);
-    if (!Number.isFinite(v) || v < 1 || v > 18) {
-      lnEl.textContent = "LN 段位需在 1 ~ 18 之间";
+    if (!Number.isFinite(v) || v < 1 || v > 16.5) {
+      lnEl.textContent = "原生 1.0× LN 段位需在 1 ~ 16.5 之间（更高通常为 1.5x DT 倍速）";
       lnEl.className = "dan-preview err";
+      $("lnDanInput").setAttribute("aria-invalid", "true");
     } else {
-      const zone = (v >= 10 && v <= 14.5) ? "（HB 核心加强段）" : "";
-      lnEl.textContent = `→ LN ${v}${zone}`;
+      const mLn = m === "LN" ? MODE_REG.LN : MODE_REG.HB;
+      const sun = mLn.ln2s[0] * v + mLn.ln2s[1];
+      const osu = mLn.ln2o[0] * v + mLn.ln2o[1];
+      const zone = (v >= 10 && v <= 13) ? " · HB主力甜蜜区" : "";
+      lnEl.textContent = `→ LN ${v}${zone} · 预期 Sunny ~${sun.toFixed(1)}* / osu! ~${osu.toFixed(1)}*`;
       lnEl.className = "dan-preview ok";
+      $("lnDanInput").setAttribute("aria-invalid", "false");
     }
   }
+
+  // Real-time Contradiction Guard
+  const explicitMode = getRadioVal("mode_radio");
+  const lrVal = $("lnRatioInput").value !== "" ? Number($("lnRatioInput").value) : null;
+  const hasLnChip = Array.from(selectedPatterns).some(p => LN_ONLY_KEYS.has(p));
+  if (explicitMode === "RC") {
+    if (sc === "ln_dan" && lnRaw) warns.push("模式为 RC（纯单），但主标尺选了 LN 段位 — 建议将模式切为 HB 或 LN。");
+    if (lrVal != null && lrVal > 0.15) warns.push(`模式为 RC，但 LN 占比为 ${(lrVal * 100).toFixed(0)}%（>15% 属 HB 混条）。`);
+    if (hasLnChip) warns.push("模式为 RC，但选中了 LN 专属键型（Release / Wall / Inverse）。");
+  }
+  if (explicitMode === "LN" && lrVal != null && lrVal < 0.70) {
+    warns.push(`模式为 LN（全长条），但 LN 占比仅设 ${(lrVal * 100).toFixed(0)}%，建议切为 HB 或提高至 ≥90%。`);
+  }
+  if ($("forbidLnCheck").checked && (explicitMode === "HB" || explicitMode === "LN")) {
+    warns.push("勾选了「纯单零长条保证」，与 HB/LN 模式冲突！将强制禁止产生任何长条。");
+  }
+  const wb = $("warnBanner");
+  if (warns.length) {
+    wb.innerHTML = `<strong>⚠ 参数冲突提示（避免 OOD 条件打架）：</strong><ul>${warns.map(w => `<li>${esc(w)}</li>`).join("")}</ul>`;
+    wb.classList.add("show");
+  } else {
+    wb.innerHTML = "";
+    wb.classList.remove("show");
+  }
+}
+
+function updateSunnyRelBadge() {
+  const ids = ["relJ", "relX", "relP", "relA", "relR"];
+  let active = 0;
+  ids.forEach(id => {
+    const v = Number($(id).value);
+    const pct = Math.round(v * 100);
+    $(id + "Tag").textContent = (pct > 0 ? "+" : "") + pct + "%";
+    if (Math.abs(v) > 0.01) active++;
+  });
+  $("sunnyAxisBadge").textContent = active ? `已微调 ${active} 轴` : "默认平衡";
+  $("sunnyAxisBadge").className = active ? "pill v3 sum-right" : "pill sum-right";
 }
 
 function updateAdvFilterCount() {
@@ -893,44 +1170,15 @@ function syncModelAwareUI() {
   const isV3 = ck ? Boolean(ck.is_v3) : true;
   const isV2 = ck ? Boolean(ck.is_v2) : true;
   const arch = $("archBadge");
-  if (isV3) {
-    arch.textContent = "V3 48-tick Metrical LNN";
-    arch.className = "pill v3";
-  } else if (isV2) {
-    arch.textContent = "V2 连续时间 LNN · Hawkes";
-    arch.className = "pill v2";
-  } else {
-    arch.textContent = "V1 离散 Onset + CfC";
-    arch.className = "pill v1";
-  }
-
+  arch.textContent = isV3 ? "V3 48-tick Metrical LNN" : (isV2 ? "V2 连续时间 LNN" : "V1 离散 Onset");
+  arch.className = "pill " + (isV3 ? "v3" : isV2 ? "v2" : "v1");
   const sm = $("samplingModeBadge");
-  sm.textContent = isV3 ? "V3 Metrical + Autoguidance" : (isV2 ? "V2 连续采样" : "V1 Onset 采样");
+  sm.textContent = isV3 ? "V3 Dual + 48-tick" : (isV2 ? "V2 连续采样" : "V1 Onset");
   sm.className = "pill " + (isV3 ? "v3" : isV2 ? "v2" : "v1");
-
   $("v2SamplingBox").classList.toggle("mode-highlight", isV2 || isV3);
   $("v2SamplingBox").classList.toggle("mode-dim", !(isV2 || isV3));
   $("v1SamplingBox").classList.toggle("mode-dim", isV2 || isV3);
   $("emptyVetoWrap").classList.toggle("mode-dim", isV2 || isV3);
-}
-
-function syncTimingUI() {
-  const mode = $("timingSelect").value;
-  const isManual = mode === "manual";
-  $("bpmField").style.opacity = (isManual || $("bpmInput").value !== "") ? "1" : "0.78";
-  $("bpmInput").placeholder = isManual ? "必填 (如 180)" : "留空自动";
-}
-
-function syncStripSvUI() {
-  const strip = $("stripModelSvCheck").checked;
-  $("svSelect").disabled = strip;
-}
-
-function syncSunnyAxesUI() {
-  const on = $("enableSunnyAxes").checked;
-  ["axJ", "axX", "axP", "axA", "axR"].forEach(id => { $(id).disabled = !on; });
-  $("sunnyAxisBadge").textContent = on ? "自定义五轴覆盖" : "默认跟随星数/键型";
-  $("sunnyAxisBadge").className = on ? "pill v3 sum-right" : "pill sum-right";
 }
 
 function syncLaneGapAuto() {
@@ -944,15 +1192,20 @@ function initChips() {
     const root = $(containerId);
     root.innerHTML = "";
     items.forEach(it => {
-      const el = document.createElement("span");
+      const el = document.createElement("button");
+      el.type = "button";
       el.className = "chip";
       el.dataset.val = it.val;
+      el.setAttribute("aria-pressed", "false");
       el.textContent = it.label;
       el.onclick = () => {
         if (selectedPatterns.has(it.val)) selectedPatterns.delete(it.val);
         else selectedPatterns.add(it.val);
-        el.classList.toggle("active", selectedPatterns.has(it.val));
+        const on = selectedPatterns.has(it.val);
+        el.classList.toggle("active", on);
+        el.setAttribute("aria-pressed", String(on));
         syncLaneGapAuto();
+        updateCrossScaleAndWarnings();
       };
       root.appendChild(el);
     });
@@ -964,120 +1217,341 @@ function initChips() {
 
 function syncChipUI() {
   document.querySelectorAll("#rcChips .chip, #hybridChips .chip, #lnChips .chip").forEach(el => {
-    el.classList.toggle("active", selectedPatterns.has(el.dataset.val));
+    const on = selectedPatterns.has(el.dataset.val);
+    el.classList.toggle("active", on);
+    el.setAttribute("aria-pressed", String(on));
   });
   syncLaneGapAuto();
+  updateCrossScaleAndWarnings();
   updateAdvFilterCount();
 }
 
+function applyPreset(name) {
+  $("presetRow").querySelectorAll(".chip").forEach(ch => {
+    const on = ch.dataset.preset === name;
+    ch.classList.toggle("active", on);
+    ch.setAttribute("aria-pressed", String(on));
+  });
+  selectedPatterns.clear();
+  $("srInput").value = ""; $("lnRatioInput").value = ""; $("rcDanInput").value = ""; $("lnDanInput").value = "";
+  $("svSelect").value = ""; $("npsInput").value = ""; $("chordInput").value = "";
+  $("forbidLnCheck").checked = false; $("forbidTripletsCheck").checked = false; $("maxChordSelect").value = "";
+  setRadioVal("diff_scale", "auto");
+  setRadioVal("mode_radio", "");
+  setRadioVal("stem_focus", "auto");
+
+  if (name === "js") {
+    setRadioVal("diff_scale", "sunny"); $("srInput").value = "6.2";
+    setRadioVal("mode_radio", "RC");
+    selectedPatterns.add("rc_stamina"); selectedPatterns.add("Jumpstream");
+  } else if (name === "cj") {
+    setRadioVal("diff_scale", "sunny"); $("srInput").value = "7.5";
+    setRadioVal("mode_radio", "RC");
+    setRadioVal("stem_focus", "drums");
+    selectedPatterns.add("rc_jack"); selectedPatterns.add("Chordjacks");
+  } else if (name === "delta_rc") {
+    setRadioVal("diff_scale", "rc_dan"); $("rcDanInput").value = "Delta";
+    setRadioVal("mode_radio", "RC");
+    selectedPatterns.add("rc_stamina"); selectedPatterns.add("rc_jack");
+  } else if (name === "hb12") {
+    setRadioVal("diff_scale", "ln_dan"); $("lnDanInput").value = "12";
+    setRadioVal("mode_radio", "HB"); $("lnRatioInput").value = "0.45";
+    selectedPatterns.add("hb_coordination"); selectedPatterns.add("ln_release");
+  } else if (name === "ln13") {
+    setRadioVal("diff_scale", "ln_dan"); $("lnDanInput").value = "13.5";
+    setRadioVal("mode_radio", "LN"); $("lnRatioInput").value = "0.95";
+    selectedPatterns.add("ln_wall"); selectedPatterns.add("ln_inverse");
+  } else if (name === "easy") {
+    setRadioVal("diff_scale", "sunny"); $("srInput").value = "4.2";
+    setRadioVal("mode_radio", "RC"); $("maxChordSelect").value = "2";
+    selectedPatterns.add("rc_stamina");
+  }
+  syncDifficultyScaleUI();
+  syncModeUI();
+  syncChipUI();
+}
+
+/* ---------- Step 1: Pre-Analysis, Energy Strip & Web Audio Metronome ---------- */
+async function runPreAnalysis() {
+  const file = $("audioFile").files[0];
+  const localPath = $("audioPathInput").value.trim();
+  if (!file && !localPath) {
+    setStatus("请先选择音频文件或填写本机音频路径再分析。", true);
+    return;
+  }
+  $("analysisBadge").textContent = "分析中...";
+  $("analysisBadge").className = "pill warn";
+  $("analyzeBtn").disabled = true;
+  $("analyzePathBtn").disabled = true;
+
+  const fd = new FormData();
+  if (file) fd.append("audio", file);
+  else fd.append("audio_path", localPath);
+  fd.append("timing_mode", $("timingSelect").value);
+  fd.append("lock_constant_bpm", $("lockConstBpmCheck").checked ? "true" : "false");
+
+  try {
+    const resp = await fetch("/api/analyze_audio", { method: "POST", body: fd });
+    const data = await resp.json();
+    if (!resp.ok) throw new Error(data.detail || "音频预分析失败");
+    currentAnalysis = data;
+    confirmedRedlines = (data.redlines || []).map(r => ({ t: Number(r.t), bpm: Number(r.bpm), meter: Number(r.meter || 4) }));
+    $("confirmedBpmInput").value = data.bpm_primary;
+    $("confirmedOffsetInput").value = Math.round(data.offset_ms || 0);
+    $("analysisPanel").classList.add("show");
+    $("preAudioPlayer").src = data.audio_url;
+    $("analysisBadge").textContent = `${data.bpm_primary} BPM · ${data.auto_sections.length} 段`;
+    $("analysisBadge").className = "pill good";
+    updateRedlineSummaryText();
+    drawStructureStrip();
+  } catch (err) {
+    $("analysisBadge").textContent = "分析失败";
+    $("analysisBadge").className = "pill bad";
+    setStatus("音频预分析失败: " + err.message, true);
+  } finally {
+    $("analyzeBtn").disabled = false;
+    $("analyzePathBtn").disabled = false;
+  }
+}
+
+function updateRedlineSummaryText() {
+  if (!currentAnalysis) return;
+  const bpm = Number($("confirmedBpmInput").value || currentAnalysis.bpm_primary);
+  const off = Number($("confirmedOffsetInput").value || 0);
+  if (confirmedRedlines.length > 0) {
+    const orig0 = confirmedRedlines[0].bpm || bpm;
+    const scale = orig0 > 0 ? (bpm / orig0) : 1.0;
+    const dt = off - confirmedRedlines[0].t;
+    confirmedRedlines = confirmedRedlines.map((r, i) => ({
+      t: i === 0 ? off : Math.max(0, Number((r.t + dt).toFixed(1))),
+      bpm: Number((r.bpm * scale).toFixed(2)),
+      meter: r.meter || 4,
+    }));
+  } else {
+    confirmedRedlines = [{ t: off, bpm, meter: 4 }];
+  }
+  const multiTxt = confirmedRedlines.length > 1
+    ? `多 BPM (${confirmedRedlines.length} 条红线: ${confirmedRedlines.slice(0, 4).map(r => r.bpm).join("→")})`
+    : `单红线恒定 ${confirmedRedlines[0].bpm} BPM`;
+  $("redlineSummary").textContent = `已锁定：${multiTxt} | Offset ${off}ms | 时长 ${currentAnalysis.duration_sec}s (${currentAnalysis.timing_source})`;
+}
+
+function drawStructureStrip() {
+  const cv = $("structureStrip");
+  if (!cv || !currentAnalysis) return;
+  const rect = cv.getBoundingClientRect();
+  const { ctx, w, h } = fitHiDpiCanvas(cv, rect.width || 450, rect.height || 64);
+  ctx.fillStyle = "#060911";
+  ctx.fillRect(0, 0, w, h);
+
+  const dur = Math.max(1, Number(currentAnalysis.duration_sec || 1));
+  const secs = currentAnalysis.auto_sections || [];
+  const palette = ["rgba(56,189,248,0.16)", "rgba(168,85,247,0.18)", "rgba(16,185,129,0.16)", "rgba(245,158,11,0.18)"];
+  secs.forEach((s, idx) => {
+    const x0 = (s.start_sec / dur) * w;
+    const x1 = (s.end_sec / dur) * w;
+    ctx.fillStyle = palette[idx % palette.length];
+    ctx.fillRect(x0, 0, Math.max(2, x1 - x0), h);
+    ctx.strokeStyle = "rgba(148,163,184,0.30)";
+    ctx.beginPath(); ctx.moveTo(x0, 0); ctx.lineTo(x0, h); ctx.stroke();
+    ctx.fillStyle = "#e2e8f0";
+    ctx.font = "10.5px sans-serif";
+    ctx.fillText(s.label, x0 + 4, 13);
+  });
+
+  const energy = currentAnalysis.energy_curve_1hz || [];
+  if (energy.length > 1) {
+    ctx.beginPath();
+    ctx.moveTo(0, h - 2);
+    energy.forEach((v, i) => {
+      const x = (i / Math.max(1, energy.length - 1)) * w;
+      const y = h - 4 - Math.min(1, v) * (h - 20);
+      ctx.lineTo(x, y);
+    });
+    ctx.lineTo(w, h - 2);
+    ctx.closePath();
+    ctx.fillStyle = "rgba(56, 189, 248, 0.32)";
+    ctx.fill();
+    ctx.strokeStyle = "#38bdf8";
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+  }
+
+  const curT = $("preAudioPlayer").currentTime || 0;
+  const cx = Math.max(0, Math.min(w, (curT / dur) * w));
+  ctx.strokeStyle = "#fde047"; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(cx, 0); ctx.lineTo(cx, h); ctx.stroke();
+}
+
+function playMetronomeClick(accent) {
+  if (!metroAudioCtx) {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    metroAudioCtx = new AC();
+  }
+  if (metroAudioCtx.state === "suspended") metroAudioCtx.resume();
+  const now = metroAudioCtx.currentTime;
+  const osc = metroAudioCtx.createOscillator();
+  const gain = metroAudioCtx.createGain();
+  osc.type = "triangle";
+  osc.frequency.setValueAtTime(accent ? 1320 : 880, now);
+  gain.gain.setValueAtTime(accent ? 0.24 : 0.14, now);
+  gain.gain.exponentialRampToValueAtTime(0.001, now + 0.045);
+  osc.connect(gain); gain.connect(metroAudioCtx.destination);
+  osc.start(now); osc.stop(now + 0.05);
+}
+
+function toggleMetronome() {
+  const player = $("preAudioPlayer");
+  if (!currentAnalysis || !player.src) return;
+  metroActive = !metroActive;
+  $("metroPlayBtn").setAttribute("aria-pressed", String(metroActive));
+  $("metroPlayBtn").textContent = metroActive ? "■ 停止节拍器" : "▶ 节拍器试听";
+  if (metroActive) {
+    metroLastBeatIdx = -1;
+    player.play().catch(() => {});
+    if (metroTimer) clearInterval(metroTimer);
+    metroTimer = setInterval(() => {
+      if (!metroActive || player.paused) return;
+      const tMs = player.currentTime * 1000.0;
+      const rls = confirmedRedlines.length ? confirmedRedlines : [{ t: 0, bpm: 140, meter: 4 }];
+      let active = rls[0];
+      for (const r of rls) { if (r.t <= tMs) active = r; else break; }
+      const bl = 60000.0 / Math.max(30, active.bpm || 140);
+      const beatIdx = Math.floor((tMs - active.t) / bl);
+      if (beatIdx >= 0 && beatIdx !== metroLastBeatIdx) {
+        metroLastBeatIdx = beatIdx;
+        playMetronomeClick(beatIdx % (active.meter || 4) === 0);
+      }
+      drawStructureStrip();
+    }, 12);
+  } else {
+    if (metroTimer) { clearInterval(metroTimer); metroTimer = null; }
+    player.pause();
+  }
+}
+
+/* ---------- Step 2: Rich Section Timeline Cards ---------- */
 function addSectionRow(preset = {}) {
   const list = $("sectionList");
-  const rows = list.querySelectorAll(".sec-row");
+  const rows = list.querySelectorAll(".sec-card");
   let defStart = 0;
   if (rows.length > 0) {
     const prevEnd = Number(rows[rows.length - 1].querySelector(".sec-end").value || 0);
     if (Number.isFinite(prevEnd) && prevEnd >= 0) defStart = prevEnd;
   }
   const startVal = preset.start_sec != null ? preset.start_sec : defStart;
-  const endVal = preset.end_sec != null ? preset.end_sec : (defStart + 30);
+  const endVal = preset.end_sec != null ? preset.end_sec : (defStart + 24);
+  const srText = preset.sr_or_dan != null
+    ? preset.sr_or_dan
+    : (preset.sr_delta != null && preset.sr_delta !== 0 ? (preset.sr_delta > 0 ? `+${preset.sr_delta}` : `${preset.sr_delta}`) : "");
 
-  const row = document.createElement("div");
-  row.className = "sec-row";
-  row.style.cssText = "display:grid;grid-template-columns:60px 60px 76px 1fr 28px;gap:5px;align-items:center";
-  row.innerHTML = `
-    <input type="number" class="sec-start" min="0" step="1" value="${startVal}" title="起始秒数" placeholder="起(s)" />
-    <input type="number" class="sec-end" min="1" step="1" value="${endVal}" title="结束秒数" placeholder="止(s)" />
-    <input type="text" class="sec-sr" value="${esc(preset.sr_or_dan || "")}" title="填星数如 6.5* 或段位如 Delta" placeholder="SR/段位" />
-    <input type="text" class="sec-pat" value="${esc(preset.patterns || "")}" title="键型如 Jumpstream, rc_jack, ln_release" placeholder="键型 (可选)" />
-    <button type="button" class="btn sm sec-del" title="删除段落" style="padding:5px 0;justify-content:center">×</button>
+  const card = document.createElement("div");
+  card.className = "sec-card";
+  card.innerHTML = `
+    <div class="sec-card-top">
+      <input type="text" class="sec-label" value="${esc(preset.label || `段落 ${rows.length + 1}`)}" aria-label="段落名称" placeholder="段落名" />
+      <input type="number" class="sec-start" min="0" step="0.5" value="${startVal}" aria-label="起始秒数" title="起始秒数" />
+      <input type="number" class="sec-end" min="0.5" step="0.5" value="${endVal}" aria-label="结束秒数" title="结束秒数" />
+      <input type="text" class="sec-sr" value="${esc(srText)}" aria-label="段落难度或偏移" title="如 +0.6 / -0.5 / 7.2* / Delta" placeholder="±偏移 或 7.0*" />
+      <button type="button" class="btn sm sec-del" aria-label="删除段落" style="padding:3px 0">×</button>
+    </div>
+    <div class="sec-card-bot">
+      <select class="sec-mode" aria-label="段落模式">
+        <option value="">模式:继承</option>
+        <option value="RC" ${preset.mode === "RC" ? "selected" : ""}>RC 纯单</option>
+        <option value="HB" ${preset.mode === "HB" ? "selected" : ""}>HB 混条</option>
+        <option value="LN" ${preset.mode === "LN" ? "selected" : ""}>LN 全长条</option>
+      </select>
+      <input type="number" class="sec-ln" step="0.05" min="0" max="1" value="${preset.ln_ratio ?? ""}" aria-label="段落LN占比" placeholder="LN比" />
+      <select class="sec-stem" aria-label="段落采音重心">
+        <option value="">采音:继承</option>
+        <option value="drums" ${preset.stem_hint === "drums" ? "selected" : ""}>鼓点</option>
+        <option value="bass" ${preset.stem_hint === "bass" ? "selected" : ""}>贝斯</option>
+        <option value="vocals" ${preset.stem_hint === "vocals" ? "selected" : ""}>人声</option>
+        <option value="melody" ${preset.stem_hint === "melody" ? "selected" : ""}>主旋律</option>
+      </select>
+      <input type="text" class="sec-pat" value="${esc(preset.patterns || "")}" aria-label="段落键型" placeholder="键型 (可选，如 Chordjacks)" />
+    </div>
   `;
-  row.querySelector(".sec-del").onclick = () => {
-    row.remove();
-    updateSectionCount();
-  };
-  list.appendChild(row);
+  card.querySelector(".sec-del").onclick = () => { card.remove(); updateSectionCount(); };
+  list.appendChild(card);
   updateSectionCount();
 }
 
 function updateSectionCount() {
-  const n = document.querySelectorAll("#sectionList .sec-row").length;
-  $("sectionCountBadge").textContent = n ? `${n} 段自定义` : "全曲统一";
-  $("sectionCountBadge").className = n ? "pill v1 sum-right" : "pill sum-right";
+  const n = document.querySelectorAll("#sectionList .sec-card").length;
+  $("sectionCountBadge").textContent = n ? `${n} 段 3D 编排` : "全曲统一";
+  $("sectionCountBadge").className = n ? "pill v3 sum-right" : "pill sum-right";
+}
+
+function importDetectedSections() {
+  if (!currentAnalysis || !currentAnalysis.auto_sections || !currentAnalysis.auto_sections.length) {
+    setStatus("请先在 Step 1 点击「分析红线/段落」以检测曲目结构。", true);
+    return;
+  }
+  $("sectionList").innerHTML = "";
+  currentAnalysis.auto_sections.forEach(s => addSectionRow(s));
+  $("sectionAdvDetails").open = true;
 }
 
 function collectSections() {
   const out = [];
-  document.querySelectorAll("#sectionList .sec-row").forEach(row => {
-    const t0 = Number(row.querySelector(".sec-start").value);
-    const t1 = Number(row.querySelector(".sec-end").value);
-    const srRaw = row.querySelector(".sec-sr").value.trim();
-    const patRaw = row.querySelector(".sec-pat").value.trim();
+  document.querySelectorAll("#sectionList .sec-card").forEach(card => {
+    const t0 = Number(card.querySelector(".sec-start").value);
+    const t1 = Number(card.querySelector(".sec-end").value);
     if (!Number.isFinite(t0) || !Number.isFinite(t1) || t1 <= t0) return;
     const item = { start_sec: t0, end_sec: t1 };
+    const srRaw = card.querySelector(".sec-sr").value.trim();
     if (srRaw) {
-      if (/^[+-]?\d+(\.\d+)?\*?$/.test(srRaw)) {
+      if (/^[+-]\d+(\.\d+)?$/.test(srRaw)) {
+        item.sr_delta = Number(srRaw);
+      } else if (/^\d+(\.\d+)?\*?$/.test(srRaw)) {
         item.star_rating = Number(srRaw.replace("*", ""));
+      } else if (/^ln\s*\d/i.test(srRaw)) {
+        item.ln_dan = Number(srRaw.replace(/^ln\s*/i, ""));
       } else {
         item.rc_dan = srRaw;
       }
     }
-    if (patRaw) item.patterns = patRaw;
+    const mode = card.querySelector(".sec-mode").value;
+    if (mode) item.mode = mode;
+    const lr = card.querySelector(".sec-ln").value;
+    if (lr !== "") item.ln_ratio = Number(lr);
+    const stem = card.querySelector(".sec-stem").value;
+    if (stem) item.stem_focus = stem;
+    const pat = card.querySelector(".sec-pat").value.trim();
+    if (pat) item.patterns = pat;
     out.push(item);
   });
   return out;
 }
 
-function applyPreset(name) {
-  $("presetRow").querySelectorAll(".chip").forEach(ch => ch.classList.toggle("active", ch.dataset.preset === name));
-  selectedPatterns.clear();
-  $("srInput").value = ""; $("modeSelect").value = ""; $("lnRatioInput").value = "";
-  $("rcDanInput").value = ""; $("lnDanInput").value = ""; $("svSelect").value = "";
-  $("npsInput").value = ""; $("chordInput").value = "";
-  if (name === "js") {
-    $("srInput").value = "5.5"; $("modeSelect").value = "RC"; $("lnRatioInput").value = "0.02";
-    selectedPatterns.add("rc_stamina"); selectedPatterns.add("Jumpstream");
-  } else if (name === "cj") {
-    $("srInput").value = "6.5"; $("modeSelect").value = "RC"; $("lnRatioInput").value = "0.02";
-    selectedPatterns.add("rc_jack"); selectedPatterns.add("Chordjacks");
-  } else if (name === "delta_rc") {
-    $("rcDanInput").value = "Delta"; $("modeSelect").value = "RC"; $("lnRatioInput").value = "0.02";
-    selectedPatterns.add("rc_stamina"); selectedPatterns.add("rc_jack");
-  } else if (name === "hb12") {
-    $("srInput").value = "7.2"; $("lnDanInput").value = "12"; $("modeSelect").value = "HB"; $("lnRatioInput").value = "0.45";
-    selectedPatterns.add("hb_coordination"); selectedPatterns.add("ln_release");
-  } else if (name === "ln13") {
-    $("srInput").value = "7.8"; $("lnDanInput").value = "13.5"; $("modeSelect").value = "LN"; $("lnRatioInput").value = "0.94";
-    selectedPatterns.add("ln_wall"); selectedPatterns.add("ln_inverse");
-  } else if (name === "easy") {
-    $("srInput").value = "4.0"; $("modeSelect").value = "RC"; $("lnRatioInput").value = "0.02";
-    selectedPatterns.add("rc_stamina");
-  }
-  updateDanPreviews();
-  syncChipUI();
-}
-
+/* ---------- Coverage Drawer & System Info ---------- */
 function renderCoverage(cov) {
   if (!cov) return;
+  $("covSplitBadge").textContent = `${(cov.sharded_total || 9231).toLocaleString()} 张唯一 4K 谱`;
   const srMax = Math.max(1, ...cov.star_rating.histogram.map(x => x.count));
   const srBars = cov.star_rating.histogram.map(x => `
-    <div class="bar-row"><span>SR ${esc(x.bucket)}</span><div class="bar-track"><div class="bar-fill" style="width:${(x.count/srMax*100).toFixed(1)}%"></div></div><span class="bar-val">${x.count}</span></div>
+    <div class="bar-row"><span>osu! ${esc(x.bucket)}</span><div class="bar-track"><div class="bar-fill" style="width:${(x.count/srMax*100).toFixed(1)}%"></div></div><span class="bar-val">${x.count}</span></div>
   `).join("");
-  const modeTotal = Math.max(1, Object.values(cov.mode_tags).reduce((a,b)=>a+b,0));
-  const modeBars = Object.entries(cov.mode_tags).map(([k,v]) => `
+  const modeTotal = Math.max(1, Object.values(cov.mode_tags).reduce((a, b) => a + b, 0));
+  const modeBars = Object.entries(cov.mode_tags).map(([k, v]) => `
     <div class="bar-row"><span>Mode ${esc(k)}</span><div class="bar-track"><div class="bar-fill" style="width:${(v/modeTotal*100).toFixed(1)}%"></div></div><span class="bar-val">${(v/modeTotal*100).toFixed(1)}%</span></div>
   `).join("");
   const notes = (cov.notes || []).map(n => `<li>${esc(n)}</li>`).join("");
   $("covContent").innerHTML = `
-    <div><strong>星数 SR 分布 (${cov.star_rating.min}* ~ ${cov.star_rating.max}*, 中位 ${cov.star_rating.p50}*)</strong>${srBars}</div>
-    <div><strong>模式分布与 v3 目标采样配比</strong>${modeBars}
-      <div class="muted" style="margin-top:8px">v3 训练目标采样：RC 45%（2~Theta- 倒U）: HB 45%（强化 LN10~14.5）: LN 10%（1~18 平缓右尾），4 层 Vibro 100% 剔除。</div>
+    <div><strong>osu! SR 分布 (${cov.star_rating.min}* ~ ${cov.star_rating.max}*, 中位 ${cov.star_rating.p50}*)</strong>${srBars}</div>
+    <div><strong>原始分布与 v3 目标采样配比</strong>${modeBars}
+      <div class="muted" style="margin-top:8px">训练实测倒U采样：RC 45.1% : HB 44.9%（LN 10~13 占 38%）: LN 10.0%（原生 1.0× 1~16.5），0% Vibro、0% 泄漏。</div>
     </div>
     <div>
-      <strong>覆盖范围与训练边界</strong>
+      <strong>覆盖范围与全曲上下文</strong>
       <div class="muted" style="margin-top:4px;line-height:1.65">
         BPM：p5=${cov.bpm.p5} / p50=${cov.bpm.p50} / p95=${cov.bpm.p95}<br>
         RC 段位：p5=${cov.dan_rc.p5} / p50=${cov.dan_rc.p50} / p95=${cov.dan_rc.p95} / max=${cov.dan_rc.max}<br>
-        v3 Ultra 完整上下文：360s (36,000 帧) / 5,000 事件，零中途截断
+        LN 段位：p5=${cov.dan_ln.p5} / p50=${cov.dan_ln.p50} / p95=${cov.dan_ln.p95} / max=${cov.dan_ln.max}<br>
+        全曲上下文：360s (36,000 帧) / 7,500 事件，零中途截断
       </div>
       <ul class="note-list">${notes}</ul>
     </div>
@@ -1089,8 +1563,8 @@ async function loadInfo() {
   const resp = await fetch("/api/info");
   sysInfo = await resp.json();
   $("gpuBadge").innerHTML = sysInfo.cuda_available
-    ? `<span class="dot"></span>${esc(sysInfo.gpu_name)}`
-    : `<span class="dot"></span>CPU 模式`;
+    ? `<span class="dot" aria-hidden="true"></span>${esc(sysInfo.gpu_name)}`
+    : `<span class="dot" aria-hidden="true"></span>CPU 模式`;
   $("gpuBadge").className = "pill" + (sysInfo.cuda_available ? " gpu" : "");
 
   const sel = $("ckptSelect");
@@ -1100,14 +1574,11 @@ async function loadInfo() {
     opt.value = c.label || c.name;
     const ep = c.epoch != null ? `Ep${c.epoch}` : "";
     const vl = c.best_val_loss != null ? `loss=${c.best_val_loss.toFixed(3)}` : "";
-    const va = c.extra && c.extra.val_lane_acc != null ? `acc=${(c.extra.val_lane_acc*100).toFixed(1)}%` : "";
     const vt = c.is_v3 ? "V3" : (c.is_v2 ? "V2" : "V1");
-    opt.textContent = `[${vt}] ${opt.value} (${[ep, vl, va].filter(Boolean).join(" | ")})`;
+    opt.textContent = `[${vt}] ${opt.value} (${[ep, vl].filter(Boolean).join(" | ")})`;
     sel.appendChild(opt);
   });
-  if (prevSel && Array.from(sel.options).some(o => o.value === prevSel)) {
-    sel.value = prevSel;
-  }
+  if (prevSel && Array.from(sel.options).some(o => o.value === prevSel)) sel.value = prevSel;
   if (!sel.options.length) {
     const opt = document.createElement("option");
     opt.value = ""; opt.textContent = "未找到模型权重 (.pt)";
@@ -1115,16 +1586,15 @@ async function loadInfo() {
   }
   syncModelAwareUI();
   if (!sysInfo.mma_available) {
-    $("runMmaCheck").checked = false;
-    $("runMmaCheck").disabled = true;
-    $("mmaAvailHint").textContent = "（未检测到 MMA，已自动跳过）";
+    $("runMmaCheck").checked = false; $("runMmaCheck").disabled = true;
+    $("mmaAvailHint").textContent = "（未检测到 MMA，已跳过）";
   } else {
-    $("runMmaCheck").disabled = false;
-    $("mmaAvailHint").textContent = "";
+    $("runMmaCheck").disabled = false; $("mmaAvailHint").textContent = "";
   }
   renderCoverage(sysInfo.dataset_coverage);
 }
 
+/* ---------- Generation & Section Inpainting Submission ---------- */
 const STAGE_INDEX = { audio_features: 0, loading_model: 1, timing: 1, generating: 2, packaging: 3, mma: 3 };
 function updateStepper(stage, doneAll = false) {
   const sp = $("stepper");
@@ -1136,7 +1606,6 @@ function updateStepper(stage, doneAll = false) {
     el.classList.toggle("active", !doneAll && idx === cur);
   });
 }
-
 function setStatus(msg, isError = false, elapsedText = "") {
   const box = $("statusBox");
   $("statusMsg").textContent = msg;
@@ -1149,14 +1618,10 @@ function parseFilenameHint(filename) {
   if (!stem) return;
   const parts = stem.split(" - ");
   if (parts.length >= 2) {
-    $("artistInput").placeholder = parts[0].trim();
-    $("titleInput").placeholder = parts.slice(1).join(" - ").trim();
-    if ($("artistInput").value === "Unknown" || !$("artistInput").value.trim()) {
-      $("artistInput").value = parts[0].trim();
-    }
+    if ($("artistInput").value === "Unknown" || !$("artistInput").value.trim()) $("artistInput").value = parts[0].trim();
     if (!$("titleInput").value.trim()) $("titleInput").value = parts.slice(1).join(" - ").trim();
-  } else {
-    $("titleInput").placeholder = stem;
+  } else if (!$("titleInput").value.trim()) {
+    $("titleInput").value = stem;
   }
   $("metaSummary").textContent = stem.slice(0, 24);
 }
@@ -1164,47 +1629,47 @@ function parseFilenameHint(filename) {
 function setChosenFile(file) {
   if (!file) {
     $("audioFile").value = "";
-    $("fileLabel").textContent = "点击选择或拖拽音频文件 (.mp3 / .ogg / .wav / .flac)";
+    $("fileLabel").textContent = "点击选择或拖拽音频 (.mp3 / .ogg / .wav / .flac)";
     $("selectedFilePill").classList.remove("show");
+    $("analysisPanel").classList.remove("show");
+    currentAnalysis = null; confirmedRedlines = [];
+    $("analysisBadge").textContent = "未分析"; $("analysisBadge").className = "pill";
     return;
   }
   const mb = (file.size / (1024 * 1024)).toFixed(2);
-  $("fileLabel").textContent = "已就绪，点击可更换音频文件";
+  $("fileLabel").textContent = "已就绪，点击可更换音频";
   $("selectedFileName").textContent = `${file.name} (${mb} MB)`;
   $("selectedFilePill").classList.add("show");
   parseFilenameHint(file.name);
+  runPreAnalysis();
 }
 
-async function startGenerate() {
+async function startGenerate(ev) {
+  if (ev) ev.preventDefault();
   const file = $("audioFile").files[0];
   const localPath = $("audioPathInput").value.trim();
-  if (!file && !localPath) {
+  if (!file && !localPath && !currentAnalysis) {
     setStatus("请先选择音频文件或填写本机音频路径。", true);
     return;
   }
-  const rcCheck = previewDanClient($("rcDanInput").value);
-  if (rcCheck.err) {
-    setStatus(rcCheck.text, true);
-    $("rcDanInput").focus();
-    return;
+  const diffScale = getRadioVal("diff_scale");
+  if (diffScale === "rc_dan") {
+    const rcCheck = previewDanClient($("rcDanInput").value);
+    if (rcCheck.err) { setStatus(rcCheck.text, true); $("rcDanInput").focus(); return; }
+  }
+  if (diffScale === "ln_dan" && $("lnDanInput").value.trim()) {
+    const v = Number($("lnDanInput").value);
+    if (!Number.isFinite(v) || v < 1 || v > 16.5) {
+      setStatus("原生 1.0× LN 段位需在 1 ~ 16.5 之间。", true); $("lnDanInput").focus(); return;
+    }
   }
 
-  const patterns = Array.from(selectedPatterns);
-  const traits = Array.from(document.querySelectorAll(".trait-cb:checked")).map(cb => cb.value);
-  const sections = collectSections();
   const stripModelSv = $("stripModelSvCheck").checked;
-  const lockConst = $("lockConstBpmCheck").checked;
-
-  let sunnyAxes = null;
-  if ($("enableSunnyAxes").checked) {
-    sunnyAxes = {
-      J: Number($("axJ").value),
-      X: Number($("axX").value),
-      P: Number($("axP").value),
-      A: Number($("axA").value),
-      R: Number($("axR").value),
-    };
-  }
+  const sunnyRel = {
+    J: Number($("relJ").value), X: Number($("relX").value),
+    P: Number($("relP").value), A: Number($("relA").value), R: Number($("relR").value),
+  };
+  const hasSunnyRel = Object.values(sunnyRel).some(v => Math.abs(v) > 0.01);
 
   const params = {
     checkpoint: $("ckptSelect").value || null,
@@ -1212,33 +1677,41 @@ async function startGenerate() {
     title: $("titleInput").value.trim() || null,
     artist: $("artistInput").value.trim() || "Unknown",
     version: $("versionInput").value.trim() || null,
-    star_rating: $("srInput").value ? Number($("srInput").value) : null,
-    mode: $("modeSelect").value || null,
+    star_rating: (diffScale === "sunny" || diffScale === "osu") && $("srInput").value ? Number($("srInput").value) : null,
+    sr_scale: diffScale === "osu" ? "osu" : "sunny",
+    rc_dan: diffScale === "rc_dan" ? ($("rcDanInput").value.trim() || null) : null,
+    ln_dan: diffScale === "ln_dan" && $("lnDanInput").value !== "" ? Number($("lnDanInput").value) : null,
+    mode: getRadioVal("mode_radio") || null,
     ln_ratio: $("lnRatioInput").value !== "" ? Number($("lnRatioInput").value) : null,
-    rc_dan: $("rcDanInput").value.trim() || null,
-    ln_dan: $("lnDanInput").value !== "" ? Number($("lnDanInput").value) : null,
-    sunny_axes: sunnyAxes,
+    stem_focus: getRadioVal("stem_focus") === "auto" ? null : getRadioVal("stem_focus"),
+    sunny_rel: hasSunnyRel ? sunnyRel : null,
+    patterns: Array.from(selectedPatterns),
+    sections: collectSections(),
+    traits: Array.from(document.querySelectorAll(".trait-cb:checked")).map(cb => cb.value),
+    forbid_triplets: $("forbidTripletsCheck").checked,
+    forbid_ln: $("forbidLnCheck").checked,
+    max_chord_size: $("maxChordSelect").value ? Number($("maxChordSelect").value) : null,
     sv_mode: stripModelSv ? "none" : ($("svSelect").value || null),
     strip_model_sv: stripModelSv,
     disable_sv: stripModelSv,
     export_sv: !stripModelSv && Boolean($("svSelect").value && $("svSelect").value !== "none"),
-    lock_constant_bpm: lockConst,
+    lock_constant_bpm: $("lockConstBpmCheck").checked,
     nps: $("npsInput").value !== "" ? Number($("npsInput").value) : null,
     chord_density: $("chordInput").value !== "" ? Number($("chordInput").value) : null,
-    patterns,
-    sections,
-    traits,
     timing_mode: $("timingSelect").value,
-    bpm: $("bpmInput").value !== "" ? Number($("bpmInput").value) : null,
-    offset_ms: Number($("offsetInput").value || 0),
+    confirmed_redlines: confirmedRedlines.length ? confirmedRedlines : null,
+    bpm: confirmedRedlines.length ? null : ($("confirmedBpmInput").value ? Number($("confirmedBpmInput").value) : null),
+    offset_ms: Number($("confirmedOffsetInput").value || 0),
     snap_divisor: Number($("snapSelect").value),
+    anti_bullet_mode: $("antiBulletModeSelect").value,
     min_same_lane_gap_ms: $("minSameLaneGapInput").value !== "" ? Number($("minSameLaneGapInput").value) : 90,
-    min_event_gap_ms: $("minEventGapInput").value !== "" ? Number($("minEventGapInput").value) : 48,
+    min_event_gap_ms: $("minEventGapInput").value !== "" ? Number($("minEventGapInput").value) : 25,
     onset_mode: $("onsetModeSelect").value,
     onset_threshold: Number($("onsetInput").value || 0.50),
-    temperature: Number($("tempInput").value || 0.9),
-    time_temperature: $("timeTempInput").value !== "" ? Number($("timeTempInput").value) : 0.5,
-    cfg_scale: $("cfgScaleInput").value !== "" ? Number($("cfgScaleInput").value) : 1.5,
+    temperature: Number($("tempSlider").value || 0.9),
+    time_temperature: Number($("timeTempInput").value || 0.5),
+    cfg_scale: Number($("cfgScaleInput").value || 1.5),
+    style_cfg_scale: Number($("styleCfgScaleInput").value || 1.25),
     guidance_mode: $("guidanceSelect").value,
     rerank_n: Number($("rerankSelect").value || 1),
     debias_strength: $("debiasInput").value !== "" ? Number($("debiasInput").value) : 1.0,
@@ -1248,11 +1721,13 @@ async function startGenerate() {
   };
 
   const fd = new FormData();
-  if (file) fd.append("audio", file);
-  if (localPath) fd.append("audio_path", localPath);
+  if (currentAnalysis && currentAnalysis.analysis_id) fd.append("analysis_id", currentAnalysis.analysis_id);
+  else if (file) fd.append("audio", file);
+  else if (localPath) fd.append("audio_path", localPath);
   fd.append("params_json", JSON.stringify(params));
 
   $("genBtn").disabled = true;
+  $("runInpaintBtn").disabled = true;
   jobStartTs = performance.now();
   updateStepper("audio_features", false);
   setStatus("正在提交生成任务...", false, "0.0s");
@@ -1267,6 +1742,51 @@ async function startGenerate() {
   }
 }
 
+async function startInpaint() {
+  if (!currentResult) return;
+  const t0 = Number($("inpStartSec").value);
+  const t1 = Number($("inpEndSec").value);
+  if (!Number.isFinite(t0) || !Number.isFinite(t1) || t1 <= t0 + 0.25) {
+    setStatus("请在 Minimap 上 Shift+拖动框选，或输入合法的局部重绘起止秒数（长度 > 0.25s）。", true);
+    return;
+  }
+  const ov = {
+    mode: $("inpMode").value || null,
+    stem_focus: $("inpStem").value || null,
+    patterns: $("inpPatterns").value.trim() || null,
+    seed: $("inpSeed").value !== "" ? Number($("inpSeed").value) : null,
+    forbid_triplets: $("forbidTripletsCheck").checked,
+    forbid_ln: $("forbidLnCheck").checked,
+    max_chord_size: $("maxChordSelect").value ? Number($("maxChordSelect").value) : null,
+  };
+  const srRaw = $("inpSrDelta").value.trim();
+  if (srRaw) {
+    if (/^[+-]\d+(\.\d+)?$/.test(srRaw)) ov.sr_delta = Number(srRaw);
+    else if (/^\d+(\.\d+)?\*?$/.test(srRaw)) ov.star_rating = Number(srRaw.replace("*", ""));
+    else ov.rc_dan = srRaw;
+  }
+
+  $("genBtn").disabled = true;
+  $("runInpaintBtn").disabled = true;
+  jobStartTs = performance.now();
+  updateStepper("generating", false);
+  setStatus(`正在提交区间局部重绘 (${t0.toFixed(1)}s ~ ${t1.toFixed(1)}s)...`, false, "0.0s");
+  try {
+    const res = await fetch("/api/inpaint", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ source_job_id: currentResult.job_id, start_sec: t0, end_sec: t1, override_params: ov }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || "局部重绘提交失败");
+    pollJob(data.job_id);
+  } catch (err) {
+    $("genBtn").disabled = false;
+    $("runInpaintBtn").disabled = false;
+    setStatus("局部重绘失败: " + err.message, true);
+  }
+}
+
 function pollJob(jobId) {
   if (pollTimer) clearInterval(pollTimer);
   const check = async () => {
@@ -1277,14 +1797,18 @@ function pollJob(jobId) {
       if (j.status === "done") {
         clearInterval(pollTimer); pollTimer = null;
         $("genBtn").disabled = false;
+        $("runInpaintBtn").disabled = false;
+        $("auditionInpaintBtn").disabled = false;
         updateStepper("mma", true);
-        setStatus(`生成完成！推理耗时 ${j.result.infer_sec}s`, false, `总计 ${j.result.total_sec}s`);
+        const isInp = Boolean(j.result.inpaint_range);
+        setStatus(`${isInp ? "局部重绘完成" : "生成完成"}！推理耗时 ${j.result.infer_sec}s`, false, `总计 ${j.result.total_sec}s`);
         addToHistory(j.result);
         renderResult(j.result);
       } else if (j.status === "error") {
         clearInterval(pollTimer); pollTimer = null;
         $("genBtn").disabled = false;
-        setStatus("生成出错: " + (j.error || j.message), true, sec);
+        $("runInpaintBtn").disabled = !currentResult;
+        setStatus("执行出错: " + (j.error || j.message), true, sec);
       } else {
         updateStepper(j.stage, false);
         setStatus(j.message || j.stage, false, sec);
@@ -1296,51 +1820,44 @@ function pollJob(jobId) {
     }
   };
   check();
-  pollTimer = setInterval(check, 550);
+  pollTimer = setInterval(check, 500);
 }
 
+/* ---------- History & Rendering ---------- */
 function addToHistory(res) {
   sessionHistory.unshift(res);
-  if (sessionHistory.length > 8) sessionHistory.length = 8;
+  if (sessionHistory.length > 10) sessionHistory.length = 10;
   renderHistoryTabs(res.job_id);
 }
 
 function renderHistoryTabs(activeJobId) {
-  const strip = $("historyStrip");
-  const tabs = $("historyTabs");
-  if (!sessionHistory.length) {
-    strip.classList.remove("show");
-    return;
-  }
+  const strip = $("historyStrip"), tabs = $("historyTabs");
+  if (!sessionHistory.length) { strip.classList.remove("show"); return; }
   strip.classList.add("show");
   tabs.innerHTML = "";
   sessionHistory.forEach((item, idx) => {
     const btn = document.createElement("button");
     btn.type = "button";
-    btn.className = "hist-tab" + (item.job_id === activeJobId ? " active" : "");
+    btn.role = "tab";
+    btn.className = "hist-tab";
+    btn.setAttribute("aria-selected", String(item.job_id === activeJobId));
     const ck = item.checkpoint || {};
-    const ver = ck.is_v3 ? "V3" : (ck.is_v2 ? "V2" : "V1");
+    const ver = item.inpaint_range ? `重绘 ${item.inpaint_range[0]}-${item.inpaint_range[1]}s` : (ck.is_v3 ? "V3" : (ck.is_v2 ? "V2" : "V1"));
     const srTag = item.stats && item.stats.sunny ? ` · ${item.stats.sunny.star_rating}*` : "";
     btn.textContent = `#${sessionHistory.length - idx} [${ver}] ${item.stats.total_notes}物量${srTag}`;
-    btn.onclick = () => {
-      renderResult(item);
-      renderHistoryTabs(item.job_id);
-    };
+    btn.onclick = () => { renderResult(item); renderHistoryTabs(item.job_id); };
     tabs.appendChild(btn);
   });
 }
 
 function renderSunnyDiagnostics(s) {
   const card = $("sunnyDiagCard");
-  if (!s.sunny && !s.playability) {
-    card.style.display = "none";
-    return;
-  }
-  card.style.display = "block";
+  if (!s.sunny && !s.playability) { card.hidden = true; return; }
+  card.hidden = false;
   const feas = (s.playability && s.playability.feasibility) || {};
   const typ = (s.playability && s.playability.typicality) || {};
   const passAll = Boolean(feas.pass_all);
-  $("feasBadge").textContent = passAll ? "Feasibility 全红线 PASS" : "存在红线告警（见下方）";
+  $("feasBadge").textContent = passAll ? "Feasibility 全红线 PASS" : "存在红线告警";
   $("feasBadge").className = "pill " + (passAll ? "good" : "warn");
 
   const mkPill = (label, val, ok) => `<span class="pill ${ok ? "good" : "bad"}">${esc(label)}: ${esc(val)}</span>`;
@@ -1354,29 +1871,15 @@ function renderSunnyDiagnostics(s) {
   $("feasPills").innerHTML = pills.join("");
 
   const ax = (s.sunny && s.sunny.axes) || {};
-  const axList = [
-    ["纵连 J", ax.J ?? 0, 45],
-    ["交互 X", ax.X ?? 0, 15],
-    ["密度 P", ax.P ?? 0, 35],
-    ["错位 A", ax.A ?? 0, 1.0],
-    ["放条 R", ax.R ?? 0, 5.5],
-    ["曲折 T", ax.T ?? 0, 0.35],
-  ];
-  const leftHtml = axList.map(([k, v, mx]) => `
-    <div class="bar-row"><span>${esc(k)}</span><div class="bar-track"><div class="bar-fill" style="width:${Math.min(100, (v/mx)*100).toFixed(1)}%"></div></div><span class="bar-val">${Number(v).toFixed(2)}</span></div>
-  `).join("");
-
+  const axList = [["纵连 J", ax.J ?? 0, 45], ["交互 X", ax.X ?? 0, 15], ["密度 P", ax.P ?? 0, 35], ["错位 A", ax.A ?? 0, 1.0], ["放条 R", ax.R ?? 0, 5.5], ["曲折 T", ax.T ?? 0, 0.35]];
+  const leftHtml = axList.map(([k, v, mx]) => `<div class="bar-row"><span>${esc(k)}</span><div class="bar-track"><div class="bar-fill" style="width:${Math.min(100,(v/mx)*100).toFixed(1)}%"></div></div><span class="bar-val">${Number(v).toFixed(2)}</span></div>`).join("");
   const bandRows = [
     ["4-gram 熵带", typ.gram4_entropy_band_score, typ.gram4_entropy != null ? Number(typ.gram4_entropy).toFixed(2) : "-"],
     ["2小节呼应带", typ.reciprocity_band_score, typ.reciprocity != null ? Number(typ.reciprocity).toFixed(2) : "-"],
     ["Interlude多样", typ.variety_band_score, typ.interlude_variety != null ? Number(typ.interlude_variety).toFixed(2) : "-"],
     ["左右手失衡", typ.hand_imbalance != null ? Math.max(0, 1 - typ.hand_imbalance / 0.04) : null, typ.hand_imbalance != null ? `${(typ.hand_imbalance*100).toFixed(2)}%` : "-"],
   ];
-  const rightHtml = bandRows.map(([k, sc, raw]) => {
-    const pct = sc != null ? Math.max(0, Math.min(100, sc * 100)).toFixed(0) : 0;
-    return `<div class="bar-row"><span>${esc(k)}</span><div class="bar-track"><div class="bar-fill" style="width:${pct}%"></div></div><span class="bar-val">${esc(raw)}</span></div>`;
-  }).join("");
-
+  const rightHtml = bandRows.map(([k, sc, raw]) => `<div class="bar-row"><span>${esc(k)}</span><div class="bar-track"><div class="bar-fill" style="width:${sc!=null?Math.max(0,Math.min(100,sc*100)).toFixed(0):0}%"></div></div><span class="bar-val">${esc(raw)}</span></div>`).join("");
   $("sunnyDiagBody").innerHTML = `<div>${leftHtml}</div><div>${rightHtml}</div>`;
 }
 
@@ -1386,13 +1889,13 @@ function renderResult(res) {
   const ck = res.checkpoint || {};
   const ckTag = ck.is_v3 ? "V3" : (ck.is_v2 ? "V2" : "V1");
   const svTag = res.strip_model_sv ? " · SV已清除" : "";
-  $("timingBadge").textContent = `${ckTag} · ${res.timing_source}${svTag}${res.feature_cached ? " · 缓存命中" : ""}`;
+  $("timingBadge").textContent = `${ckTag} · ${res.guidance_mode || ""} · ${res.timing_source}${svTag}${res.feature_cached ? " · 缓存命中" : ""}`;
   $("timingBadge").className = "pill " + (res.feature_cached ? "good" : "v1");
-  $("dlOszBtn").href = `/api/outputs/${res.job_id}/osz`;
-  $("dlOszBtn").style.pointerEvents = "auto"; $("dlOszBtn").style.opacity = "1";
-  $("dlOsuBtn").href = `/api/outputs/${res.job_id}/osu`;
-  $("dlOsuBtn").style.pointerEvents = "auto"; $("dlOsuBtn").style.opacity = "1";
+  $("dlOszBtn").href = `/api/outputs/${res.job_id}/osz`; $("dlOszBtn").style.pointerEvents = "auto"; $("dlOszBtn").style.opacity = "1";
+  $("dlOsuBtn").href = `/api/outputs/${res.job_id}/osu`; $("dlOsuBtn").style.pointerEvents = "auto"; $("dlOsuBtn").style.opacity = "1";
   $("outMeta").textContent = `${res.osz_filename || res.osz_path}`;
+  $("runInpaintBtn").disabled = false;
+  $("auditionInpaintBtn").disabled = false;
 
   const ch = s.chord_counts || {};
   const sunnySrTxt = s.sunny ? `${s.sunny.star_rating}*` : "-";
@@ -1400,133 +1903,120 @@ function renderResult(res) {
     <div class="stat-tile"><div class="k">总物量 Total Notes</div><div class="v">${s.total_notes}</div></div>
     <div class="stat-tile"><div class="k">Sunny Rebirth SR</div><div class="v" style="color:#7dd3fc">${sunnySrTxt}</div></div>
     <div class="stat-tile"><div class="k">Tap / LN (占比)</div><div class="v" style="font-size:15px">${s.tap_notes} / ${s.ln_notes} (${(s.ln_ratio*100).toFixed(1)}%)</div></div>
-    <div class="stat-tile"><div class="k">平均 / 2s峰值 NPS</div><div class="v" style="font-size:16px">${s.avg_nps} / ${s.peak_nps_2s}</div></div>
-    <div class="stat-tile"><div class="k">主 BPM / 红·绿线</div><div class="v" style="font-size:15.5px">${s.bpm_primary ?? "-"} (${s.num_redlines}R/${s.num_greenlines}G)</div></div>
+    <div class="stat-tile"><div class="k">平均 / 2s峰值 NPS</div><div class="v" style="font-size:15.5px">${s.avg_nps} / ${s.peak_nps_2s}</div></div>
+    <div class="stat-tile"><div class="k">主 BPM / 红·绿线</div><div class="v" style="font-size:15px">${s.bpm_primary ?? "-"} (${s.num_redlines}R/${s.num_greenlines}G)</div></div>
     <div class="stat-tile"><div class="k">1K / 2K / 3K / 4K</div><div class="v" style="font-size:13.5px">${ch["1"]||0} / ${ch["2"]||0} / ${ch["3"]||0} / ${ch["4"]||0}</div></div>
   `;
-
   renderSunnyDiagnostics(s);
 
   if (res.mma) {
-    $("mmaCard").style.display = "block";
+    $("mmaCard").hidden = false;
     if (res.mma.ok) {
       $("mmaBadge").textContent = `${res.mma.mode_tag || ""} | ${res.mma.category || ""}`;
       $("mmaBadge").className = "pill good";
-      const coreHtml = Object.entries(res.mma.core_6d || {}).map(([k, v]) => `
-        <div class="bar-row"><span>${esc(k)}</span><div class="bar-track"><div class="bar-fill" style="width:${(v*100).toFixed(1)}%"></div></div><span class="bar-val">${(v*100).toFixed(0)}%</span></div>
-      `).join("");
-      const subHtml = (res.mma.top_subtypes || []).map(x => `<span class="chip">${esc(x.name)} ${(x.weight*100).toFixed(0)}%</span>`).join(" ");
-      $("mmaBody").innerHTML = `
-        <div>
-          <div class="mono" style="font-size:21px;font-weight:700;color:#7dd3fc">${esc(res.mma.dan_label || "N/A")} <span style="font-size:14px;color:var(--muted)">(${res.mma.dan_numeric ?? "-"})</span></div>
-          <div class="muted" style="margin:6px 0 8px">LN占比: ${((res.mma.ln_ratio||0)*100).toFixed(1)}% · Vibro: ${res.mma.is_vibro ? "是" : "否"} · SV量: ${res.mma.sv_amount ?? 0}</div>
-          <div class="preset-row">${subHtml}</div>
-        </div>
-        <div>${coreHtml}</div>
-      `;
+      const coreHtml = Object.entries(res.mma.core_6d || {}).map(([k, v]) => `<div class="bar-row"><span>${esc(k)}</span><div class="bar-track"><div class="bar-fill" style="width:${(v*100).toFixed(1)}%"></div></div><span class="bar-val">${(v*100).toFixed(0)}%</span></div>`).join("");
+      const subHtml = (res.mma.top_subtypes || []).map(x => `<span class="pill">${esc(x.name)} ${(x.weight*100).toFixed(0)}%</span>`).join(" ");
+      $("mmaBody").innerHTML = `<div><div class="mono" style="font-size:20px;font-weight:700;color:#7dd3fc">${esc(res.mma.dan_label || "N/A")} <span style="font-size:13px;color:var(--muted)">(${res.mma.dan_numeric ?? "-"})</span></div><div class="muted" style="margin:6px 0 8px">LN占比: ${((res.mma.ln_ratio||0)*100).toFixed(1)}% · Vibro: ${res.mma.is_vibro ? "是" : "否"} · SV量: ${res.mma.sv_amount ?? 0}</div><div class="preset-row">${subHtml}</div></div><div>${coreHtml}</div>`;
     } else {
-      $("mmaBadge").textContent = "跳过 / 不可用";
-      $("mmaBadge").className = "pill warn";
+      $("mmaBadge").textContent = "跳过 / 不可用"; $("mmaBadge").className = "pill warn";
       $("mmaBody").innerHTML = `<div class="muted">${esc(res.mma.error || "MMA 未返回有效结果")}</div>`;
     }
   } else {
-    $("mmaCard").style.display = "none";
+    $("mmaCard").hidden = true;
   }
 
   const player = $("audioPlayer");
   player.src = `/api/outputs/${res.job_id}/audio`;
   const activeRate = document.querySelector(".rate-btn.active");
   if (activeRate) player.playbackRate = Number(activeRate.dataset.rate || 1);
+  if (res.inpaint_range) {
+    $("inpStartSec").value = res.inpaint_range[0];
+    $("inpEndSec").value = res.inpaint_range[1];
+    updateInpaintRangeBadge();
+  }
   drawMinimap();
 }
 
+/* ---------- HiDPI Canvas, Minimap Range Selection & 4K Playfield ---------- */
 function fitHiDpiCanvas(cv, cssW, cssH) {
   const dpr = Math.min(2, window.devicePixelRatio || 1);
   const w = Math.max(1, Math.round(cssW * dpr));
   const h = Math.max(1, Math.round(cssH * dpr));
-  if (cv.width !== w || cv.height !== h) {
-    cv.width = w;
-    cv.height = h;
-  }
+  if (cv.width !== w || cv.height !== h) { cv.width = w; cv.height = h; }
   const ctx = cv.getContext("2d");
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   return { ctx, w: cssW, h: cssH };
 }
 
+function updateInpaintRangeBadge() {
+  const t0 = Number($("inpStartSec").value), t1 = Number($("inpEndSec").value);
+  if (Number.isFinite(t0) && Number.isFinite(t1) && t1 > t0 + 0.25) {
+    $("inpaintRangeBadge").textContent = `已选区间：${t0.toFixed(1)}s ~ ${t1.toFixed(1)}s (长 ${(t1 - t0).toFixed(1)}s)`;
+    $("inpaintRangeBadge").className = "pill v3";
+  } else {
+    $("inpaintRangeBadge").textContent = "在上方时间轴 Shift+拖动 或手动填入起止秒数";
+    $("inpaintRangeBadge").className = "pill v2";
+  }
+  drawMinimap();
+}
+
 function drawMinimap() {
   const cv = $("minimap");
   const rect = cv.getBoundingClientRect();
-  const cssW = rect.width || 600;
-  const cssH = rect.height || 96;
-  const { ctx, w, h } = fitHiDpiCanvas(cv, cssW, cssH);
-
+  const { ctx, w, h } = fitHiDpiCanvas(cv, rect.width || 640, rect.height || 102);
   ctx.clearRect(0, 0, w, h);
-  ctx.fillStyle = "#060911";
-  ctx.fillRect(0, 0, w, h);
+  ctx.fillStyle = "#060911"; ctx.fillRect(0, 0, w, h);
 
   if (!currentResult) {
-    ctx.fillStyle = "#64748b";
-    ctx.font = "12px sans-serif";
-    ctx.textAlign = "center";
-    ctx.fillText("生成谱面后在此显示全曲 Onset、预测难度与 Sunny D(s) 呼吸曲线", w / 2, h / 2 + 4);
+    ctx.fillStyle = "#64748b"; ctx.font = "12px sans-serif"; ctx.textAlign = "center";
+    ctx.fillText("生成谱面后在此显示全曲 Onset、预测难度与 Sunny D(s) 呼吸曲线（支持 Shift+拖动框选局部重绘）", w / 2, h / 2 + 4);
     return;
   }
   const onset = currentResult.stats.onset_curve_1hz || [];
   const diff = currentResult.stats.local_diff_1hz || [];
   const sunnyD = (currentResult.stats.sunny && currentResult.stats.sunny.d_curve_2s) || [];
   const n = Math.max(onset.length, diff.length, 1);
+  const dur = Math.max(1, $("audioPlayer").duration || currentResult.stats.duration_sec || n);
 
   if (onset.length) {
-    ctx.beginPath();
-    ctx.moveTo(0, h - 2);
-    onset.forEach((v, i) => {
-      const x = (i / Math.max(1, n - 1)) * w;
-      const y = h - 4 - Math.min(1, v) * (h - 14);
-      ctx.lineTo(x, y);
-    });
-    ctx.lineTo(w, h - 2);
-    ctx.closePath();
-    const grad = ctx.createLinearGradient(0, 0, 0, h);
-    grad.addColorStop(0, "rgba(56, 189, 248, 0.30)");
-    grad.addColorStop(1, "rgba(56, 189, 248, 0.02)");
-    ctx.fillStyle = grad;
-    ctx.fill();
-
-    ctx.strokeStyle = "#38bdf8"; ctx.lineWidth = 1.4; ctx.beginPath();
-    onset.forEach((v, i) => {
-      const x = (i / Math.max(1, n - 1)) * w;
-      const y = h - 4 - Math.min(1, v) * (h - 14);
-      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
-    });
-    ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(0, h - 2);
+    onset.forEach((v, i) => ctx.lineTo((i / Math.max(1, n - 1)) * w, h - 4 - Math.min(1, v) * (h - 14)));
+    ctx.lineTo(w, h - 2); ctx.closePath();
+    ctx.fillStyle = "rgba(56, 189, 248, 0.24)"; ctx.fill();
+    ctx.strokeStyle = "#38bdf8"; ctx.lineWidth = 1.4; ctx.stroke();
   }
-
   if (diff.length) {
     const maxD = Math.max(10, ...diff);
-    ctx.strokeStyle = "#c084fc"; ctx.lineWidth = 1.5; ctx.beginPath();
+    ctx.strokeStyle = "#c084fc"; ctx.lineWidth = 1.4; ctx.beginPath();
     diff.forEach((v, i) => {
-      const x = (i / Math.max(1, n - 1)) * w;
-      const y = h - 4 - Math.min(1, v / maxD) * (h - 14);
+      const x = (i / Math.max(1, n - 1)) * w, y = h - 4 - Math.min(1, v / maxD) * (h - 14);
       if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
     });
     ctx.stroke();
   }
-
   if (sunnyD.length) {
     const maxS = Math.max(8, ...sunnyD);
     ctx.strokeStyle = "#fbbf24"; ctx.lineWidth = 2.0; ctx.beginPath();
     sunnyD.forEach((v, i) => {
-      const x = (i / Math.max(1, sunnyD.length - 1)) * w;
-      const y = h - 4 - Math.min(1, v / maxS) * (h - 14);
+      const x = (i / Math.max(1, sunnyD.length - 1)) * w, y = h - 4 - Math.min(1, v / maxS) * (h - 14);
       if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
     });
     ctx.stroke();
   }
 
-  const dur = Math.max(1, $("audioPlayer").duration || currentResult.stats.duration_sec || n);
+  // Highlight selected inpaint range [t0, t1]
+  const t0 = Number($("inpStartSec").value), t1 = Number($("inpEndSec").value);
+  if (Number.isFinite(t0) && Number.isFinite(t1) && t1 > t0) {
+    const x0 = Math.max(0, Math.min(w, (t0 / dur) * w));
+    const x1 = Math.max(0, Math.min(w, (t1 / dur) * w));
+    ctx.fillStyle = "rgba(168, 85, 247, 0.28)";
+    ctx.fillRect(x0, 0, Math.max(3, x1 - x0), h);
+    ctx.strokeStyle = "#c084fc"; ctx.lineWidth = 2;
+    ctx.strokeRect(x0 + 1, 1, Math.max(2, x1 - x0 - 2), h - 2);
+  }
+
   const curX = Math.max(0, Math.min(w, ($("audioPlayer").currentTime / dur) * w));
-  ctx.fillStyle = "rgba(253, 224, 71, 0.10)";
-  ctx.fillRect(0, 0, curX, h);
+  ctx.fillStyle = "rgba(253, 224, 71, 0.08)"; ctx.fillRect(0, 0, curX, h);
   ctx.strokeStyle = "#fde047"; ctx.lineWidth = 2;
   ctx.beginPath(); ctx.moveTo(curX, 0); ctx.lineTo(curX, h); ctx.stroke();
 }
@@ -1545,16 +2035,11 @@ function drawRoundedRect(ctx, x, y, w, h, r) {
 function drawPlayfield() {
   const cv = $("playfield");
   const { ctx, w: W, h: H } = fitHiDpiCanvas(cv, 332, 480);
+  ctx.fillStyle = "#05080f"; ctx.fillRect(0, 0, W, H);
 
-  ctx.fillStyle = "#05080f";
-  ctx.fillRect(0, 0, W, H);
-
-  const padX = 24;
-  const fieldW = W - padX * 2;
-  const laneW = fieldW / 4;
+  const padX = 24, fieldW = W - padX * 2, laneW = fieldW / 4;
   const upscroll = $("upscrollCheck").checked;
-  const judgeY = upscroll ? 68 : H - 68;
-  const dir = upscroll ? 1 : -1;
+  const judgeY = upscroll ? 68 : H - 68, dir = upscroll ? 1 : -1;
   const speed = Number($("scrollSlider").value || 900);
   const nowMs = ($("audioPlayer").currentTime || 0) * 1000.0;
 
@@ -1567,7 +2052,6 @@ function drawPlayfield() {
     ctx.strokeStyle = "rgba(148, 163, 184, 0.14)"; ctx.lineWidth = 1;
     ctx.strokeRect(padX + l * laneW, 0, laneW, H);
   }
-
   ctx.strokeStyle = "rgba(56, 189, 248, 0.35)"; ctx.lineWidth = 6;
   ctx.beginPath(); ctx.moveTo(padX, judgeY); ctx.lineTo(padX + fieldW, judgeY); ctx.stroke();
   ctx.strokeStyle = "#f8fafc"; ctx.lineWidth = 2;
@@ -1586,126 +2070,107 @@ function drawPlayfield() {
       const n = notes[i];
       if (n.e < minT) continue;
       if (n.t > maxT) break;
-      if (Math.abs(n.t - nowMs) < 42 || (n.ln && nowMs >= n.t && nowMs <= n.e)) {
-        flashLanes[n.l] = true;
-      }
+      if (Math.abs(n.t - nowMs) < 42 || (n.ln && nowMs >= n.t && nowMs <= n.e)) flashLanes[n.l] = true;
       const yHead = judgeY + dir * ((n.t - nowMs) / 1000.0) * speed;
-      const x = padX + n.l * laneW + 5;
-      const w = laneW - 10;
+      const x = padX + n.l * laneW + 5, w = laneW - 10;
       if (n.ln && n.e > n.t) {
         const yTail = judgeY + dir * ((n.e - nowMs) / 1000.0) * speed;
         const yTop = Math.min(yHead, yTail), yBot = Math.max(yHead, yTail);
         ctx.fillStyle = lnBodyColors[n.l];
         drawRoundedRect(ctx, x + 5, yTop, w - 10, Math.max(3, yBot - yTop), 4);
         ctx.fill();
-        ctx.fillStyle = colors[n.l];
-        drawRoundedRect(ctx, x + 3, yTail - 3, w - 6, 6, 3);
+        ctx.fillStyle = "#a855f7";
+        drawRoundedRect(ctx, x + 2, yTail - 4, w - 4, 8, 4);
         ctx.fill();
       }
       ctx.fillStyle = colors[n.l];
       drawRoundedRect(ctx, x, yHead - noteH / 2, w, noteH, 5);
       ctx.fill();
     }
-    if (!$("audioPlayer").paused) drawMinimap();
   }
-
   for (let l = 0; l < 4; l++) {
     if (flashLanes[l]) {
-      ctx.fillStyle = (l === 1 || l === 2) ? "rgba(56, 189, 248, 0.28)" : "rgba(248, 250, 252, 0.25)";
-      drawRoundedRect(ctx, padX + l * laneW + 6, judgeY - 9, laneW - 12, 18, 5);
-      ctx.fill();
+      ctx.fillStyle = "rgba(56, 189, 248, 0.28)";
+      ctx.fillRect(padX + l * laneW + 2, judgeY - 12, laneW - 4, 24);
     }
-    ctx.strokeStyle = flashLanes[l] ? "#fde047" : colors[l];
-    ctx.lineWidth = flashLanes[l] ? 2 : 1.3;
-    drawRoundedRect(ctx, padX + l * laneW + 7, judgeY - 8, laneW - 14, 16, 4);
-    ctx.stroke();
   }
+  if (!$("audioPlayer").paused) drawMinimap();
   requestAnimationFrame(drawPlayfield);
 }
 
-function scrubMinimapAt(clientX) {
-  if (!currentResult) return;
-  const cv = $("minimap");
-  const rect = cv.getBoundingClientRect();
-  const frac = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)));
-  const dur = $("audioPlayer").duration || currentResult.stats.duration_sec || 0;
-  if (dur > 0) {
-    $("audioPlayer").currentTime = frac * dur;
-    drawMinimap();
-  }
-}
-
-window.addEventListener("DOMContentLoaded", () => {
+/* ---------- Event Wiring ---------- */
+function setupEventListeners() {
   initChips();
-  loadInfo();
-
-  const savedSpeed = localStorage.getItem("lm_scroll_speed");
-  if (savedSpeed) { $("scrollSlider").value = savedSpeed; $("scrollVal").textContent = savedSpeed + " px/s"; }
-  const savedUp = localStorage.getItem("lm_upscroll");
-  if (savedUp === "1") $("upscrollCheck").checked = true;
-
-  $("toggleCovBtn").onclick = () => $("covDrawer").classList.toggle("open");
-  $("refreshInfoBtn").onclick = () => loadInfo();
-  $("ckptSelect").onchange = syncModelAwareUI;
-  $("timingSelect").onchange = syncTimingUI;
-  $("bpmInput").oninput = syncTimingUI;
-  $("rcDanInput").oninput = updateDanPreviews;
-  $("lnDanInput").oninput = updateDanPreviews;
-  $("stripModelSvCheck").onchange = syncStripSvUI;
-  $("enableSunnyAxes").onchange = syncSunnyAxesUI;
-  $("minSameLaneGapInput").oninput = () => { laneGapManuallyEdited = true; };
-  $("clearPatBtn").onclick = () => { selectedPatterns.clear(); syncChipUI(); };
-  $("addSectionBtn").onclick = () => addSectionRow();
-  $("autoSectionBtn").onclick = () => {
-    $("sectionList").innerHTML = "";
-    addSectionRow({ start_sec: 0, end_sec: 40, sr_or_dan: "5.2*", patterns: "rc_stamina" });
-    addSectionRow({ start_sec: 40, end_sec: 85, sr_or_dan: "6.8*", patterns: "Chordjacks, hb_coordination" });
-    addSectionRow({ start_sec: 85, end_sec: 140, sr_or_dan: "7.4*", patterns: "rc_speed, Jumpstream" });
-  };
-
-  [["axJ", "axJTag", 0], ["axX", "axXTag", 1], ["axP", "axPTag", 0], ["axA", "axATag", 2], ["axR", "axRTag", 1]].forEach(([id, tag, dec]) => {
-    $(id).oninput = () => { $(tag).textContent = Number($(id).value).toFixed(dec); };
-  });
-
-  ["svSelect", "npsInput", "chordInput"].forEach(id => {
-    $(id).addEventListener("input", updateAdvFilterCount);
-    $(id).addEventListener("change", updateAdvFilterCount);
-  });
-  document.querySelectorAll(".trait-cb").forEach(cb => cb.addEventListener("change", updateAdvFilterCount));
-
-  $("tempSlider").oninput = () => {
-    $("tempInput").value = $("tempSlider").value;
-    $("tempValTag").textContent = Number($("tempSlider").value).toFixed(2);
-  };
-  $("cfgScaleInput").oninput = () => { $("cfgValTag").textContent = Number($("cfgScaleInput").value).toFixed(1); };
-  $("timeTempInput").oninput = () => { $("timeTempValTag").textContent = Number($("timeTempInput").value).toFixed(2); };
-  $("onsetInput").oninput = () => { $("onsetValTag").textContent = Number($("onsetInput").value).toFixed(2); };
-
-  $("presetRow").querySelectorAll(".chip").forEach(ch => {
-    ch.onclick = () => applyPreset(ch.dataset.preset);
-  });
+  $("studioForm").addEventListener("submit", startGenerate);
 
   const dz = $("dropzone");
   dz.onclick = () => $("audioFile").click();
-  dz.ondragover = e => { e.preventDefault(); dz.classList.add("drag"); };
-  dz.ondragleave = () => dz.classList.remove("drag");
-  dz.ondrop = e => {
-    e.preventDefault(); dz.classList.remove("drag");
-    if (e.dataTransfer.files.length) {
-      $("audioFile").files = e.dataTransfer.files;
-      setChosenFile(e.dataTransfer.files[0]);
-    }
-  };
-  $("audioFile").onchange = () => setChosenFile($("audioFile").files[0] || null);
+  dz.addEventListener("keydown", e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); $("audioFile").click(); } });
+  dz.addEventListener("dragover", e => { e.preventDefault(); dz.classList.add("drag"); });
+  dz.addEventListener("dragleave", () => dz.classList.remove("drag"));
+  dz.addEventListener("drop", e => { e.preventDefault(); dz.classList.remove("drag"); if (e.dataTransfer.files[0]) { $("audioFile").files = e.dataTransfer.files; setChosenFile(e.dataTransfer.files[0]); } });
+  $("audioFile").onchange = e => setChosenFile(e.target.files[0] || null);
   $("clearFileBtn").onclick = () => setChosenFile(null);
+  $("analyzeBtn").onclick = runPreAnalysis;
+  $("analyzePathBtn").onclick = runPreAnalysis;
 
-  $("scrollSlider").oninput = () => {
-    $("scrollVal").textContent = $("scrollSlider").value + " px/s";
-    localStorage.setItem("lm_scroll_speed", $("scrollSlider").value);
+  $("metroPlayBtn").onclick = toggleMetronome;
+  $("applyAutoSecBtn").onclick = importDetectedSections;
+  $("importDetectedSecBtn").onclick = importDetectedSections;
+  $("halfBpmBtn").onclick = () => { const v = Number($("confirmedBpmInput").value); if (v > 60) { $("confirmedBpmInput").value = (v / 2).toFixed(2); updateRedlineSummaryText(); } };
+  $("doubleBpmBtn").onclick = () => { const v = Number($("confirmedBpmInput").value); if (v > 20 && v < 220) { $("confirmedBpmInput").value = (v * 2).toFixed(2); updateRedlineSummaryText(); } };
+  $("nudgeOffMinusBtn").onclick = () => { $("confirmedOffsetInput").value = Math.round(Number($("confirmedOffsetInput").value || 0) - 5); updateRedlineSummaryText(); };
+  $("nudgeOffPlusBtn").onclick = () => { $("confirmedOffsetInput").value = Math.round(Number($("confirmedOffsetInput").value || 0) + 5); updateRedlineSummaryText(); };
+  $("confirmedBpmInput").onchange = updateRedlineSummaryText;
+  $("confirmedOffsetInput").onchange = updateRedlineSummaryText;
+
+  $("structureStrip").onclick = e => {
+    if (!currentAnalysis) return;
+    const rect = $("structureStrip").getBoundingClientRect();
+    const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+    $("preAudioPlayer").currentTime = ratio * Number(currentAnalysis.duration_sec || 1);
+    drawStructureStrip();
   };
-  $("upscrollCheck").onchange = () => {
-    localStorage.setItem("lm_upscroll", $("upscrollCheck").checked ? "1" : "0");
+  $("preAudioPlayer").ontimeupdate = drawStructureStrip;
+
+  document.querySelectorAll('input[name="diff_scale"]').forEach(el => el.addEventListener("change", syncDifficultyScaleUI));
+  document.querySelectorAll('input[name="mode_radio"]').forEach(el => el.addEventListener("change", syncModeUI));
+  ["srInput", "rcDanInput", "lnDanInput", "lnRatioInput"].forEach(id => {
+    $(id).addEventListener("input", updateCrossScaleAndWarnings);
+    $(id).addEventListener("blur", updateCrossScaleAndWarnings);
+  });
+  $("forbidLnCheck").addEventListener("change", updateCrossScaleAndWarnings);
+  $("presetRow").querySelectorAll(".chip").forEach(ch => ch.onclick = () => applyPreset(ch.dataset.preset));
+  $("clearPatBtn").onclick = () => { selectedPatterns.clear(); syncChipUI(); };
+
+  ["relJ", "relX", "relP", "relA", "relR"].forEach(id => $(id).addEventListener("input", updateSunnyRelBadge));
+  $("resetSunnyRelBtn").onclick = () => { ["relJ", "relX", "relP", "relA", "relR"].forEach(id => $(id).value = "0"); updateSunnyRelBadge(); };
+
+  $("addSectionBtn").onclick = () => addSectionRow();
+  $("clearSectionBtn").onclick = () => { $("sectionList").innerHTML = ""; updateSectionCount(); };
+
+  $("stripModelSvCheck").onchange = () => { $("svSelect").disabled = $("stripModelSvCheck").checked; };
+  $("svSelect").disabled = $("stripModelSvCheck").checked;
+  $("tempSlider").oninput = () => $("tempValTag").textContent = Number($("tempSlider").value).toFixed(2);
+  $("timeTempInput").oninput = () => $("timeTempValTag").textContent = Number($("timeTempInput").value).toFixed(2);
+  $("cfgScaleInput").oninput = () => $("cfgValTag").textContent = Number($("cfgScaleInput").value).toFixed(2);
+  $("styleCfgScaleInput").oninput = () => $("styleCfgValTag").textContent = Number($("styleCfgScaleInput").value).toFixed(2);
+  $("onsetInput").oninput = () => $("onsetValTag").textContent = Number($("onsetInput").value).toFixed(2);
+  $("minSameLaneGapInput").oninput = () => { laneGapManuallyEdited = true; };
+  $("scrollSlider").oninput = () => $("scrollVal").textContent = `${$("scrollSlider").value} px/s`;
+  ["svSelect", "npsInput", "chordInput"].forEach(id => $(id).addEventListener("input", updateAdvFilterCount));
+  document.querySelectorAll(".trait-cb").forEach(cb => cb.addEventListener("change", updateAdvFilterCount));
+
+  $("ckptSelect").onchange = syncModelAwareUI;
+  $("refreshInfoBtn").onclick = loadInfo;
+  $("toggleCovBtn").onclick = () => {
+    const dr = $("covDrawer");
+    const open = !dr.classList.contains("open");
+    dr.classList.toggle("open", open);
+    dr.hidden = !open;
+    $("toggleCovBtn").setAttribute("aria-expanded", String(open));
   };
+
   document.querySelectorAll(".rate-btn").forEach(btn => {
     btn.onclick = () => {
       document.querySelectorAll(".rate-btn").forEach(b => b.classList.remove("active"));
@@ -1714,59 +2179,84 @@ window.addEventListener("DOMContentLoaded", () => {
     };
   });
 
-  const mm = $("minimap");
-  mm.onmousedown = e => { scrubbingMinimap = true; scrubMinimapAt(e.clientX); };
-  window.addEventListener("mousemove", e => { if (scrubbingMinimap) scrubMinimapAt(e.clientX); });
-  window.addEventListener("mouseup", () => { scrubbingMinimap = false; });
-  mm.onmousemove = e => {
-    if (!currentResult) return;
-    const rect = mm.getBoundingClientRect();
-    const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
-    const dur = $("audioPlayer").duration || currentResult.stats.duration_sec || 0;
-    const sec = frac * dur;
-    const tip = $("minimapTip");
-    tip.textContent = `${String(Math.floor(sec/60)).padStart(2,"0")}:${String(Math.floor(sec%60)).padStart(2,"0")}`;
-    tip.style.left = `${(frac * 100).toFixed(2)}%`;
-    tip.style.display = "block";
+  // Minimap: click/drag to seek, Shift+drag or Select-Mode drag to highlight Inpaint range!
+  $("toggleSelectModeBtn").onclick = () => {
+    inpaintSelectMode = !inpaintSelectMode;
+    $("toggleSelectModeBtn").setAttribute("aria-pressed", String(inpaintSelectMode));
+    $("toggleSelectModeBtn").textContent = inpaintSelectMode ? "✓ 框选重绘中 (拖动时间轴)" : "框选重绘模式";
   };
-  mm.onmouseleave = () => { $("minimapTip").style.display = "none"; };
-
-  window.addEventListener("keydown", e => {
-    const tag = (e.target && e.target.tagName) || "";
-    if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") return;
-    const player = $("audioPlayer");
-    if (e.code === "Space" && currentResult) {
-      e.preventDefault();
-      if (player.paused) player.play(); else player.pause();
-    } else if (e.code === "ArrowLeft" && currentResult) {
-      e.preventDefault();
-      player.currentTime = Math.max(0, player.currentTime - 3);
+  const mm = $("minimap");
+  const mmSecFromEvent = e => {
+    const rect = mm.getBoundingClientRect();
+    const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+    const dur = Math.max(1, $("audioPlayer").duration || (currentResult && currentResult.stats.duration_sec) || 1);
+    return { sec: ratio * dur, x: e.clientX - rect.left };
+  };
+  mm.addEventListener("pointerdown", e => {
+    if (!currentResult) return;
+    mm.setPointerCapture(e.pointerId);
+    const { sec } = mmSecFromEvent(e);
+    if (e.shiftKey || inpaintSelectMode) {
+      draggingInpaint = true;
+      inpaintDragAnchorSec = sec;
+      $("inpStartSec").value = sec.toFixed(1);
+      $("inpEndSec").value = (sec + 0.5).toFixed(1);
+      updateInpaintRangeBadge();
+    } else {
+      scrubbingMinimap = true;
+      $("audioPlayer").currentTime = sec;
       drawMinimap();
-    } else if (e.code === "ArrowRight" && currentResult) {
-      e.preventDefault();
-      player.currentTime = Math.min(player.duration || 9999, player.currentTime + 3);
-      drawMinimap();
-    } else if (e.code === "ArrowUp") {
-      e.preventDefault();
-      $("scrollSlider").value = Math.min(1800, Number($("scrollSlider").value) + 50);
-      $("scrollSlider").oninput();
-    } else if (e.code === "ArrowDown") {
-      e.preventDefault();
-      $("scrollSlider").value = Math.max(350, Number($("scrollSlider").value) - 50);
-      $("scrollSlider").oninput();
-    } else if (e.key === "u" || e.key === "U") {
-      $("upscrollCheck").checked = !$("upscrollCheck").checked;
-      $("upscrollCheck").onchange();
     }
   });
+  mm.addEventListener("pointermove", e => {
+    if (!currentResult) return;
+    const { sec, x } = mmSecFromEvent(e);
+    const tip = $("minimapTip");
+    tip.style.display = "block";
+    tip.style.left = `${x}px`;
+    tip.textContent = `${Math.floor(sec / 60)}:${(sec % 60).toFixed(1).padStart(4, "0")}`;
+    if (draggingInpaint && inpaintDragAnchorSec != null) {
+      const a = Math.min(inpaintDragAnchorSec, sec), b = Math.max(inpaintDragAnchorSec, sec);
+      $("inpStartSec").value = a.toFixed(1);
+      $("inpEndSec").value = b.toFixed(1);
+      updateInpaintRangeBadge();
+    } else if (scrubbingMinimap) {
+      $("audioPlayer").currentTime = sec;
+      drawMinimap();
+    }
+  });
+  mm.addEventListener("pointerup", () => { scrubbingMinimap = false; draggingInpaint = false; });
+  mm.addEventListener("pointerleave", () => { $("minimapTip").style.display = "none"; });
 
-  $("genBtn").onclick = startGenerate;
-  syncStripSvUI();
-  syncSunnyAxesUI();
-  syncTimingUI();
-  updateDanPreviews();
-  requestAnimationFrame(drawPlayfield);
-});
+  $("inpStartSec").oninput = updateInpaintRangeBadge;
+  $("inpEndSec").oninput = updateInpaintRangeBadge;
+  $("runInpaintBtn").onclick = startInpaint;
+  $("auditionInpaintBtn").onclick = () => {
+    const t0 = Number($("inpStartSec").value);
+    if (Number.isFinite(t0) && currentResult) {
+      $("audioPlayer").currentTime = Math.max(0, t0 - 1.5);
+      $("audioPlayer").play().catch(() => {});
+    }
+  };
+  $("clearInpaintBtn").onclick = () => { $("inpStartSec").value = ""; $("inpEndSec").value = ""; updateInpaintRangeBadge(); };
+
+  window.addEventListener("keydown", e => {
+    if (e.isComposing) return;
+    const tag = (e.target && e.target.tagName || "").toUpperCase();
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+    const pl = $("audioPlayer");
+    if (e.code === "Space" && currentResult) { e.preventDefault(); if (pl.paused) pl.play().catch(() => {}); else pl.pause(); }
+    else if (e.code === "ArrowLeft" && currentResult) { e.preventDefault(); pl.currentTime = Math.max(0, pl.currentTime - 3); drawMinimap(); }
+    else if (e.code === "ArrowRight" && currentResult) { e.preventDefault(); pl.currentTime = Math.min(pl.duration || 9999, pl.currentTime + 3); drawMinimap(); }
+    else if (e.code === "ArrowUp") { e.preventDefault(); $("scrollSlider").value = Math.min(1800, Number($("scrollSlider").value) + 50); $("scrollVal").textContent = `${$("scrollSlider").value} px/s`; }
+    else if (e.code === "ArrowDown") { e.preventDefault(); $("scrollSlider").value = Math.max(350, Number($("scrollSlider").value) - 50); $("scrollVal").textContent = `${$("scrollSlider").value} px/s`; }
+    else if (e.key === "u" || e.key === "U") { $("upscrollCheck").checked = !$("upscrollCheck").checked; }
+  });
+}
+
+setupEventListeners();
+loadInfo();
+drawPlayfield();
 </script>
 </body>
 </html>
