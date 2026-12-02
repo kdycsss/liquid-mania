@@ -309,9 +309,9 @@ class HybridLiquidManiaNet(nn.Module):
         mode = str(guidance_mode or "cfg").strip().lower()
         if mode in ("autoguidance", "dual") and cond_in.shape[-1] >= COND_DIM_V3:
             neg = cond_in.clone()
-            neg[..., 65] = 0.20  # low quality_score
+            neg[..., 65] = 0.45  # in-distribution low quality_score (Ext p5=0.40, support [0.21, 0.85])
             neg[..., 66] = 0.0   # is_core = False
-            neg[..., 67] = 0.10  # relaxed hand balance
+            neg[..., 67] = 0.03  # relaxed in-distribution hand balance (dataset p95=0.021)
             neg[..., 69] = 1.0   # has_quality = True
             return neg
         return torch.zeros_like(cond_in)

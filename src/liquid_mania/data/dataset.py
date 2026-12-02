@@ -271,8 +271,8 @@ class LiquidManiaDataset(Dataset[dict[str, Any]]):
         stem_focus_target: torch.Tensor | None = None,
         event_time_sec: torch.Tensor | None = None,
         pre_stretch_t_len: int | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, bool]:
-        """Build 74-dim v3 dynamic condition sequence `(S_aligned, 74)` and 100Hz Sunny target `(T, 6)`."""
+    ) -> tuple[torch.Tensor, torch.Tensor, bool, bool]:
+        """Build 74-dim v3 dynamic condition sequence `(S_aligned, 74)`, 100Hz Sunny target `(T, 6)`, `sv_active`, and `sunny_phys_valid`."""
         pr_pol = -1.0 if is_mirrored else 1.0
         has_stem_focus = bool(
             stem_focus_target is not None
@@ -301,7 +301,7 @@ class LiquidManiaDataset(Dataset[dict[str, Any]]):
             )
             sunny_100 = torch.zeros(cur_t_len, 6, dtype=torch.float32)
             sv_active = bool(chart["sv_target"].abs().max().item() > 0.03) if "sv_target" in chart else False
-            return cv.unsqueeze(0).expand(s_target_default, -1).clone(), sunny_100, sv_active
+            return cv.unsqueeze(0).expand(s_target_default, -1).clone(), sunny_100, sv_active, True
 
         win_sec = max(0.5, float(sc.get("window_sec", 2.0)))
         s_raw = int(sc["sunny_2s"].shape[0])
@@ -320,7 +320,9 @@ class LiquidManiaDataset(Dataset[dict[str, Any]]):
         hb_2s = sc["hb_row_ratio_2s"][:s_valid].to(torch.float32)        # (S,)
         nps_2s = sc["nps_2s"][:s_valid].to(torch.float32) * eff_rate     # (S,)
         cd_2s = sc["chord_density_2s"][:s_valid].to(torch.float32)       # (S,)
-        ld_2s = sc["local_diff_delta_2s"][:s_valid].to(torch.float32)    # (S,)
+        sunny_sr_base = float(sc.get("sunny_sr", 5.0))
+        # Exact Sunny SR local delta (matching inference priors_v3.py / service.py `/3.0` scale)
+        ld_2s = sunny_2s[:, 6] * 10.0 - sunny_sr_base                    # (S,)
         S = int(sunny_2s.shape[0])
 
         # Aggregate event-level 4-stem focus onto the same S 2-second windows (zero sidecar rebuild!)
@@ -394,19 +396,20 @@ class LiquidManiaDataset(Dataset[dict[str, Any]]):
 
         # Build (S, 74) vectorized tensor matching schema.COND_GROUPS_V3
         cond_seq = torch.zeros(S, COND_DIM_V3, dtype=torch.float32)
+        is_stretched = abs(float(eff_rate) - 1.0) >= 1e-3
         rate_sr = eff_rate ** 0.65
         cond_seq[:, 0] = min(1.5, float(sc.get("osu_sr", 5.0)) * rate_sr / 10.0)
-        cond_seq[:, 1] = min(1.5, float(sc.get("sunny_sr", 5.0)) * rate_sr / 10.0)
+        cond_seq[:, 1] = min(1.5, sunny_sr_base * rate_sr / 10.0)
         cond_seq[:, 2] = 1.0
         # Drop Dan under time stretch (non-linear under rate scaling)
-        if abs(eff_rate - 1.0) < 1e-3:
+        if not is_stretched:
             if sc.get("rc_dan") is not None:
                 cond_seq[:, 3] = max(-0.15, min(1.25, float(sc["rc_dan"]) / 20.0))
                 cond_seq[:, 4] = 1.0
             if sc.get("ln_dan") is not None:
                 cond_seq[:, 5] = max(0.0, min(1.25, float(sc["ln_dan"]) / 18.0))
                 cond_seq[:, 6] = 1.0
-        cond_seq[:, 7] = ld_use.clamp(-3.0, 3.0) / 3.0
+        cond_seq[:, 7] = (ld_use * rate_sr).clamp(-3.0, 3.0) / 3.0
 
         cond_seq[:, 8] = lr_use.clamp(0.0, 1.0)
         cond_seq[:, 9] = hb_use.clamp(0.0, 1.0)
@@ -417,8 +420,10 @@ class LiquidManiaDataset(Dataset[dict[str, Any]]):
         cond_seq[:, 24] = 1.0
         cond_seq[:, 25:45] = sub_use.clamp(0.0, 1.0)
         cond_seq[:, 45] = 1.0
-        cond_seq[:, 46:53] = sunny_use.clamp(-2.0, 10.0)
-        cond_seq[:, 53] = 1.0
+        # Drop non-linear Sunny 7D physics under time stretch (keep [46:54] zeroed & sunny_phys_valid=False)
+        if not is_stretched:
+            cond_seq[:, 46:53] = sunny_use.clamp(-2.0, 10.0)
+            cond_seq[:, 53] = 1.0
 
         cond_seq[:, 54] = (nps_use / 30.0).clamp(0.0, 2.0)
         cond_seq[:, 55] = cd_use.clamp(0.0, 1.0)
@@ -474,7 +479,7 @@ class LiquidManiaDataset(Dataset[dict[str, Any]]):
             s6.T.unsqueeze(0), size=max(1, cur_t_len), mode="linear", align_corners=False
         ).squeeze(0).T
         sv_active = bool(sc.get("sv_has_true_effect", False))
-        return cond_seq, sunny_100, sv_active
+        return cond_seq, sunny_100, sv_active, (not is_stretched)
 
     def __len__(self) -> int:
         return len(self.entries)
@@ -705,9 +710,10 @@ class LiquidManiaDataset(Dataset[dict[str, Any]]):
 
         sc = self._lookup_sidecar(meta, chart) if (self.is_v3 or self._sidecar_by_hash) else None
         sunny_phys_target: torch.Tensor | None = None
+        sunny_phys_valid = True
         sv_active = bool(sv_target.abs().max().item() > 0.03) if sv_target.numel() > 0 else False
         if self.is_v3:
-            cond_vec, sunny_phys_target, sv_active = self._build_v3_cond_and_targets(
+            cond_vec, sunny_phys_target, sv_active, sunny_phys_valid = self._build_v3_cond_and_targets(
                 sc=sc,
                 chart=chart,
                 cur_t_len=cur_t_len,
@@ -783,6 +789,7 @@ class LiquidManiaDataset(Dataset[dict[str, Any]]):
             "lane_states": lane_states,
             "active_ln_mask": active_ln_mask,
             "ln_held_sec": ln_held_sec,
+            "sunny_phys_valid": torch.tensor(sunny_phys_valid, dtype=torch.bool),
         }
         if sunny_phys_target is not None:
             item_out["sunny_phys_target"] = sunny_phys_target
@@ -823,6 +830,7 @@ def collate_mania_batch(batch: list[dict[str, Any]]) -> dict[str, Any]:
     section_energy_target = torch.zeros(bsz, max_t, dtype=torch.float32)
     section_boundary_target = torch.zeros(bsz, max_t, dtype=torch.float32)
     sunny_phys_target = torch.zeros(bsz, max_t, 6, dtype=torch.float32) if has_sunny else None
+    sunny_phys_valid = torch.ones(bsz, dtype=torch.bool)
     frame_mask = torch.zeros(bsz, max_t, dtype=torch.bool)
 
     if cond_is_3d:
@@ -870,6 +878,9 @@ def collate_mania_batch(batch: list[dict[str, Any]]) -> dict[str, Any]:
             section_boundary_target[b, :t_len] = item["section_boundary_target"]
         if sunny_phys_target is not None and "sunny_phys_target" in item:
             sunny_phys_target[b, :t_len] = item["sunny_phys_target"]
+        if "sunny_phys_valid" in item:
+            spv = item["sunny_phys_valid"]
+            sunny_phys_valid[b] = bool(spv.item()) if isinstance(spv, torch.Tensor) else bool(spv)
         frame_mask[b, :t_len] = True
 
         cv = item["cond_vec"]
@@ -925,6 +936,7 @@ def collate_mania_batch(batch: list[dict[str, Any]]) -> dict[str, Any]:
         "active_ln_mask": active_ln_mask,
         "ln_held_sec": ln_held_sec,
         "event_mask": event_mask,
+        "sunny_phys_valid": sunny_phys_valid,
     }
     if sunny_phys_target is not None:
         out["sunny_phys_target"] = sunny_phys_target

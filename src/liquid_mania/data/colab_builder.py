@@ -34,13 +34,19 @@ def _atomic_write_json(path: Path, data: Any) -> None:
     os.replace(tmp, path)
 
 
-def _next_shard_idx(manifest: list[dict[str, Any]]) -> int:
-    if not manifest:
-        return 0
+def _next_shard_idx(manifest: list[dict[str, Any]], split_dir: Path | None = None) -> int:
     max_idx = -1
     for item in manifest:
         name = str(item.get("shard", ""))
         if name.startswith("shard_") and name.endswith(".pt"):
+            try:
+                idx = int(name[len("shard_") : -len(".pt")])
+                max_idx = max(max_idx, idx)
+            except ValueError:
+                pass
+    if split_dir is not None and split_dir.exists():
+        for shard_file in split_dir.glob("shard_*.pt"):
+            name = shard_file.name
             try:
                 idx = int(name[len("shard_") : -len(".pt")])
                 max_idx = max(max_idx, idx)
@@ -56,7 +62,7 @@ def build_shards_from_packs(
     use_stems: bool = True,
     audio_storage: str = "int8",
     songs_per_shard: int = 64,
-    max_events: int = 4000,
+    max_events: int = 7500,
     device: str = "auto",
     stem_separator: DemucsStemSeparator | None = None,
     custom_stems_fn: Callable[[Path], tuple[dict[str, torch.Tensor], int]] | None = None,
@@ -97,8 +103,8 @@ def build_shards_from_packs(
         json.loads(val_idx_path.read_text(encoding="utf-8")) if val_idx_path.exists() else []
     )
 
-    train_shard_idx = max(int(shard_start_idx), _next_shard_idx(train_manifest))
-    val_shard_idx = max(int(shard_start_idx), _next_shard_idx(val_manifest))
+    train_shard_idx = max(int(shard_start_idx), _next_shard_idx(train_manifest, out_root / "train"))
+    val_shard_idx = max(int(shard_start_idx), _next_shard_idx(val_manifest, out_root / "val"))
     only_set = set(only_packs) if only_packs else None
 
     pcfg = ProtocolConfig(use_stems=use_stems, audio_dim=(192 if use_stems else 128))

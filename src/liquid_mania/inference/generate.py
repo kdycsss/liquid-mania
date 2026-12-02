@@ -178,13 +178,28 @@ def main(argv: list[str] | None = None) -> Path:
 
     from .service import InferenceEngine
 
+    tps_in = resolve_timing_points(
+        audio_path=args.audio,
+        timing_mode=args.timing_mode,
+        bpm=args.bpm,
+        offset_ms=args.offset_ms,
+        device=device_str,
+        constant_bpm=not args.allow_dynamic_bpm,
+    )
+    is_multi_bpm = bool(tps_in and sum(1 for tp in tps_in if tp.uninherited and tp.beat_length > 0) > 1)
+
     resolved_meta: dict = {}
     sk_d = None
     if is_v3:
         sk_d, sb_d = _parse_v3_skills_and_subtypes(args.patterns)
         v3_mode = "HB" if (args.mode and args.mode.lower() == "mix") else args.mode
         if args.dan is not None and rc_dan_val is None and ln_dan_val is None:
-            if args.dan_track == "ln" or (args.ln_ratio or 0.0) > 0.15:
+            is_ln_tr = (
+                (args.dan_track == "ln")
+                if args.dan_track is not None
+                else ((args.ln_ratio or 0.0) > 0.15 or (v3_mode or "").upper() in ("HB", "LN"))
+            )
+            if is_ln_tr:
                 ln_dan_val = args.dan
             else:
                 rc_dan_val = args.dan
@@ -203,8 +218,10 @@ def main(argv: list[str] | None = None) -> Path:
             sv_mode=args.sv_mode or ("none" if not args.keep_model_sv else None),
             tournament="tournament" in traits_list,
             ln_practice="ln_practice" in traits_list,
-            quality_score=0.92,
+            is_multi_bpm=is_multi_bpm,
+            quality_score=0.84,
             is_core=True,
+            hand_bal_target=0.004,
             stem_focus=InferenceEngine._parse_stem_focus(args.stem_focus),
         )
     else:
@@ -226,15 +243,6 @@ def main(argv: list[str] | None = None) -> Path:
             chord_density=args.chord_density,
             traits=traits,
         ).vector
-
-    tps_in = resolve_timing_points(
-        audio_path=args.audio,
-        timing_mode=args.timing_mode,
-        bpm=args.bpm,
-        offset_ms=args.offset_ms,
-        device=device_str,
-        constant_bpm=not args.allow_dynamic_bpm,
-    )
 
     class_weights = [
         cfg.train.empty_class_weight,

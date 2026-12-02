@@ -181,11 +181,21 @@ class Trainer:
         }
 
     @staticmethod
-    def _reduce_epoch_tensors(totals_t: dict[str, torch.Tensor], n_batches: int) -> dict[str, float]:
-        if not totals_t or n_batches <= 0:
+    def _reduce_epoch_tensors(
+        totals_t: dict[str, torch.Tensor],
+        n_batches: int | dict[str, int],
+    ) -> dict[str, float]:
+        if not totals_t:
             return {}
         keys = list(totals_t.keys())
-        vals = (torch.stack([totals_t[k] for k in keys]) / float(n_batches)).detach().cpu().tolist()
+        if isinstance(n_batches, dict):
+            denoms = [float(max(1, n_batches.get(k, 1))) for k in keys]
+        else:
+            if n_batches <= 0:
+                return {}
+            denoms = [float(n_batches)] * len(keys)
+        denom_t = torch.tensor(denoms, device=totals_t[keys[0]].device, dtype=torch.float32)
+        vals = (torch.stack([totals_t[k] for k in keys]) / denom_t).detach().cpu().tolist()
         return {k: float(v) for k, v in zip(keys, vals)}
 
     def train_epoch(
@@ -197,15 +207,18 @@ class Trainer:
         self.model.train()
         accum = max(1, self.tcfg.grad_accum_steps)
         totals_t: dict[str, torch.Tensor] = {}
-        n_batches = 0
+        counts_t: dict[str, int] = {}
         skipped_nonfinite = 0
         total_loader_steps = len(loader)
+        window_start = 0
+        micro_cnt = 0
 
         self.optimizer.zero_grad(set_to_none=True)
         pbar = tqdm(loader, desc="Train", leave=False)
         for step, raw_batch in enumerate(pbar):
             batch = self._move_batch(raw_batch)
             use_amp = self.amp_dtype is not None
+            window_target = max(1, min(accum, total_loader_steps - window_start))
             with torch.amp.autocast(
                 device_type=self.device.type,
                 dtype=self.amp_dtype or torch.float32,
@@ -231,63 +244,81 @@ class Trainer:
                     ss_logit_bias=ss_bias,
                 )
                 loss, step_tensors = self._compute_loss_tensors(outputs, batch)
-                scaled_loss = loss / float(accum)
+                scaled_loss = loss / float(window_target)
 
-            if not torch.isfinite(loss):
+            bad_loss = not bool(torch.isfinite(loss))
+            if bad_loss:
                 print(f"[WARN] Step {step}: non-finite loss={float(loss.detach())}, skipping batch.", flush=True)
-                self.optimizer.zero_grad(set_to_none=True)
                 skipped_nonfinite += 1
-                continue
-
-            if self.scaler.is_enabled():
-                self.scaler.scale(scaled_loss).backward()
             else:
-                scaled_loss.backward()
-
-            if (step + 1) % accum == 0 or (step + 1) == total_loader_steps:
                 if self.scaler.is_enabled():
-                    self.scaler.unscale_(self.optimizer)
-                if self.tcfg.log_grad_norms and (self.global_step == 0 or (self.global_step + 1) % 50 == 0):
-                    with torch.no_grad():
-                        gn: dict[str, float] = {}
-                        for mod_name in ("encoder", "onset_head", "decoder"):
-                            mod = getattr(self.model, mod_name, None)
-                            if mod is None:
-                                continue
-                            sq = sum(
-                                float(p.grad.detach().float().pow(2).sum().item())
-                                for p in mod.parameters()
-                                if p.grad is not None
-                            )
-                            gn[mod_name] = math.sqrt(max(0.0, sq))
-                        for k_gn, v_gn in gn.items():
-                            step_tensors[f"grad_norm_{k_gn}"] = torch.tensor(v_gn, device=self.device, dtype=torch.float32)
-                total_norm = torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.tcfg.grad_clip)
-                if not torch.isfinite(total_norm):
-                    print(
-                        f"[WARN] Step {step}: non-finite grad_norm={float(total_norm.detach())}, skipping optimizer step.",
-                        flush=True,
-                    )
-                    self.optimizer.zero_grad(set_to_none=True)
-                    if self.scaler.is_enabled():
-                        self.scaler.update()
-                    skipped_nonfinite += 1
-                    continue
-                self._update_lr(total_steps)
-                if self.scaler.is_enabled():
-                    self.scaler.step(self.optimizer)
-                    self.scaler.update()
+                    self.scaler.scale(scaled_loss).backward()
                 else:
-                    self.optimizer.step()
-                self.optimizer.zero_grad(set_to_none=True)
-                self.global_step += 1
-                if self.ema is not None:
-                    self.ema.update(self.model)
+                    scaled_loss.backward()
+                micro_cnt += 1
+
+            is_boundary = (step + 1) % accum == 0 or (step + 1) == total_loader_steps
+            if is_boundary:
+                if micro_cnt > 0:
+                    if self.scaler.is_enabled():
+                        self.scaler.unscale_(self.optimizer)
+                    if micro_cnt != window_target:
+                        # Compensate for any non-finite micro-batches skipped inside this window
+                        rescale = float(window_target) / float(micro_cnt)
+                        with torch.no_grad():
+                            for p in self.model.parameters():
+                                if p.grad is not None:
+                                    p.grad.mul_(rescale)
+                    if self.tcfg.log_grad_norms and (self.global_step == 0 or (self.global_step + 1) % 50 == 0):
+                        with torch.no_grad():
+                            for mod_name in ("encoder", "onset_head", "decoder"):
+                                mod = getattr(self.model, mod_name, None)
+                                if mod is None:
+                                    continue
+                                sq = sum(
+                                    float(p.grad.detach().float().pow(2).sum().item())
+                                    for p in mod.parameters()
+                                    if p.grad is not None
+                                )
+                                gn_key = f"grad_norm_{mod_name}"
+                                gn_val = torch.tensor(math.sqrt(max(0.0, sq)), device=self.device, dtype=torch.float32)
+                                totals_t[gn_key] = gn_val if gn_key not in totals_t else (totals_t[gn_key] + gn_val)
+                                counts_t[gn_key] = counts_t.get(gn_key, 0) + 1
+                    total_norm = torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.tcfg.grad_clip)
+                    if not torch.isfinite(total_norm):
+                        print(
+                            f"[WARN] Step {step}: non-finite grad_norm={float(total_norm.detach())}, skipping optimizer step.",
+                            flush=True,
+                        )
+                        self.optimizer.zero_grad(set_to_none=True)
+                        if self.scaler.is_enabled():
+                            self.scaler.update()
+                        skipped_nonfinite += 1
+                        micro_cnt = 0
+                        window_start = step + 1
+                        continue
+                    self._update_lr(total_steps)
+                    if self.scaler.is_enabled():
+                        self.scaler.step(self.optimizer)
+                        self.scaler.update()
+                    else:
+                        self.optimizer.step()
+                    self.optimizer.zero_grad(set_to_none=True)
+                    self.global_step += 1
+                    if self.ema is not None:
+                        self.ema.update(self.model)
+                else:
+                    self.optimizer.zero_grad(set_to_none=True)
+                micro_cnt = 0
+                window_start = step + 1
+
+            if bad_loss:
+                continue
 
             for k, v in step_tensors.items():
                 val = v.detach().float()
                 totals_t[k] = val if k not in totals_t else (totals_t[k] + val)
-            n_batches += 1
+                counts_t[k] = counts_t.get(k, 0) + 1
 
             if step == 0 or (step + 1) % 25 == 0 or (step + 1) == total_loader_steps:
                 loss_v, acc_v = (
@@ -299,7 +330,7 @@ class Trainer:
                 )
                 pbar.set_postfix(loss=f"{loss_v:.4f}", acc=f"{acc_v:.3f}")
 
-        metrics = self._reduce_epoch_tensors(totals_t, n_batches)
+        metrics = self._reduce_epoch_tensors(totals_t, counts_t)
         if skipped_nonfinite > 0:
             metrics["skipped_nonfinite"] = float(skipped_nonfinite)
         return metrics
@@ -355,6 +386,7 @@ class Trainer:
         }
         if self.ema is not None:
             payload["ema_state"] = self.ema.state_dict()
+            payload["ema_num_updates"] = int(self.ema.num_updates)
         tmp_path = ckpt_path.with_name(f"{ckpt_path.name}.tmp")
         torch.save(payload, tmp_path)
         os.replace(tmp_path, ckpt_path)
@@ -363,12 +395,13 @@ class Trainer:
     def load_checkpoint(self, path: str | Path) -> int:
         ckpt = torch.load(Path(path), map_location=self.device, weights_only=False)
         self.model.load_state_dict(ckpt["model_state"])
-        if self.ema is not None and "ema_state" in ckpt:
-            self.ema.load_state_dict(ckpt["ema_state"])
         if "optimizer_state" in ckpt:
             self.optimizer.load_state_dict(ckpt["optimizer_state"])
         self.global_step = int(ckpt.get("global_step", 0))
         self.best_val_loss = float(ckpt.get("best_val_loss", float("inf")))
+        if self.ema is not None and "ema_state" in ckpt:
+            self.ema.load_state_dict(ckpt["ema_state"])
+            self.ema.num_updates = int(ckpt.get("ema_num_updates", self.global_step))
         return int(ckpt.get("epoch", 0))
 
     def fit(

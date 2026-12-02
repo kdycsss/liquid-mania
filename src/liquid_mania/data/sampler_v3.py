@@ -9,11 +9,12 @@ memorization of rare charts while diagnosing exact data deficits in Gate 1.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import random
 from typing import Any, Iterator, Mapping, Sequence
 
 import numpy as np
 import torch
-from torch.utils.data import Sampler
+from torch.utils.data import Sampler, Subset
 
 
 DEFAULT_MODE_TARGETS: dict[str, float] = {
@@ -317,3 +318,120 @@ class InvertedUModeDanSampler(Sampler[int]):
         weights = torch.from_numpy(self.probs).to(torch.float64)
         idx = torch.multinomial(weights, self.num_samples, replacement=True, generator=gen)
         return iter(idx.tolist())
+
+
+class WindowedLengthBucketBatchSampler(Sampler[list[int]]):
+    """Windowed length-bucketing batch wrapper preserving InvertedUModeDanSampler probabilities.
+
+    Draws indices from `sampler`, groups them into windows of `window_size` items,
+    sorts each window by chart length (with multiplicative jitter `noise_ratio`) into
+    compact batches of `batch_size`, and shuffles batch order per epoch. Eliminates
+    the 2-3x random padding explosion on 360s/7500-event charts without distorting
+    the target RC 45% : HB 45% : LN 10% Mode x Dan sampling distribution.
+    """
+
+    def __init__(
+        self,
+        sampler: Sampler[int],
+        lengths: Sequence[int | float],
+        batch_size: int,
+        *,
+        window_size: int = 256,
+        noise_ratio: float = 0.12,
+        drop_last: bool = False,
+        seed: int = 42,
+    ) -> None:
+        if batch_size < 1:
+            raise ValueError(f"batch_size must be >= 1, got {batch_size}")
+        self.sampler = sampler
+        self.lengths = [max(1.0, float(x)) for x in lengths]
+        self.batch_size = int(batch_size)
+        self.window_size = max(self.batch_size, int(window_size))
+        self.noise_ratio = max(0.0, min(0.5, float(noise_ratio)))
+        self.drop_last = bool(drop_last)
+        self.seed = int(seed)
+        self._epoch = 0
+
+    @classmethod
+    def from_dataset(
+        cls,
+        sampler: Sampler[int],
+        dataset: Any,
+        batch_size: int,
+        *,
+        window_size: int = 256,
+        noise_ratio: float = 0.12,
+        drop_last: bool = False,
+        seed: int = 42,
+    ) -> WindowedLengthBucketBatchSampler:
+        if isinstance(dataset, Subset) and hasattr(dataset.dataset, "entries"):
+            entries = [dataset.dataset.entries[i] for i in dataset.indices]
+        elif hasattr(dataset, "entries"):
+            entries = dataset.entries
+        else:
+            entries = None
+
+        if entries is not None:
+            # Joint frame + event proxy keeps both encoder frame padding and decoder CfC event padding tight
+            lengths = [
+                max(1.0, float(e.get("num_frames") or 0.0) + 4.0 * float(e.get("num_events") or 0.0))
+                for e in entries
+            ]
+        else:
+            lengths = [1.0] * len(dataset)
+
+        return cls(
+            sampler=sampler,
+            lengths=lengths,
+            batch_size=batch_size,
+            window_size=window_size,
+            noise_ratio=noise_ratio,
+            drop_last=drop_last,
+            seed=seed,
+        )
+
+    def set_epoch(self, epoch: int) -> None:
+        self._epoch = int(epoch)
+        if hasattr(self.sampler, "set_epoch"):
+            self.sampler.set_epoch(epoch)
+
+    def __len__(self) -> int:
+        n = len(self.sampler)
+        if n == 0:
+            return 0
+        if self.drop_last:
+            return n // self.batch_size
+        return (n + self.batch_size - 1) // self.batch_size
+
+    def __iter__(self) -> Iterator[list[int]]:
+        sampled = list(self.sampler)
+        n = len(sampled)
+        if n == 0:
+            return
+        rng = random.Random(self.seed + self._epoch * 9973)
+        self._epoch += 1
+
+        n_len = len(self.lengths)
+        win_n = max(self.batch_size, (self.window_size // self.batch_size) * self.batch_size)
+        batches: list[list[int]] = []
+
+        for w_start in range(0, n, win_n):
+            chunk = sampled[w_start : w_start + win_n]
+            if self.noise_ratio > 0.0:
+                chunk.sort(
+                    key=lambda idx: (
+                        (self.lengths[idx] if 0 <= idx < n_len else 1.0)
+                        * rng.uniform(1.0 - self.noise_ratio, 1.0 + self.noise_ratio)
+                    )
+                )
+            else:
+                chunk.sort(key=lambda idx: self.lengths[idx] if 0 <= idx < n_len else 1.0)
+
+            for pos in range(0, len(chunk), self.batch_size):
+                batch = chunk[pos : pos + self.batch_size]
+                if self.drop_last and len(batch) < self.batch_size:
+                    continue
+                batches.append(batch)
+
+        rng.shuffle(batches)
+        yield from batches

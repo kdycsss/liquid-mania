@@ -112,15 +112,13 @@ def beats_to_timing_points(
         while base_offset >= beat_len:
             base_offset -= beat_len
         if db_ms is not None and len(db_ms) > 0:
-            # Find integer beat index matching earliest downbeat within 25ms
+            # Find integer beat index matching earliest downbeat within 25ms, preserving bar phase
             k_db = round((float(db_ms[0]) - base_offset) / beat_len)
             cand_db = base_offset + k_db * beat_len
             if cand_db >= 0.0 and abs(cand_db - float(db_ms[0])) <= 25.0:
-                base_offset = float(db_ms[0])
-                # Re-center first redline before earliest beat on the downbeat phase
-                first_b = float(beats_ms[0])
-                k_step = int(np.floor((base_offset - first_b) / beat_len))
-                base_offset = max(0.0, base_offset - max(0, k_step) * beat_len)
+                bar_len = float(meter) * beat_len
+                k_bars = max(0, int(np.floor(cand_db / bar_len)))
+                base_offset = max(0.0, cand_db - k_bars * bar_len)
 
         return [
             TimingPoint(
@@ -148,9 +146,18 @@ def beats_to_timing_points(
 
     init_offset = float(beats_ms[0])
     if db_ms is not None and len(db_ms) > 0:
-        nearest_db = float(db_ms[np.argmin(np.abs(db_ms - init_offset))])
-        if abs(nearest_db - init_offset) <= 25.0:
-            init_offset = max(0.0, nearest_db)
+        init_bl = 60000.0 / max(1.0, cur_bpm)
+        bar_len = float(meter) * init_bl
+        db0 = float(db_ms[0])
+        k_db = round((db0 - init_offset) / init_bl)
+        cand_db = init_offset + k_db * init_bl
+        if abs(cand_db - db0) <= 25.0:
+            k_bars = max(0, int(np.floor(db0 / bar_len)))
+            init_offset = max(0.0, db0 - k_bars * bar_len)
+        else:
+            nearest_db = float(db_ms[np.argmin(np.abs(db_ms - init_offset))])
+            if abs(nearest_db - init_offset) <= 25.0:
+                init_offset = max(0.0, nearest_db)
 
     i = 1
     while i < n_ibi:

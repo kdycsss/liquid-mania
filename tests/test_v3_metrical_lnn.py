@@ -266,8 +266,9 @@ def test_v3_metrical_decode_autoguidance_vs_cfg_and_phys_tracker_parity() -> Non
     neg_auto = HybridLiquidManiaNet._make_negative_cond(cond.unsqueeze(0), "autoguidance")
     neg_cfg = HybridLiquidManiaNet._make_negative_cond(cond.unsqueeze(0), "cfg")
     assert torch.allclose(neg_cfg, torch.zeros_like(neg_cfg))
-    assert float(neg_auto[0, 65]) == pytest.approx(0.20, abs=1e-5)
+    assert float(neg_auto[0, 65]) == pytest.approx(0.45, abs=1e-5)
     assert float(neg_auto[0, 66]) == pytest.approx(0.0, abs=1e-5)
+    assert float(neg_auto[0, 67]) == pytest.approx(0.03, abs=1e-5)
     assert float(neg_auto[0, 69]) == pytest.approx(1.0, abs=1e-5)
     assert float(neg_auto[0, 3]) == pytest.approx(float(cond[3]), abs=1e-5)  # Sunny SR preserved
 
@@ -571,7 +572,9 @@ def test_v3_configs_yaml_load_cleanly() -> None:
     assert cfg.train.max_frames == 36000
     assert cfg.train.max_events == 7500
     assert cfg.train.preload_all_shards is True
-    assert cfg.train.grad_checkpoint_encoder is False
+    assert cfg.train.grad_checkpoint_encoder is True
+    assert cfg.train.batch_size == 8
+    assert cfg.train.grad_accum_steps == 4
     assert cfg.train.mode_targets["RC"] == pytest.approx(0.45)
     assert cfg.train.mode_targets["HB"] == pytest.approx(0.45)
     assert cfg.train.mode_targets["LN"] == pytest.approx(0.10)

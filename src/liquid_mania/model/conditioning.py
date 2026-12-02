@@ -52,15 +52,33 @@ class FiLM(nn.Module):
         nn.init.zeros_(self.proj.weight)
         nn.init.zeros_(self.proj.bias)
 
-    def forward(self, x: torch.Tensor, cond_emb: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        cond_emb: torch.Tensor,
+        window_frames: int = 200,
+    ) -> torch.Tensor:
         c = cond_emb
         if c.ndim == 3 and x.ndim == 3 and c.shape[1] != x.shape[1]:
-            c = F.interpolate(
-                c.transpose(1, 2).float(),
-                size=x.shape[1],
-                mode="linear",
-                align_corners=False,
-            ).transpose(1, 2).to(x.dtype)
+            t_len = int(x.shape[1])
+            l_cond = int(c.shape[1])
+            if l_cond <= 1:
+                c = c[:, :1].expand(-1, t_len, -1).to(x.dtype)
+            else:
+                wf = int(window_frames)
+                # Anchor 2.0s window grids (`l_cond == ceil(t_len / wf)`) to exact fixed stride `wf`
+                # so padded training batches and solo unpadded inference align frame-for-frame.
+                is_grid = (wf > 0) and (l_cond == max(1, (t_len + wf - 1) // wf)) and (t_len > l_cond)
+                interp_size = (l_cond * wf) if is_grid else t_len
+                c_up = F.interpolate(
+                    c.transpose(1, 2).float(),
+                    size=interp_size,
+                    mode="linear",
+                    align_corners=False,
+                )
+                if is_grid and interp_size != t_len:
+                    c_up = c_up[:, :, :t_len]
+                c = c_up.transpose(1, 2).to(x.dtype)
         scale, shift = self.proj(c).chunk(2, dim=-1)
         while scale.ndim < x.ndim:
             scale = scale.unsqueeze(1)

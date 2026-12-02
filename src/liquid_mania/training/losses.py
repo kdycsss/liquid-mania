@@ -150,14 +150,20 @@ class LiquidManiaLoss(nn.Module):
             local_diff_loss = zero_scalar
 
         if "sunny_phys_pred" in outputs and "sunny_phys_target" in batch:
+            sunny_mask_f = f_mask_f
+            if "sunny_phys_valid" in batch:
+                sv = batch["sunny_phys_valid"].to(device=f_mask_f.device, dtype=torch.float32)
+                if sv.ndim == 1:
+                    sv = sv.unsqueeze(-1)
+                sunny_mask_f = sunny_mask_f * sv
             sunny_phys_loss = (
                 F.smooth_l1_loss(
                     outputs["sunny_phys_pred"].float(),
                     batch["sunny_phys_target"].float(),
                     reduction="none",
                 ).mean(dim=-1)
-                * f_mask_f
-            ).sum() / f_denom
+                * sunny_mask_f
+            ).sum() / sunny_mask_f.sum().clamp(min=1.0)
         else:
             sunny_phys_loss = zero_scalar
 

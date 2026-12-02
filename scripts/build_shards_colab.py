@@ -17,7 +17,7 @@ def main() -> None:
     parser.add_argument("--with-stems", action="store_true", help="Run Demucs htdemucs 4-stem separation (192-dim).")
     parser.add_argument("--audio-storage", choices=["int8", "fp16"], default="int8", help="Audio storage dtype.")
     parser.add_argument("--songs-per-shard", type=int, default=64, help="Songs per shard file.")
-    parser.add_argument("--max-events", type=int, default=4000, help="Max sparse events per chart.")
+    parser.add_argument("--max-events", type=int, default=7500, help="Max sparse events per chart.")
     parser.add_argument("--device", type=str, default="auto", help="cpu, cuda, or auto.")
     parser.add_argument("--only-packs", nargs="*", default=None, help="Optional subset of pack filenames (e.g. pack_019.tar).")
     parser.add_argument("--shard-start-idx", type=int, default=0, help="Minimum shard index to prevent collisions (e.g. 1000).")

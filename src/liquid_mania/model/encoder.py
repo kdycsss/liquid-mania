@@ -104,7 +104,10 @@ class GatedShortConvBlock(nn.Module):
     ) -> torch.Tensor:
         h = self.film(self.norm1(x), cond_emb)
         gate, val = self.in_proj(h).chunk(2, dim=-1)
-        conv_in = (F.silu(gate) * val).transpose(1, 2)
+        gated = F.silu(gate) * val
+        if frame_mask is not None:
+            gated = gated * frame_mask.unsqueeze(-1).to(gated.dtype)
+        conv_in = gated.transpose(1, 2)
         conv_out = self.dw_conv(conv_in).transpose(1, 2)
         if self._needs_trim and conv_out.shape[1] > x.shape[1]:
             conv_out = conv_out[:, : x.shape[1], :]
@@ -470,6 +473,8 @@ class HybridLiquidEncoder(nn.Module):
             proj_in = x_audio
 
         x = self.stem_proj(proj_in)
+        if frame_mask is not None:
+            x = x * frame_mask.unsqueeze(-1).to(x.dtype)
         x = x + self.stem_conv(x.transpose(1, 2)).transpose(1, 2)
         x = self.stem_norm(x)
         if frame_mask is not None:
@@ -518,23 +523,52 @@ class HybridLiquidEncoder(nn.Module):
                 log_bpm_rel = timing_in[:, :seq_len, 10].float()
                 bpm_cur = 120.0 * torch.exp(log_bpm_rel.clamp(-2.0, 2.0))
                 beats_per_token = (float(ds) / 100.0) * (bpm_cur / 60.0)
-                ds_ts = F.interpolate(
-                    beats_per_token.unsqueeze(1),
-                    size=global_feat.shape[1],
-                    mode="linear",
-                    align_corners=False,
-                ).squeeze(1)
+                if seq_len >= ds:
+                    if frame_mask is not None:
+                        bpt_pad = F.pad(beats_per_token, (0, pad_len)) if pad_len > 0 else beats_per_token
+                        m_f = F.pad(frame_mask.float(), (0, pad_len)) if pad_len > 0 else frame_mask.float()
+                        bpt_sum = F.avg_pool1d((bpt_pad * m_f).unsqueeze(1), kernel_size=ds, stride=ds).squeeze(1)
+                        m_avg = F.avg_pool1d(m_f.unsqueeze(1), kernel_size=ds, stride=ds).squeeze(1).clamp(min=1e-4)
+                        ds_ts = bpt_sum / m_avg
+                    else:
+                        bpt_in = (
+                            F.pad(beats_per_token.unsqueeze(1), (0, pad_len), mode="replicate")
+                            if pad_len > 0
+                            else beats_per_token.unsqueeze(1)
+                        )
+                        ds_ts = F.avg_pool1d(bpt_in, kernel_size=ds, stride=ds).squeeze(1)
+                else:
+                    ds_ts = beats_per_token.mean(dim=1, keepdim=True)
             global_feat = self._forward_macro_bicfc(global_feat, ds_mask, ds_timespan=ds_ts)
 
         for gqa in self.gqa_blocks:
             global_feat = gqa(global_feat, ds_mask)
 
-        upsampled = F.interpolate(
-            global_feat.transpose(1, 2),
-            size=seq_len,
-            mode="linear",
-            align_corners=False,
-        ).transpose(1, 2)
+        if seq_len >= ds:
+            gf_up = global_feat
+            if ds_mask is not None and gf_up.shape[1] > 1:
+                # Replicate the last valid macro token into the first padded slot so linear upsampling
+                # across the final half-stride (<=80ms) matches solo unpadded inference identically.
+                prev_tok = torch.cat([gf_up[:, :1], gf_up[:, :-1]], dim=1)
+                prev_valid = torch.cat(
+                    [torch.zeros(bsz, 1, device=ds_mask.device, dtype=torch.bool), ds_mask[:, :-1]],
+                    dim=1,
+                )
+                edge_pad = (~ds_mask) & prev_valid
+                gf_up = torch.where(edge_pad.unsqueeze(-1), prev_tok, gf_up)
+            upsampled = F.interpolate(
+                gf_up.transpose(1, 2),
+                size=gf_up.shape[1] * ds,
+                mode="linear",
+                align_corners=False,
+            )[:, :, :seq_len].transpose(1, 2)
+        else:
+            upsampled = F.interpolate(
+                global_feat.transpose(1, 2),
+                size=seq_len,
+                mode="linear",
+                align_corners=False,
+            ).transpose(1, 2)
 
         gate = torch.sigmoid(self.fusion_gate(torch.cat([local_feat, upsampled], dim=-1)))
         out = self.out_norm(local_feat + gate * upsampled)

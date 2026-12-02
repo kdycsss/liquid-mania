@@ -1,19 +1,19 @@
-# Liquid-Mania v3 Colab Ultra Training Config (RTX PRO 6000 96GB / H100 / A100-80G)
-# Zero L4 compromises: full-song 360s (36000 frames / 7500 events), full RAM preload, no encoder checkpointing.
+# Liquid-Mania v3 Colab Ultra Training Config (RTX PRO 6000 96GB / H100 / A100 / L4)
+# Full-song 360s (36000 frames / 7500 events), full RAM preload, encoder grad checkpointing + micro-batch accum (eff BS=32).
 
 train:
   seed: 42
   epochs: 35
-  batch_size: 32
-  grad_accum_steps: 1
+  batch_size: 8
+  grad_accum_steps: 4
   lr: 0.0003
   min_lr: 0.00001
   weight_decay: 0.02
   warmup_steps: 500
   grad_clip: 1.0
   amp_dtype: "bf16"
-  grad_checkpoint_encoder: false
-  grad_checkpoint_encoder_layers: 0
+  grad_checkpoint_encoder: true
+  grad_checkpoint_encoder_layers: null
   compile_encoder: true
 
   # Data & Sidecar v3 (zero Demucs reprocessing for existing 12,736 shards)

@@ -18,11 +18,11 @@ from typing import Any
 import numpy as np
 import torch
 
-from liquid_mania.config import load_model_config
+from liquid_mania.config import load_yaml_config
 from liquid_mania.data.dataset import LiquidManiaDataset
 from liquid_mania.model.liquid_mania_net import HybridLiquidManiaNet
-from liquid_mania.protocol.events import build_condition_vector_v3, events_to_notes
-from liquid_mania.protocol.schema import COND_DIM_V3, ManiaBeatmap, TimingPoint
+from liquid_mania.protocol.events import build_condition_vector_v3, events_to_beatmap
+from liquid_mania.protocol.schema import COND_DIM_V3, TimingPoint
 from liquid_mania.training.grpo_v3 import compute_playability_reward
 
 # Import evaluator directly from sibling script
@@ -150,7 +150,8 @@ def tune_per_mode(
     quick: bool = False,
 ) -> dict[str, Any]:
     """Run Tuning Stage B across RC / HB / LN and write optimal per-mode presets."""
-    pcfg, mcfg = load_model_config(model_cfg_path)
+    proj_cfg = load_yaml_config(model_cfg_path)
+    pcfg, mcfg = proj_cfg.protocol, proj_cfg.model
     device = torch.device(device_str)
     ckpt = torch.load(checkpoint_path, map_location=device, weights_only=False)
     if isinstance(ckpt, dict) and isinstance(ckpt.get("project_config"), dict):
@@ -295,8 +296,12 @@ def tune_per_mode(
                     dominant_bpm=dom_bpm,
                     human_band=band,
                 )
-                notes = events_to_notes(out["timestamps_ms"].numpy(), out["lane_states"].numpy())
-                bm = ManiaBeatmap(keycount=4, notes=notes, timing_points=out.get("timing_points", tps))
+                bm = events_to_beatmap(
+                    out["timestamps_ms"].numpy(),
+                    out["lane_states"].numpy(),
+                    keycount=4,
+                    timing_points=out.get("timing_points", tps),
+                )
                 ev = evaluate_beatmap_playability(
                     bm,
                     target_sunny_sr=tgt_sr,

@@ -146,12 +146,12 @@ def test_zero_pollution_priors_and_contradiction_guard() -> None:
     assert float(vec_nps[56].item()) == 1.0
     assert float(vec_nps[55].item()) > 0.15
 
-    # 6. Relative Sunny 5-axis shifts J up and A down (more technical)
+    # 6. Relative Sunny 5-axis shifts J up and A up (higher A_bar = more awkward/technical in Sunny Rebirth)
     s7_base = resolve_sunny_7d("RC", 7.0, sunny_rel={"J": 0.05})
     s7_hot = resolve_sunny_7d("RC", 7.0, sunny_rel={"J": 0.8, "A": 0.8})
     assert s7_base is not None and s7_hot is not None
     assert s7_hot[0] > s7_base[0]  # higher log1p(J)
-    assert s7_hot[3] < s7_base[3]  # lower A_bar (more awkward/technical)
+    assert s7_hot[3] > s7_base[3]  # higher A_bar (more awkward/technical)
 
     # 7. Contradiction guard flags RC + LN Dan & LN > 16.5 & SR/Dan mismatch
     warns = validate_v3_controls(mode_tag="RC", ln_dan=12.0, ln_ratio=0.45, star_rating=4.0, rc_dan=14.0)
@@ -848,3 +848,619 @@ def test_v3_architecture_audit_fixes_interleave_metrical_break_and_inpaint() -> 
     # Either rewards differed and weights updated, or identical rollout rewards returned 0 cleanly
     if st["reward_std"] >= 1e-5:
         assert not torch.allclose(w_before, pol.decoder.lane_head.out_proj.weight.detach())
+
+
+def test_windowed_length_bucket_batch_sampler_subset_epoch_and_bucketing() -> None:
+    from torch.utils.data import Subset
+
+    from liquid_mania.data.sampler_v3 import InvertedUModeDanSampler, WindowedLengthBucketBatchSampler
+
+    class _DummyDataset:
+        def __init__(self, n: int) -> None:
+            self.entries = [
+                {
+                    "num_frames": 2000 + (i % 10) * 3200,
+                    "num_events": 200 + (i % 10) * 600,
+                }
+                for i in range(n)
+            ]
+
+        def __len__(self) -> int:
+            return len(self.entries)
+
+    n_items = 120
+    ds = _DummyDataset(n_items)
+    sub = Subset(ds, list(range(10, 110)))
+    recs = [{"mode_tag": ("RC" if i % 2 == 0 else "HB"), "rc_dan": 8.0 + (i % 6), "ln_dan": 9.0 + (i % 5), "is_core": True} for i in range(len(sub))]
+    base_sampler = InvertedUModeDanSampler(recs, num_samples=len(sub), seed=42)
+    bs = WindowedLengthBucketBatchSampler.from_dataset(
+        base_sampler, sub, batch_size=8, window_size=64, noise_ratio=0.05, seed=42
+    )
+
+    assert len(bs) == math.ceil(len(sub) / 8)
+    bs.set_epoch(0)
+    ep0_a = list(bs)
+    ep1 = list(bs)
+    assert ep0_a != ep1, "Advancing epochs must produce distinct batches"
+    bs.set_epoch(0)
+    ep0_b = list(bs)
+    assert ep0_a == ep0_b, "set_epoch(0) must be deterministically reproducible"
+
+    # Compare average within-batch max/min length ratio vs unbucketed random order
+    spreads_bucketed = [
+        max(bs.lengths[i] for i in batch) / max(1.0, min(bs.lengths[i] for i in batch))
+        for batch in ep0_a
+        if len(batch) >= 2
+    ]
+    base_sampler.set_epoch(0)
+    raw_idx = list(base_sampler)
+    raw_batches = [raw_idx[p : p + 8] for p in range(0, len(raw_idx), 8)]
+    spreads_raw = [
+        max(bs.lengths[i] for i in batch) / max(1.0, min(bs.lengths[i] for i in batch))
+        for batch in raw_batches
+        if len(batch) >= 2
+    ]
+    assert float(np.mean(spreads_bucketed)) < float(np.mean(spreads_raw)) * 0.65
+
+
+def test_trainer_ema_num_updates_resume_grad_accum_tail_and_grad_norm_avg(tmp_path: Path) -> None:
+    from torch.utils.data import DataLoader, Dataset
+
+    from liquid_mania.data.dataset import collate_mania_batch
+    from liquid_mania.training.trainer import Trainer
+
+    class _TinyBatchDS(Dataset):
+        def __init__(self, n: int = 5) -> None:
+            self.items = []
+            for i in range(n):
+                torch.manual_seed(100 + i)
+                t_len = 120
+                n_ev = 12
+                f_idx = torch.linspace(4, t_len - 4, n_ev).long()
+                ls = torch.zeros(n_ev, 4, dtype=torch.long)
+                ls[:, i % 4] = STATE_TAP
+                self.items.append(
+                    {
+                        "keycount": 4,
+                        "cond_vec": build_condition_vector_v3(mode_tag="RC", sunny_sr=6.0, is_core=True).unsqueeze(0),
+                        "audio_feat": torch.randn(t_len, 128),
+                        "timing_in": torch.zeros(t_len, 12),
+                        "timing_dropped": False,
+                        "onset_target": torch.zeros(t_len),
+                        "density_target": torch.zeros(t_len),
+                        "sv_target": torch.zeros(t_len),
+                        "sv_active_mask": False,
+                        "beat_target": torch.zeros(t_len),
+                        "downbeat_target": torch.zeros(t_len),
+                        "local_diff_target": torch.zeros(t_len),
+                        "section_energy_target": torch.zeros(t_len),
+                        "section_boundary_target": torch.zeros(t_len),
+                        "sunny_phys_target": torch.zeros(t_len, 6),
+                        "sunny_phys_valid": True,
+                        "stem_focus_target": torch.full((n_ev, 4), 0.25),
+                        "frame_idx": f_idx,
+                        "event_time_sec": f_idx.float() / 100.0,
+                        "dt_sec": torch.full((n_ev,), 0.1),
+                        "dt_beats": torch.full((n_ev,), 0.25),
+                        "lane_states": ls,
+                        "active_ln_mask": torch.zeros(n_ev, 4),
+                        "ln_held_sec": torch.zeros(n_ev, 4),
+                        "phys_feat": torch.zeros(n_ev, 26),
+                    }
+                )
+
+        def __len__(self) -> int:
+            return len(self.items)
+
+        def __getitem__(self, idx: int) -> dict:
+            return self.items[idx]
+
+    cfg = _tiny_v3_cfg()
+    cfg.train.batch_size = 1
+    cfg.train.grad_accum_steps = 3
+    cfg.train.ema_decay = 0.999
+    cfg.train.ema_warmup_steps = 50
+    cfg.train.log_grad_norms = True
+    cfg.train.amp_dtype = "fp32"
+    cfg.train.grad_checkpoint_encoder = False
+
+    torch.manual_seed(7)
+    model = HybridLiquidManiaNet(cfg.protocol, cfg.model)
+    trainer = Trainer(model, cfg, output_dir=tmp_path / "run1", device="cpu")
+    loader = DataLoader(_TinyBatchDS(5), batch_size=1, shuffle=False, collate_fn=collate_mania_batch)
+
+    # 5 batches with grad_accum_steps=3 => 2 optimizer steps (window 1 = 3, tail window 2 = 2)
+    metrics = trainer.train_epoch(loader, total_steps=10)
+    assert trainer.global_step == 2
+    assert trainer.ema is not None and trainer.ema.num_updates == 2
+    assert metrics["grad_norm_encoder"] > 0.0 and math.isfinite(metrics["grad_norm_encoder"])
+
+    # Per-key reduction must not dilute sparse keys (grad_norm_* logged once per 50 steps)
+    reduced = Trainer._reduce_epoch_tensors(
+        {"loss_total": torch.tensor(100.0), "grad_norm_encoder": torch.tensor(2.5)},
+        {"loss_total": 50, "grad_norm_encoder": 1},
+    )
+    assert reduced["loss_total"] == pytest.approx(2.0, abs=1e-6)
+    assert reduced["grad_norm_encoder"] == pytest.approx(2.5, abs=1e-6)
+
+    # Save & restore ema_num_updates (and test backward-compat fallback to global_step)
+    trainer.ema.num_updates = 37
+    ckpt_path = trainer.save_checkpoint(tmp_path / "ckpt.pt", epoch=3)
+    fresh = Trainer(HybridLiquidManiaNet(cfg.protocol, cfg.model), cfg, output_dir=tmp_path / "run2", device="cpu")
+    loaded_ep = fresh.load_checkpoint(ckpt_path)
+    assert loaded_ep == 3
+    assert fresh.global_step == 2
+    assert fresh.ema is not None and fresh.ema.num_updates == 37
+
+    legacy_ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    legacy_ckpt.pop("ema_num_updates", None)
+    legacy_path = tmp_path / "legacy_ckpt.pt"
+    torch.save(legacy_ckpt, legacy_path)
+    fresh_leg = Trainer(HybridLiquidManiaNet(cfg.protocol, cfg.model), cfg, output_dir=tmp_path / "run3", device="cpu")
+    fresh_leg.load_checkpoint(legacy_path)
+    assert fresh_leg.ema is not None and fresh_leg.ema.num_updates == 2
+
+
+def test_colab_builder_next_shard_idx_disk_collision_guard(tmp_path: Path) -> None:
+    import inspect
+
+    from liquid_mania.data.colab_builder import _next_shard_idx, build_shards_from_packs
+
+    split_dir = tmp_path / "train"
+    split_dir.mkdir()
+    (split_dir / "shard_1000.pt").write_bytes(b"")
+    (split_dir / "shard_1007.pt").write_bytes(b"")
+
+    assert _next_shard_idx([], split_dir) == 1008
+    assert _next_shard_idx([{"shard": "shard_2003.pt"}], split_dir) == 2004
+    assert inspect.signature(build_shards_from_packs).parameters["max_events"].default == 7500
+
+
+def test_dataset_time_stretch_sunny_mask_and_loss_masking(tmp_path: Path) -> None:
+    from liquid_mania.config import LossWeightsConfig
+    from liquid_mania.data.dataset import LiquidManiaDataset, collate_mania_batch
+    from liquid_mania.data.shard_io import write_song_shards
+    from liquid_mania.training.losses import LiquidManiaLoss
+
+    t_orig = 800
+    n_ev = 16
+    ts = torch.arange(0, n_ev, dtype=torch.int32) * 400
+    f_idx = (ts // 10).clamp(0, t_orig - 1)
+    ls = torch.zeros(n_ev, 4, dtype=torch.long)
+    ls[:, 0] = STATE_TAP
+    song = {
+        "song_id": "s_sunny_mask",
+        "duration_ms": t_orig * 10,
+        "audio_feat": torch.randn(t_orig, 128, dtype=torch.float32),
+        "charts": [
+            {
+                "beatmap_id": "888001",
+                "osu_hash": "hash_sunny_mask",
+                "keycount": 4,
+                "tier": "core",
+                "star_rating": 6.0,
+                "mode_tag": "RC",
+                "cond_vec": torch.zeros(57, dtype=torch.float32),
+                "timestamps_ms": ts,
+                "frame_idx": f_idx,
+                "dt_sec": torch.full((n_ev,), 0.4, dtype=torch.float32),
+                "dt_beats": torch.full((n_ev,), 1.0, dtype=torch.float32),
+                "lane_states": ls,
+                "active_ln_mask": torch.zeros(n_ev, 4, dtype=torch.float32),
+                "ln_held_sec": torch.zeros(n_ev, 4, dtype=torch.float32),
+                "onset_target": torch.zeros(t_orig, dtype=torch.float32),
+                "density_target": torch.zeros(t_orig, dtype=torch.float32),
+                "sv_target": torch.zeros(t_orig, dtype=torch.float32),
+            }
+        ],
+    }
+    shard_dir = tmp_path / "shards"
+    write_song_shards([song], shard_dir)
+    s_sc = 4
+    sunny_2s = torch.full((s_sc, 7), 0.75, dtype=torch.float32)
+    sunny_2s[:, 6] = torch.tensor([0.50, 0.65, 0.80, 0.90])  # D/10 => 5.0..9.0 SR
+    sc_path = tmp_path / "sc.pt"
+    torch.save(
+        {
+            "version": "v3.0",
+            "num_charts": 1,
+            "by_osu_hash": {
+                "hash_sunny_mask": {
+                    "osu_hash": "hash_sunny_mask",
+                    "beatmap_id": "888001",
+                    "split": "train",
+                    "mode_tag": "RC",
+                    "ln_ratio": 0.01,
+                    "hb_row_ratio": 0.0,
+                    "osu_sr": 5.5,
+                    "sunny_sr": 6.5,
+                    "rc_dan": 10.0,
+                    "ln_dan": None,
+                    "is_core": True,
+                    "dominant_bpm": 150.0,
+                    "sv_mode_eff": "none",
+                    "sv_has_true_effect": False,
+                    "quality_score": 0.84,
+                    "hand_imbalance": 0.004,
+                    "skill_10d": torch.zeros(10),
+                    "sub_20d": torch.zeros(20),
+                    "sunny_global_7d": torch.full((7,), 0.75),
+                    "mode_2s": torch.tensor([[1.0, 0.0, 0.0]] * s_sc),
+                    "ln_ratio_2s": torch.zeros(s_sc),
+                    "hb_row_ratio_2s": torch.zeros(s_sc),
+                    "skill_10d_2s": torch.zeros(s_sc, 10),
+                    "sub_20d_2s": torch.zeros(s_sc, 20),
+                    "sunny_2s": sunny_2s,
+                    "nps_2s": torch.full((s_sc,), 14.0),
+                    "chord_density_2s": torch.full((s_sc,), 0.25),
+                    "local_diff_delta_2s": torch.zeros(s_sc),
+                    "redlines": [(0.0, 400.0, 4)],
+                    "window_sec": 2.0,
+                }
+            },
+            "bid_to_osu_hash": {"888001": "hash_sunny_mask"},
+        },
+        sc_path,
+    )
+
+    ds_no = LiquidManiaDataset(
+        shard_dir, keycount_filter=4, sidecar_path=sc_path, protocol_version="v3",
+        timing_in_dim=12, use_physiological_state=True, dynamic_cond_train=False, time_stretch_prob=0.0,
+    )
+    ds_ts = LiquidManiaDataset(
+        shard_dir, keycount_filter=4, sidecar_path=sc_path, protocol_version="v3",
+        timing_in_dim=12, use_physiological_state=True, dynamic_cond_train=False, time_stretch_prob=1.0,
+    )
+    item_no = ds_no[0]
+    assert bool(item_no["sunny_phys_valid"]) is True
+    assert float(item_no["cond_vec"][:, 53].min().item()) == 1.0
+    assert float(item_no["cond_vec"][:, 46:53].abs().sum().item()) > 0.0
+    # Unstretched local_diff_delta channel [7] = (D_local - sunny_sr) / 3.0
+    exp_delta = torch.tensor([(5.0 - 6.5) / 3.0, (6.5 - 6.5) / 3.0, (8.0 - 6.5) / 3.0, (9.0 - 6.5) / 3.0])
+    assert torch.allclose(item_no["cond_vec"][:, 7], exp_delta, atol=1e-4)
+
+    torch.manual_seed(3)
+    item_ts = ds_ts[0]
+    assert item_ts["audio_feat"].shape[0] != t_orig
+    assert bool(item_ts["sunny_phys_valid"]) is False
+    assert float(item_ts["cond_vec"][:, 46:54].abs().max().item()) == 0.0
+
+    batch = collate_mania_batch([item_no, item_ts])
+    assert batch["sunny_phys_valid"].dtype == torch.bool
+    assert batch["sunny_phys_valid"].tolist() == [True, False]
+
+    # Verify LiquidManiaLoss masks stretched items out of sunny_phys_loss
+    bsz, max_t = batch["audio_feat"].shape[:2]
+    max_n = batch["lane_states"].shape[1]
+    dummy_out = {
+        "onset_logits": torch.zeros(bsz, max_t),
+        "density_pred": torch.zeros(bsz, max_t),
+        "sv_pred": torch.zeros(bsz, max_t),
+        "sunny_phys_pred": torch.full((bsz, max_t, 6), 5.0),
+        "lane_logits": torch.zeros(bsz, max_n, 4, 4),
+    }
+    crit = LiquidManiaLoss(TrainConfig(loss_weights=LossWeightsConfig(sunny_phys=1.0)))
+    batch_none = dict(batch, sunny_phys_valid=torch.tensor([False, False]))
+    _, m_none = crit(dummy_out, batch_none)
+    assert m_none["loss_sunny_phys"] == pytest.approx(0.0, abs=1e-7)
+
+    _, m_mixed = crit(dummy_out, batch)
+    assert m_mixed["loss_sunny_phys"] > 0.0
+    # Changing stretched sample's target must not change loss_sunny_phys when sunny_phys_valid[1] is False
+    batch_pert = dict(batch, sunny_phys_target=batch["sunny_phys_target"].clone())
+    batch_pert["sunny_phys_target"][1] = 999.0
+    _, m_pert = crit(dummy_out, batch_pert)
+    assert m_pert["loss_sunny_phys"] == pytest.approx(m_mixed["loss_sunny_phys"], abs=1e-6)
+
+
+def test_grpo_step0_zero_kl_with_dropout_and_rc_tech_a_bar_band(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    from liquid_mania.training import grpo_v3
+    from liquid_mania.training.grpo_v3 import critic_free_grpo_step
+
+    torch.manual_seed(21)
+    cfg = _tiny_v3_cfg()
+    cfg.model.dropout = 0.10
+    pol = HybridLiquidManiaNet(cfg.protocol, cfg.model).train()
+    ref = HybridLiquidManiaNet(cfg.protocol, cfg.model).eval()
+    ref.load_state_dict(pol.state_dict())
+    opt = torch.optim.AdamW(pol.parameters(), lr=1e-4)
+
+    cond = build_condition_vector_v3(mode_tag="RC", sunny_sr=6.0, is_core=True)
+    tps = [TimingPoint(time_ms=0.0, beat_length=400.0, meter=4, uninherited=True)]
+    st = critic_free_grpo_step(
+        pol, ref, opt,
+        audio_feat=torch.randn(220, 128),
+        cond_vec=cond,
+        keycount=4,
+        group_size=2,
+        target_sunny_sr=6.0,
+        dominant_bpm=150.0,
+        timing_points=tps,
+    )
+    assert st["kl_mean"] == pytest.approx(0.0, abs=1e-6)
+    assert pol.training is True  # training mode restored cleanly
+
+    # Verify rc_tech rewards A_bar in [0.95, 1.00] higher than 0.85
+    ts = np.arange(0, 4800, 120, dtype=np.int32)
+    ls = np.zeros((ts.size, 4), dtype=np.int64)
+    for i in range(ts.size):
+        ls[i, i % 4] = STATE_TAP
+
+    def _make_fake_sunny(mean_a: float):
+        return SimpleNamespace(
+            total_notes=int(ts.size),
+            star_rating=6.0,
+            ln_ratio=0.0,
+            p90_j=10.0,
+            p90_x=4.0,
+            p90_r=0.0,
+            mean_a=mean_a,
+            interlude=SimpleNamespace(mean_variety=5.0),
+        )
+
+    monkeypatch.setattr(grpo_v3, "compute_sunny_from_events", lambda *a, **kw: _make_fake_sunny(0.97))
+    _, parts_hi = compute_playability_reward(ts, ls, target_skill_10d={"rc_tech": 1.0}, keycount=4)
+    monkeypatch.setattr(grpo_v3, "compute_sunny_from_events", lambda *a, **kw: _make_fake_sunny(0.85))
+    _, parts_lo = compute_playability_reward(ts, ls, target_skill_10d={"rc_tech": 1.0}, keycount=4)
+    assert parts_hi["r_style"] == pytest.approx(1.0, abs=1e-5)
+    assert parts_hi["r_style"] > parts_lo["r_style"]
+
+
+def test_priors_v3_rc_median_a_sign_and_indist_quality_endpoints() -> None:
+    from liquid_mania.protocol.priors_v3 import MODE_PRIORS_V3
+
+    assert MODE_PRIORS_V3["RC"]["sunny_sr_p50"] == pytest.approx(6.82, abs=1e-4)
+    s_hi = resolve_sunny_7d("RC", 7.0, sunny_rel={"A": 0.8})
+    s_lo = resolve_sunny_7d("RC", 7.0, sunny_rel={"A": -0.8})
+    assert s_hi is not None and s_lo is not None and s_hi[3] > s_lo[3]
+
+    pos_vec, _ = resolve_v3_condition(mode_tag="RC")
+    assert float(pos_vec[65].item()) == pytest.approx(0.84, abs=1e-5)
+    assert float(pos_vec[67].item()) == pytest.approx(0.004, abs=1e-5)
+
+    neg_vec = HybridLiquidManiaNet._make_negative_cond(pos_vec.unsqueeze(0), "autoguidance")
+    assert float(neg_vec[0, 65].item()) == pytest.approx(0.45, abs=1e-5)
+    assert float(neg_vec[0, 67].item()) == pytest.approx(0.03, abs=1e-5)
+
+
+def test_beats_to_timing_points_pickup_downbeat_phase() -> None:
+    from liquid_mania.protocol.events import compute_metrical_phase_features
+    from liquid_mania.protocol.timing import beats_to_timing_points
+
+    # 120 BPM (0.5s/beat) 4/4 with 2 pickup beats at 0.2s, 0.7s; true downbeats at 1.2s, 3.2s, 5.2s, 7.2s
+    beats = np.arange(0.2, 10.0, 0.5)
+    downbeats = np.array([1.2, 3.2, 5.2, 7.2, 9.2])
+
+    for const_flag in (True, False):
+        tps = beats_to_timing_points(beats, downbeat_times_sec=downbeats, constant_bpm=const_flag)
+        feats = compute_metrical_phase_features(tps, num_frames=1000, fps=100.0)
+        for db_s in (1.2, 3.2, 5.2, 7.2):
+            f = int(round(db_s * 100.0))
+            assert float(feats[f, 9].item()) > 0.99, (const_flag, db_s, feats[f, 9].item())
+            assert float(feats[f, 11].item()) > 0.99, (const_flag, db_s, feats[f, 11].item())
+
+
+def test_inference_engine_128d_loads_192d_v3_checkpoint_and_slices_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dataclasses import asdict
+
+    from liquid_mania.inference.service import InferenceEngine
+
+    # Write minimal valid mono WAV
+    wav_path = tmp_path / "song.wav"
+    sr = 24000
+    t_arr = np.linspace(0.0, 2.0, sr * 2, endpoint=False)
+    pcm = (np.sin(2.0 * math.pi * 440.0 * t_arr) * 16000.0).astype(np.int16)
+    with wave.open(str(wav_path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(pcm.tobytes())
+
+    # Save 192D V3 checkpoint + 128D non-stem checkpoint
+    ckpt_dir = tmp_path / "ckpts"
+    ckpt_dir.mkdir()
+
+    cfg_192 = _tiny_v3_cfg()
+    cfg_192.protocol.use_stems = True
+    cfg_192.protocol.audio_dim = 192
+    m_192 = HybridLiquidManiaNet(cfg_192.protocol, cfg_192.model).eval()
+    ckpt_192 = ckpt_dir / "v3_192.pt"
+    torch.save({"epoch": 1, "project_config": asdict(cfg_192), "ema_state": m_192.state_dict()}, ckpt_192)
+
+    cfg_128 = _tiny_v3_cfg()
+    cfg_128.protocol.use_stems = False
+    cfg_128.protocol.audio_dim = 128
+    m_128 = HybridLiquidManiaNet(cfg_128.protocol, cfg_128.model).eval()
+    ckpt_128 = ckpt_dir / "v3_128.pt"
+    torch.save({"epoch": 1, "project_config": asdict(cfg_128), "ema_state": m_128.state_dict()}, ckpt_128)
+
+    # Initialize InferenceEngine with 128D default config!
+    cfg_yaml = tmp_path / "default_128.yaml"
+    cfg_yaml.write_text("protocol:\n  use_stems: false\n  audio_dim: 128\n", encoding="utf-8")
+    eng = InferenceEngine(cfg_yaml, ckpt_dir, tmp_path / "out", device="cpu")
+
+    calls: list[tuple[bool, int, bool]] = []
+
+    class _FakeExtractor:
+        def __init__(self, pcfg: ProtocolConfig) -> None:
+            self.pcfg = pcfg
+
+        def extract_from_file(self, audio_path: Path, as_fp16: bool = True, stem_separator=None) -> torch.Tensor:
+            calls.append((bool(self.pcfg.use_stems), int(self.pcfg.audio_dim), stem_separator is not None))
+            return torch.randn(200, int(self.pcfg.audio_dim), dtype=torch.float16 if as_fp16 else torch.float32)
+
+    monkeypatch.setattr(eng, "_get_extractor", lambda pcfg=None: _FakeExtractor(pcfg or eng.cfg.protocol))
+    monkeypatch.setattr(eng, "_get_stem_separator", lambda use_stems=None: ("FAKE_DEMUCS" if use_stems else None))
+
+    res_192 = eng.generate(
+        wav_path,
+        {"checkpoint": ckpt_192.name, "bpm": 150.0, "timing_mode": "manual", "run_mma": False, "seed": 42},
+    )
+    assert Path(res_192["osu_path"]).exists()
+    assert calls == [(True, 192, True)]
+
+    res_128 = eng.generate(
+        wav_path,
+        {"checkpoint": ckpt_128.name, "bpm": 150.0, "timing_mode": "manual", "run_mma": False, "seed": 42},
+    )
+    assert Path(res_128["osu_path"]).exists()
+    assert res_128["feature_cached"] is True
+    assert len(calls) == 1  # Sliced cached 192D features -> zero re-extraction!
+
+
+def test_solo_vs_padded_batch_parity_encoder_film_and_gather_cond() -> None:
+    from liquid_mania.protocol.events import compute_metrical_phase_features
+
+    torch.manual_seed(17)
+    cfg = _tiny_v3_cfg()
+    cfg.protocol.use_stems = True
+    cfg.protocol.audio_dim = 192
+    cfg.model.dropout = 0.0
+    model = HybridLiquidManiaNet(cfg.protocol, cfg.model).eval()
+
+    t_a, t_b = 310, 640
+    s_a = max(1, int(math.ceil(t_a / 200.0)))
+    s_b = max(1, int(math.ceil(t_b / 200.0)))
+
+    audio_a = torch.randn(1, t_a, 192)
+    tps = [TimingPoint(time_ms=0.0, beat_length=400.0, meter=4, uninherited=True)]
+    timing_a = compute_metrical_phase_features(tps, t_a, 100.0).unsqueeze(0)
+    cond_a = torch.randn(1, s_a, COND_DIM_V3)
+    k_a = torch.tensor([4], dtype=torch.long)
+
+    audio_bat = torch.zeros(2, t_b, 192)
+    audio_bat[0, :t_a] = audio_a[0]
+    audio_bat[1] = torch.randn(t_b, 192)
+    timing_bat = torch.zeros(2, t_b, 12)
+    timing_bat[0, :t_a] = timing_a[0]
+    timing_bat[1] = compute_metrical_phase_features(tps, t_b, 100.0)
+    cond_bat = torch.zeros(2, s_b, COND_DIM_V3)
+    cond_bat[0, :s_a] = cond_a[0]
+    cond_bat[0, s_a:] = cond_a[0, -1:]
+    cond_bat[1] = torch.randn(s_b, COND_DIM_V3)
+    fmask_bat = torch.zeros(2, t_b, dtype=torch.bool)
+    fmask_bat[0, :t_a] = True
+    fmask_bat[1, :] = True
+    k_bat = torch.tensor([4, 4], dtype=torch.long)
+
+    with torch.no_grad():
+        ce_solo = model.cond_encoder(cond_a, k_a)
+        ce_bat = model.cond_encoder(cond_bat, k_bat)
+
+        enc_solo = model.encoder(audio_a, ce_solo, frame_mask=None, timing_in=timing_a)
+        enc_bat = model.encoder(audio_bat, ce_bat, frame_mask=fmask_bat, timing_in=timing_bat)
+        assert float((enc_solo[0] - enc_bat[0, :t_a]).abs().max().item()) < 1e-4
+
+        # Direct FiLM parity
+        x_solo = torch.randn(1, t_a, cfg.model.d_model)
+        x_bat = torch.zeros(2, t_b, cfg.model.d_model)
+        x_bat[0, :t_a] = x_solo[0]
+        film = model.onset_head.film
+        f_solo = film(x_solo, ce_solo)
+        f_bat = film(x_bat, ce_bat)
+        assert float((f_solo[0] - f_bat[0, :t_a]).abs().max().item()) < 1e-4
+
+        # Direct _gather_cond_at_events parity
+        ev_t = torch.linspace(0.05, 3.05, 12).unsqueeze(0)
+        ev_dt = torch.full((1, 12), 0.25)
+        ev_dtb = torch.full((1, 12), 0.5)
+        g_solo, ant_solo = model.decoder._gather_cond_at_events(ce_solo, ev_t, ev_dt, ev_dtb, t_len_frames=t_a)
+        g_bat, ant_bat = model.decoder._gather_cond_at_events(
+            ce_bat, ev_t.expand(2, -1), ev_dt.expand(2, -1), ev_dtb.expand(2, -1), t_len_frames=t_b
+        )
+        assert float((g_solo[0] - g_bat[0]).abs().max().item()) < 1e-4
+        assert ant_solo is not None and ant_bat is not None
+        assert float((ant_solo[0] - ant_bat[0]).abs().max().item()) < 1e-4
+
+
+def test_metrical_head_checkpointed_backward_and_full_song_trailing_ln_closure() -> None:
+    from liquid_mania.protocol.state_machine import validate_event_sequence
+
+    # 1. LiquidMetricalTimeHead checkpointed training backward produces exact finite non-zero grads
+    torch.manual_seed(31)
+    cfg = _tiny_v3_cfg()
+    model = HybridLiquidManiaNet(cfg.protocol, cfg.model).train()
+    head = model.decoder.metrical_head
+    assert head is not None
+    # Disable label smoothing so train() checkpointed grads and eval() non-checkpointed grads match identically
+    head.label_smoothing = 0.0
+
+    bsz, n_ev, t_len = 2, 16, 200
+    h_out = torch.randn(bsz, n_ev, cfg.model.d_cfc, requires_grad=True)
+    enc_out = torch.randn(bsz, t_len, cfg.model.d_model, requires_grad=True)
+    ev_t = torch.linspace(0.1, 1.8, n_ev).unsqueeze(0).expand(bsz, -1).clone()
+    dt_sec = torch.full((bsz, n_ev), 0.1)
+    dt_beats = torch.full((bsz, n_ev), 0.25)
+    ls = torch.zeros(bsz, n_ev, 4, dtype=torch.long)
+    ls[:, :, 0] = STATE_TAP
+    alm = torch.zeros(bsz, n_ev, 4)
+    stems = torch.full((bsz, n_ev, 4), 0.25)
+    cond_ev = torch.randn(bsz, n_ev, cfg.model.d_cond, requires_grad=True)
+    ev_mask = torch.ones(bsz, n_ev, dtype=torch.bool)
+
+    loss_ckpt, acc_ckpt = head.compute_loss(
+        h_out, enc_out, ev_t, dt_sec, dt_beats, ls, alm, stems, cond_ev,
+        event_mask=ev_mask, fps=100.0, chunk_size=4,
+    )
+    assert torch.isfinite(loss_ckpt) and float(loss_ckpt.item()) > 0.0
+    assert 0.0 <= float(acc_ckpt.item()) <= 1.0
+    loss_ckpt.backward()
+    grads_ckpt = {k: p.grad.detach().clone() for k, p in head.named_parameters() if p.grad is not None}
+    assert len(grads_ckpt) > 0
+    assert all(torch.isfinite(g).all() for g in grads_ckpt.values())
+    assert sum(float(g.abs().sum().item()) for g in grads_ckpt.values()) > 0.0
+
+    # Compare against non-checkpointed eval-mode backward (dropout=0.0 => identical gradients)
+    head.zero_grad(set_to_none=True)
+    head.eval()
+    loss_eval, _ = head.compute_loss(
+        h_out.detach().requires_grad_(True),
+        enc_out.detach().requires_grad_(True),
+        ev_t, dt_sec, dt_beats, ls, alm, stems,
+        cond_ev.detach().requires_grad_(True),
+        event_mask=ev_mask, fps=100.0, chunk_size=4,
+    )
+    loss_eval.backward()
+    for k, g_ck in grads_ckpt.items():
+        p = dict(head.named_parameters())[k]
+        assert p.grad is not None
+        assert torch.allclose(g_ck, p.grad.detach(), atol=1e-5, rtol=1e-4), k
+
+    # 2. Full-song generate_from_features (inpaint_end_sec=None) auto-closes trailing open LNs
+    model.eval()
+    orig_sample = model.decoder.lane_head.sample_step
+    try:
+        def _force_open_ln(hidden_i, active_ln_i, **kwargs):
+            b = hidden_i.shape[0]
+            act = torch.zeros(b, 4, dtype=torch.long, device=hidden_i.device)
+            if float(active_ln_i[0, 0].item()) < 0.5:
+                act[:, 0] = STATE_LN_HEAD
+            else:
+                act[:, 1] = STATE_TAP
+            return act
+
+        model.decoder.lane_head.sample_step = _force_open_ln  # type: ignore[method-assign]
+        cond_v, _ = resolve_v3_condition(star_rating=6.0, mode_tag="HB")
+        tps = [TimingPoint(time_ms=0.0, beat_length=400.0, meter=4, uninherited=True)]
+        gen = model.generate_from_features(
+            audio_feat=torch.randn(250, 128),
+            cond_vec=cond_v,
+            keycount=4,
+            timing_points=tps,
+            snap_divisor=48,
+            guidance_mode="dual",
+            cfg_scale=1.5,
+            style_cfg_scale=1.25,
+        )
+        ok, errs = validate_event_sequence(gen["lane_states"], gen["active_ln_mask"], require_closed_end=True)
+        assert ok, f"Full-song decode left unclosed/illegal LNs: {errs}"
+        assert int((gen["lane_states"][:, 0] == STATE_LN_HEAD).sum().item()) >= 1
+        assert int((gen["lane_states"][:, 0] == STATE_LN_TAIL).sum().item()) == int(
+            (gen["lane_states"][:, 0] == STATE_LN_HEAD).sum().item()
+        )
+    finally:
+        model.decoder.lane_head.sample_step = orig_sample  # type: ignore[method-assign]

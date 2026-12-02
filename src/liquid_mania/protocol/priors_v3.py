@@ -74,7 +74,7 @@ MODE_PRIORS_V3: dict[str, dict[str, Any]] = {
         "ln_ratio_p50": 0.008,
         "hb_row_ratio_p50": 0.002,
         "chord_density_p50": 0.229,
-        "sunny_sr_p50": 8.02,
+        "sunny_sr_p50": 6.82,
         # [log1p(J), log1p(X), log1p(P), A, log1p(R), T, D/10]
         "sunny_7d_p50": [3.531, 2.412, 3.236, 0.915, 0.342, 0.282, 0.682],
         "sunny_7d_p10": [2.891, 1.860, 2.848, 0.804, 0.000, 0.250, 0.432],
@@ -265,8 +265,9 @@ def resolve_sunny_7d(
             delta = _clamp(float(sunny_rel.get(key, 0.0) or 0.0), -1.0, 1.0)
             span = max(0.05, (p90[idx] - p10[idx]) * 0.55)
             if key == "A":
-                # Positive "more technical / awkward" lowers A slightly in Sunny physics (1.0 = trivial, 0.85 = high tech)
-                base[idx] = _clamp(base[idx] - delta * span, 0.78, 1.0)
+                # Positive "more technical / awkward" raises A_bar toward 1.0 in Sunny Rebirth physics
+                # (uniform chordstream ~0.75-0.85; irregular tech ~0.95-1.00, r=+0.874 with rc_tech)
+                base[idx] = _clamp(base[idx] + delta * span, 0.72, 1.0)
             else:
                 base[idx] = _clamp(base[idx] + delta * span, max(0.0, p10[idx] - 0.35), p90[idx] + 0.45)
         return [round(float(x), 4) for x in base]
@@ -413,9 +414,9 @@ def resolve_v3_condition(
     tournament: bool = False,
     ln_practice: bool = False,
     is_multi_bpm: bool = False,
-    quality_score: float = 0.92,
+    quality_score: float = 0.84,
     is_core: bool = True,
-    hand_bal_target: float = 0.008,
+    hand_bal_target: float = 0.004,
     pr_polarity: float = 1.0,
     stem_focus: Mapping[str, float] | Sequence[float] | None = None,
 ) -> tuple[torch.Tensor, dict[str, Any]]:

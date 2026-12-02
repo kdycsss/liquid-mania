@@ -694,19 +694,33 @@ class InferenceEngine:
         self.max_feature_cache = max(1, int(max_feature_cache))
 
         self._lock = threading.Lock()
-        self._extractor: AudioFeatureExtractor | None = None
+        self._extractors: dict[tuple[Any, ...], AudioFeatureExtractor] = {}
         self._stem_sep: DemucsStemSeparator | None = None
         self._model_cache: dict[tuple[str, bool, int, int], tuple[HybridLiquidManiaNet, dict[str, Any], ProjectConfig]] = {}
-        self._feat_cache: OrderedDict[str, torch.Tensor] = OrderedDict()
+        self._feat_cache: OrderedDict[tuple[str, bool, int, int, int], torch.Tensor] = OrderedDict()
         self._beat_this_cache: OrderedDict[str, tuple[Any, Any]] = OrderedDict()
 
-    def _get_extractor(self) -> AudioFeatureExtractor:
-        if self._extractor is None:
-            self._extractor = AudioFeatureExtractor(self.cfg.protocol).to(self.device).eval()
-        return self._extractor
+    def _get_extractor(self, protocol_cfg: ProtocolConfig | None = None) -> AudioFeatureExtractor:
+        pcfg = protocol_cfg or self.cfg.protocol
+        key = (
+            int(pcfg.sample_rate),
+            int(pcfg.hop_length),
+            int(pcfg.n_fft),
+            int(pcfg.n_mels),
+            int(pcfg.n_chroma_bands),
+            int(pcfg.n_flux_bands),
+            bool(pcfg.use_stems),
+            int(pcfg.audio_dim),
+        )
+        ext = self._extractors.get(key)
+        if ext is None:
+            ext = AudioFeatureExtractor(pcfg).to(self.device).eval()
+            self._extractors[key] = ext
+        return ext
 
-    def _get_stem_separator(self) -> DemucsStemSeparator | None:
-        if not self.cfg.protocol.use_stems:
+    def _get_stem_separator(self, use_stems: bool | None = None) -> DemucsStemSeparator | None:
+        want_stems = bool(self.cfg.protocol.use_stems if use_stems is None else use_stems)
+        if not want_stems:
             return None
         if self._stem_sep is None:
             self._stem_sep = DemucsStemSeparator(device=self.device_str)
@@ -775,20 +789,62 @@ class InferenceEngine:
                 h.update(chunk)
         return h.hexdigest()
 
-    def _extract_features_cached(self, audio_path: Path, audio_hash: str) -> tuple[torch.Tensor, bool]:
-        if audio_hash in self._feat_cache:
-            feat_cpu = self._feat_cache[audio_hash]
-            self._feat_cache.move_to_end(audio_hash)
+    def _extract_features_cached(
+        self,
+        audio_path: Path,
+        audio_hash: str,
+        protocol_cfg: ProtocolConfig | None = None,
+    ) -> tuple[torch.Tensor, bool]:
+        pcfg = protocol_cfg or self.cfg.protocol
+        want_stems = bool(pcfg.use_stems)
+        cache_key = (
+            audio_hash,
+            want_stems,
+            int(pcfg.sample_rate),
+            int(pcfg.hop_length),
+            int(pcfg.audio_dim),
+        )
+        if cache_key in self._feat_cache:
+            feat_cpu = self._feat_cache[cache_key]
+            self._feat_cache.move_to_end(cache_key)
             return feat_cpu.to(self.device, dtype=torch.float32), True
 
-        extractor = self._get_extractor()
-        stem_sep = self._get_stem_separator()
+        # Slice an already-cached stem extraction when a non-stem checkpoint uses the same audio/sr/hop
+        if not want_stems:
+            for existing_key, existing_feat in reversed(list(self._feat_cache.items())):
+                if (
+                    existing_key[0] == audio_hash
+                    and existing_key[1] is True
+                    and existing_key[2] == int(pcfg.sample_rate)
+                    and existing_key[3] == int(pcfg.hop_length)
+                    and existing_feat.shape[-1] >= int(pcfg.audio_dim)
+                ):
+                    self._feat_cache.move_to_end(existing_key)
+                    return existing_feat[:, : int(pcfg.audio_dim)].to(self.device, dtype=torch.float32), True
+
+        extractor = self._get_extractor(pcfg)
+        stem_sep = self._get_stem_separator(use_stems=want_stems)
         feat = extractor.extract_from_file(audio_path, as_fp16=True, stem_separator=stem_sep)
         feat_cpu = feat.detach().cpu()
-        self._feat_cache[audio_hash] = feat_cpu
+        self._feat_cache[cache_key] = feat_cpu
         while len(self._feat_cache) > self.max_feature_cache:
             self._feat_cache.popitem(last=False)
         return feat_cpu.to(self.device, dtype=torch.float32), False
+
+    def _call_extract_features(
+        self,
+        audio_path: Path,
+        audio_hash: str,
+        protocol_cfg: ProtocolConfig,
+    ) -> tuple[torch.Tensor, bool]:
+        fn = self._extract_features_cached
+        # Preserve backward compatibility with 2-arg test monkeypatches (`lambda p, h: ...`)
+        if getattr(fn, "__func__", None) is InferenceEngine._extract_features_cached:
+            return fn(audio_path, audio_hash, protocol_cfg=protocol_cfg)
+        try:
+            return fn(audio_path, audio_hash, protocol_cfg=protocol_cfg)
+        except TypeError:
+            return fn(audio_path, audio_hash)
 
     def _dirs_with_same_name(self, label: str) -> list[Path]:
         """Directories whose basename matches `label` (used for the `dir/name` labels)."""
@@ -1271,9 +1327,9 @@ class InferenceEngine:
                     tournament="tournament" in traits_raw,
                     ln_practice="ln_practice" in traits_raw,
                     is_multi_bpm=is_multi_bpm_detected,
-                    quality_score=0.92,
+                    quality_score=0.84,
                     is_core=True,
-                    hand_bal_target=0.008,
+                    hand_bal_target=0.004,
                     pr_polarity=1.0,
                     stem_focus=sf_val,
                 )
@@ -1505,17 +1561,19 @@ class InferenceEngine:
         rerank_n: int,
         infer_sec: float,
         t_start: float,
+        fps: float | None = None,
         progress_cb: Callable[[str, str], None] | None = None,
         extra_fields: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Export .osu/.osz, persist compact state.pt for instant inpainting, and compute Sunny + MMA."""
+        eff_fps = float(self.cfg.protocol.fps if fps is None else fps)
         beatmap = events_to_beatmap(
             timestamps_ms=gen["timestamps_ms"],
             lane_states=gen["lane_states"],
             keycount=keycount,
             timing_points=gen["timing_points"],
             sv_pred=gen["sv_pred"] if export_sv else None,
-            fps=self.cfg.protocol.fps,
+            fps=eff_fps,
             audio_filename=audio_filename,
             title=title,
             artist=artist,
@@ -1564,7 +1622,7 @@ class InferenceEngine:
         }
         torch.save(state_payload, job_dir / "state.pt")
 
-        stats = compute_chart_stats(beatmap, gen=gen, fps=self.cfg.protocol.fps)
+        stats = compute_chart_stats(beatmap, gen=gen, fps=eff_fps)
         stats["cleaned_micro_lns"] = cleaned_micro_lns
         stats["strip_model_sv"] = strip_model_sv
         stats["guidance_mode"] = eff_guidance
@@ -1687,14 +1745,14 @@ class InferenceEngine:
 
         with self._lock:
             if progress_cb:
-                progress_cb("audio_features", "正在提取音频特征（含 Demucs 4 轨分离，同曲自动命中缓存）...")
-            audio_hash = self._file_sha256(copied_audio)
-            audio_feat, feat_cached = self._extract_features_cached(copied_audio, audio_hash)
-            audio_dur_ms = float(audio_feat.shape[0]) * (1000.0 / float(self.cfg.protocol.fps))
-
-            if progress_cb:
                 progress_cb("loading_model", f"正在加载权重 {ckpt_path.name} ({'EMA' if use_ema else 'Raw'})...")
             model, ckpt_meta, ckpt_cfg = self._load_model(ckpt_path, use_ema=use_ema)
+
+            if progress_cb:
+                progress_cb("audio_features", "正在提取音频特征（含 Demucs 4 轨分离，同曲自动命中缓存）...")
+            audio_hash = self._file_sha256(copied_audio)
+            audio_feat, feat_cached = self._call_extract_features(copied_audio, audio_hash, ckpt_cfg.protocol)
+            audio_dur_ms = float(audio_feat.shape[0]) * (1000.0 / float(ckpt_cfg.protocol.fps))
             if audio_feat.shape[-1] > int(ckpt_cfg.protocol.audio_dim):
                 audio_feat = audio_feat[:, : int(ckpt_cfg.protocol.audio_dim)]
             is_v3 = bool(ckpt_meta.get("is_v3", False))
@@ -1836,6 +1894,7 @@ class InferenceEngine:
             rerank_n=rerank_n,
             infer_sec=infer_sec,
             t_start=t_start,
+            fps=float(ckpt_cfg.protocol.fps),
             progress_cb=progress_cb,
         )
 
@@ -1949,14 +2008,14 @@ class InferenceEngine:
 
         with self._lock:
             if progress_cb:
-                progress_cb("audio_features", "复用同曲音频特征缓存...")
-            audio_hash = self._file_sha256(copied_audio)
-            audio_feat, feat_cached = self._extract_features_cached(copied_audio, audio_hash)
-            audio_dur_ms = float(audio_feat.shape[0]) * (1000.0 / float(self.cfg.protocol.fps))
-
-            if progress_cb:
                 progress_cb("loading_model", f"加载权重 {ckpt_path.name}...")
             model, ckpt_meta, ckpt_cfg = self._load_model(ckpt_path, use_ema=use_ema)
+
+            if progress_cb:
+                progress_cb("audio_features", "复用同曲音频特征缓存...")
+            audio_hash = self._file_sha256(copied_audio)
+            audio_feat, feat_cached = self._call_extract_features(copied_audio, audio_hash, ckpt_cfg.protocol)
+            audio_dur_ms = float(audio_feat.shape[0]) * (1000.0 / float(ckpt_cfg.protocol.fps))
             if audio_feat.shape[-1] > int(ckpt_cfg.protocol.audio_dim):
                 audio_feat = audio_feat[:, : int(ckpt_cfg.protocol.audio_dim)]
             is_v3 = bool(ckpt_meta.get("is_v3", False))
@@ -2042,6 +2101,7 @@ class InferenceEngine:
             rerank_n=1,
             infer_sec=infer_sec,
             t_start=t_start,
+            fps=float(ckpt_cfg.protocol.fps),
             progress_cb=progress_cb,
             extra_fields={"parent_job_id": source_job_id, "inpaint_range": [round(float(start_sec), 2), round(float(end_sec), 2)]},
         )

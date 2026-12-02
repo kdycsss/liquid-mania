@@ -20,7 +20,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from ..protocol.events import compute_metrical_phase_features, compute_physiological_features
+from ..protocol.events import _compute_beat_targets, compute_metrical_phase_features, compute_physiological_features
 from ..protocol.schema import STATE_EMPTY, STATE_LN_HEAD, STATE_LN_TAIL, STATE_TAP, TimingPoint
 from ..protocol.state_machine import apply_legality_mask
 from ..protocol.sunny_rebirth import compute_sunny_from_events
@@ -244,8 +244,8 @@ def compute_playability_reward(
         if float(target_skill_10d.get("rc_speed", 0.0)) + float(target_skill_10d.get("rc_stamina", 0.0)) >= 0.45:
             style_scores.append(float(1.0 / (1.0 + math.exp(-0.4 * (x_v - 4.5)))))
         if float(target_skill_10d.get("rc_tech", 0.0)) >= 0.35:
-            # Tech charts sit in lower A_bar (0.84..0.95)
-            style_scores.append(typicality_band_score(a_v, 0.82, 0.95))
+            # Sunny Rebirth: higher A_bar (0.95..1.00) = technical/irregular (uniform streams get nerfed)
+            style_scores.append(typicality_band_score(a_v, 0.95, 1.00))
         if sum(float(target_skill_10d.get(k, 0.0)) for k in ("ln_release", "ln_wall", "ln_inverse")) >= 0.35:
             style_scores.append(float(1.0 / (1.0 + math.exp(-0.8 * (r_v - 2.2)))))
     if style_scores:
@@ -325,6 +325,93 @@ def _compute_ln_held_from_events(
     return held
 
 
+def _build_timing_in_from_tps(
+    tps: list[TimingPoint] | None,
+    t_len: int,
+    t_dim: int,
+    fps: float,
+    device: torch.device,
+) -> torch.Tensor:
+    """Build `(1, T, t_dim)` timing input tensor matching `HybridLiquidManiaNet.generate_from_features`."""
+    if not tps:
+        return torch.zeros(1, t_len, t_dim, device=device, dtype=torch.float32)
+    if t_dim >= 12:
+        ti = compute_metrical_phase_features(tps, t_len, fps).to(device=device, dtype=torch.float32)
+        if t_dim > 12:
+            ti = torch.cat([ti, torch.zeros(t_len, t_dim - 12, device=device, dtype=torch.float32)], dim=-1)
+    else:
+        b_t, db_t = _compute_beat_targets(tps, t_len, fps)
+        ti = torch.stack([b_t, db_t, torch.ones_like(b_t)], dim=-1).to(device=device, dtype=torch.float32)
+    return ti.unsqueeze(0)
+
+
+def _forward_lane_logits_only(
+    model: torch.nn.Module,
+    *,
+    audio_feat: torch.Tensor,
+    frame_mask: torch.Tensor,
+    cond_vec: torch.Tensor,
+    keycount: torch.Tensor,
+    frame_idx: torch.Tensor,
+    dt_sec: torch.Tensor,
+    dt_beats: torch.Tensor,
+    lane_states: torch.Tensor,
+    active_ln_mask: torch.Tensor,
+    ln_held_sec: torch.Tensor,
+    event_mask: torch.Tensor,
+    event_time_sec: torch.Tensor,
+    timing_in: torch.Tensor | None,
+    phys_feat: torch.Tensor | None,
+) -> torch.Tensor:
+    """Run Stage A + Stage B decoder returning only `lane_logits` (skipping unused metrical/Hawkes loss graph)."""
+    if (
+        hasattr(model, "cond_encoder")
+        and hasattr(model, "encoder")
+        and hasattr(model, "onset_head")
+        and hasattr(model, "decoder")
+        and hasattr(model.decoder, "forward_train")
+    ):
+        cond_emb = model.cond_encoder(cond_vec, keycount)
+        enc_out = model.encoder(audio_feat, cond_emb, frame_mask=frame_mask, timing_in=timing_in)
+        stage_a = model.onset_head(enc_out, cond_emb)
+        section_ctx = model._build_section_ctx(stage_a) if hasattr(model, "_build_section_ctx") else None
+        lane_logits = model.decoder.forward_train(
+            enc_out=enc_out,
+            cond_emb=cond_emb,
+            keycount=keycount,
+            frame_idx=frame_idx,
+            dt_sec=dt_sec,
+            dt_beats=dt_beats,
+            lane_states=lane_states,
+            active_ln_mask=active_ln_mask,
+            ln_held_sec=ln_held_sec,
+            event_mask=event_mask,
+            event_time_sec=event_time_sec,
+            section_ctx=section_ctx,
+            phys_feat=phys_feat,
+            return_aux=False,
+        )
+        return lane_logits[0] if isinstance(lane_logits, tuple) else lane_logits
+
+    out = model(
+        audio_feat=audio_feat,
+        frame_mask=frame_mask,
+        cond_vec=cond_vec,
+        keycount=keycount,
+        frame_idx=frame_idx,
+        dt_sec=dt_sec,
+        dt_beats=dt_beats,
+        lane_states=lane_states,
+        active_ln_mask=active_ln_mask,
+        ln_held_sec=ln_held_sec,
+        event_mask=event_mask,
+        event_time_sec=event_time_sec,
+        timing_in=timing_in,
+        phys_feat=phys_feat,
+    )
+    return out["lane_logits"]
+
+
 def critic_free_grpo_step(
     policy_model: torch.nn.Module,
     ref_model: torch.nn.Module,
@@ -366,11 +453,11 @@ def critic_free_grpo_step(
     elif cond_dev.ndim == 2 and cond_dev.shape[0] > 1:
         cond_dev = cond_dev.unsqueeze(0)        # (1, S, D) 3D time-varying condition
 
-    timing_in_dev: torch.Tensor | None = None
+    timing_in_fallback: torch.Tensor | None = None
     if timing_in is not None:
-        timing_in_dev = timing_in.to(device=device, dtype=torch.float32)
-        if timing_in_dev.ndim == 2:
-            timing_in_dev = timing_in_dev.unsqueeze(0)
+        timing_in_fallback = timing_in.to(device=device, dtype=torch.float32)
+        if timing_in_fallback.ndim == 2:
+            timing_in_fallback = timing_in_fallback.unsqueeze(0)
 
     eff_tps = timing_points
     if not eff_tps and dominant_bpm and dominant_bpm > 10.0:
@@ -379,17 +466,10 @@ def critic_free_grpo_step(
     fps = float(getattr(getattr(policy_model, "pcfg", None), "fps", 100.0))
     use_metrical = str(getattr(mcfg, "timing_head_type", "hawkes")).lower() == "metrical"
     use_phys = bool(getattr(mcfg, "use_physiological_state", False))
+    use_timing_in = bool(getattr(mcfg, "use_timing_input", False))
+    t_dim = int(getattr(mcfg, "timing_in_dim", 12))
     eff_snap = int(snap_divisor) if snap_divisor is not None else (48 if use_metrical else 0)
-
-    if timing_in_dev is None and bool(getattr(mcfg, "use_timing_input", False)) and eff_tps:
-        t_dim = int(getattr(mcfg, "timing_in_dim", 12))
-        if t_dim >= 12:
-            ti = compute_metrical_phase_features(eff_tps, int(audio_dev.shape[1]), fps).to(
-                device=device, dtype=torch.float32
-            )
-            if t_dim > 12:
-                ti = torch.cat([ti, torch.zeros(ti.shape[0], t_dim - 12, device=device, dtype=torch.float32)], dim=-1)
-            timing_in_dev = ti.unsqueeze(0)
+    use_amp = device.type == "cuda" and torch.cuda.is_bf16_supported()
 
     # Extract 100Hz global onset flux proxy for Run-Head Onset Support
     flux_100 = (
@@ -398,164 +478,226 @@ def critic_free_grpo_step(
         else None
     )
 
+    was_training = policy_model.training
     rollouts: list[dict[str, Any]] = []
     rewards: list[float] = []
     policy_model.eval()
-    with torch.no_grad():
-        for _ in range(max(2, int(group_size))):
-            gen = policy_model.generate_from_features(
-                audio_feat=audio_dev[0],
-                cond_vec=cond_dev[0],
-                keycount=keycount,
-                temperature=temperature,
-                time_temperature=time_temperature,
-                cfg_scale=1.0,
-                timing_points=eff_tps,
-                snap_divisor=eff_snap,
-                anti_bullet_mode="adaptive",
-                target_is_jack=target_is_jack,
-            )
-            ts = gen["timestamps_ms"].cpu().numpy()
-            ls = gen["lane_states"].cpu().numpy()
-            r, _ = compute_playability_reward(
-                ts,
-                ls,
-                target_sunny_sr=target_sunny_sr,
-                target_ln_ratio=target_ln_ratio,
-                target_is_jack=target_is_jack,
-                target_mode=target_mode,
-                onset_flux_100hz=flux_100,
-                dominant_bpm=dominant_bpm,
-                human_band=human_band,
-                keycount=keycount,
-            )
-            rollouts.append(gen)
-            rewards.append(r)
-
-    r_arr = np.array(rewards, dtype=np.float64)
-    r_mean = float(np.mean(r_arr))
-    r_std = float(np.std(r_arr))
-    if r_std < 1e-5:
-        return {"grpo_loss": 0.0, "reward_mean": r_mean, "reward_std": r_std, "kl_mean": 0.0}
-    advantages = [(r - r_mean) / (r_std + 1e-4) for r in rewards]
-
-    policy_model.train()
     ref_model.eval()
-    optimizer.zero_grad(set_to_none=True)
+    try:
+        with torch.no_grad():
+            for _ in range(max(2, int(group_size))):
+                gen = policy_model.generate_from_features(
+                    audio_feat=audio_dev[0],
+                    cond_vec=cond_dev[0],
+                    keycount=keycount,
+                    temperature=temperature,
+                    time_temperature=time_temperature,
+                    cfg_scale=1.0,
+                    timing_points=eff_tps,
+                    snap_divisor=eff_snap,
+                    anti_bullet_mode="adaptive",
+                    target_is_jack=target_is_jack,
+                )
+                ts = gen["timestamps_ms"].cpu().numpy()
+                ls = gen["lane_states"].cpu().numpy()
+                r, _ = compute_playability_reward(
+                    ts,
+                    ls,
+                    target_sunny_sr=target_sunny_sr,
+                    target_ln_ratio=target_ln_ratio,
+                    target_is_jack=target_is_jack,
+                    target_mode=target_mode,
+                    onset_flux_100hz=flux_100,
+                    dominant_bpm=dominant_bpm,
+                    human_band=human_band,
+                    keycount=keycount,
+                )
+                rollouts.append(gen)
+                rewards.append(r)
 
-    total_loss = torch.zeros((), device=device, dtype=torch.float32)
-    total_kl = 0.0
-    valid_g = 0
+        r_arr = np.array(rewards, dtype=np.float64)
+        r_mean = float(np.mean(r_arr))
+        r_std = float(np.std(r_arr))
+        if r_std < 1e-5:
+            return {"grpo_loss": 0.0, "reward_mean": r_mean, "reward_std": r_std, "kl_mean": 0.0}
+        advantages = [(r - r_mean) / (r_std + 1e-4) for r in rewards]
 
-    for gen, adv in zip(rollouts, advantages):
-        ts_t = gen["timestamps_ms"].to(device=device, dtype=torch.float32)
-        ls_t = gen["lane_states"].to(device=device, dtype=torch.long)
-        alm_t = gen["active_ln_mask"].to(device=device, dtype=torch.float32)
-        if ts_t.numel() < 4:
-            continue
+        valid_pairs = [
+            (gen, adv)
+            for gen, adv in zip(rollouts, advantages)
+            if gen["timestamps_ms"].numel() >= 4
+        ]
+        if not valid_pairs:
+            return {"grpo_loss": 0.0, "reward_mean": r_mean, "reward_std": r_std, "kl_mean": 0.0}
 
-        ts_np = gen["timestamps_ms"].detach().cpu().numpy()
-        ls_np = gen["lane_states"].detach().cpu().numpy()
-        alm_np = gen["active_ln_mask"].detach().cpu().numpy()
-        gen_tps = gen.get("timing_points") or eff_tps or []
-        dt_sec_np, dt_beats_np = compute_dt_beats(
-            timestamps_ms=ts_np,
-            timing_points=gen_tps,
-            fallback_bpm=float(dominant_bpm or 140.0),
-            min_dt_sec=0.005,
-            max_dt_sec=4.0,
-        )
-        ln_held_np = _compute_ln_held_from_events(ts_np, ls_np, max_dt_sec=4.0)
+        # Keep policy_model in eval() during GRPO gradient pass so dropout=0 matches both
+        # eval() rollouts and ref_model.eval() (zero step-0 KL bias); gradients still flow.
+        policy_model.eval()
+        ref_model.eval()
+        optimizer.zero_grad(set_to_none=True)
 
-        t_sec = (ts_t / 1000.0).unsqueeze(0)
-        f_idx = torch.round(t_sec * fps).long().clamp(0, max(0, audio_dev.shape[1] - 1))
-        dt_sec = torch.from_numpy(dt_sec_np).to(device=device, dtype=torch.float32).unsqueeze(0)
-        dt_beats = torch.from_numpy(dt_beats_np).to(device=device, dtype=torch.float32).unsqueeze(0)
-        ln_held = torch.from_numpy(ln_held_np).to(device=device, dtype=torch.float32).unsqueeze(0)
-        phys_dev: torch.Tensor | None = None
-        if use_phys:
-            phys_dev = compute_physiological_features(
-                timestamps_ms=ts_np,
-                lane_states=ls_np,
-                active_ln_mask=alm_np,
-                ln_held_sec=ln_held_np,
-                keycount=keycount,
-            ).to(device=device, dtype=torch.float32).unsqueeze(0)
-
-        ev_mask = torch.ones(1, ts_t.numel(), device=device, dtype=torch.bool)
-        fr_mask = torch.ones(1, audio_dev.shape[1], device=device, dtype=torch.bool)
+        valid_g = len(valid_pairs)
+        good_g = 0
+        total_loss_val = 0.0
+        total_kl = 0.0
+        t_len = int(audio_dev.shape[1])
+        fr_mask = torch.ones(1, t_len, device=device, dtype=torch.bool)
         k_t = torch.tensor([keycount], device=device, dtype=torch.long)
 
-        out_pol = policy_model(
-            audio_feat=audio_dev,
-            frame_mask=fr_mask,
-            cond_vec=cond_dev,
-            keycount=k_t,
-            frame_idx=f_idx,
-            dt_sec=dt_sec,
-            dt_beats=dt_beats,
-            lane_states=ls_t.unsqueeze(0),
-            active_ln_mask=alm_t.unsqueeze(0),
-            ln_held_sec=ln_held,
-            event_mask=ev_mask,
-            event_time_sec=t_sec,
-            timing_in=timing_in_dev,
-            phys_feat=phys_dev,
-        )
-        with torch.no_grad():
-            out_ref = ref_model(
-                audio_feat=audio_dev,
-                frame_mask=fr_mask,
-                cond_vec=cond_dev,
-                keycount=k_t,
-                frame_idx=f_idx,
-                dt_sec=dt_sec,
-                dt_beats=dt_beats,
-                lane_states=ls_t.unsqueeze(0),
-                active_ln_mask=alm_t.unsqueeze(0),
-                ln_held_sec=ln_held,
-                event_mask=ev_mask,
-                event_time_sec=t_sec,
-                timing_in=timing_in_dev,
-                phys_feat=phys_dev,
+        # Cache timing_in when eff_tps matches rollout timing_points
+        cached_tps_key: tuple[tuple[float, float, int], ...] | None = None
+        cached_timing_in: torch.Tensor | None = None
+
+        for gen, adv in valid_pairs:
+            ts_t = gen["timestamps_ms"].to(device=device, dtype=torch.float32)
+            ls_t = gen["lane_states"].to(device=device, dtype=torch.long)
+            alm_t = gen["active_ln_mask"].to(device=device, dtype=torch.float32)
+
+            ts_np = gen["timestamps_ms"].detach().cpu().numpy()
+            ls_np = gen["lane_states"].detach().cpu().numpy()
+            alm_np = gen["active_ln_mask"].detach().cpu().numpy()
+            gen_tps = gen.get("timing_points") or eff_tps or []
+            dt_sec_np, dt_beats_np = compute_dt_beats(
+                timestamps_ms=ts_np,
+                timing_points=gen_tps,
+                fallback_bpm=float(dominant_bpm or 140.0),
+                min_dt_sec=0.005,
+                max_dt_sec=4.0,
             )
+            ln_held_np = _compute_ln_held_from_events(ts_np, ls_np, max_dt_sec=4.0)
 
-        pol_logits = apply_legality_mask(out_pol["lane_logits"].float(), alm_t.unsqueeze(0))
-        ref_logits = apply_legality_mask(out_ref["lane_logits"].float(), alm_t.unsqueeze(0))
+            t_sec = (ts_t / 1000.0).unsqueeze(0)
+            f_idx = torch.round(t_sec * fps).long().clamp(0, max(0, t_len - 1))
+            dt_sec = torch.from_numpy(dt_sec_np).to(device=device, dtype=torch.float32).unsqueeze(0)
+            dt_beats = torch.from_numpy(dt_beats_np).to(device=device, dtype=torch.float32).unsqueeze(0)
+            ln_held = torch.from_numpy(ln_held_np).to(device=device, dtype=torch.float32).unsqueeze(0)
+            phys_dev: torch.Tensor | None = None
+            if use_phys:
+                phys_dev = compute_physiological_features(
+                    timestamps_ms=ts_np,
+                    lane_states=ls_np,
+                    active_ln_mask=alm_np,
+                    ln_held_sec=ln_held_np,
+                    keycount=keycount,
+                ).to(device=device, dtype=torch.float32).unsqueeze(0)
 
-        log_p = F.log_softmax(pol_logits, dim=-1)
-        log_q = F.log_softmax(ref_logits, dim=-1)
-        p_prob = log_p.exp()
+            timing_in_dev: torch.Tensor | None = None
+            if use_timing_in:
+                if gen_tps:
+                    tps_key = tuple(
+                        (round(float(tp.time_ms), 2), round(float(tp.beat_length), 4), int(tp.meter))
+                        for tp in gen_tps
+                        if tp.uninherited and tp.beat_length > 0
+                    )
+                    if tps_key != cached_tps_key or cached_timing_in is None:
+                        cached_timing_in = _build_timing_in_from_tps(gen_tps, t_len, t_dim, fps, device)
+                        cached_tps_key = tps_key
+                    timing_in_dev = cached_timing_in
+                else:
+                    timing_in_dev = timing_in_fallback
+            elif timing_in_fallback is not None:
+                timing_in_dev = timing_in_fallback
 
-        # Gather action log-probs (single-step on-policy GRPO: pi_old = detached current policy,
-        # while explicit kl_beta * KL(policy || ref) anchors to frozen Stage 2 reference)
-        act_idx = ls_t.unsqueeze(0).unsqueeze(-1)
-        lp_act = torch.gather(log_p, -1, act_idx).squeeze(-1)
+            ev_mask = torch.ones(1, ts_t.numel(), device=device, dtype=torch.bool)
 
-        ratio = torch.exp((lp_act - lp_act.detach()).clamp(-4.0, 4.0))
-        adv_t = torch.tensor(float(adv), device=device, dtype=torch.float32)
-        surr1 = ratio * adv_t
-        surr2 = ratio.clamp(1.0 - clip_eps, 1.0 + clip_eps) * adv_t
-        pg_loss = -torch.minimum(surr1, surr2).mean()
+            with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_amp):
+                pol_raw = _forward_lane_logits_only(
+                    policy_model,
+                    audio_feat=audio_dev,
+                    frame_mask=fr_mask,
+                    cond_vec=cond_dev,
+                    keycount=k_t,
+                    frame_idx=f_idx,
+                    dt_sec=dt_sec,
+                    dt_beats=dt_beats,
+                    lane_states=ls_t.unsqueeze(0),
+                    active_ln_mask=alm_t.unsqueeze(0),
+                    ln_held_sec=ln_held,
+                    event_mask=ev_mask,
+                    event_time_sec=t_sec,
+                    timing_in=timing_in_dev,
+                    phys_feat=phys_dev,
+                )
+                with torch.no_grad():
+                    ref_raw = _forward_lane_logits_only(
+                        ref_model,
+                        audio_feat=audio_dev,
+                        frame_mask=fr_mask,
+                        cond_vec=cond_dev,
+                        keycount=k_t,
+                        frame_idx=f_idx,
+                        dt_sec=dt_sec,
+                        dt_beats=dt_beats,
+                        lane_states=ls_t.unsqueeze(0),
+                        active_ln_mask=alm_t.unsqueeze(0),
+                        ln_held_sec=ln_held,
+                        event_mask=ev_mask,
+                        event_time_sec=t_sec,
+                        timing_in=timing_in_dev,
+                        phys_feat=phys_dev,
+                    )
 
-        # Token-level KL(policy || ref)
-        kl = (p_prob * (log_p - log_q)).sum(dim=-1).clamp(min=0.0).mean()
-        total_loss = total_loss + pg_loss + float(kl_beta) * kl
-        total_kl += float(kl.detach().item())
-        valid_g += 1
+            pol_logits = apply_legality_mask(pol_raw.float(), alm_t.unsqueeze(0))
+            ref_logits = apply_legality_mask(ref_raw.float(), alm_t.unsqueeze(0))
 
-    if valid_g == 0:
-        return {"grpo_loss": 0.0, "reward_mean": r_mean, "reward_std": r_std, "kl_mean": 0.0}
+            log_p = F.log_softmax(pol_logits, dim=-1)
+            log_q = F.log_softmax(ref_logits, dim=-1)
+            p_prob = log_p.exp()
 
-    loss_avg = total_loss / float(valid_g)
-    loss_avg.backward()
-    torch.nn.utils.clip_grad_norm_(policy_model.parameters(), grad_clip)
-    optimizer.step()
-    optimizer.zero_grad(set_to_none=True)
+            # Gather action log-probs (single-step on-policy GRPO: pi_old = detached current policy,
+            # while explicit kl_beta * KL(policy || ref) anchors to frozen Stage 2 reference)
+            act_idx = ls_t.unsqueeze(0).unsqueeze(-1)
+            lp_act = torch.gather(log_p, -1, act_idx).squeeze(-1)
 
-    return {
-        "grpo_loss": float(loss_avg.detach().item()),
-        "reward_mean": r_mean,
-        "reward_std": r_std,
-        "kl_mean": total_kl / float(valid_g),
-    }
+            ratio = torch.exp((lp_act - lp_act.detach()).clamp(-4.0, 4.0))
+            adv_t = torch.tensor(float(adv), device=device, dtype=torch.float32)
+            surr1 = ratio * adv_t
+            surr2 = ratio.clamp(1.0 - clip_eps, 1.0 + clip_eps) * adv_t
+            pg_loss = -torch.minimum(surr1, surr2).mean()
+
+            # Token-level KL(policy || ref)
+            kl = (p_prob * (log_p - log_q)).sum(dim=-1).clamp(min=0.0).mean()
+            loss_g = pg_loss + float(kl_beta) * kl
+            if not bool(torch.isfinite(loss_g)):
+                continue
+
+            # Accumulate per rollout immediately so only one rollout's autograd graph lives in VRAM
+            (loss_g / float(valid_g)).backward()
+            total_loss_val += float(loss_g.detach().item())
+            total_kl += float(kl.detach().item())
+            good_g += 1
+
+        if good_g == 0:
+            optimizer.zero_grad(set_to_none=True)
+            return {"grpo_loss": 0.0, "reward_mean": r_mean, "reward_std": r_std, "kl_mean": 0.0}
+
+        if good_g < valid_g:
+            rescale = float(valid_g) / float(good_g)
+            with torch.no_grad():
+                for p in policy_model.parameters():
+                    if p.grad is not None:
+                        p.grad.mul_(rescale)
+
+        grad_norm = torch.nn.utils.clip_grad_norm_(policy_model.parameters(), grad_clip)
+        if not bool(torch.isfinite(grad_norm)):
+            optimizer.zero_grad(set_to_none=True)
+            return {
+                "grpo_loss": total_loss_val / float(good_g),
+                "reward_mean": r_mean,
+                "reward_std": r_std,
+                "kl_mean": total_kl / float(good_g),
+                "skipped_nonfinite": 1.0,
+            }
+
+        optimizer.step()
+        optimizer.zero_grad(set_to_none=True)
+
+        return {
+            "grpo_loss": total_loss_val / float(good_g),
+            "reward_mean": r_mean,
+            "reward_std": r_std,
+            "kl_mean": total_kl / float(good_g),
+        }
+    finally:
+        if was_training:
+            policy_model.train()

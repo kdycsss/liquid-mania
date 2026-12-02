@@ -10,6 +10,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from ncps.torch import CfC
+from torch.utils.checkpoint import checkpoint as grad_checkpoint
 
 from ..protocol.events import PhysiologicalStateTracker, quantize_dt_beats_to_metrical_slot
 from ..protocol.schema import (
@@ -851,6 +852,29 @@ class LiquidMetricalTimeHead(nn.Module):
         total_loss = torch.zeros((), device=h_out.device, dtype=torch.float32)
         total_correct = torch.zeros((), device=h_out.device, dtype=torch.float32)
         total_cnt = torch.zeros((), device=h_out.device, dtype=torch.float32)
+        use_ckpt = self.training and torch.is_grad_enabled() and (h_out.requires_grad or k_all.requires_grad)
+
+        def _chunk_logits(
+            h_ev_c: torch.Tensor,
+            cur_lanes_c: torch.Tensor,
+            cur_active_ln_c: torch.Tensor,
+            stem_probs_c: torch.Tensor,
+            cond_ev_c: torch.Tensor,
+            k_all_c: torch.Tensor,
+            t_base_sec_c: torch.Tensor,
+            beat_len_sec_c: torch.Tensor,
+        ) -> torch.Tensor:
+            return self._compute_slot_logits_chunk(
+                h_ev=h_ev_c,
+                cur_lanes=cur_lanes_c,
+                cur_active_ln=cur_active_ln_c,
+                stem_probs=stem_probs_c,
+                cond_ev=cond_ev_c,
+                k_all=k_all_c,
+                t_base_sec=t_base_sec_c,
+                beat_len_sec=beat_len_sec_c,
+                fps=fps,
+            )
 
         for lo in range(0, n_len, chunk_size):
             hi = min(n_len, lo + chunk_size)
@@ -858,17 +882,30 @@ class LiquidMetricalTimeHead(nn.Module):
             if not v_c.any():
                 continue
             cond_slice = cond_ev[:, lo:hi] if cond_ev.ndim == 3 else cond_ev
-            logits_c = self._compute_slot_logits_chunk(
-                h_ev=h_out[:, lo:hi],
-                cur_lanes=lane_states[:, lo:hi],
-                cur_active_ln=active_ln_mask[:, lo:hi],
-                stem_probs=stem_probs[:, lo:hi],
-                cond_ev=cond_slice,
-                k_all=k_all,
-                t_base_sec=event_time_sec[:, lo:hi],
-                beat_len_sec=beat_len[:, lo:hi],
-                fps=fps,
-            )  # (B, C, 58)
+            if use_ckpt:
+                logits_c = grad_checkpoint(
+                    _chunk_logits,
+                    h_out[:, lo:hi],
+                    lane_states[:, lo:hi],
+                    active_ln_mask[:, lo:hi],
+                    stem_probs[:, lo:hi],
+                    cond_slice,
+                    k_all,
+                    event_time_sec[:, lo:hi],
+                    beat_len[:, lo:hi],
+                    use_reentrant=False,
+                )  # (B, C, 58)
+            else:
+                logits_c = _chunk_logits(
+                    h_out[:, lo:hi],
+                    lane_states[:, lo:hi],
+                    active_ln_mask[:, lo:hi],
+                    stem_probs[:, lo:hi],
+                    cond_slice,
+                    k_all,
+                    event_time_sec[:, lo:hi],
+                    beat_len[:, lo:hi],
+                )  # (B, C, 58)
 
             tgt_c = targets[:, lo:hi]
             loss_flat = F.cross_entropy(
@@ -1541,10 +1578,27 @@ class EventCfCDecoder(nn.Module):
                 return cond_ev, None
             return cond_ev, torch.cat([cond_ev, cond_ev], dim=-1)
 
-        # Time-varying cond_emb: (B, L_cond, d_cond) mapped linearly across [0, t_len_frames-1]
-        l_cond = cond_emb.shape[1]
-        scale_t = float(max(1, l_cond - 1)) / float(max(1, t_len_frames - 1))
-        pos0 = (t_sec.float() * self.fps * scale_t).clamp(0.0, float(max(0, l_cond - 1)))
+        # Time-varying cond_emb: (B, L_cond, d_cond) anchored to exact 2.0s window centers (matching FiLM)
+        l_cond = int(cond_emb.shape[1])
+        if l_cond <= 1:
+            cond_ev = cond_emb[:, :1].expand(bsz, n_len, -1)
+            if not self.use_anticipatory_cond:
+                return cond_ev, None
+            return cond_ev, torch.cat([cond_ev, cond_ev], dim=-1)
+
+        win_frames = max(1, int(round(2.0 * self.fps)))
+        is_2s_grid = (l_cond == max(1, (t_len_frames + win_frames - 1) // win_frames)) and (t_len_frames > l_cond)
+        max_pos = float(l_cond - 1)
+        if is_2s_grid:
+            def _to_pos(t_q: torch.Tensor) -> torch.Tensor:
+                return ((t_q * self.fps) / float(win_frames) - 0.5).clamp(0.0, max_pos)
+        else:
+            ratio = float(l_cond) / float(max(1, t_len_frames))
+
+            def _to_pos(t_q: torch.Tensor) -> torch.Tensor:
+                return ((t_q * self.fps + 0.5) * ratio - 0.5).clamp(0.0, max_pos)
+
+        pos0 = _to_pos(t_sec.float())
         cond_ev = gather_continuous(cond_emb, pos0)
         if not self.use_anticipatory_cond:
             return cond_ev, None
@@ -1553,8 +1607,8 @@ class EventCfCDecoder(nn.Module):
             sec_per_beat = (dt_sec.float() / dt_beats.float().clamp(min=1e-3)).clamp(0.15, 2.0)
         else:
             sec_per_beat = torch.full_like(t_sec.float(), 0.5)
-        pos2 = ((t_sec.float() + 2.0 * sec_per_beat) * self.fps * scale_t).clamp(0.0, float(max(0, l_cond - 1)))
-        pos4 = ((t_sec.float() + 4.0 * sec_per_beat) * self.fps * scale_t).clamp(0.0, float(max(0, l_cond - 1)))
+        pos2 = _to_pos(t_sec.float() + 2.0 * sec_per_beat)
+        pos4 = _to_pos(t_sec.float() + 4.0 * sec_per_beat)
         c2 = gather_continuous(cond_emb, pos2)
         c4 = gather_continuous(cond_emb, pos4)
         return cond_ev, torch.cat([c2, c4], dim=-1)
@@ -2362,13 +2416,14 @@ class EventCfCDecoder(nn.Module):
             t_prev = t_cur
             t_cur = t_next
 
-        # When inpainting a bounded middle interval, close any still-open LNs cleanly at/before inpaint_end_sec
-        # without overflowing past end_ms into suffix events or creating <60ms micro-LN boundary stubs.
-        if inpaint_end_sec is not None and out_ts_ms:
-            end_ms = int(round(float(inpaint_end_sec) * 1000.0))
+        # Close any still-open LNs cleanly at/before the generation end boundary (inpaint_end_sec or max_time_sec)
+        # without overflowing past end_ms or creating <60ms micro-LN boundary stubs.
+        if out_ts_ms:
+            end_bound_sec = float(inpaint_end_sec) if inpaint_end_sec is not None else float(max_time_sec)
+            end_ms = int(round(end_bound_sec * 1000.0))
             pre_last_ln = out_masks[-1].to(device=device, dtype=torch.float32)
             last_act = out_actions[-1].clone()
-            # If the final middle event sits within <60ms of end_ms and opens a brand-new LN, turn it into TAP
+            # If the final event sits within <60ms of end_ms and opens a brand-new LN, turn it into TAP
             if (end_ms - out_ts_ms[-1]) < 60:
                 changed = False
                 for k in range(keycount):
@@ -2388,7 +2443,12 @@ class EventCfCDecoder(nn.Module):
             open_lanes = [k for k in range(keycount) if float(post_ln[0, k].item()) > 0.5]
             if open_lanes:
                 if out_ts_ms[-1] < end_ms:
-                    close_t_ms = min(end_ms, max(out_ts_ms[-1] + 20, end_ms - 10))
+                    if inpaint_end_sec is not None:
+                        close_t_ms = min(end_ms, max(out_ts_ms[-1] + 20, end_ms - 10))
+                    else:
+                        # Cap full-song trailing LN closure to <=250ms past the last event so early EOS
+                        # before a silent outro does not create an artificially stretched LN.
+                        close_t_ms = min(end_ms, max(out_ts_ms[-1] + 20, min(end_ms - 10, out_ts_ms[-1] + 250)))
                     tail_row = torch.zeros(keycount, device=device, dtype=torch.long)
                     for k in open_lanes:
                         tail_row[k] = STATE_LN_TAIL
@@ -2397,7 +2457,7 @@ class EventCfCDecoder(nn.Module):
                     out_masks.append(post_ln[0].clone())
                     out_stems.append(out_stems[-1])
                 else:
-                    # Final event sits exactly at end_ms: close already-held LNs in place (strictly <= end_ms)
+                    # Final event sits at/beyond end_ms: close already-held LNs in place (strictly <= end_ms)
                     for k in open_lanes:
                         if float(pre_last_ln[k].item()) > 0.5 and int(last_act[k].item()) == STATE_EMPTY:
                             last_act[k] = STATE_LN_TAIL
