@@ -290,6 +290,7 @@ def build_shards_from_packs(
                             chart_records.append(
                                 {
                                     "beatmap_id": str(ch.get("beatmap_id", "")),
+                                    "osu_hash": str(ch.get("osu_hash", "")),
                                     "status": str(ch.get("status", "")),
                                     "tier": str(ch.get("tier", "core")),
                                     "star_rating": float(bmap.star_rating),

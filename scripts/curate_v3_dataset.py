@@ -31,6 +31,12 @@ from liquid_mania.data.lazer_cleaner import (
     run_lazer_indexer,
     run_mma_batch,
 )
+from liquid_mania.data.rate_dedup import (
+    assign_zero_leak_splits,
+    audit_split_leakage,
+    compute_rate_invariant_pattern_fps,
+    deduplicate_rate_clones,
+)
 from liquid_mania.protocol.events import compute_dominant_bpm, detect_multi_bpm
 from liquid_mania.protocol.osu_parser import parse_osu_file
 from liquid_mania.protocol.pattern_taxonomy_v3 import (
@@ -44,6 +50,20 @@ from liquid_mania.protocol.sunny_rebirth import analyze_beatmap_sunny
 
 PACK_NAME_RE = re.compile(r"^pack_(\d+)\.tar$")
 ALLOWED_STATUSES = ("ranked", "approved", "qualified", "loved", "graveyard", "unsubmitted")
+
+
+def _resolve_osu_path(rec: dict[str, Any], files_dir: Path) -> Path:
+    abs_p = rec.get("osu_abs_path")
+    if abs_p:
+        return Path(abs_p)
+    return files_dir / rec["osu_rel_path"]
+
+
+def _resolve_audio_path(rec: dict[str, Any], files_dir: Path) -> Path:
+    abs_p = rec.get("audio_abs_path")
+    if abs_p:
+        return Path(abs_p)
+    return files_dir / rec["audio_rel_path"]
 
 
 def _scan_existing_pack_hashes(upload_dir: Path) -> tuple[set[str], dict[str, str], int]:
@@ -114,7 +134,7 @@ def _load_or_run_mma_v3(
                         {
                             "beatmap_id": str(e.get("beatmap_id", "")),
                             "osu_hash": str(e.get("osu_hash", "")),
-                            "osu_path": str(files_dir / e["osu_rel_path"]),
+                            "osu_path": str(_resolve_osu_path(e, files_dir)),
                             "title": str(e.get("title", "")),
                             "version": str(e.get("version", "")),
                         },
@@ -159,17 +179,20 @@ def curate_v3(
     upload_dir: Path,
     mma_dir: Path,
     *,
+    supplement_manifest: Path | None = None,
     reindex: bool = False,
     force_mma: bool = False,
     pack_new: bool = False,
+    pack_prefix: str = "pack_v3_supplement",
     max_pack_gb: float = 2.0,
     min_duration_sec: float = 30.0,
     max_duration_sec: float = 360.0,
-    max_events: int = 5000,
+    max_events: int = 7500,
     rc_dan_min: float = 1.5,
     rc_dan_max: float = 17.8,
     ln_dan_min: float = 1.0,
-    ln_dan_max: float = 18.4,
+    ln_dan_max: float = 16.8,
+    dedup_rate_clones: bool = True,
     mma_workers: int | None = None,
     seed: int = 42,
 ) -> dict[str, Any]:
@@ -237,13 +260,45 @@ def curate_v3(
         enriched["_in_existing_pack"] = str(e.get("osu_hash", "")) in packed_osu
         candidates.append(enriched)
 
+    # Optionally append externally crawled HB/LN supplement charts before MMA + inspection
+    seen_candidate_hashes = {str(e.get("osu_hash", "")) for e in candidates}
+    supplement_added_candidates = 0
+    if supplement_manifest is not None and supplement_manifest.exists():
+        sup_data = json.loads(supplement_manifest.read_text(encoding="utf-8"))
+        sup_charts = sup_data.get("charts", sup_data if isinstance(sup_data, list) else [])
+        for s in sup_charts:
+            oh = str(s.get("osu_hash", ""))
+            if not oh or oh in seen_candidate_hashes:
+                continue
+            osu_p = s.get("osu_abs_path")
+            aud_p = s.get("audio_abs_path")
+            if not osu_p or not aud_p or not Path(osu_p).exists() or not Path(aud_p).exists():
+                skip_reasons["supplement_missing_files"] += 1
+                continue
+            status_str = str(s.get("status", "graveyard")).lower()
+            dur_sec = float(s.get("length_ms", 0.0)) / 1000.0
+            enriched_s = dict(s)
+            enriched_s["_status_norm"] = status_str
+            enriched_s["_is_ln_pack"] = bool(s.get("is_ln_pack", False)) or is_whitelisted_ln_pack(
+                str(s.get("title", "")), str(s.get("version", "")), str(s.get("creator", "")), duration_sec=dur_sec
+            )
+            enriched_s["_is_tournament"] = bool(s.get("is_tournament", False)) or detect_tournament_trait(
+                str(s.get("title", "")), str(s.get("version", "")), str(s.get("creator", ""))
+            )
+            enriched_s["_in_existing_pack"] = oh in packed_osu
+            enriched_s["_source"] = "external_supplement"
+            candidates.append(enriched_s)
+            seen_candidate_hashes.add(oh)
+            supplement_added_candidates += 1
+        print(f"[Supplement] Added {supplement_added_candidates} external candidate charts from {supplement_manifest}")
+
     print(f"[Pre-filter] {len(candidates)} candidate 4K charts ready for MMA v3 + Etterna + Sunny check.")
     mma_map = _load_or_run_mma_v3(
         candidates, files_dir, mma_dir, work_dir, force_rerun=force_mma, workers=mma_workers
     )
 
     def _inspect_chart(e: dict[str, Any]) -> tuple[str | None, dict[str, Any] | None]:
-        osu_path = files_dir / e["osu_rel_path"]
+        osu_path = _resolve_osu_path(e, files_dir)
         try:
             bm = parse_osu_file(osu_path, require_mania=True)
         except Exception:
@@ -341,17 +396,25 @@ def curate_v3(
         dur_ms = float(e.get("length_ms", 0.0))
         dom_bpm = compute_dominant_bpm(bm.timing_points, duration_ms=dur_ms)
         multi_bpm = detect_multi_bpm(bm.timing_points, duration_ms=dur_ms)
+        pat_fps = compute_rate_invariant_pattern_fps(bm.notes, keycount=4)
 
         record = {
             "beatmap_id": str(e.get("beatmap_id", "")),
             "beatmapset_id": str(e.get("beatmapset_id", "")),
             "osu_hash": oh,
             "audio_hash": str(e.get("audio_hash", "")),
-            "osu_rel_path": str(e["osu_rel_path"]),
-            "audio_rel_path": str(e["audio_rel_path"]),
+            "osu_rel_path": str(e.get("osu_rel_path", "")),
+            "audio_rel_path": str(e.get("audio_rel_path", "")),
+            "osu_abs_path": str(e["osu_abs_path"]) if e.get("osu_abs_path") else None,
+            "audio_abs_path": str(e["audio_abs_path"]) if e.get("audio_abs_path") else None,
+            "source": str(e.get("_source", "lazer")),
+            "artist": str(e.get("artist", "")),
             "title": str(e.get("title", "")),
             "version": str(e.get("version", "")),
             "creator": str(e.get("creator", "")),
+            "pattern_fp": pat_fps["pattern_fp"],
+            "pattern_mid80_fp": pat_fps["pattern_mid80_fp"],
+            "pattern_anchors": pat_fps["pattern_anchors"],
             "status": e["_status_norm"],
             "tier": "core" if is_core else "extended",
             "is_core": is_core,
@@ -397,36 +460,49 @@ def curate_v3(
             elif rec is not None:
                 curated.append(rec)
 
-    # Assign train/val split consistently by audio_hash (preserving existing pack splits!)
-    rng = random.Random(seed)
-    new_audio_hashes = sorted({r["audio_hash"] for r in curated if r["audio_hash"] not in existing_audio_split})
-    rng.shuffle(new_audio_hashes)
-    n_new_val = int(round(len(new_audio_hashes) * 0.05))
-    new_val_set = set(new_audio_hashes[:n_new_val])
-    for r in curated:
-        ah = r["audio_hash"]
-        if ah in existing_audio_split:
-            r["split"] = existing_audio_split[ah]
-        else:
-            r["split"] = "val" if ah in new_val_set else "train"
+    # Deduplicate multi-rate exact clone clusters (keeps solo rate charts; keeps canonical ~1.0x per cluster)
+    rate_dedup_stats: dict[str, Any] = {"dropped_rate_clones": 0, "multi_rate_clusters": 0}
+    if dedup_rate_clones:
+        curated, dropped_clones, rate_dedup_stats = deduplicate_rate_clones(curated)
+        skip_reasons["filtered_rate_clone_duplicate"] += len(dropped_clones)
+        print(
+            f"[Rate Dedup] Kept {len(curated)} unique charts, removed {len(dropped_clones)} redundant rate clones "
+            f"across {rate_dedup_stats['multi_rate_clusters']} clusters "
+            f"(solo rate charts kept: {rate_dedup_stats['solo_rate_charts_kept']})."
+        )
+
+    # Assign train/val split at song-group level (0.0% audio/song/rate-clone leakage!)
+    split_stats = assign_zero_leak_splits(curated, existing_audio_split, val_ratio=0.05, seed=seed)
+    leak_audit = audit_split_leakage(curated)
+    print(f"[Zero-Leak Split] {split_stats} | leakage_audit={leak_audit}")
 
     # Summaries
     mode_counts = Counter(r["mode_tag"] for r in curated)
     new_unlocked = [r for r in curated if not r["in_existing_pack"]]
     new_mode_counts = Counter(r["mode_tag"] for r in new_unlocked)
+    ext_curated = [r for r in curated if r.get("source") == "external_supplement"]
     hb_ln_10_145 = [r for r in curated if r["mode_tag"] == "HB" and r["ln_dan"] is not None and 10.0 <= r["ln_dan"] <= 14.5]
+    hb_ln_145_165 = [r for r in curated if r["mode_tag"] == "HB" and r["ln_dan"] is not None and 14.5 < r["ln_dan"] <= 16.8]
     ln_10_145 = [r for r in curated if r["mode_tag"] == "LN" and r["ln_dan"] is not None and 10.0 <= r["ln_dan"] <= 14.5]
+    ln_145_165 = [r for r in curated if r["mode_tag"] == "LN" and r["ln_dan"] is not None and 14.5 < r["ln_dan"] <= 16.8]
 
     summary = {
         "total_curated": len(curated),
         "already_in_existing_packs": len(curated) - len(new_unlocked),
-        "newly_unlocked_from_osufile": len(new_unlocked),
+        "newly_unlocked_from_osufile": len(new_unlocked) - len(ext_curated),
+        "external_supplement_curated": len(ext_curated),
         "mode_counts": dict(mode_counts),
         "newly_unlocked_mode_counts": dict(new_mode_counts),
         "hb_ln_10_145_count": len(hb_ln_10_145),
+        "hb_ln_145_165_count": len(hb_ln_145_165),
         "ln_10_145_count": len(ln_10_145),
+        "ln_145_165_count": len(ln_145_165),
         "core_count": sum(1 for r in curated if r["is_core"]),
         "multi_bpm_count": sum(1 for r in curated if r["is_multi_bpm"]),
+        "rate_dedup_stats": {k: v for k, v in rate_dedup_stats.items() if k != "sample_clusters"},
+        "rate_dedup_samples": rate_dedup_stats.get("sample_clusters", []),
+        "split_stats": split_stats,
+        "split_leakage_audit": leak_audit,
         "skip_reasons": dict(skip_reasons),
         "vibro_layer_counts": dict(vibro_layer_counts),
         "vibro_audit_samples": vibro_samples,
@@ -438,9 +514,15 @@ def curate_v3(
         encoding="utf-8",
     )
     print(f"\n[Curate v3] Saved manifest -> {manifest_path}")
-    print(json.dumps({k: v for k, v in summary.items() if k != "vibro_audit_samples"}, indent=2, ensure_ascii=False))
+    print(
+        json.dumps(
+            {k: v for k, v in summary.items() if k not in ("vibro_audit_samples", "rate_dedup_samples")},
+            indent=2,
+            ensure_ascii=False,
+        )
+    )
 
-    # Optional: pack newly unlocked songs into incremental pack_XXX.tar for Colab Ultra 4-stem Demucs
+    # Optional: pack newly unlocked + external supplement songs into incremental pack_v3_supplement_XXX.tar
     if pack_new and new_unlocked:
         by_audio: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for r in new_unlocked:
@@ -449,18 +531,17 @@ def curate_v3(
         max_bytes = int(max_pack_gb * (1024 ** 3))
         chunk: list[dict[str, Any]] = []
         chunk_bytes = 0
-        pack_idx = next_pack_idx
+        pack_idx = 0 if pack_prefix != "pack" else next_pack_idx
         written_packs: list[str] = []
 
         for ah, rows in sorted(by_audio.items()):
-            audio_rel = rows[0]["audio_rel_path"]
-            audio_src = files_dir / audio_rel
+            audio_src = _resolve_audio_path(rows[0], files_dir)
             if not audio_src.exists():
                 continue
             s_bytes = audio_src.stat().st_size
             charts_meta = []
             for r in rows:
-                osu_src = files_dir / r["osu_rel_path"]
+                osu_src = _resolve_osu_path(r, files_dir)
                 if not osu_src.exists():
                     continue
                 s_bytes += osu_src.stat().st_size
@@ -469,6 +550,7 @@ def curate_v3(
                         "beatmap_id": r["beatmap_id"],
                         "osu_hash": r["osu_hash"],
                         "osu_rel_path": r["osu_rel_path"],
+                        "osu_abs_path": str(osu_src) if r.get("osu_abs_path") else None,
                         "osu_arcname": f"osu/{r['osu_hash']}.osu",
                         "star_rating": r["star_rating"],
                         "status": r["status"],
@@ -484,12 +566,13 @@ def curate_v3(
                 "song_id": ah,
                 "beatmapset_id": rows[0]["beatmapset_id"],
                 "split": rows[0]["split"],
-                "audio_rel_path": audio_rel,
+                "audio_rel_path": rows[0]["audio_rel_path"],
+                "audio_abs_path": str(audio_src) if rows[0].get("audio_abs_path") else None,
                 "audio_arcname": f"audio/{ah}",
                 "charts": charts_meta,
             }
             if chunk and (chunk_bytes + s_bytes) > max_bytes:
-                p_path = upload_dir / f"pack_{pack_idx:03d}.tar"
+                p_path = upload_dir / f"{pack_prefix}_{pack_idx:03d}.tar"
                 _write_tar_pack(chunk, p_path, files_dir)
                 written_packs.append(p_path.name)
                 pack_idx += 1
@@ -499,7 +582,7 @@ def curate_v3(
             chunk_bytes += s_bytes
 
         if chunk:
-            p_path = upload_dir / f"pack_{pack_idx:03d}.tar"
+            p_path = upload_dir / f"{pack_prefix}_{pack_idx:03d}.tar"
             _write_tar_pack(chunk, p_path, files_dir)
             written_packs.append(p_path.name)
         print(f"[Pack New] Wrote {len(written_packs)} incremental packs: {written_packs}")
@@ -508,13 +591,18 @@ def curate_v3(
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Curate Liquid-Mania v3 4K dataset from osu!lazer.")
+    ap = argparse.ArgumentParser(description="Curate Liquid-Mania v3 4K dataset from osu!lazer (+ optional supplement).")
     ap.add_argument("--lazer-dir", type=Path, default=Path(r"F:\osufile"))
     ap.add_argument("--upload-dir", type=Path, default=Path(r"E:\liquid_mania_colab_upload"))
     ap.add_argument("--mma-dir", type=Path, default=Path(r"E:\liquid_mania_4k_shards\_deps\osumania_map_analyser"))
+    ap.add_argument("--supplement-manifest", type=Path, default=None)
     ap.add_argument("--reindex", action="store_true")
     ap.add_argument("--force-mma", action="store_true")
     ap.add_argument("--pack-new", action="store_true")
+    ap.add_argument("--pack-prefix", type=str, default="pack_v3_supplement")
+    ap.add_argument("--max-events", type=int, default=7500)
+    ap.add_argument("--ln-dan-max", type=float, default=16.8)
+    ap.add_argument("--no-rate-dedup", action="store_true")
     ap.add_argument("--workers", type=int, default=None)
     args = ap.parse_args()
 
@@ -522,9 +610,14 @@ def main() -> None:
         lazer_dir=args.lazer_dir,
         upload_dir=args.upload_dir,
         mma_dir=args.mma_dir,
+        supplement_manifest=args.supplement_manifest,
         reindex=args.reindex,
         force_mma=args.force_mma,
         pack_new=args.pack_new,
+        pack_prefix=args.pack_prefix,
+        max_events=args.max_events,
+        ln_dan_max=args.ln_dan_max,
+        dedup_rate_clones=not args.no_rate_dedup,
         mma_workers=args.workers,
     )
 

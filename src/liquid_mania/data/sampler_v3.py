@@ -33,24 +33,25 @@ RC_DAN_BINS: tuple[tuple[str, float, float, float], ...] = (
     ("RC_15.5_17.8", 15.5, 25.0, 0.12),
 )
 
-# HB bins on ln_dan (1..18): explicit boost on LN 10..14.5 (23% + 21% = 44% of HB)
+# HB bins on native 1.0x ln_dan (1..16.5): concentrated peak on LN 10..13 (38%), strong 13..14.5 (16%),
+# realistic small native 1.0x top tail on 14.5..16.5 (4%) since LN 16.5+ is mostly 1.5x DT PP farming.
 HB_LN_DAN_BINS: tuple[tuple[str, float, float, float], ...] = (
-    ("HB_LN_1_5", -5.0, 5.0, 0.06),
-    ("HB_LN_5_8", 5.0, 8.0, 0.14),
-    ("HB_LN_8_10", 8.0, 10.0, 0.20),
-    ("HB_LN_10_12.25", 10.0, 12.25, 0.23),
-    ("HB_LN_12.25_14.5", 12.25, 14.5, 0.21),
-    ("HB_LN_14.5_18", 14.5, 25.0, 0.16),
+    ("HB_LN_1_5", -5.0, 5.0, 0.05),
+    ("HB_LN_5_8", 5.0, 8.0, 0.15),
+    ("HB_LN_8_10", 8.0, 10.0, 0.22),
+    ("HB_LN_10_13", 10.0, 13.0, 0.38),
+    ("HB_LN_13_14.5", 13.0, 14.5, 0.16),
+    ("HB_LN_14.5_16.5", 14.5, 25.0, 0.04),
 )
 
-# Pure LN bins on ln_dan (1..18): gentler right-tail decay than RC
+# Pure LN bins on native 1.0x ln_dan (1..16.5): concentrated on LN 10..13 (35%) with 5% top tail
 LN_DAN_BINS: tuple[tuple[str, float, float, float], ...] = (
-    ("LN_1_5", -5.0, 5.0, 0.06),
-    ("LN_5_8", 5.0, 8.0, 0.14),
-    ("LN_8_10", 8.0, 10.0, 0.18),
-    ("LN_10_12.25", 10.0, 12.25, 0.22),
-    ("LN_12.25_14.5", 12.25, 14.5, 0.22),
-    ("LN_14.5_18", 14.5, 25.0, 0.18),
+    ("LN_1_5", -5.0, 5.0, 0.07),
+    ("LN_5_8", 5.0, 8.0, 0.16),
+    ("LN_8_10", 8.0, 10.0, 0.23),
+    ("LN_10_13", 10.0, 13.0, 0.35),
+    ("LN_13_14.5", 13.0, 14.5, 0.14),
+    ("LN_14.5_16.5", 14.5, 25.0, 0.05),
 )
 
 
@@ -87,7 +88,7 @@ def _resolve_dan_for_mode(rec: Mapping[str, Any], mode: str) -> float:
         sr = float(rec.get("sunny_sr") or rec.get("star_rating") or 4.5)
         return float(np.clip(sr * 1.9, 1.5, 17.5))
 
-    # HB or LN -> prefer independent LN Dan (1..18)
+    # HB or LN -> prefer independent LN Dan (native 1..16.5)
     v = rec.get("ln_dan")
     if v is None:
         v = rec.get("ln_dan_numeric")
@@ -96,9 +97,9 @@ def _resolve_dan_for_mode(rec: Mapping[str, Any], mode: str) -> float:
     # Fallback to RC Dan scaled softly or Sunny SR
     rc = rec.get("rc_dan") or rec.get("rc_dan_numeric")
     if rc is not None and np.isfinite(float(rc)) and float(rc) > 0.0:
-        return float(np.clip(float(rc) * 0.85, 1.0, 17.5))
+        return float(np.clip(float(rc) * 0.85, 1.0, 16.5))
     sr = float(rec.get("sunny_sr") or rec.get("star_rating") or 5.0)
-    return float(np.clip(sr * 1.65, 1.0, 17.5))
+    return float(np.clip(sr * 1.65, 1.0, 16.5))
 
 
 @dataclass
@@ -178,26 +179,64 @@ def compute_v3_sampling_weights(
             q_sub = qual_weights[idxs]
             raw_probs[idxs] = g_target * (q_sub / max(float(np.sum(q_sub)), 1e-12))
 
-    # Apply hard per-chart oversampling cap (`max_oversample_cap / n`) with mode-preserving redistribution
+    # Apply hard per-chart oversampling cap (`max_oversample_cap / n`) via hierarchical water-filling:
+    #   Pass 1: redistribute excess within the SAME (mode, bin) (prevents core_multiplier=2.0 from distorting bins)
+    #   Pass 2: redistribute any bin-saturated excess within the SAME mode (preserves exact RC 45% : HB 45% : LN 10%)
+    #   Pass 3: global fallback only if an entire mode is 100% saturated at cap_prob
     probs = raw_probs.copy()
     cap_prob = float(max_oversample_cap) / float(n) if max_oversample_cap > 0 else 1.0
+
+    def _waterfill_subset(idxs_arr: np.ndarray, extra_mass: float = 0.0) -> float:
+        """Cap probs[idxs_arr] at cap_prob, redistributing excess + extra_mass inside idxs_arr; return leftover."""
+        if idxs_arr.size == 0:
+            return extra_mass
+        leftover = float(extra_mass)
+        for _ in range(25):
+            sub = probs[idxs_arr]
+            over_mask = sub > cap_prob + 1e-12
+            if np.any(over_mask):
+                leftover += float(np.sum(sub[over_mask] - cap_prob))
+                sub[over_mask] = cap_prob
+                probs[idxs_arr] = sub
+            if leftover <= 1e-12:
+                return 0.0
+            headroom = np.maximum(0.0, cap_prob - sub)
+            total_headroom = float(np.sum(headroom))
+            if total_headroom <= 1e-12:
+                return leftover
+            if leftover >= total_headroom - 1e-12:
+                probs[idxs_arr] = cap_prob
+                return max(0.0, leftover - total_headroom)
+            # Distribute proportionally to current weight among uncapped charts
+            under_mask = headroom > 1e-12
+            w_sub = np.where(under_mask, np.maximum(sub, 1e-12), 0.0)
+            w_sum = float(np.sum(w_sub))
+            add = leftover * (w_sub / max(w_sum, 1e-12))
+            probs[idxs_arr] = sub + add
+            leftover = 0.0
+        # Final clamp pass
+        sub = probs[idxs_arr]
+        over_mask = sub > cap_prob + 1e-12
+        if np.any(over_mask):
+            leftover += float(np.sum(sub[over_mask] - cap_prob))
+            sub[over_mask] = cap_prob
+            probs[idxs_arr] = sub
+        return leftover
+
     if cap_prob < 1.0 and max_oversample_cap > 1.0:
-        for _ in range(30):
-            over = probs > cap_prob + 1e-12
-            if not np.any(over):
-                break
-            excess = float(np.sum(probs[over] - cap_prob))
-            probs[over] = cap_prob
-            under = ~over
-            if not np.any(under) or excess <= 1e-12:
-                break
-            # First try to redistribute excess within the SAME mode to preserve 45/45/10 as closely as possible
-            # then fall back globally for any remaining mass
-            under_sum = float(np.sum(probs[under]))
-            if under_sum <= 1e-12:
-                probs[under] += excess / float(np.sum(under))
-            else:
-                probs[under] += excess * (probs[under] / under_sum)
+        mode_excess: dict[str, float] = {"RC": 0.0, "HB": 0.0, "LN": 0.0}
+        # Pass 1: same-bin waterfill
+        for (mode, _bname), idxs in bin_members.items():
+            rem = _waterfill_subset(np.asarray(idxs, dtype=np.int64), 0.0)
+            mode_excess[mode] = mode_excess.get(mode, 0.0) + rem
+        # Pass 2: same-mode waterfill
+        global_excess = 0.0
+        for mode in active_modes:
+            m_idxs = np.asarray([i for i, m in enumerate(chart_mode) if m == mode], dtype=np.int64)
+            global_excess += _waterfill_subset(m_idxs, mode_excess.get(mode, 0.0))
+        # Pass 3: global fallback
+        if global_excess > 1e-12:
+            _waterfill_subset(np.arange(n, dtype=np.int64), global_excess)
 
     probs = np.maximum(probs, 1e-12)
     probs /= float(np.sum(probs))

@@ -163,6 +163,7 @@ class LiquidManiaDataset(Dataset[dict[str, Any]]):
         preload_all_shards: bool = False,
         sidecar_path: str | Path | None = None,
         sidecar_filter_only: bool = True,
+        expected_split: str | None = None,
         protocol_version: str = "v1.1",
         timing_in_dim: int = 3,
         use_physiological_state: bool = False,
@@ -204,9 +205,16 @@ class LiquidManiaDataset(Dataset[dict[str, Any]]):
 
         if self._sidecar_by_hash and sidecar_filter_only:
             filtered_entries: list[dict[str, Any]] = []
+            exp_sp = str(expected_split).strip().lower() if expected_split is not None else None
             for e in entries:
-                if self._lookup_sidecar(e) is not None:
-                    filtered_entries.append(e)
+                sc = self._lookup_sidecar(e)
+                if sc is None:
+                    continue
+                if exp_sp is not None:
+                    sc_sp = sc.get("split")
+                    if sc_sp is not None and str(sc_sp).strip().lower() != exp_sp:
+                        continue
+                filtered_entries.append(e)
             entries = filtered_entries
 
         self.entries = entries

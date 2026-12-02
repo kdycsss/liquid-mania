@@ -30,7 +30,8 @@ def _build_one_entry(
     files_dir: Path,
     mma_map: dict[str, dict[str, Any]],
 ) -> tuple[str, str, dict[str, Any]] | None:
-    osu_path = files_dir / rec["osu_rel_path"]
+    osu_abs = rec.get("osu_abs_path")
+    osu_path = Path(osu_abs) if osu_abs else (files_dir / rec["osu_rel_path"])
     try:
         bm = parse_osu_file(osu_path, require_mania=True)
     except Exception:
@@ -64,6 +65,7 @@ def _build_one_entry(
         "osu_hash": oh,
         "beatmap_id": bid,
         "audio_hash": str(rec.get("audio_hash", "")),
+        "split": str(rec.get("split", "train")),
         "mode_tag": ann.mode_tag,
         "ln_ratio": float(ann.ln_ratio),
         "hb_row_ratio": float(ann.hb_row_ratio),

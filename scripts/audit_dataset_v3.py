@@ -23,6 +23,7 @@ from typing import Any
 import numpy as np
 from tqdm import tqdm
 
+from liquid_mania.data.rate_dedup import audit_split_leakage
 from liquid_mania.data.sampler_v3 import (
     DEFAULT_MODE_TARGETS,
     HB_LN_DAN_BINS,
@@ -36,7 +37,8 @@ from liquid_mania.protocol.sunny_rebirth import analyze_beatmap_sunny
 
 def _chart_human_stats(rec: dict[str, Any], files_dir: Path) -> dict[str, Any] | None:
     """Compute ChartGenEval + Interlude + Sunny human typicality metrics on one Core chart."""
-    osu_path = files_dir / rec["osu_rel_path"]
+    osu_abs = rec.get("osu_abs_path")
+    osu_path = Path(osu_abs) if osu_abs else (files_dir / rec["osu_rel_path"])
     try:
         bm = parse_osu_file(osu_path, require_mania=True)
     except Exception:
@@ -218,7 +220,7 @@ def _tier_bucket_label(mode: str, rc_dan: float | None, ln_dan: float | None) ->
         return f"{prefix}_mid(8-10)"
     if v <= 14.5:
         return f"{prefix}_core(10-14.5)"
-    return f"{prefix}_top(14.5-18)"
+    return f"{prefix}_top(14.5-16.5)"
 
 
 def run_gate1_audit(
@@ -229,6 +231,7 @@ def run_gate1_audit(
     *,
     max_oversample_cap: float = 3.5,
     max_core_sample: int = 1200,
+    reuse_bands: bool = False,
     workers: int | None = None,
 ) -> dict[str, Any]:
     data = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -298,83 +301,90 @@ def run_gate1_audit(
     }
 
     # 3. Top-4K Human Baseline Report on Core charts (stratified across modes/tiers)
-    core_charts = [c for c in charts if c.get("is_core")]
-    # Always include ALL Core HB & LN charts + stratified sample of Core RC up to max_core_sample
-    core_hb_ln = [c for c in core_charts if c["mode_tag"] in ("HB", "LN")]
-    core_rc = [c for c in core_charts if c["mode_tag"] == "RC"]
-    if len(core_rc) > max(400, max_core_sample - len(core_hb_ln)):
-        step = len(core_rc) / float(max(400, max_core_sample - len(core_hb_ln)))
-        core_rc_sorted = sorted(core_rc, key=lambda x: (x.get("sunny_sr", 0.0), x["osu_hash"]))
-        core_rc = [core_rc_sorted[int(i * step)] for i in range(max(400, max_core_sample - len(core_hb_ln)))]
-    sample_core = core_hb_ln + core_rc
+    if reuse_bands and bands_out.exists():
+        bands_payload = json.loads(bands_out.read_text(encoding="utf-8"))
+        human_adj = bands_payload.get("human_adj_baseline", {})
+        print(f"[Human Baseline] Reused existing bands from {bands_out} (n={bands_payload.get('num_core_analyzed', 0)})")
+    else:
+        core_charts = [c for c in charts if c.get("is_core")]
+        # Always include ALL Core HB & LN charts + stratified sample of Core RC up to max_core_sample
+        core_hb_ln = [c for c in core_charts if c["mode_tag"] in ("HB", "LN")]
+        core_rc = [c for c in core_charts if c["mode_tag"] == "RC"]
+        if len(core_rc) > max(400, max_core_sample - len(core_hb_ln)):
+            step = len(core_rc) / float(max(400, max_core_sample - len(core_hb_ln)))
+            core_rc_sorted = sorted(core_rc, key=lambda x: (x.get("sunny_sr", 0.0), x["osu_hash"]))
+            core_rc = [core_rc_sorted[int(i * step)] for i in range(max(400, max_core_sample - len(core_hb_ln)))]
+        sample_core = core_hb_ln + core_rc
 
-    files_dir = lazer_dir / "files"
-    n_workers = workers or min(16, max(1, os.cpu_count() or 4))
-    print(f"[Human Baseline] Analyzing {len(sample_core)} Core 4K charts (HB/LN={len(core_hb_ln)}, RC={len(core_rc)})...")
-    with ThreadPoolExecutor(max_workers=n_workers) as pool:
-        core_stats = [
-            st for st in tqdm(
-                pool.map(lambda r: _chart_human_stats(r, files_dir), sample_core),
-                total=len(sample_core),
-                desc="Core Human Baseline",
-            )
-            if st is not None
+        files_dir = lazer_dir / "files"
+        n_workers = workers or min(16, max(1, os.cpu_count() or 4))
+        print(f"[Human Baseline] Analyzing {len(sample_core)} Core 4K charts (HB/LN={len(core_hb_ln)}, RC={len(core_rc)})...")
+        with ThreadPoolExecutor(max_workers=n_workers) as pool:
+            core_stats = [
+                st for st in tqdm(
+                    pool.map(lambda r: _chart_human_stats(r, files_dir), sample_core),
+                    total=len(sample_core),
+                    desc="Core Human Baseline",
+                )
+                if st is not None
+            ]
+
+        # Compute 10th / 50th / 90th percentile typicality bands per (Mode x Dan tier)
+        metric_keys = [
+            "gram4_entropy",
+            "gram4_rep_ratio",
+            "reciprocity",
+            "bullet_85_rate",
+            "hand_imbalance",
+            "micro_ln_rate",
+            "interlude_variety",
+            "hand_strain_imbalance",
+            "sunny_j",
+            "sunny_x",
+            "sunny_p",
+            "sunny_a",
+            "sunny_r",
+            "sunny_t",
+            "sunny_d",
         ]
+        grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for st in core_stats:
+            grouped[st["mode_tag"]].append(st)
+            grouped[_tier_bucket_label(st["mode_tag"], st["rc_dan"], st["ln_dan"])].append(st)
 
-    # Compute 10th / 50th / 90th percentile typicality bands per (Mode x Dan tier)
-    metric_keys = [
-        "gram4_entropy",
-        "gram4_rep_ratio",
-        "reciprocity",
-        "bullet_85_rate",
-        "hand_imbalance",
-        "micro_ln_rate",
-        "interlude_variety",
-        "hand_strain_imbalance",
-        "sunny_j",
-        "sunny_x",
-        "sunny_p",
-        "sunny_a",
-        "sunny_r",
-        "sunny_t",
-        "sunny_d",
-    ]
-    grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for st in core_stats:
-        grouped[st["mode_tag"]].append(st)
-        grouped[_tier_bucket_label(st["mode_tag"], st["rc_dan"], st["ln_dan"])].append(st)
+        bands: dict[str, dict[str, Any]] = {}
+        for gname, rows in sorted(grouped.items()):
+            if len(rows) < 5:
+                continue
+            entry: dict[str, Any] = {"count": len(rows)}
+            for mk in metric_keys:
+                vals = np.array([r[mk] for r in rows], dtype=np.float64)
+                entry[mk] = {
+                    "p10": round(float(np.percentile(vals, 10)), 5),
+                    "p50": round(float(np.percentile(vals, 50)), 5),
+                    "p90": round(float(np.percentile(vals, 90)), 5),
+                    "mean": round(float(np.mean(vals)), 5),
+                }
+            bands[gname] = entry
 
-    bands: dict[str, dict[str, Any]] = {}
-    for gname, rows in sorted(grouped.items()):
-        if len(rows) < 5:
-            continue
-        entry: dict[str, Any] = {"count": len(rows)}
-        for mk in metric_keys:
-            vals = np.array([r[mk] for r in rows], dtype=np.float64)
-            entry[mk] = {
-                "p10": round(float(np.percentile(vals, 10)), 5),
-                "p50": round(float(np.percentile(vals, 50)), 5),
-                "p90": round(float(np.percentile(vals, 90)), 5),
-                "mean": round(float(np.mean(vals)), 5),
-            }
-        bands[gname] = entry
+        human_adj = _compute_human_adj_baseline(core_stats)
 
-    human_adj = _compute_human_adj_baseline(core_stats)
-
-    bands_payload = {
-        "version": "v3.0",
-        "source": "F:\\osufile Core (Ranked/Loved/Qualified/Tournament/Whitelisted LN Packs)",
-        "num_core_analyzed": len(core_stats),
-        "human_adj_baseline": human_adj,
-        "bands": bands,
-    }
-    bands_out.parent.mkdir(parents=True, exist_ok=True)
-    bands_out.write_text(json.dumps(bands_payload, indent=2, ensure_ascii=False), encoding="utf-8")
+        bands_payload = {
+            "version": "v3.0",
+            "source": "F:\\osufile Core (Ranked/Loved/Qualified/Tournament/Whitelisted LN Packs) + Supplement",
+            "num_core_analyzed": len(core_stats),
+            "human_adj_baseline": human_adj,
+            "bands": bands,
+        }
+        bands_out.parent.mkdir(parents=True, exist_ok=True)
+        bands_out.write_text(json.dumps(bands_payload, indent=2, ensure_ascii=False), encoding="utf-8")
 
     # Gate 1 Pass/Warning Checklist
+    leak_audit = audit_split_leakage(charts)
     audit = sampler.audit
     gate1_checks = {
         "vibro_zero_in_curated": True,
+        "zero_split_leakage": bool(leak_audit["zero_leak_pass"]),
         "hb_ln_zero_dan_rate_lt_1pct": hb_ln_zero_rate < 0.01,
         "max_oversample_le_cap": audit.max_oversample_ratio <= (max_oversample_cap + 0.05),
         "mode_ratio_within_1_5pct_capped": all(
@@ -384,6 +394,7 @@ def run_gate1_audit(
 
     report_payload = {
         "gate1_checks": gate1_checks,
+        "split_leakage_audit": leak_audit,
         "curate_summary": {k: v for k, v in curate_summary.items() if k != "vibro_audit_samples"},
         "hb_ln_missing_dan_count": hb_ln_missing_dan,
         "hb_ln_zero_dan_rate": round(hb_ln_zero_rate, 5),
@@ -448,6 +459,7 @@ def main() -> None:
         default=Path(r"E:\liquid_mania_colab_upload\v3_gate1_audit_report.json"),
     )
     ap.add_argument("--cap", type=float, default=3.5)
+    ap.add_argument("--reuse-bands", action="store_true")
     ap.add_argument("--workers", type=int, default=None)
     args = ap.parse_args()
     run_gate1_audit(
@@ -456,6 +468,7 @@ def main() -> None:
         bands_out=args.bands_out,
         report_out=args.report_out,
         max_oversample_cap=args.cap,
+        reuse_bands=args.reuse_bands,
         workers=args.workers,
     )
 

@@ -8,9 +8,9 @@
 
 - **V3（Grid-Anchored 48-tick Metrical LNN + Sunny Rebirth 物理驱动：`configs/model_4k_stems_v3.yaml` + `configs/train_colab_ultra_v3.yaml`）**：
   - **第一性原理物理引擎**：内置纯 Python/NumPy 矢量化 **Sunny Star Rating Rebirth** 五轴（`J / X / P / A / R` + `S / T / D`）+ **Interlude 双半衰期疲劳**（`1.575s Burst / 60s Stamina`）与 `±750ms Variety`，与 MMA JS 参考误差 `MAE = 0.000006*`（`~20ms/谱`）。
-  - **数据纯净与双段位标尺**：4 层联合 **Vibro 100% 清除**（Etterna MinaCalc 0.72.3 WASM + MMA Longjack + 豁免词元数据 + 物理防线），分离独立 **RC 段位（2–Theta-）** 与 **LN 段位（1–18，强化 HB LN 10–14.5）**，统一 `RC / HB / LN` 三模式，实现 `RC 45% : HB 45% : LN 10%` 倒 U 重采样（`≤ 3.5×` 上限）及零重跑 Demucs 的 `v3_sidecar.pt` 动态条件加载。
+  - **数据纯净、跨包倍速去重与双段位标尺**：4 层联合 **Vibro 100% 清除**（Etterna MinaCalc 0.72.3 WASM + MMA Longjack + 豁免词元数据 + 物理防线）+ **倍速/镜像无关精确键位指纹 (`pattern_fp`)** 跨包去重（含跨合集包单倍速拷贝与 0.0% 零泄漏 `train/val` 切分）；分离独立 **RC 段位（2–Theta-）** 与原生 1.0× **LN 段位（1–16.5，主力聚焦 `LN 10–13` 占 HB 38%、LN 35%，收紧 `14.5–16.5` 至 4%–5%）**，统一 `RC 45% : HB 45% : LN 10%` 倒 U 重采样（`≤ 3.5×` 上限）及零重跑 Demucs 的 `v3_sidecar.pt` + 增量补包 `pack_v3_supplement_*.tar`。
   - **48-tick 网格锚定液态时间头与因果四指生理状态**：58 类 **`LiquidMetricalTimeHead`**（56 细分槽 + `BREAK_JUMP` + `EOS`）取代无界 Hawkes 积分；`AcousticEnricher (+12D)` + 12 通道多谐波节拍相位 + `74D` 动态 3D 条件与 `Anticipatory cond(t+2b/4b)` 前瞻 + 因果四指生理追踪器（训练/推理零漂移）+ 时间门控动作感知 `CausalMotifAttention (≥3.5s)`。
-  - **三阶段 Ultra 训练与反作弊 GRPO**：面向 **Colab Ultra（PRO 6000 96GB / H100 / A100-80G）** 全曲 360s/5000 事件无截断预训 → Core+Clean 精调 → **Stage 3 Critic-Free GRPO**（严格依据 `ChartGenEval` 排除原始困惑度与自相似防作弊），推理侧峰值显存 `< 2.5 GB`，支持 **Quality Autoguidance (Core vs Low)**、**Best-of-N Sunny 重排**、`smart_multi` 恒速多 BPM 补偿及一键 **「清除模型产出的 SV 效果」**。
+  - **三阶段 Ultra 训练与反作弊 GRPO**：首推 **Colab Ultra RTX PRO 6000 (96GB GDDR7, `batch_size=32`, ~10 CU/h)**（兼容 H100 / A100-80G），全曲 360s/5000 事件无截断，`Tuning A (S-23M / M_BAL-29M / M-36M)` → Stage 1 (35ep) → Stage 2 Core+Clean (13ep) → **Stage 3 Critic-Free GRPO (6ep)**，推理侧峰值显存 `< 2.5 GB`，支持 **Quality Autoguidance (Core vs Low)**、**Best-of-N Sunny 重排**、`smart_multi` 恒速多 BPM 补偿及一键 **「清除模型产出的 SV 效果」**。
 - **V2（M 档连续时间架构：`configs/model_4k_stems_v2.yaml`, `30.15M` 参数）**：`LiquidHawkesTimeHead` 连续时间点过程 + `BiCfC` + 4-Stem 一致性。
 - **V1（离散两阶段：`configs/model_4k_stems.yaml`, `11.85M` 参数）**：Stage A 100Hz Onset 切点 → Stage B Event-CfC 列自回归。
 
@@ -35,6 +35,7 @@ flowchart TD
 
 | 配置 | 架构版本 | 输入特征 | `D_model` / `D_cfc` | 编码器 & 解码器主干 | 总参数量 |
 | :--- | :---: | :---: | :---: | :--- | :---: |
+| [`configs/model_4k_stems_v3.yaml`](configs/model_4k_stems_v3.yaml) | **V3 (M_BAL / M)** | `192` + `12D` 增强 | `384` / `384` | `4 Conv + BeatBiCfC + 4/6 GQA` / `2 CfC + 4 CausalGQA + 58-cls Metrical` | **`29.4M / 36.1M`** |
 | [`configs/model_4k_stems_v2.yaml`](configs/model_4k_stems_v2.yaml) | **V2 (M 档)** | `192`（混合 + 4-Stem） | `384` / `384` | `6 Conv + BiCfC + 4 GQA` / `2 CfC + 2 CausalGQA + Hawkes` | **`30,152,162`** |
 | [`configs/model_4k_stems.yaml`](configs/model_4k_stems.yaml) | V1 | `192`（混合 + 4-Stem） | `288` / `288` | `6 Conv + 2 GQA` / `2 CfC + 1 CausalGQA + 4H Motif` | **`11,850,394`** |
 | [`configs/model_4k_base.yaml`](configs/model_4k_base.yaml) | V1 | `128`（混合音频） | `288` / `288` | `6 Conv + 2 GQA` / `2 CfC + 1 CausalGQA + 4H Motif` | **`11,831,962`** |

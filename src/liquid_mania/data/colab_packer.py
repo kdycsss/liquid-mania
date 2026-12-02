@@ -70,12 +70,15 @@ def _write_tar_pack(
         tar.addfile(info, io.BytesIO(manifest_bytes))
 
         for song in songs_chunk:
-            audio_src = files_dir / song["audio_rel_path"]
+            audio_abs = song.get("audio_abs_path")
+            audio_src = Path(audio_abs) if audio_abs else (files_dir / song["audio_rel_path"])
             tar.add(audio_src, arcname=song["audio_arcname"])
             for chart in song["charts"]:
                 arc = chart["osu_arcname"]
                 if arc not in added_osu:
-                    tar.add(files_dir / chart["osu_rel_path"], arcname=arc)
+                    osu_abs = chart.get("osu_abs_path")
+                    osu_src = Path(osu_abs) if osu_abs else (files_dir / chart["osu_rel_path"])
+                    tar.add(osu_src, arcname=arc)
                     added_osu.add(arc)
 
     os.replace(tmp_path, pack_path)

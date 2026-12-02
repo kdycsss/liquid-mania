@@ -379,6 +379,7 @@ def test_v3_sidecar_dataset_sampler_and_pr_mirror(tmp_path: Path) -> None:
             bid_to_hash[bid] = oh
             by_hash[oh] = {
                 "osu_hash": oh,
+                "split": "val" if idx == 1 else "train",
                 "mode_tag": mode,
                 "ln_ratio": 0.02 if mode == "RC" else (0.45 if mode == "HB" else 0.95),
                 "hb_row_ratio": 0.40 if mode == "HB" else 0.0,
@@ -424,6 +425,26 @@ def test_v3_sidecar_dataset_sampler_and_pr_mirror(tmp_path: Path) -> None:
         dynamic_cond_train=True,
     )
     assert len(ds) == 19  # shard 0 (Vibro / missing from sidecar) filtered out!
+
+    # Verify zero-leak expected_split enforcement via sidecar split tag
+    ds_train_only = LiquidManiaDataset(
+        shard_dir=shard_dir,
+        keycount_filter=4,
+        sidecar_path=sidecar_path,
+        sidecar_filter_only=True,
+        expected_split="train",
+        protocol_version="v3",
+    )
+    ds_val_only = LiquidManiaDataset(
+        shard_dir=shard_dir,
+        keycount_filter=4,
+        sidecar_path=sidecar_path,
+        sidecar_filter_only=True,
+        expected_split="val",
+        protocol_version="v3",
+    )
+    assert len(ds_train_only) == 18
+    assert len(ds_val_only) == 1
 
     item = ds[0]
     assert item["cond_vec"].shape == (3, COND_DIM_V3)

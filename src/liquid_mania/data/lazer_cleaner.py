@@ -275,6 +275,7 @@ def _flush_split_shards(
                     "chart_offset": chart_offset,
                     "song_id": song["song_id"],
                     "beatmap_id": chart.get("beatmap_id", ""),
+                    "osu_hash": chart.get("osu_hash", ""),
                     "keycount": int(chart["keycount"]),
                     "tier": chart.get("tier", "core"),
                     "num_frames": int(

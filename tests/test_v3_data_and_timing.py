@@ -224,3 +224,82 @@ def test_mma_bridge_js_syntax():
     """Verify analyze_batch.mjs passes Node.js syntax check cleanly."""
     proc = subprocess.run(["node", "--check", str(BRIDGE_PATH)], capture_output=True, text=True)
     assert proc.returncode == 0, f"node --check failed: {proc.stderr}"
+
+
+def test_rate_clone_dedup_and_zero_leak_splits():
+    """Verify multi-rate clone collapsing, solo-rate preservation, and 0.0% train/val leakage."""
+    from liquid_mania.data.rate_dedup import (
+        assign_zero_leak_splits,
+        audit_split_leakage,
+        compute_rate_invariant_pattern_fps,
+        deduplicate_rate_clones,
+        extract_rate_factor,
+        strip_rate_and_normalize,
+    )
+    from liquid_mania.data.sampler_v3 import HB_LN_DAN_BINS, LN_DAN_BINS
+
+    assert extract_rate_factor("Song A (1.15x)", "Hard") == (pytest.approx(1.15), True)
+    assert extract_rate_factor("Song B", "x0.95 [210bpm]") == (pytest.approx(0.95), True)
+    assert extract_rate_factor("Mega Pack Vol.3", "Song (1.2) [204 bpm]") == (pytest.approx(1.2), True)
+    assert extract_rate_factor("saihate", "[4K] Coma [1,15x Rate]") == (pytest.approx(1.15), True)
+    assert extract_rate_factor("Normal Song", "4K Insane") == (pytest.approx(1.0), False)
+    assert strip_rate_and_normalize("Galaxy Collapse (1.2x) [270bpm]") == strip_rate_and_normalize("Galaxy Collapse")
+
+    # Verify rate- & mirror-invariant exact pattern_fp catches cross-pack solo-rate clones!
+    base_notes = [
+        ManiaNote(lane=(i * 3 + (i // 4)) % 4, start_time_ms=1000 + i * 120, end_time_ms=1000 + i * 120 + (200 if i % 5 == 0 else 0), is_ln=(i % 5 == 0))
+        for i in range(120)
+    ]
+    scaled_mirrored_notes = [
+        ManiaNote(lane=3 - n.lane, start_time_ms=int(round(n.start_time_ms / 1.35)), end_time_ms=int(round(n.end_time_ms / 1.35)), is_ln=n.is_ln)
+        for n in base_notes
+    ]
+    different_notes = [
+        ManiaNote(lane=(i + 1) % 4, start_time_ms=1000 + i * 120, end_time_ms=1000 + i * 120, is_ln=False)
+        for i in range(120)
+    ]
+    fp_base = compute_rate_invariant_pattern_fps(base_notes, keycount=4)
+    fp_scaled_mir = compute_rate_invariant_pattern_fps(scaled_mirrored_notes, keycount=4)
+    fp_diff = compute_rate_invariant_pattern_fps(different_notes, keycount=4)
+    assert fp_base["pattern_fp"] and fp_base["pattern_fp"] == fp_scaled_mir["pattern_fp"]
+    assert fp_base["pattern_mid80_fp"] and fp_base["pattern_mid80_fp"] == fp_scaled_mir["pattern_mid80_fp"]
+    assert fp_base["pattern_fp"] != fp_diff["pattern_fp"]
+
+    # Verify native 1.0x LN 1..16.5 bins sum to 1.0 with LN 10-13 peak & <=5% top tail
+    assert sum(w for _, _, _, w in HB_LN_DAN_BINS) == pytest.approx(1.0)
+    assert sum(w for _, _, _, w in LN_DAN_BINS) == pytest.approx(1.0)
+    assert HB_LN_DAN_BINS[3] == ("HB_LN_10_13", 10.0, 13.0, 0.38)
+    assert HB_LN_DAN_BINS[-1] == ("HB_LN_14.5_16.5", 14.5, 25.0, 0.04)
+    assert LN_DAN_BINS[3] == ("LN_10_13", 10.0, 13.0, 0.35)
+    assert LN_DAN_BINS[-1] == ("LN_14.5_16.5", 14.5, 25.0, 0.05)
+
+    records = [
+        # Cluster 1: 3 rate clones of same chart (should keep native 1.0x)
+        {"osu_hash": "h1", "audio_hash": "a1", "beatmapset_id": "100", "beatmap_id": "1001", "artist": "Kurokotei", "title": "Galaxy Collapse", "version": "1.0x", "num_notes": 1500, "ln_ratio": 0.05, "hb_row_ratio": 0.02, "mode_tag": "RC", "in_existing_pack": True, "is_core": False, "quality_score": 0.7},
+        {"osu_hash": "h2", "audio_hash": "a2", "beatmapset_id": "100", "beatmap_id": "1002", "artist": "Kurokotei", "title": "Galaxy Collapse (1.1x)", "version": "1.1x", "num_notes": 1500, "ln_ratio": 0.05, "hb_row_ratio": 0.02, "mode_tag": "RC", "in_existing_pack": True, "is_core": False, "quality_score": 0.7},
+        {"osu_hash": "h3", "audio_hash": "a3", "beatmapset_id": "101", "beatmap_id": "1003", "artist": "Kurokotei", "title": "Galaxy Collapse 1.2x", "version": "x1.2", "num_notes": 1501, "ln_ratio": 0.05, "hb_row_ratio": 0.02, "mode_tag": "RC", "in_existing_pack": True, "is_core": False, "quality_score": 0.7},
+        # Solo rate-tagged chart (unique in library -> MUST BE KEPT!)
+        {"osu_hash": "h4", "audio_hash": "a4", "beatmapset_id": "200", "beatmap_id": "2001", "artist": "Camellia", "title": "Solo Speed Map", "version": "1.15x", "num_notes": 1100, "ln_ratio": 0.35, "hb_row_ratio": 0.30, "mode_tag": "HB", "in_existing_pack": True, "is_core": False, "quality_score": 0.75, "pattern_fp": fp_diff["pattern_fp"]},
+        # Hidden cross-pack solo-rate clone (completely different pack title/artist/set, same rate+mirror invariant pattern_fp!)
+        {"osu_hash": "h6", "audio_hash": "a6", "beatmapset_id": "400", "beatmap_id": "4001", "artist": "Various Artists", "title": "Impossible Jack Pack", "version": "The Light x1.35 [Mirrored]", "num_notes": 120, "ln_ratio": 0.20, "hb_row_ratio": 0.15, "mode_tag": "HB", "in_existing_pack": True, "is_core": False, "quality_score": 0.65, "pattern_fp": fp_scaled_mir["pattern_fp"]},
+        {"osu_hash": "h7", "audio_hash": "a7", "beatmapset_id": "401", "beatmap_id": "4002", "artist": "OrigArtist", "title": "The Light", "version": "Light", "num_notes": 120, "ln_ratio": 0.20, "hb_row_ratio": 0.15, "mode_tag": "HB", "in_existing_pack": False, "is_core": True, "quality_score": 0.90, "pattern_fp": fp_base["pattern_fp"]},
+        # Same song ("Galaxy Collapse") mapped completely differently by another mapper -> kept, but MUST share split with h1!
+        {"osu_hash": "h5", "audio_hash": "a5", "beatmapset_id": "300", "beatmap_id": "3001", "artist": "Kurokotei", "title": "Galaxy Collapse", "version": "LN Remap", "num_notes": 2200, "ln_ratio": 0.65, "hb_row_ratio": 0.45, "mode_tag": "HB", "in_existing_pack": False, "is_core": True, "quality_score": 0.9},
+    ]
+
+    kept, dropped, stats = deduplicate_rate_clones(records)
+    kept_hashes = {r["osu_hash"] for r in kept}
+    assert kept_hashes == {"h1", "h4", "h5", "h7"}
+    assert len(dropped) == 3
+    assert stats["solo_rate_charts_kept"] == 1
+
+    # Simulate legacy split conflict where a1 was train and a5 was val -> must resolve cleanly with 0 leaks!
+    existing_splits = {"a1": "train", "a4": "val", "a5": "val"}
+    sp_stats = assign_zero_leak_splits(kept, existing_splits, val_ratio=0.2, seed=42)
+    leak = audit_split_leakage(kept)
+    assert leak["zero_leak_pass"] is True
+    assert leak["rate_clone_cross_split"] == 0
+    assert leak["song_title_cross_split"] == 0
+    assert sp_stats["resolved_legacy_conflicts"] == 1
+    by_h = {r["osu_hash"]: r["split"] for r in kept}
+    assert by_h["h1"] == by_h["h5"]

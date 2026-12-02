@@ -142,9 +142,23 @@ def tune_per_mode(
     """Run Tuning Stage B across RC / HB / LN and write optimal per-mode presets."""
     pcfg, mcfg = load_model_config(model_cfg_path)
     device = torch.device(device_str)
-    model = HybridLiquidManiaNet(pcfg, mcfg).to(device)
     ckpt = torch.load(checkpoint_path, map_location=device, weights_only=False)
-    state = ckpt.get("ema_model") or ckpt.get("model") or ckpt
+    if isinstance(ckpt, dict) and isinstance(ckpt.get("project_config"), dict):
+        pc_d = ckpt["project_config"]
+        for k, v in (pc_d.get("model") or {}).items():
+            if hasattr(mcfg, k):
+                setattr(mcfg, k, tuple(v) if isinstance(v, list) and isinstance(getattr(mcfg, k), tuple) else v)
+        for k, v in (pc_d.get("protocol") or {}).items():
+            if hasattr(pcfg, k):
+                setattr(pcfg, k, v)
+    model = HybridLiquidManiaNet(pcfg, mcfg).to(device)
+    state = (
+        ckpt.get("ema_state")
+        or ckpt.get("model_state")
+        or ckpt.get("ema_model")
+        or ckpt.get("model")
+        or ckpt
+    )
     model.load_state_dict(state, strict=False)
     model.eval()
 
@@ -156,6 +170,7 @@ def tune_per_mode(
         shard_dir=shard_dir,
         keycount_filter=4,
         sidecar_path=sidecar_path,
+        expected_split="val" if sidecar_path is not None else None,
         protocol_version=pcfg.protocol_version,
         timing_in_dim=mcfg.timing_in_dim,
         use_physiological_state=mcfg.use_physiological_state,
