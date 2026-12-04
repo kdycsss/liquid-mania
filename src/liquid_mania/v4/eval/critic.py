@@ -56,7 +56,7 @@ CORRUPTION_FAMILIES: tuple[str, ...] = (
 
 MAX_CRITIC_FRAMES: int = 36_100
 CRITIC_IN_CHANNELS: int = 23
-_GLOBAL_ALIGN_DIM: int = 28
+_GLOBAL_ALIGN_DIM: int = 29
 _DIFF_MIN_SR: float = 2.0
 _DIFF_MAX_SR: float = 12.0
 _DIFF_STEP_SR: float = 0.25
@@ -416,11 +416,14 @@ def _compute_global_align_features(x_feat: torch.Tensor, mask_bool: torch.Tensor
     loop_win_avg = ((cs_loop - cs_prev) / float(win_k)) * mask_f
     g_loop_peak = loop_win_avg.max(dim=1).values.clamp(0.0, 1.0)
 
-    # 5) Accent correlation on onset frames (zero-padded max_pool1d preserves exact pad invariance!)
+    # 5) Accent correlation + onset-to-salience alignment ratio (zero-padded max_pool1d preserves exact pad invariance!)
     sal_pad = F.pad(sal.unsqueeze(1), (2, 2), mode="constant", value=0.0)
     sal_loc = F.max_pool1d(sal_pad, kernel_size=5, stride=1, padding=0).squeeze(1) * mask_f
     w_on = (onset > 0.05).to(dtype=torch.float32) * mask_f
     w_on_sum = w_on.sum(dim=1).clamp(min=1.0)
+    g_onset_sal = torch.tanh(
+        ((sal_loc * w_on).sum(dim=1) / w_on_sum) / (sal_mean * 2.0 + 1e-4)
+    ).clamp(0.0, 1.0)
     m_o = (onset * w_on).sum(dim=1) / w_on_sum
     m_s = (sal_loc * w_on).sum(dim=1) / w_on_sum
     do = (onset - m_o.unsqueeze(1)) * w_on
@@ -434,8 +437,11 @@ def _compute_global_align_features(x_feat: torch.Tensor, mask_bool: torch.Tensor
         torch.zeros(bsz, device=x_feat.device, dtype=torch.float32),
     ).clamp(-1.0, 1.0)
 
-    g_struct = torch.stack([g_sec_contrast, g_sec_consist, g_mech_loop, g_loop_peak, g_accent, g_dens_std], dim=-1)
-    return torch.cat([c_norm, c_db_norm, g_struct], dim=-1)  # (B, 28)
+    g_struct = torch.stack(
+        [g_sec_contrast, g_sec_consist, g_mech_loop, g_loop_peak, g_accent, g_dens_std, g_onset_sal],
+        dim=-1,
+    )
+    return torch.cat([c_norm, c_db_norm, g_struct], dim=-1)  # (B, 29)
 
 
 class CraftCriticV4(nn.Module):
@@ -466,6 +472,7 @@ class CraftCriticV4(nn.Module):
         self.diff_emb = nn.Embedding(NUM_DIFF_TOKENS, self.cond_dim)
         self.mode_emb = nn.Embedding(NUM_MODE_TOKENS, self.cond_dim)
         self.style_emb = nn.Embedding(NUM_STYLE_TOKENS, self.cond_dim)
+        self.cond_drop = nn.Dropout(0.15)
 
         # Single stride-2 stem directly to 50 Hz (zero 100 Hz pre-stem bloat!)
         self.stem = nn.Conv1d(self.in_channels, self.d_model, kernel_size=5, stride=2, padding=2)
@@ -524,7 +531,7 @@ class CraftCriticV4(nn.Module):
         s_safe = style_ids.clamp(min=0)
         s_emb = self.style_emb(s_safe) * s_valid.unsqueeze(-1)
         s_pool = s_emb.sum(dim=1) / s_valid.sum(dim=1, keepdim=True).clamp(min=1.0)
-        cond = self.diff_emb(diff_ids) + self.mode_emb(mode_ids) + s_pool
+        cond = self.cond_drop(self.diff_emb(diff_ids) + self.mode_emb(mode_ids) + s_pool)
 
         # Zero-channel differentiable 16-dim global alignment & structural coherence summary
         g_align = _compute_global_align_features(x_feat, mask_bool)
@@ -1249,35 +1256,52 @@ def _corrupt_broken_flow(
         if len(rows) - run_s >= 8:
             seg_spans.append((run_s, len(rows)))
 
-        # Break long fast spans into candidate non-overlapping 8..12-row windows
+        # Break long fast spans into candidate non-overlapping 10..15-row windows
         cand_wins: list[tuple[int, int]] = []
         if seg_spans:
             for a, b in seg_spans:
                 pos = a
                 while pos + 8 <= b:
-                    w = min(b - pos, int(rng.integers(8, 13)))
+                    w = min(b - pos, int(rng.integers(10, 15)))
                     cand_wins.append((pos, pos + w))
                     pos += w + 2
         if not cand_wins:
             pos = 0
             while pos + 8 <= len(rows):
-                w = min(len(rows) - pos, int(rng.integers(8, 13)))
+                w = min(len(rows) - pos, int(rng.integers(10, 15)))
                 cand_wins.append((pos, pos + w))
                 pos += w + 2
         rng.shuffle(cand_wins)
 
         drop_note_idx: set[int] = set()
         edited = 0
+        # 50/50 split: pure consecutive single-lane anchors vs alternating-row anchor spam (row_gap==2, >=6 hits -> >5!)
+        use_alt_anchor = bool(float(rng.random()) < 0.50)
         for w0, w1 in cand_wins:
             target_lane = np.uint8(int(rng.integers(0, 4)))
-            for grp in rows[w0:w1]:
-                keep_i = grp[0]
-                l[keep_i] = target_lane
-                if ln[keep_i]:
-                    ln[keep_i] = False
-                    e[keep_i] = s[keep_i]
-                for extra_i in grp[1:]:
-                    drop_note_idx.add(extra_i)
+            other_lanes = [k for k in range(4) if k != int(target_lane)]
+            if use_alt_anchor and (w1 - w0) >= 12:
+                # Alternating anchor: even rows hit target_lane, odd rows cycle across other_lanes (never a fixed 2-lane trill!)
+                for k_off, grp in enumerate(rows[w0:w1]):
+                    keep_i = grp[0]
+                    if k_off % 2 == 0:
+                        l[keep_i] = target_lane
+                    else:
+                        l[keep_i] = np.uint8(other_lanes[(k_off // 2) % len(other_lanes)])
+                    if ln[keep_i]:
+                        ln[keep_i] = False
+                        e[keep_i] = s[keep_i]
+                    for extra_i in grp[1:]:
+                        drop_note_idx.add(extra_i)
+            else:
+                for grp in rows[w0:w1]:
+                    keep_i = grp[0]
+                    l[keep_i] = target_lane
+                    if ln[keep_i]:
+                        ln[keep_i] = False
+                        e[keep_i] = s[keep_i]
+                    for extra_i in grp[1:]:
+                        drop_note_idx.add(extra_i)
             edited += w1 - w0
             if edited >= target_edit_rows:
                 break
@@ -1363,8 +1387,8 @@ def _corrupt_broken_flow(
         hs = np.concatenate([hs[keep_mask], np.zeros(es.size, dtype=np.uint8)])
         vol = np.concatenate([vol[keep_mask], np.full(es.size, 80, dtype=np.uint8)])
     else:
-        # snap_thrash: alternate 1/6 and 1/8 beat quantization strictly inside each contiguous 0.5-beat window
-        n_rows_edit = max(8, int(round(0.25 * len(rows))))
+        # snap_thrash: alternate 1/6 and 1/8 beat quantization strictly inside each contiguous 0.5-beat window (35% of rows)
+        n_rows_edit = max(8, int(round(0.35 * len(rows))))
         r0 = int(rng.integers(0, max(1, len(rows) - n_rows_edit + 1)))
         for grp in rows[r0 : min(len(rows), r0 + n_rows_edit)]:
             t0 = float(s[grp[0]])
