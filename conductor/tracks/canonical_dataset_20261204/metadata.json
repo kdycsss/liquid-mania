@@ -1,0 +1,8 @@
+{
+  "track_id": "canonical_dataset_20261204",
+  "type": "feature",
+  "status": "new",
+  "created_at": "2026-12-04T12:01:00+08:00",
+  "updated_at": "2026-12-04T12:01:00+08:00",
+  "description": "Wave 1B — Canonical Dataset (model-agnostic lossless raw audio & float64 .osu v14 Parquet store, Step-1 rate-clone collapse, audio-free Sidecar v4, and stereo Opus / conditional Demucs WebDataset)"
+}

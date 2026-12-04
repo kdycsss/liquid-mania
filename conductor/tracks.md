@@ -6,3 +6,8 @@ This file tracks all major tracks for the project. Each track has its own detail
 
 - [ ] **Track: Wave 1A — Timing Engine (`timing-engine`: Pure-CPU ArrowVortex Tracker & Multi-Redline BeatGrid)**
   *Link: [./tracks/timing_engine_20261204/index.md](./tracks/timing_engine_20261204/index.md)*
+
+---
+
+- [ ] **Track: Wave 1B — Canonical Dataset (`canonical-dataset`: Lossless Raw Audio, .osu v14 Parquet, Sidecar & WebDataset)**
+  *Link: [./tracks/canonical_dataset_20261204/index.md](./tracks/canonical_dataset_20261204/index.md)*
