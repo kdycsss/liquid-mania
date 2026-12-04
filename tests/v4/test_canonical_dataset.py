@@ -597,6 +597,23 @@ def test_dedup_stage_caps_empty_skip_pinned_holdout_and_guards() -> None:
     bt_clusters = {by_id[f"big_t_{i:02d}"]["cluster_id"] for i in range(18)}
     assert len(bt_clusters) == 18
 
+    # Regression: singular 'Various Artist' skipped as generic AND cross-pack 17->16 Stage-D shrinkage stays zero-leak!
+    shrink_records = list(records)
+    # 16 unique songs + 1 rate clone inside the same Stage-D bucket whose native 1.0x sits outside the bucket -> 17 pre-clusters -> 16 after Step 3!
+    shrink_records.append(_rec("outside_native", "aud_out_nat", "pfp_shrink_clone", artist="StandaloneArt", title="StandaloneNative"))
+    shrink_records.append(_rec("inside_clone_11x", "aud_in_11x", "pfp_shrink_clone", artist="ShrinkArtist", title="ShrinkBucketTitle", version="1.1x"))
+    for i in range(16):
+        shrink_records.append(_rec(f"sh_{i:02d}", f"aud_sh_{i:02d}", f"pfp_sh_{i:02d}", artist="ShrinkArtist", title="ShrinkBucketTitle"))
+    # Singular 'Various Artist' must NOT merge unrelated songs in Stage D
+    shrink_records.append(_rec("va_sing_1", "aud_vas_1", "pfp_vas_1", artist="Various Artist", title="Super Polska Chordjack"))
+    shrink_records.append(_rec("va_sing_2", "aud_vas_2", "pfp_vas_2", artist="Various Artist", title="Super Polska Chordjack"))
+
+    surv_sh, rep_sh = assign_splits_and_collapse_rates(shrink_records, manifest, seed=42)
+    assert rep_sh["zero_leak_pass"] is True and rep_sh["leak_details"] == []
+    by_id_sh = {r["chart_id"]: r for r in surv_sh}
+    assert by_id_sh["va_sing_1"]["cluster_id"] != by_id_sh["va_sing_2"]["cluster_id"]
+    assert len({by_id_sh[f"sh_{i:02d}"]["split"] for i in range(16)}) == 1
+
     # Lower guard: typo entry matching 0 surviving charts raises ValueError
     typo_manifest = load_holdout_manifest(
         {
@@ -623,7 +640,7 @@ def test_dedup_stage_caps_empty_skip_pinned_holdout_and_guards() -> None:
 def test_step1_ast_import_isolation() -> None:
     ds_root = Path(__file__).resolve().parents[2] / "src" / "liquid_mania" / "v4" / "dataset"
     assert ds_root.is_dir()
-    step1_files = ("schema.py", "osu_lossless.py", "dedup.py")
+    step1_files = ("schema.py", "osu_lossless.py", "dedup.py", "build_canonical.py")
     banned = {"torch", "torchaudio", "ncps", "beat_this", "liquid_mania.data", "liquid_mania.protocol"}
 
     for fname in step1_files:
@@ -641,3 +658,578 @@ def test_step1_ast_import_isolation() -> None:
                     assert mod != bad and not mod.startswith(f"{bad}."), (
                         f"Banned import {mod!r} in Step-1 module {fname}"
                     )
+
+    # audio_loader.py: zero module-level torch/demucs/huggingface_hub imports; zero ncps/beat_this anywhere
+    al_path = ds_root / "audio_loader.py"
+    assert al_path.is_file(), f"Missing {al_path}"
+    al_tree = ast.parse(al_path.read_text(encoding="utf-8"), filename=str(al_path))
+    for node in ast.walk(al_tree):
+        mods = (
+            [a.name for a in node.names]
+            if isinstance(node, ast.Import)
+            else ([node.module] if isinstance(node, ast.ImportFrom) and node.module else [])
+        )
+        for mod in mods:
+            assert mod.split(".")[0] not in {"ncps", "beat_this"}, f"Banned import {mod!r} in audio_loader.py"
+    for top_node in al_tree.body:
+        mods = (
+            [a.name for a in top_node.names]
+            if isinstance(top_node, ast.Import)
+            else ([top_node.module] if isinstance(top_node, ast.ImportFrom) and top_node.module else [])
+        )
+        for mod in mods:
+            assert mod.split(".")[0] not in {"torch", "torchaudio", "demucs", "huggingface_hub"}, (
+                f"Module-level lazy-only import {mod!r} in audio_loader.py"
+            )
+
+
+# ---------------------------------------------------------------------------
+# Group 2: Two-Pass Streaming Canonical Builder, AI Quarantine & .osz Security
+# ---------------------------------------------------------------------------
+
+
+def _write_wav_fixture(path: Path, *, duration_sec: float, sr: int = 48000, stereo: bool = False, freq_hz: float = 440.0) -> None:
+    import math
+    import struct
+    import wave
+
+    n_samples = int(round(duration_sec * sr))
+    n_ch = 2 if stereo else 1
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(n_ch)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        chunk = 4096
+        for start in range(0, n_samples, chunk):
+            end = min(n_samples, start + chunk)
+            buf = bytearray()
+            for i in range(start, end):
+                v_l = int(round(12000.0 * math.sin(2.0 * math.pi * freq_hz * i / sr)))
+                if stereo:
+                    v_r = int(round(12000.0 * math.cos(2.0 * math.pi * (freq_hz * 1.25) * i / sr)))
+                    buf.extend(struct.pack("<hh", v_l, v_r))
+                else:
+                    buf.extend(struct.pack("<h", v_l))
+            wf.writeframes(bytes(buf))
+
+
+def _make_dense_hit_lines(n_notes: int = 80, step_ms: float = 200.0, seed: int = 1) -> list[str]:
+    out = []
+    for i in range(n_notes):
+        lane = (i * 5 + seed * 3 + (i // 3)) % 4
+        x = int((lane + 0.5) * 128)
+        t = 1000.0 + i * step_ms
+        out.append(f"{x},192,{t:.3f},1,0,0:0:0:0:")
+    return out
+
+
+def test_build_canonical_ai_quarantine_osz_security_redlines_and_dry_run(tmp_path: Path) -> None:
+    import zipfile
+    import pyarrow.parquet as pq
+    from liquid_mania.v4.dataset.build_canonical import (
+        build_canonical_dataset,
+        classify_source_tier,
+        is_ai_quarantined,
+    )
+    from liquid_mania.v4.dataset.osu_lossless import parse_osu_lossless
+
+    # AI quarantine unit checks: rejects tool/AI maps, preserves legitimate "Ai" mapper
+    c_ai_mapperator = parse_osu_lossless(_make_osu_v14(creator="Mapperatorinator", title="audio", hit_lines=_make_dense_hit_lines(60)))
+    assert is_ai_quarantined(c_ai_mapperator, source_origin="lazer") is True
+
+    c_ai_title = parse_osu_lossless(_make_osu_v14(creator="Someone", title="Liquid-Mania Generated", hit_lines=_make_dense_hit_lines(60)))
+    assert is_ai_quarantined(c_ai_title, source_origin="lazer") is True
+
+    c_legit_ai = parse_osu_lossless(_make_osu_v14(creator="Ai", title="Sakura (Ai)", tags="jpop anime 4k", hit_lines=_make_dense_hit_lines(60)))
+    assert is_ai_quarantined(c_legit_ai, source_origin="lazer") is False
+
+    c_ai_tagged = parse_osu_lossless(_make_osu_v14(creator="Ai", title="Test", tags="ai 4k", hit_lines=_make_dense_hit_lines(60)))
+    assert is_ai_quarantined(c_ai_tagged, source_origin="lazer") is True
+
+    # source_tier precedence checks
+    assert classify_source_tier("Dan ~ REFORM ~ Gamma", "Fastest Crash", "yzuio", "", "unsubmitted") == "dan_single"
+    assert classify_source_tier("Some Song", "Tech Map Pack", "Mapper", "", "graveyard") == "tech_pack"
+    assert classify_source_tier("Some Song", "4KWC Finals", "Mapper", "", "graveyard") == "tournament"
+    assert classify_source_tier("Some Song", "Normal", "Mapper", "", "ranked") == "ranked"
+    assert classify_source_tier("Some Song", "Normal", "Mapper", "", "locally_modified") == "unsubmitted"
+
+    # Build a realistic mini exports_dir with:
+    # - valid Dan ~ REFORM ~ Gamma (Marathon) single-song (35 s -> retained!)
+    # - valid normal song (32 s -> retained!)
+    # - AI-generated song (quarantined!)
+    # - Delete junk diff (skipped!)
+    # - Chart with ONLY invalid bl < 30.0 ms redline (skipped!)
+    # - Zip Slip member (skipped -> zip_slip!)
+    # - Unpacked directory + .osk file (ignored!)
+    exports_dir = tmp_path / "exports"
+    exports_dir.mkdir()
+    (exports_dir / "unpacked_folder").mkdir()
+    (exports_dir / "unpacked_folder" / "ignored.osu").write_bytes(_make_osu_v14())
+    (exports_dir / "skin.osk").write_bytes(b"not-an-osz")
+
+    wav_a = tmp_path / "a.wav"
+    wav_b = tmp_path / "b.wav"
+    wav_c = tmp_path / "c.wav"
+    _write_wav_fixture(wav_a, duration_sec=35.0, sr=48000, freq_hz=330.0)
+    _write_wav_fixture(wav_b, duration_sec=32.0, sr=48000, freq_hz=550.0)
+    _write_wav_fixture(wav_c, duration_sec=33.0, sr=48000, freq_hz=660.0)
+
+    osz1 = exports_dir / "Dan_Reform_Pack.osz"
+    with zipfile.ZipFile(osz1, "w") as zf:
+        zf.writestr("sub/fc.wav", wav_a.read_bytes())
+        zf.writestr("song2.wav", wav_b.read_bytes())
+        zf.writestr("song3.wav", wav_c.read_bytes())
+        # 1. Fastest Crash ~ Gamma ~ (Marathon) <= 360s -> RETAINED in benchmark_holdout
+        zf.writestr(
+            "sub/Fastest Crash [Gamma (Marathon)].osu",
+            _make_osu_v14(
+                title="Dan ~ REFORM ~ TechMap Pack",
+                title_unicode="",
+                artist="Various Artists",
+                artist_unicode="",
+                version="Fastest Crash ~ Gamma ~ (Marathon)",
+                audio_filename="fc.wav",
+                timing_lines=["514,285.714,4,2,0,80,1,0", "514,-100,4,2,0,80,0,1"],
+                hit_lines=_make_dense_hit_lines(80, seed=1),
+            ),
+        )
+        # 2. Normal chart with simultaneous red+green TPs -> RETAINED
+        zf.writestr(
+            "Normal Song [4K Hard].osu",
+            _make_osu_v14(
+                title="Alpha Melody",
+                title_unicode="",
+                artist="ArtistOne",
+                artist_unicode="",
+                version="4K Hard",
+                audio_filename="song2.wav",
+                timing_lines=["1000,350,4,1,0,90,1,0", "1000,-50,4,2,0,70,0,1", "5000,300,4,1,0,95,1,0"],
+                hit_lines=_make_dense_hit_lines(75, seed=2),
+            ),
+        )
+        # 3. Second normal chart -> RETAINED
+        zf.writestr(
+            "Beta Song [4K Insane].osu",
+            _make_osu_v14(
+                title="Beta Rhythm",
+                title_unicode="",
+                artist="ArtistTwo",
+                artist_unicode="",
+                version="4K Insane",
+                audio_filename="song3.wav",
+                timing_lines=["500,400,4,1,0,100,1,0"],
+                hit_lines=_make_dense_hit_lines(70, seed=3),
+            ),
+        )
+        # 4. AI chart -> quarantined
+        zf.writestr(
+            "AI Map [Liquid-Mania].osu",
+            _make_osu_v14(
+                title="AI Track",
+                artist="Bot",
+                creator="Mapperatorinator",
+                version="AI",
+                audio_filename="song2.wav",
+                hit_lines=_make_dense_hit_lines(70, seed=4),
+            ),
+        )
+        # 5. Delete junk diff -> skipped
+        zf.writestr(
+            "Junk [DELETE ME].osu",
+            _make_osu_v14(title="Junk", version="DELETE ME", audio_filename="song2.wav", hit_lines=_make_dense_hit_lines(70, seed=5)),
+        )
+        # 6. Invalid redline only (bl = 5.0 ms > 2000 BPM) -> skipped
+        zf.writestr(
+            "BadBPM [SV].osu",
+            _make_osu_v14(
+                title="BadBPM",
+                artist="Gimmick",
+                version="SV",
+                audio_filename="song2.wav",
+                timing_lines=["0,5.0,4,1,0,100,1,0"],
+                hit_lines=_make_dense_hit_lines(70, seed=6),
+            ),
+        )
+        # 7. Zip Slip member -> skipped
+        zf.writestr("../evil_escape.osu", _make_osu_v14(title="Evil", audio_filename="song2.wav", hit_lines=_make_dense_hit_lines(70, seed=7)))
+
+    # Corrupt .osz archive -> archive_invalid skip
+    (exports_dir / "broken.osz").write_bytes(b"not a valid zip file")
+
+    manifest_path = tmp_path / "holdout.yaml"
+    manifest_path.write_text(
+        "schema_version: 1\n"
+        "max_holdout_fraction: 0.50\n"
+        "entries:\n"
+        "  - id: fastest_crash\n"
+        "    title_regex: \"(?i)fastest\\\\s*crash\"\n"
+        "    version_regex: \"(?i)fastest\\\\s*crash\"\n"
+        "    audio_sha256: null\n"
+        "    chart_id: null\n",
+        encoding="utf-8",
+    )
+
+    out_dir = tmp_path / "canonical_out"
+    dry_scratch = tmp_path / "canonical_out.dryrun_tmp"
+
+    # Dry run: MUST NOT create out_dir and MUST clean dry_scratch!
+    dry_report = build_canonical_dataset(
+        lazer_dir=None,
+        exports_dir=exports_dir,
+        holdout_manifest_path=manifest_path,
+        out_dir=out_dir,
+        dry_run=True,
+        seed=42,
+    )
+    assert not out_dir.exists()
+    assert not dry_scratch.exists()
+    assert dry_report["zero_leak_pass"] is True
+    assert dry_report["retained_canonical_charts"] == 3
+    assert dry_report["skip_reasons"].get("ai_quarantine", 0) == 1
+    assert dry_report["skip_reasons"].get("delete_diff", 0) == 1
+    assert dry_report["skip_reasons"].get("no_valid_redline", 0) == 1
+    assert dry_report["skip_reasons"].get("zip_slip", 0) == 1
+    assert dry_report["skip_reasons"].get("archive_invalid", 0) == 1
+
+    # Real build: materializes Parquet + extra_blobs + build_report.json with global (chart_id, tp_order) sort
+    report = build_canonical_dataset(
+        lazer_dir=None,
+        exports_dir=exports_dir,
+        holdout_manifest_path=manifest_path,
+        out_dir=out_dir,
+        dry_run=False,
+        seed=42,
+    )
+    assert report["zero_leak_pass"] is True
+    assert report["retained_canonical_charts"] == 3
+    assert (out_dir / "songs.parquet").is_file()
+    assert (out_dir / "charts.parquet").is_file()
+    assert (out_dir / "timing_points.parquet").is_file()
+    assert (out_dir / "events_train.parquet").is_file()
+    assert (out_dir / "events_val.parquet").is_file()
+    assert (out_dir / "events_benchmark_holdout.parquet").is_file()
+    assert (out_dir / "build_report.json").is_file()
+    assert not (out_dir / "_tmp").exists()
+
+    tps_tbl = pq.read_table(out_dir / "timing_points.parquet")
+    tp_keys = list(zip(tps_tbl["chart_id"].to_pylist(), tps_tbl["tp_order"].to_pylist()))
+    assert tp_keys == sorted(tp_keys)
+
+    songs_tbl = pq.read_table(out_dir / "songs.parquet")
+    assert songs_tbl.num_rows == 3
+    for rel in songs_tbl["local_blob_relpath"].to_pylist():
+        assert rel.startswith("extra_blobs/") and "\\" not in rel
+        assert (out_dir / rel).is_file()
+
+
+# ---------------------------------------------------------------------------
+# Group 5A: AudioLoader & Shared Genuine-Stereo D1 Helpers
+# ---------------------------------------------------------------------------
+
+
+def test_audio_loader_local_webdataset_demucs_and_env_redirection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import io
+    import os
+    import sys
+    import tarfile
+    import types
+    import numpy as np
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from liquid_mania.v4.dataset.audio_loader import (
+        AudioLoader,
+        decode_file_mono_48k,
+        decode_file_stereo_44k1,
+        separate_stereo_44k1_to_4stems_48k,
+    )
+    from liquid_mania.v4.dataset.schema import (
+        STEM_ORDER,
+        audio_index_pa_schema,
+        demucs_index_pa_schema,
+        songs_pa_schema,
+    )
+
+    wav_st = tmp_path / "stereo_2s.wav"
+    _write_wav_fixture(wav_st, duration_sec=2.0, sr=44100, stereo=True, freq_hz=440.0)
+
+    mono = decode_file_mono_48k(wav_st)
+    assert mono.ndim == 1 and mono.dtype == np.float32
+    assert abs(mono.shape[0] - 96000) <= 200
+
+    stereo = decode_file_stereo_44k1(wav_st)
+    assert stereo.ndim == 2 and stereo.shape[0] == 2 and stereo.dtype == np.float32
+    assert abs(stereo.shape[1] - 88200) <= 200
+    # Channels must be genuinely distinct (sine vs cosine at different frequencies)
+    assert float(np.mean(np.abs(stereo[0] - stereo[1]))) > 0.05
+
+    # max_duration_sec DoS guard raises ValueError
+    with pytest.raises(ValueError):
+        decode_file_mono_48k(wav_st, max_duration_sec=1.0)
+    with pytest.raises(ValueError):
+        decode_file_stereo_44k1(wav_st, max_duration_sec=1.0)
+
+    # Local ref AudioLoader (extra_blobs only -> lazer_dir=None allowed!)
+    sha = "a" * 64
+    can_dir = tmp_path / "can"
+    blob_rel = f"extra_blobs/{sha[0]}/{sha[:2]}/{sha}"
+    blob_path = can_dir / blob_rel
+    blob_path.parent.mkdir(parents=True, exist_ok=True)
+    blob_path.write_bytes(wav_st.read_bytes())
+    pq.write_table(
+        pa.Table.from_pylist(
+            [{"audio_sha256": sha, "source_root": "extra_blobs", "local_blob_relpath": blob_rel, "duration_sec": 2.0}],
+            schema=songs_pa_schema(),
+        ),
+        can_dir / "songs.parquet",
+    )
+
+    with AudioLoader(mode="local_ref", canonical_dir=can_dir, lazer_dir=None) as loader:
+        assert loader.has_audio(sha) is True
+        assert loader.has_audio("b" * 64) is False
+        assert loader.has_demucs(sha) is False
+        m1 = loader.load_mono_48k(sha)
+        s1 = loader.load_stereo_44k1(sha)
+        assert m1.ndim == 1 and s1.shape[0] == 2
+        with pytest.raises(KeyError):
+            loader.load_5ch_48k(sha)
+
+    # WebDataset AudioLoader with canonical_dir=None + PAX-safe TarInfo.offset_data + 4-stem Demucs
+    wds_dir = tmp_path / "wds"
+    dem_dir = tmp_path / "dem"
+    wds_dir.mkdir()
+    dem_dir.mkdir()
+
+    shard_path = wds_dir / "shard_0000.tar"
+    raw_wav = wav_st.read_bytes()
+    with tarfile.open(shard_path, "w", format=tarfile.PAX_FORMAT) as tf:
+        ti = tarfile.TarInfo(name=f"{sha}.wav")
+        ti.size = len(raw_wav)
+        tf.addfile(ti, io.BytesIO(raw_wav))
+    with tarfile.open(shard_path, "r") as tf:
+        m_info = tf.getmember(f"{sha}.wav")
+        off_mix, sz_mix = m_info.offset_data, m_info.size
+
+    pq.write_table(
+        pa.Table.from_pylist(
+            [{"audio_sha256": sha, "shard_name": "shard_0000.tar", "offset_bytes": off_mix, "size_bytes": sz_mix, "codec": "wav_test"}],
+            schema=audio_index_pa_schema(),
+        ),
+        wds_dir / "audio_index.parquet",
+    )
+
+    dem_shard = dem_dir / "demucs_shard_0000.tar"
+    dem_rows = []
+    with tarfile.open(dem_shard, "w", format=tarfile.PAX_FORMAT) as tf:
+        for stem in STEM_ORDER[1:]:
+            ti = tarfile.TarInfo(name=f"{sha}.{stem}.wav")
+            ti.size = len(raw_wav)
+            tf.addfile(ti, io.BytesIO(raw_wav))
+    with tarfile.open(dem_shard, "r") as tf:
+        for stem in STEM_ORDER[1:]:
+            mi = tf.getmember(f"{sha}.{stem}.wav")
+            dem_rows.append(
+                {
+                    "audio_sha256": sha,
+                    "stem_name": stem,
+                    "shard_name": "demucs_shard_0000.tar",
+                    "offset_bytes": mi.offset_data,
+                    "size_bytes": mi.size,
+                    "codec": "wav_test",
+                }
+            )
+    pq.write_table(pa.Table.from_pylist(dem_rows, schema=demucs_index_pa_schema()), dem_dir / "demucs_index.parquet")
+
+    with AudioLoader(mode="webdataset", canonical_dir=None, webdataset_dir=wds_dir, demucs_dir=dem_dir) as wloader:
+        assert wloader.has_audio(sha) is True
+        assert wloader.has_demucs(sha) is True
+        st5 = wloader.load_5ch_48k(sha)
+        assert st5.shape[0] == 5 and st5.dtype == np.float32
+        assert st5.shape[1] == wloader.load_mono_48k(sha).shape[0]
+
+    # Verify separate_stereo_44k1_to_4stems_48k:
+    # - raises ValueError when torch_home & TORCH_HOME unset
+    # - redirects TORCH_HOME, HF_HOME, HF_HUB_CACHE, huggingface_hub.constants
+    # - calls model.to(resolved_device) and reorders strictly by model.sources.index(stem) (vocals vs other!)
+    monkeypatch.delenv("TORCH_HOME", raising=False)
+    with pytest.raises(ValueError, match="TORCH_HOME"):
+        separate_stereo_44k1_to_4stems_48k(stereo[:, :4410], torch_home=None)
+
+    fake_hf_const = types.ModuleType("huggingface_hub.constants")
+    fake_hf_const.HF_HOME = "C:/old_hf"
+    fake_hf_const.HF_HUB_CACHE = "C:/old_hub"
+    fake_hf = types.ModuleType("huggingface_hub")
+    fake_hf.constants = fake_hf_const
+
+    moved_devices: list[str] = []
+    recorded_shifts: list[int] = []
+
+    class _FakeModel:
+        # Deliberately swap vocals & other vs STEM_ORDER[1:] ("drums","bass","vocals","other")!
+        sources = ["drums", "bass", "other", "vocals"]
+
+        def to(self, dev):
+            moved_devices.append(str(dev))
+            return self
+
+        def eval(self):
+            return self
+
+    fake_pretrained = types.ModuleType("demucs.pretrained")
+    fake_pretrained.get_model = lambda name: _FakeModel()
+
+    fake_apply = types.ModuleType("demucs.apply")
+
+    def _fake_apply_model(model, wav, *, shifts=1, split=True, overlap=0.25, progress=False, device="cpu"):
+        import torch
+        recorded_shifts.append(shifts)
+        b, c, t = wav.shape
+        out = torch.zeros((b, 4, c, t), dtype=torch.float32)
+        # Distinct constant values matching model.sources = ["drums"=0.1, "bass"=0.2, "other"=0.3, "vocals"=0.4]
+        out[:, 0] = 0.1
+        out[:, 1] = 0.2
+        out[:, 2] = 0.3
+        out[:, 3] = 0.4
+        return out
+
+    fake_apply.apply_model = _fake_apply_model
+    fake_demucs = types.ModuleType("demucs")
+    fake_demucs.pretrained = fake_pretrained
+    fake_demucs.apply = fake_apply
+
+    monkeypatch.setitem(sys.modules, "huggingface_hub", fake_hf)
+    monkeypatch.setitem(sys.modules, "huggingface_hub.constants", fake_hf_const)
+    monkeypatch.setitem(sys.modules, "demucs", fake_demucs)
+    monkeypatch.setitem(sys.modules, "demucs.pretrained", fake_pretrained)
+    monkeypatch.setitem(sys.modules, "demucs.apply", fake_apply)
+
+    th_dir = tmp_path / "torch_cache"
+    stems_48k = separate_stereo_44k1_to_4stems_48k(
+        stereo[:, :4410],
+        target_len_48k=4800,
+        device="cpu",
+        torch_home=th_dir,
+        offload_to_cpu=True,
+    )
+    assert stems_48k.shape == (4, 4800) and stems_48k.dtype == np.float32
+    assert recorded_shifts == [0]
+    assert "cpu" in moved_devices
+    assert Path(os.environ["TORCH_HOME"]) == th_dir
+    assert Path(os.environ["HF_HOME"]) == th_dir / "huggingface"
+    assert Path(os.environ["HF_HUB_CACHE"]) == th_dir / "huggingface" / "hub"
+    assert Path(fake_hf_const.HF_HOME) == th_dir / "huggingface"
+    assert Path(fake_hf_const.HF_HUB_CACHE) == th_dir / "huggingface" / "hub"
+    # Verify STEM_ORDER[1:] = ("drums", "bass", "vocals", "other") -> interior means [0.1, 0.2, 0.4, 0.3]!
+    mid = slice(800, 4000)
+    assert float(np.mean(stems_48k[0, mid])) == pytest.approx(0.1, abs=0.01)
+    assert float(np.mean(stems_48k[1, mid])) == pytest.approx(0.2, abs=0.01)
+    assert float(np.mean(stems_48k[2, mid])) == pytest.approx(0.4, abs=0.01)  # vocals!
+    assert float(np.mean(stems_48k[3, mid])) == pytest.approx(0.3, abs=0.01)  # other!
+
+
+# ---------------------------------------------------------------------------
+# Group 6: Real-Corpus Regression (100 Random Real 4K .osu Lossless Round-Trip)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(
+    not Path(r"F:\osufile\files").is_dir(),
+    reason=r"F:\osufile\files not available in this environment",
+)
+def test_real_corpus_100_random_osu_semantic_lossless_round_trip() -> None:
+    import math
+    import random
+    from liquid_mania.v4.dataset.osu_lossless import (
+        OsuParseError,
+        parse_osu_lossless,
+        serialize_osu_lossless,
+    )
+
+    lazer_files = Path(r"F:\osufile\files")
+    canonical_charts = Path(r"E:\liquid_mania_v4\canonical\charts.parquet")
+    candidate_paths: list[Path] = []
+
+    if canonical_charts.is_file():
+        import pyarrow.parquet as pq
+
+        tbl = pq.read_table(canonical_charts, columns=["chart_id", "source_origin"])
+        for cid, origin in zip(tbl["chart_id"].to_pylist(), tbl["source_origin"].to_pylist()):
+            if origin == "lazer":
+                h = str(cid).lower()
+                p = lazer_files / h[0] / h[:2] / h
+                if p.is_file():
+                    candidate_paths.append(p)
+        rng = random.Random(42)
+        rng.shuffle(candidate_paths)
+        sample_paths = candidate_paths[:100]
+    else:
+        # Fallback scan: sample 100 valid 4K .osu files directly from read-only F:\osufile\files
+        sample_paths = []
+        for sub1 in sorted(lazer_files.iterdir()):
+            if not sub1.is_dir():
+                continue
+            for sub2 in sorted(sub1.iterdir()):
+                if not sub2.is_dir():
+                    continue
+                for blob in sorted(sub2.iterdir()):
+                    if not blob.is_file() or blob.stat().st_size > 2_000_000:
+                        continue
+                    with open(blob, "rb") as fh:
+                        head = fh.read(32)
+                    if b"osu file format" not in head:
+                        continue
+                    try:
+                        parse_osu_lossless(blob.read_bytes())
+                    except OsuParseError:
+                        continue
+                    sample_paths.append(blob)
+                    if len(sample_paths) >= 100:
+                        break
+                if len(sample_paths) >= 100:
+                    break
+            if len(sample_paths) >= 100:
+                break
+
+    assert len(sample_paths) == 100, f"Expected 100 real 4K .osu files, found {len(sample_paths)}"
+
+    for osu_path in sample_paths:
+        raw = osu_path.read_bytes()
+        c1 = parse_osu_lossless(raw)
+        ser = serialize_osu_lossless(c1, include_green_sv=True)
+        c2 = parse_osu_lossless(ser.encode("utf-8"))
+
+        assert c2.title == c1.title
+        assert c2.title_unicode == c1.title_unicode
+        assert c2.artist == c1.artist
+        assert c2.artist_unicode == c1.artist_unicode
+        assert c2.creator == c1.creator
+        assert c2.version == c1.version
+        assert c2.tags == c1.tags
+        assert c2.beatmap_id == c1.beatmap_id
+        assert c2.beatmapset_id == c1.beatmapset_id
+        assert c2.audio_filename == c1.audio_filename
+        assert c2.preview_time_ms == c1.preview_time_ms
+        assert c2.general_sample_set == c1.general_sample_set
+        assert math.isclose(c2.overall_difficulty, c1.overall_difficulty, abs_tol=1e-6)
+        assert math.isclose(c2.hp_drain_rate, c1.hp_drain_rate, abs_tol=1e-6)
+        assert c2.keycount == c1.keycount == 4
+
+        assert len(c2.timing_points) == len(c1.timing_points)
+        for tp1, tp2 in zip(c1.timing_points, c2.timing_points):
+            assert tp2.tp_order == tp1.tp_order
+            assert math.isclose(tp2.time_ms, tp1.time_ms, abs_tol=1e-6)
+            assert math.isclose(tp2.beat_length_ms, tp1.beat_length_ms, abs_tol=1e-9)
+            assert (tp2.meter, tp2.sample_set, tp2.sample_index, tp2.volume, tp2.uninherited, tp2.effects) == (
+                tp1.meter, tp1.sample_set, tp1.sample_index, tp1.volume, tp1.uninherited, tp1.effects
+            )
+
+        assert len(c2.notes) == len(c1.notes)
+        for n1, n2 in zip(c1.notes, c2.notes):
+            assert math.isclose(n2.start_time_ms, n1.start_time_ms, abs_tol=1e-6)
+            assert math.isclose(n2.end_time_ms, n1.end_time_ms, abs_tol=1e-6)
+            assert (n2.lane, n2.is_ln, n2.hitsound, n2.normal_set, n2.addition_set, n2.sample_index, n2.volume, n2.filename) == (
+                n1.lane, n1.is_ln, n1.hitsound, n1.normal_set, n1.addition_set, n1.sample_index, n1.volume, n1.filename
+            )
+
+

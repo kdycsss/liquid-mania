@@ -1,9 +1,193 @@
 schema_version: 1
 max_holdout_fraction: 0.05
-selection_policy: "Phase 1 seeds fastest_crash + schema; Phase 2 verifies/freezes all ~35 curated songs (Fastest Crash + ~6 each across Gamma/Delta Tech, JS, HS, CJ, Stream) via --dry-run before first build"
+selection_policy: "Frozen 35-song benchmark_holdout manifest verified against F:\\osufile + exports\\*.osz: Anchor #1 (Fastest Crash ~ Gamma ~ pinned), 6 Gamma/Delta Tech, 6 Jumpstream, 6 Handstream, 6 Chordjack, 6 Stream/Speed/Stamina, and 4 Mid-SR Ranked ladder benchmarks"
 entries:
+  # --- Anchor #1 (Explicitly Pinned Gamma TechMap) ---
   - id: "fastest_crash"
     title_regex: "(?i)fastest\\s*crash"
     version_regex: "(?i)fastest\\s*crash"
+    audio_sha256: null
+    chart_id:
+      - "fa4e4883e958173177afa5bcc82491aee740a6b862396f4a7928a9e2271b0d21"
+
+  # --- Gamma / Delta Tech (6) ---
+  - id: "crescent_moon_boss_battle"
+    title_regex: "(?i)crescent\\s+moon\\s+boss\\s+battle"
+    version_regex: "(?i)crescent\\s+moon\\s+boss\\s+battle"
+    audio_sha256: null
+    chart_id: null
+  - id: "pine_nut"
+    title_regex: "(?i)\\bpine\\s+nut\\b"
+    version_regex: "(?i)\\bpine\\s+nut\\b"
+    audio_sha256: null
+    chart_id: null
+  - id: "1f1e33"
+    title_regex: "(?i)#1f1e33"
+    version_regex: "(?i)#1f1e33"
+    audio_sha256: null
+    chart_id: null
+  - id: "internet_overdose"
+    title_regex: "(?i)internet\\s+overdose"
+    version_regex: "(?i)internet\\s+overdose"
+    audio_sha256: null
+    chart_id: null
+  - id: "towards_the_horizon"
+    title_regex: "(?i)towards\\s+the\\s+horizon"
+    version_regex: "(?i)towards\\s+the\\s+horizon"
+    audio_sha256: null
+    chart_id: null
+  - id: "marchendreams"
+    title_regex: "(?i)marchendreams"
+    version_regex: "(?i)marchendreams"
+    audio_sha256: null
+    chart_id: null
+
+  # --- Jumpstream (6) ---
+  - id: "curtainfall"
+    title_regex: "(?i)#curtainfall"
+    version_regex: "(?i)#curtainfall"
+    audio_sha256: null
+    chart_id: null
+  - id: "cosmic_disgust"
+    title_regex: "(?i)cosmic\\s+disgust"
+    version_regex: "(?i)cosmic\\s+disgust"
+    audio_sha256: null
+    chart_id: null
+  - id: "bloody_marquis"
+    title_regex: "(?i)bloody\\s+marquis"
+    version_regex: "(?i)bloody\\s+marquis"
+    audio_sha256: null
+    chart_id: null
+  - id: "critical_crystal"
+    title_regex: "(?i)critical\\s+crystal"
+    version_regex: "(?i)critical\\s+crystal"
+    audio_sha256: null
+    chart_id: null
+  - id: "triple_counter"
+    title_regex: "(?i)triple\\s+counter"
+    version_regex: "(?i)triple\\s+counter"
+    audio_sha256: null
+    chart_id: null
+  - id: "after_zabaniya"
+    title_regex: "(?i)after\\s+zabaniya"
+    version_regex: "(?i)after\\s+zabaniya"
+    audio_sha256: null
+    chart_id: null
+
+  # --- Handstream (6) ---
+  - id: "403_error_forbidden"
+    title_regex: "(?i)403\\s+error\\s*-\\s*forbidden"
+    version_regex: "(?i)403\\s+error\\s*-\\s*forbidden"
+    audio_sha256: null
+    chart_id: null
+  - id: "mathsma_attack"
+    title_regex: "(?i)mathsma\\s+attack"
+    version_regex: "(?i)mathsma\\s+attack"
+    audio_sha256: null
+    chart_id: null
+  - id: "bangin_burst"
+    title_regex: "(?i)bangin'?\\s+burst"
+    version_regex: "(?i)bangin'?\\s+burst"
+    audio_sha256: null
+    chart_id: null
+  - id: "common_core"
+    title_regex: "(?i)\\bcommon\\s+core\\b"
+    version_regex: "(?i)\\bcommon\\s+core\\b"
+    audio_sha256: null
+    chart_id: null
+  - id: "discharge_rush"
+    title_regex: "(?i)discharge\\s+rush"
+    version_regex: "(?i)discharge\\s+rush"
+    audio_sha256: null
+    chart_id: null
+  - id: "black_lotus"
+    title_regex: "(?i)\\bblack\\s+lotus\\b"
+    version_regex: "(?i)\\bblack\\s+lotus\\b"
+    audio_sha256: null
+    chart_id: null
+
+  # --- Chordjack (6) ---
+  - id: "aquaris"
+    title_regex: "(?i)\\baquaris\\b"
+    version_regex: "(?i)\\baquaris\\b"
+    audio_sha256: null
+    chart_id: null
+  - id: "colorful_skies"
+    title_regex: "(?i)colorful\\s+skies"
+    version_regex: "(?i)colorful\\s+skies"
+    audio_sha256: null
+    chart_id: null
+  - id: "total_eclipse_of_the_sun"
+    title_regex: "(?i)total\\s+eclipse\\s+of\\s+the\\s+sun"
+    version_regex: "(?i)total\\s+eclipse\\s+of\\s+the\\s+sun"
+    audio_sha256: null
+    chart_id: null
+  - id: "collapse_of_ego"
+    title_regex: "(?i)collapse\\s+of\\s+ego"
+    version_regex: "(?i)collapse\\s+of\\s+ego"
+    audio_sha256: null
+    chart_id: null
+  - id: "crystalia"
+    title_regex: "(?i)\\bcrystalia\\b"
+    version_regex: "(?i)\\bcrystalia\\b"
+    audio_sha256: null
+    chart_id: null
+  - id: "aphasia"
+    title_regex: "(?i)\\baphasia\\b"
+    version_regex: "(?i)\\baphasia\\b"
+    audio_sha256: null
+    chart_id: null
+
+  # --- Stream / Speed / Stamina (6) ---
+  - id: "reflec_streamz"
+    title_regex: "(?i)reflec\\s+streamz"
+    version_regex: "(?i)reflec\\s+streamz"
+    audio_sha256: null
+    chart_id: null
+  - id: "shinbatsu_o_tadori"
+    title_regex: "(?i)shinbatsu\\s+o\\s+tadori"
+    version_regex: "(?i)shinbatsu\\s+o\\s+tadori"
+    audio_sha256: null
+    chart_id: null
+  - id: "freedom_dive"
+    title_regex: "(?i)freedom\\s+dive"
+    version_regex: "(?i)freedom\\s+dive"
+    audio_sha256: null
+    chart_id: null
+  - id: "miracle_5ympho_x"
+    title_regex: "(?i)miracle\\s+5ympho\\s+x"
+    version_regex: "(?i)miracle\\s+5ympho\\s+x"
+    audio_sha256: null
+    chart_id: null
+  - id: "machinegun_poem_doll"
+    title_regex: "(?i)machinegun\\s+poem\\s+doll"
+    version_regex: "(?i)machinegun\\s+poem\\s+doll"
+    audio_sha256: null
+    chart_id: null
+  - id: "the_empress"
+    title_regex: "(?i)the\\s+empress\\s+scream"
+    version_regex: "(?i)the\\s+empress\\s+scream"
+    audio_sha256: null
+    chart_id: null
+
+  # --- Mid-SR Ranked Variety Ladder (4) ---
+  - id: "runengon"
+    title_regex: "(?i)\\brunengon\\b"
+    version_regex: "(?i)\\brunengon\\b"
+    audio_sha256: null
+    chart_id: null
+  - id: "tenshi_kourin"
+    title_regex: "(?i)tenshi\\s+kourin"
+    version_regex: "(?i)tenshi\\s+kourin"
+    audio_sha256: null
+    chart_id: null
+  - id: "light_left_behind"
+    title_regex: "(?i)light\\s+left\\s+behind"
+    version_regex: "(?i)light\\s+left\\s+behind"
+    audio_sha256: null
+    chart_id: null
+  - id: "kingworld"
+    title_regex: "(?i)\\bkingworld\\b"
+    version_regex: "(?i)\\bkingworld\\b"
     audio_sha256: null
     chart_id: null

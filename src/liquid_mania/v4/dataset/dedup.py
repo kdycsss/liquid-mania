@@ -81,6 +81,7 @@ _GENERIC_ARTISTS = frozenset(
     {
         "",
         "various",
+        "variousartist",
         "variousartists",
         "va",
         "unknown",
@@ -661,23 +662,35 @@ def assign_splits_and_collapse_rates(
             d_rate, _ = extract_rate_factor(str(d_rec.get("title") or ""), str(d_rec.get("version") or ""))
             raw_drop_samples.append((rep_cid, str(d_rec["chart_id"]), round(d_rate, 3), prov_root))
 
-    # Recompute cluster_id = min(surviving chart_id) per surviving cluster
-    surviving_by_root: dict[int, list[int]] = defaultdict(list)
-    for i in sorted(kept_indices):
-        surviving_by_root[int(raw_items[i]["_prov_root"])].append(i)
-
-    final_cluster_by_root: dict[int, str] = {}
+    # Recompute exact post-Step-3 clusters via Stage A–D on surviving charts so any Stage-C/D bucket
+    # that shrank across the cap due to cross-pack rate-clone removal is unified into one split
+    # with exact cluster_id = min(surviving chart_id).
     surviving: list[dict[str, Any]] = []
-    for root, idxs in surviving_by_root.items():
-        final_cid = min(str(raw_items[i]["chart_id"]) for i in idxs)
-        final_cluster_by_root[root] = final_cid
-        for i in idxs:
-            rec = raw_items[i]
-            rec.pop("_prov_root", None)
-            rec["cluster_id"] = final_cid
-            surviving.append(rec)
-
+    for i in sorted(kept_indices):
+        rec = raw_items[i]
+        rec.pop("_prov_root", None)
+        surviving.append(rec)
     surviving.sort(key=lambda r: str(r["chart_id"]))
+
+    surv_direct_ho = [bool(match_holdout_entries(r, manifest)[0]) for r in surviving]
+    post_uf, _ = _build_stage_ad_graph(surviving, surv_direct_ho)
+    post_groups: dict[int, list[int]] = defaultdict(list)
+    for idx_s in range(len(surviving)):
+        post_groups[post_uf.find(idx_s)].append(idx_s)
+
+    final_cid_by_chart: dict[str, str] = {}
+    for idxs_s in post_groups.values():
+        final_cid = min(str(surviving[j]["chart_id"]) for j in idxs_s)
+        splits_in_grp = [str(surviving[j]["split"]) for j in idxs_s]
+        if any(surv_direct_ho[j] for j in idxs_s) or ("benchmark_holdout" in splits_in_grp):
+            unified_split = "benchmark_holdout"
+        else:
+            votes = Counter(splits_in_grp)
+            unified_split = "val" if votes.get("val", 0) > votes.get("train", 0) else "train"
+        for j in idxs_s:
+            surviving[j]["cluster_id"] = final_cid
+            surviving[j]["split"] = unified_split
+            final_cid_by_chart[str(surviving[j]["chart_id"])] = final_cid
 
     # Deterministic rate_clone_samples (up to 50)
     raw_drop_samples.sort(key=lambda item: (item[0], item[1]))
@@ -686,9 +699,9 @@ def assign_splits_and_collapse_rates(
             "kept_chart_id": k_cid,
             "dropped_chart_id": d_cid,
             "rate": rate,
-            "cluster_id": final_cluster_by_root.get(pr, ""),
+            "cluster_id": final_cid_by_chart.get(k_cid, ""),
         }
-        for k_cid, d_cid, rate, pr in raw_drop_samples[:50]
+        for k_cid, d_cid, rate, _pr in raw_drop_samples[:50]
     ]
 
     # Post-Step-3 holdout match counts & dual guards (lower zero-match + upper runaway fraction)

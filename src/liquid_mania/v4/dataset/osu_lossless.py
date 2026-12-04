@@ -253,104 +253,186 @@ def parse_osu_lossless(
             )
         )
 
-    # Pre-sort timing points by (time_ms, tp_order) for active-TP inheritance lookup
+    # Pre-sort timing points by (time_ms, tp_order) for O(1) amortized active-TP lookup
     sorted_tps = sorted(timing_points, key=lambda tp: (tp.time_ms, tp.tp_order))
+    n_tps = len(sorted_tps)
     tp_times = [tp.time_ms for tp in sorted_tps]
+    tp_ss_arr = [
+        tp.sample_set if tp.sample_set in (1, 2, 3) else general_ss_int for tp in sorted_tps
+    ]
+    tp_si_arr = [tp.sample_index for tp in sorted_tps]
+    tp_vol_arr = [tp.volume for tp in sorted_tps]
 
-    def _active_tp(t_ms: float) -> LosslessTimingPoint | None:
-        if not sorted_tps:
-            return None
-        idx = bisect.bisect_right(tp_times, t_ms) - 1
-        return sorted_tps[idx] if idx >= 0 else sorted_tps[0]
-
-    # Parse [HitObjects]
+    # Parse [HitObjects] with local bindings & fast-path for default "0:0:0:0:" hitsamples
     notes: list[LosslessNote] = []
+    append_note = notes.append
     repaired_lns = 0
+    _float = float
+    _int = int
+    _round = round
+    _isfinite = math.isfinite
+    _floor = math.floor
+    _bisect_right = bisect.bisect_right
+    _Note = LosslessNote
+    tp_cursor = 0
+    prev_t = -1e30
+
     for line in raw_hit_lines:
         parts = line.split(",")
-        if len(parts) < 5:
+        n_parts = len(parts)
+        if n_parts < 5:
             raise OsuParseError("malformed_hitobject", f"HitObject has <5 cols: {line!r}")
 
-        x = _parse_finite_float(parts[0], "malformed_hitobject")
-        _ = _parse_finite_float(parts[1], "malformed_hitobject")
-        start_time_ms = _parse_finite_float(parts[2], "malformed_hitobject")
-        obj_type = _parse_finite_int(parts[3], "malformed_hitobject")
-        raw_hs = _parse_finite_int(parts[4], "malformed_hitobject")
+        try:
+            x = _float(parts[0])
+            y_val = _float(parts[1])
+            start_time_ms = _float(parts[2])
+            obj_type_f = _float(parts[3])
+            raw_hs_f = _float(parts[4])
+        except ValueError as exc:
+            raise OsuParseError("malformed_hitobject", f"Non-numeric HitObject field: {line!r}") from exc
 
-        lane = max(0, min(3, math.floor(x * 4.0 / 512.0)))
-        hitsound = max(0, min(255, raw_hs))
+        if not (
+            _isfinite(x)
+            and _isfinite(y_val)
+            and _isfinite(start_time_ms)
+            and _isfinite(obj_type_f)
+            and _isfinite(raw_hs_f)
+        ):
+            raise OsuParseError("malformed_hitobject", f"Non-finite HitObject field: {line!r}")
+
+        if start_time_ms == 0.0:
+            start_time_ms = 0.0
+        obj_type = _int(_round(obj_type_f))
+        raw_hs = _int(_round(raw_hs_f))
+
+        lane = _floor(x * 0.0078125)
+        if lane < 0:
+            lane = 0
+        elif lane > 3:
+            lane = 3
+
+        hitsound = 0 if raw_hs < 0 else (255 if raw_hs > 255 else raw_hs)
         is_ln = bool(obj_type & 128)
 
+        # Active TimingPoint lookup (O(1) amortized for monotonic notes; bisect fallback otherwise)
+        if n_tps == 0:
+            tp_ss = general_ss_int
+            tp_si = 0
+            tp_vol = 100
+        else:
+            if start_time_ms >= prev_t:
+                while tp_cursor + 1 < n_tps and tp_times[tp_cursor + 1] <= start_time_ms:
+                    tp_cursor += 1
+                idx_tp = tp_cursor if tp_times[tp_cursor] <= start_time_ms else 0
+            else:
+                idx_tp = _bisect_right(tp_times, start_time_ms) - 1
+                if idx_tp < 0:
+                    idx_tp = 0
+                tp_cursor = idx_tp
+            tp_ss = tp_ss_arr[idx_tp]
+            tp_si = tp_si_arr[idx_tp]
+            tp_vol = tp_vol_arr[idx_tp]
+        prev_t = start_time_ms
+
         if is_ln:
-            if len(parts) < 6 or not parts[5].strip():
-                raise OsuParseError(
-                    "malformed_hitobject",
-                    f"Truncated Mania LN missing endTime: {line!r}",
-                )
-            sub = parts[5].split(":", 5)
-            if not sub[0].strip():
-                raise OsuParseError(
-                    "malformed_hitobject",
-                    f"Empty Mania LN endTime: {line!r}",
-                )
-            end_time_ms = _parse_finite_float(sub[0], "malformed_hitobject")
-            hs_parts = sub[1:]
+            if n_parts < 6:
+                raise OsuParseError("malformed_hitobject", f"Truncated Mania LN missing endTime: {line!r}")
+            col5 = parts[5].strip()
+            if not col5:
+                raise OsuParseError("malformed_hitobject", f"Truncated Mania LN missing endTime: {line!r}")
+            colon_pos = col5.find(":")
+            if colon_pos == -1:
+                end_str = col5
+                hs_tail = ""
+            else:
+                end_str = col5[:colon_pos]
+                hs_tail = col5[colon_pos + 1 :]
+            if not end_str.strip():
+                raise OsuParseError("malformed_hitobject", f"Empty Mania LN endTime: {line!r}")
+            try:
+                end_time_ms = _float(end_str)
+            except ValueError as exc:
+                raise OsuParseError("malformed_hitobject", f"Non-numeric LN endTime: {line!r}") from exc
+            if not _isfinite(end_time_ms):
+                raise OsuParseError("malformed_hitobject", f"Non-finite LN endTime: {line!r}")
+            if end_time_ms == 0.0:
+                end_time_ms = 0.0
             if end_time_ms <= start_time_ms:
                 is_ln = False
                 end_time_ms = start_time_ms
                 repaired_lns += 1
         else:
             end_time_ms = start_time_ms
-            if len(parts) >= 6 and parts[5].strip():
-                hs_parts = parts[5].split(":", 4)
-            else:
-                hs_parts = []
+            hs_tail = parts[5].strip() if n_parts >= 6 else ""
 
+        # Fast-path for standard default hitsample ("0:0:0:0:" or empty)
+        if not hs_tail or hs_tail == "0:0:0:0:":
+            append_note(
+                _Note(
+                    start_time_ms,
+                    end_time_ms,
+                    lane,
+                    is_ln,
+                    hitsound,
+                    tp_ss,
+                    tp_ss,
+                    tp_si,
+                    tp_vol,
+                    None,
+                )
+            )
+            continue
+
+        hs_parts = hs_tail.split(":", 4)
+        n_hsp = len(hs_parts)
         raw_normal = (
             _parse_finite_int(hs_parts[0], "malformed_hitobject", default_if_empty=0)
-            if len(hs_parts) >= 1
+            if n_hsp >= 1
             else 0
         )
         raw_add = (
             _parse_finite_int(hs_parts[1], "malformed_hitobject", default_if_empty=0)
-            if len(hs_parts) >= 2
+            if n_hsp >= 2
             else 0
         )
         raw_idx = (
             _parse_finite_int(hs_parts[2], "malformed_hitobject", default_if_empty=0)
-            if len(hs_parts) >= 3
+            if n_hsp >= 3
             else 0
         )
         raw_vol = (
             _parse_finite_int(hs_parts[3], "malformed_hitobject", default_if_empty=0)
-            if len(hs_parts) >= 4
+            if n_hsp >= 4
             else 0
         )
-        raw_fname = hs_parts[4].strip() if len(hs_parts) >= 5 else ""
-
-        tp = _active_tp(start_time_ms)
-        tp_ss = tp.sample_set if (tp is not None and tp.sample_set in (1, 2, 3)) else general_ss_int
-        tp_si = tp.sample_index if tp is not None else 0
-        tp_vol = tp.volume if tp is not None else 100
+        raw_fname = hs_parts[4].strip() if n_hsp >= 5 else ""
 
         normal_set = raw_normal if raw_normal in (1, 2, 3) else tp_ss
         addition_set = raw_add if raw_add in (1, 2, 3) else normal_set
-        sample_index = max(0, min(65535, raw_idx if raw_idx > 0 else tp_si))
-        volume = max(0, min(100, raw_vol if raw_vol > 0 else tp_vol))
-        filename = raw_fname if raw_fname else None
+        sample_index = raw_idx if raw_idx > 0 else tp_si
+        if sample_index < 0:
+            sample_index = 0
+        elif sample_index > 65535:
+            sample_index = 65535
+        volume = raw_vol if raw_vol > 0 else tp_vol
+        if volume < 0:
+            volume = 0
+        elif volume > 100:
+            volume = 100
 
-        notes.append(
-            LosslessNote(
-                start_time_ms=start_time_ms,
-                end_time_ms=end_time_ms,
-                lane=lane,
-                is_ln=is_ln,
-                hitsound=hitsound,
-                normal_set=normal_set,
-                addition_set=addition_set,
-                sample_index=sample_index,
-                volume=volume,
-                filename=filename,
+        append_note(
+            _Note(
+                start_time_ms,
+                end_time_ms,
+                lane,
+                is_ln,
+                hitsound,
+                normal_set,
+                addition_set,
+                sample_index,
+                volume,
+                raw_fname if raw_fname else None,
             )
         )
 
