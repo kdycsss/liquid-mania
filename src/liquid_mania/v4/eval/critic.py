@@ -465,7 +465,7 @@ def _compute_global_align_features(x_feat: torch.Tensor, mask_bool: torch.Tensor
         torch.zeros(bsz, device=x_feat.device, dtype=torch.float32),
     ).clamp(-1.0, 1.0)
 
-    # 6) BPM-invariant, exact pad-invariant alternating-row anchor ratio (row_gap==2, dt<=250ms, >=6 hits, 2-lane trill excluded)
+    # 6) BPM-invariant, exact pad-invariant alternating-row anchor ratio (row_gap==2, dt<=250ms, >=8 hits, 2-lane trill excluded)
     with torch.no_grad():
         on4 = x32[:, :, 10:14]  # (B, T, 4), zeroed on pad
         r_sum = on4.sum(dim=-1)
@@ -474,7 +474,7 @@ def _compute_global_align_features(x_feat: torch.Tensor, mask_bool: torch.Tensor
         is_row = (r_sum > 0.25) & (r_sum >= prev_s) & (r_sum > next_s) & mask_bool
         n_rows = is_row.long().sum(dim=1)
         r_max = int(n_rows.max().item()) if bsz > 0 else 0
-        if r_max >= 11:
+        if r_max >= 15:
             on4_pad = F.pad(on4.transpose(1, 2), (1, 1), mode="constant", value=0.0)
             on4_loc = F.max_pool1d(on4_pad, kernel_size=3, stride=1, padding=0).transpose(1, 2)
             row_pos = (is_row.long().cumsum(dim=1) - 1).clamp(min=0, max=r_max - 1)
@@ -496,21 +496,31 @@ def _compute_global_align_features(x_feat: torch.Tensor, mask_bool: torch.Tensor
                 lp = alt_link[:, par::2, :]
                 mp = mid_mask[:, par::2]
                 m_len = int(lp.shape[1])
-                if m_len < 5:
+                if m_len < 7:
                     continue
-                win5 = lp[:, :-4] & lp[:, 1:-3] & lp[:, 2:-2] & lp[:, 3:-1] & lp[:, 4:]
-                m0 = mp[:, :-4]
+                win7 = (
+                    lp[:, :-6]
+                    & lp[:, 1:-5]
+                    & lp[:, 2:-4]
+                    & lp[:, 3:-3]
+                    & lp[:, 4:-2]
+                    & lp[:, 5:-1]
+                    & lp[:, 6:]
+                )
+                m0 = mp[:, :-6]
                 is_single = (m0 > 0) & ((m0 & (m0 - 1)) == 0)
                 all_same = (
                     is_single
-                    & (mp[:, 1:-3] == m0)
-                    & (mp[:, 2:-2] == m0)
-                    & (mp[:, 3:-1] == m0)
-                    & (mp[:, 4:] == m0)
+                    & (mp[:, 1:-5] == m0)
+                    & (mp[:, 2:-4] == m0)
+                    & (mp[:, 3:-3] == m0)
+                    & (mp[:, 4:-2] == m0)
+                    & (mp[:, 5:-1] == m0)
+                    & (mp[:, 6:] == m0)
                 )
-                hit_any_lane = (win5 & (~all_same.unsqueeze(-1))).any(dim=-1)
-                for k_off in range(6):
-                    flagged_row[:, par + 2 * k_off : par + 2 * (m_len - 4 + k_off) : 2] |= hit_any_lane
+                hit_any_lane = (win7 & (~all_same.unsqueeze(-1))).any(dim=-1)
+                for k_off in range(8):
+                    flagged_row[:, par + 2 * k_off : par + 2 * (m_len - 6 + k_off) : 2] |= hit_any_lane
             alt_ratio = (flagged_row & row_valid).float().sum(dim=1) / n_rows.float().clamp(min=1.0)
             g_alt_anchor = torch.tanh(4.0 * alt_ratio).clamp(0.0, 1.0)
         else:
@@ -1403,17 +1413,17 @@ def _corrupt_broken_flow(
         for w0, w1 in cand_wins:
             target_lane = np.uint8(int(rng.integers(0, 4)))
             other_lanes = [k for k in range(4) if k != int(target_lane)]
-            if use_alt_anchor and (w1 - w0) >= 12:
-                # Alternating anchor capped at <=2 keys/row with randomized non-anchor lanes (clear even on 3-key chordjacks!)
+            if use_alt_anchor and (w1 - w0) >= 16:
+                # Chord-preserving alternating anchor with randomized non-anchor lanes (matches real v3 chord-embedded spam!)
                 prev_odd_single: int | None = None
                 for k_off, grp in enumerate(rows[w0:w1]):
-                    k_sz = min(len(grp), 2)
+                    k_sz = len(grp)
                     if k_off % 2 == 0:
-                        extra_k = max(0, k_sz - 1)
+                        extra_k = max(0, min(k_sz - 1, 3))
                         extras = [int(x) for x in rng.choice(other_lanes, size=extra_k, replace=False)] if extra_k > 0 else []
                         chosen_l = [int(target_lane)] + extras
                     else:
-                        pick_k = max(1, k_sz)
+                        pick_k = max(1, min(k_sz, 3))
                         if pick_k == 1 and prev_odd_single is not None:
                             cands_o = [x for x in other_lanes if x != prev_odd_single]
                             chosen_l = [int(cands_o[int(rng.integers(0, len(cands_o)))])]
@@ -2574,9 +2584,8 @@ def train_craft_critic(
     scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
 
     rng = np.random.default_rng(seed + 1337)
-    best_metric: tuple[int, float, float] = (-1, -1.0, -1.0)
+    best_metric: tuple[float, float] = (-1.0, -1.0)
     best_state: dict[str, torch.Tensor] | None = None
-    ema_state: dict[str, torch.Tensor] = {k: v.detach().clone() for k, v in model.state_dict().items()}
     dev_suite = _prebuild_critic_dev_pairs(
         dev_entries, tag_frequencies=tag_frequencies, eval_seed=eval_seed
     )
@@ -2767,8 +2776,7 @@ def train_craft_critic(
                     auc_mat = z_pos.unsqueeze(1) - z_neg.unsqueeze(0)
                     mb_margin = (
                         F.relu(prob_margin - (p_pos - p_neg)).mean()
-                        + 0.25 * F.softplus(1.6 - auc_mat).mean()
-                        + 0.08 * F.softplus(2.0 - (z_pos - z_neg)).mean()
+                        + 0.25 * F.softplus(1.5 - auc_mat).mean()
                     )
                     mb_loss = (bce_w * mb_bce + margin_w * mb_margin) * weight
 
@@ -2790,17 +2798,6 @@ def train_craft_critic(
                 torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
                 optimizer.step()
 
-            # Smooth Polyak EMA weights (zero inference cost, eliminates late-step mini-batch variance!)
-            with torch.no_grad():
-                ema_decay = 0.990 if step > warmup_steps else 0.90
-                msd = model.state_dict()
-                for k_ema, ema_v in ema_state.items():
-                    src_v = msd[k_ema]
-                    if ema_v.is_floating_point():
-                        ema_v.mul_(ema_decay).add_(src_v, alpha=1.0 - ema_decay)
-                    else:
-                        ema_v.copy_(src_v)
-
             if device.type == "cuda" and torch.cuda.memory_reserved() > vram_cap_bytes:
                 torch.cuda.empty_cache()
 
@@ -2815,8 +2812,6 @@ def train_craft_critic(
                 )
 
             if step % val_every == 0 or step == total_steps:
-                raw_state = {k: v.detach().clone() for k, v in model.state_dict().items()}
-                model.load_state_dict(ema_state, strict=True)
                 min_wr, auc, fam_wr, p_arr, n_arr = _evaluate_critic_dev(
                     model,
                     dev_entries,
@@ -2828,10 +2823,9 @@ def train_craft_critic(
                     amp_dtype=amp_dtype,
                     use_amp=use_amp,
                 )
-                # Once all 8 families clear >= 0.95 on critic_dev, prioritize pooled ROC-AUC over 1-chart min_wr noise!
-                metric = (1, auc, min_wr) if min_wr >= 0.95 else (0, min_wr, auc)
+                metric = (min_wr, auc)
                 print(
-                    f"[critic_dev:ema] step={step:5d} min_fam_wr={min_wr:.4f} roc_auc={auc:.4f} "
+                    f"[critic_dev] step={step:5d} min_fam_wr={min_wr:.4f} roc_auc={auc:.4f} "
                     f"per_fam={ {k: round(v, 3) for k, v in fam_wr.items()} }"
                 )
                 if metric > best_metric:
@@ -2839,7 +2833,6 @@ def train_craft_critic(
                     best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
                     model.grad_checkpoint = base_grad_ckpt
                     model.save_checkpoint(out_ckpt)
-                model.load_state_dict(raw_state, strict=True)
                 if device.type == "cuda" and torch.cuda.memory_reserved() > vram_cap_bytes:
                     torch.cuda.empty_cache()
 
