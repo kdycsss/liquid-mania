@@ -1045,8 +1045,12 @@ class TestCraftCriticAndCorruptions:
                 ssm_beat_grid=out.ssm_beat_grid,
                 ssm_crop_offset_ms=out.ssm_crop_offset_ms,
             )
-            assert feat_neg.shape == (sal_a.times_ms.size, 24)
+            assert feat_neg.shape == (sal_a.times_ms.size, 28)
             assert np.all(np.isfinite(feat_neg))
+            if fam == "mechanical_loop":
+                # BPM-invariant chart structural channels 24 (adj_bar_sim) & 27 (loop_run_norm) must light up!
+                assert float(np.max(feat_neg[:, 24])) >= 0.99
+                assert float(np.max(feat_neg[:, 27])) >= 0.50
             ssm_ch = feat_neg[:, 8:11]
             # Check transitions only occur at out.chart.beat_grid bar boundaries
             bar_ids = out.chart.beat_grid.bar_index(out.salience.times_ms)
@@ -1203,7 +1207,7 @@ class TestCraftCriticAndCorruptions:
 
         # Verify pitch_valid & log2_pitch_norm behavior across silence floor
         f1 = build_critic_frame_features(c1, sal, ssm)
-        assert f1.shape == (sal.times_ms.size, 24)
+        assert f1.shape == (sal.times_ms.size, 28)
         sil_frames = sal.melody_pitch_hz <= 65.5
         if np.any(sil_frames):
             assert np.all(f1[sil_frames, 6] == 0.0)
@@ -1222,7 +1226,7 @@ class TestCraftCriticAndCorruptions:
         # Verify T=0 and T>36,100 raise ValueError, while T=36,001 passes
         with pytest.raises(ValueError):
             model.forward(
-                torch.zeros((1, 0, 24), dtype=torch.float32),
+                torch.zeros((1, 0, 28), dtype=torch.float32),
                 torch.zeros((1, 0), dtype=torch.bool),
                 torch.zeros(1, dtype=torch.long),
                 torch.zeros(1, dtype=torch.long),
@@ -1230,7 +1234,7 @@ class TestCraftCriticAndCorruptions:
             )
         with pytest.raises(ValueError):
             model.forward(
-                torch.zeros((1, MAX_CRITIC_FRAMES + 1, 24), dtype=torch.float32),
+                torch.zeros((1, MAX_CRITIC_FRAMES + 1, 28), dtype=torch.float32),
                 torch.ones((1, MAX_CRITIC_FRAMES + 1), dtype=torch.bool),
                 torch.zeros(1, dtype=torch.long),
                 torch.zeros(1, dtype=torch.long),
@@ -1241,7 +1245,7 @@ class TestCraftCriticAndCorruptions:
         tiny.eval()
         with torch.no_grad():
             z_36k = tiny.forward(
-                torch.zeros((1, 36001, 24), dtype=torch.float32),
+                torch.zeros((1, 36001, 28), dtype=torch.float32),
                 torch.ones((1, 36001), dtype=torch.bool),
                 torch.zeros(1, dtype=torch.long),
                 torch.zeros(1, dtype=torch.long),
@@ -1265,7 +1269,7 @@ class TestCraftCriticAndCorruptions:
         # Verify pad-mask invariance: padding extra tail zeros yields identical logit
         x1 = torch.from_numpy(f1).unsqueeze(0)
         m1 = torch.ones((1, f1.shape[0]), dtype=torch.bool)
-        x_pad = torch.cat([x1, torch.full((1, 50, 24), 9.9, dtype=torch.float32)], dim=1)
+        x_pad = torch.cat([x1, torch.full((1, 50, 28), 9.9, dtype=torch.float32)], dim=1)
         m_pad = torch.cat([m1, torch.zeros((1, 50), dtype=torch.bool)], dim=1)
         d_id = torch.tensor([19], dtype=torch.long)
         mo_id = torch.tensor([0], dtype=torch.long)

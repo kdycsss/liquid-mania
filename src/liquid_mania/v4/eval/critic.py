@@ -54,6 +54,7 @@ CORRUPTION_FAMILIES: tuple[str, ...] = (
 )
 
 MAX_CRITIC_FRAMES: int = 36_100
+CRITIC_IN_CHANNELS: int = 28
 _DIFF_MIN_SR: float = 2.0
 _DIFF_MAX_SR: float = 12.0
 _DIFF_STEP_SR: float = 0.25
@@ -121,8 +122,10 @@ def build_critic_frame_features(
     ssm_beat_grid: BeatGrid | None = None,
     ssm_crop_offset_ms: float = 0.0,
 ) -> np.ndarray:
-    """Build 100 Hz aligned (T, 24) float32 Critic input [salience_feat(11), chart_feat(13)].
+    """Build 100 Hz aligned (T, 28) float32 Critic input [salience_feat(11), chart_feat(17)].
 
+    Channels 24..27 carry pure BPM-invariant bar-level chart structure mirroring Audio-SSM:
+    [chart_adj_bar_sim, chart_matched_prior_sim, chart_bar_density_z, chart_loop_run_norm].
     Hitsound and volume fields are strictly excluded.
     """
     times_ms = np.asarray(salience.times_ms, dtype=np.float64)
@@ -130,7 +133,7 @@ def build_critic_frame_features(
     if t_len == 0 or t_len > MAX_CRITIC_FRAMES:
         raise ValueError(f"CraftCriticV4 requires 1 <= T <= {MAX_CRITIC_FRAMES}, got T={t_len}")
 
-    out = np.zeros((t_len, 24), dtype=np.float32)
+    out = np.zeros((t_len, CRITIC_IN_CHANNELS), dtype=np.float32)
 
     # --- salience_feat (0..10) ---
     out[:, 0:4] = np.asarray(salience.band_flux, dtype=np.float32)
@@ -208,6 +211,83 @@ def build_critic_frame_features(
     out[:, 22] = np.sin(ang_full).astype(np.float32)
     out[:, 23] = np.cos(ang_full).astype(np.float32)
 
+    # --- BPM-invariant chart bar-level structure mirroring Audio-SSM (channels 24..27) ---
+    chart_bar_frames = chart.beat_grid.bar_index(times_ms)
+    max_bar_f = int(np.max(chart_bar_frames)) if chart_bar_frames.size > 0 else 0
+    n_bars_chart = max(int(audio_ssm.adjacent_bar_sim.size), max_bar_f + 1, 1)
+    bar_hist = np.zeros((n_bars_chart, 64), dtype=np.float32)
+    if np.any(valid_notes):
+        b_note = chart.beat_grid.bar_index(s_v)
+        in_b = (b_note >= 0) & (b_note < n_bars_chart)
+        if np.any(in_b):
+            beats_v = chart.beat_grid.ms_to_beat(s_v[in_b])
+            slots = np.clip(np.floor(np.mod(beats_v, 4.0) * 4.0).astype(np.int64), 0, 15)
+            cols = slots * 4 + l_v[in_b]
+            np.add.at(bar_hist, (b_note[in_b], cols), 1.0)
+
+    bar_counts = bar_hist.sum(axis=1)
+    bar_norms = np.linalg.norm(bar_hist, axis=1)
+
+    # ch 24: chart_adj_bar_sim (bar b vs bar b-1 cosine similarity)
+    c_adj = np.zeros(n_bars_chart, dtype=np.float32)
+    if n_bars_chart > 1:
+        den_adj = bar_norms[1:] * bar_norms[:-1]
+        ok_adj = den_adj > 1e-6
+        if np.any(ok_adj):
+            dots = np.sum(bar_hist[1:] * bar_hist[:-1], axis=1)
+            c_adj[1:] = np.where(ok_adj, np.clip(dots / np.maximum(den_adj, 1e-6), 0.0, 1.0), 0.0)
+
+    # ch 25: chart_matched_prior_sim (chart bar b vs audio_ssm.matched_prior_bar[b])
+    c_prior = np.zeros(n_bars_chart, dtype=np.float32)
+    mp_arr = np.asarray(audio_ssm.matched_prior_bar, dtype=np.int64)
+    n_mp = min(int(mp_arr.size), n_bars_chart)
+    if n_mp > 0:
+        js = mp_arr[:n_mp]
+        ok_p = (js >= 0) & (js < n_bars_chart)
+        if np.any(ok_p):
+            bs_ok = np.flatnonzero(ok_p)
+            js_ok = js[bs_ok]
+            den_p = bar_norms[bs_ok] * bar_norms[js_ok]
+            nz_p = den_p > 1e-6
+            if np.any(nz_p):
+                bs_nz = bs_ok[nz_p]
+                js_nz = js_ok[nz_p]
+                dots_p = np.sum(bar_hist[bs_nz] * bar_hist[js_nz], axis=1)
+                c_prior[bs_nz] = np.clip(dots_p / np.maximum(den_p[nz_p], 1e-6), 0.0, 1.0)
+
+    # ch 26: chart_bar_density_z in [-1, 1] (section density contrast)
+    c_dens = np.zeros(n_bars_chart, dtype=np.float32)
+    act_bars = bar_counts > 0.0
+    if np.any(act_bars):
+        m_c = float(np.mean(bar_counts[act_bars]))
+        s_c = max(float(np.std(bar_counts[act_bars])), 1.0)
+        c_dens = np.tanh((bar_counts - m_c) / s_c).astype(np.float32)
+
+    # ch 27: chart_loop_run_norm (contiguous exact-identical bar run length propagated across the run)
+    c_loop = np.zeros(n_bars_chart, dtype=np.float32)
+    if n_bars_chart > 1:
+        same_prev = (bar_counts[1:] > 0.0) & np.all(bar_hist[1:] == bar_hist[:-1], axis=1)
+        run_len = np.zeros(n_bars_chart, dtype=np.int32)
+        b_i = 0
+        while b_i < n_bars_chart:
+            if bar_counts[b_i] <= 0.0:
+                b_i += 1
+                continue
+            b_j = b_i + 1
+            while b_j < n_bars_chart and bool(same_prev[b_j - 1]):
+                b_j += 1
+            span = b_j - b_i
+            if span >= 2:
+                run_len[b_i:b_j] = span
+            b_i = b_j
+        c_loop = np.clip((run_len.astype(np.float32) - 1.0) / 4.0, 0.0, 1.0)
+
+    cbf_clip = np.clip(chart_bar_frames, 0, n_bars_chart - 1)
+    out[:, 24] = c_adj[cbf_clip]
+    out[:, 25] = c_prior[cbf_clip]
+    out[:, 26] = c_dens[cbf_clip]
+    out[:, 27] = c_loop[cbf_clip]
+
     return out
 
 
@@ -219,8 +299,9 @@ def build_critic_frame_features(
 class _ConvNeXtBlock1D(nn.Module):
     """Multi-scale dilated 1D ConvNeXt-ResNet block with zero-init FiLM & explicit pad zeroing."""
 
-    def __init__(self, d_model: int, d_ff: int, cond_dim: int, dilation: int) -> None:
+    def __init__(self, d_model: int, d_ff: int, cond_dim: int, dilation: int, dropout: float = 0.0) -> None:
         super().__init__()
+        self.dropout = float(dropout)
         self.dw_conv = nn.Conv1d(
             d_model,
             d_model,
@@ -242,7 +323,12 @@ class _ConvNeXtBlock1D(nn.Module):
         h_masked = h * mask_f
         res = self.dw_conv(h_masked)
         res = self.norm(res.transpose(1, 2))
-        res = self.pw2(F.gelu(self.pw1(res))).transpose(1, 2)
+        res = F.gelu(self.pw1(res))
+        if self.dropout > 0.0:
+            res = F.dropout(res, p=self.dropout, training=self.training)
+        res = self.pw2(res).transpose(1, 2)
+        if self.dropout > 0.0:
+            res = F.dropout(res, p=self.dropout, training=self.training)
         out = h_masked + res
         gamma, beta = self.film(cond).chunk(2, dim=-1)
         out = out * (1.0 + gamma.unsqueeze(-1)) + beta.unsqueeze(-1)
@@ -250,23 +336,27 @@ class _ConvNeXtBlock1D(nn.Module):
 
 
 class CraftCriticV4(nn.Module):
-    """~2.88M 6-block multi-scale ConvNeXt-ResNet + Dual Masked MIL Craft Critic."""
+    """~2.97M 100Hz-prestem + 6-block multi-scale ConvNeXt-ResNet + Dual Masked MIL Craft Critic."""
 
     def __init__(
         self,
         *,
+        in_channels: int = CRITIC_IN_CHANNELS,
         d_model: int = 256,
         d_ff: int = 768,
         cond_dim: int = 128,
         dilations: Sequence[int] = (1, 2, 4, 8, 16, 32),
+        dropout: float = 0.10,
         grad_checkpoint: bool = True,
         temperature: float = 1.0,
     ) -> None:
         super().__init__()
+        self.in_channels = int(in_channels)
         self.d_model = int(d_model)
         self.d_ff = int(d_ff)
         self.cond_dim = int(cond_dim)
         self.dilations = tuple(int(d) for d in dilations)
+        self.dropout = float(dropout)
         self.grad_checkpoint = bool(grad_checkpoint)
         self.temperature = float(temperature)
 
@@ -274,25 +364,30 @@ class CraftCriticV4(nn.Module):
         self.mode_emb = nn.Embedding(NUM_MODE_TOKENS, self.cond_dim)
         self.style_emb = nn.Embedding(NUM_STYLE_TOKENS, self.cond_dim)
 
-        self.stem = nn.Conv1d(24, self.d_model, kernel_size=5, stride=2, padding=2)
+        # Full 100 Hz (10 ms) alignment conv BEFORE stride-2 downsampling to 50 Hz
+        self.pre_stem = nn.Conv1d(self.in_channels, 64, kernel_size=5, stride=1, padding=2)
+        self.stem = nn.Conv1d(64, self.d_model, kernel_size=5, stride=2, padding=2)
         self.blocks = nn.ModuleList(
-            [_ConvNeXtBlock1D(self.d_model, self.d_ff, self.cond_dim, d) for d in self.dilations]
+            [_ConvNeXtBlock1D(self.d_model, self.d_ff, self.cond_dim, d, dropout=self.dropout) for d in self.dilations]
         )
 
         self.attn_scorer = nn.Linear(self.d_model, 1)
         self.head = nn.Sequential(
             nn.Linear(2 * self.d_model, 128),
             nn.SiLU(),
+            nn.Dropout(self.dropout),
             nn.Linear(128, 1),
         )
 
     def config_dict(self) -> dict[str, Any]:
         """Plain JSON-primitive config dict safe for torch.load(..., weights_only=True)."""
         return {
+            "in_channels": self.in_channels,
             "d_model": self.d_model,
             "d_ff": self.d_ff,
             "cond_dim": self.cond_dim,
             "dilations": list(self.dilations),
+            "dropout": self.dropout,
             "grad_checkpoint": self.grad_checkpoint,
         }
 
@@ -305,8 +400,8 @@ class CraftCriticV4(nn.Module):
         style_ids: torch.Tensor,
     ) -> torch.Tensor:
         """Forward pass returning uncalibrated scalar logits of shape (B,)."""
-        if x_feat.ndim != 3 or x_feat.shape[2] != 24:
-            raise ValueError(f"Expected x_feat shape (B, T, 24), got {tuple(x_feat.shape)}")
+        if x_feat.ndim != 3 or x_feat.shape[2] != self.in_channels:
+            raise ValueError(f"Expected x_feat shape (B, T, {self.in_channels}), got {tuple(x_feat.shape)}")
         t_len = int(x_feat.shape[1])
         if t_len == 0 or t_len > MAX_CRITIC_FRAMES:
             raise ValueError(f"CraftCriticV4 requires 1 <= T <= {MAX_CRITIC_FRAMES}, got T={t_len}")
@@ -322,9 +417,11 @@ class CraftCriticV4(nn.Module):
         s_pool = s_emb.sum(dim=1) / s_valid.sum(dim=1, keepdim=True).clamp(min=1.0)
         cond = self.diff_emb(diff_ids) + self.mode_emb(mode_ids) + s_pool
 
-        # Zero padded input timesteps BEFORE stem Conv1d (guarantees exact pad invariance!)
-        x_clean = x_feat * mask_bool.unsqueeze(-1).to(dtype=x_feat.dtype)
-        h = self.stem(x_clean.transpose(1, 2))  # (B, d_model, L_50)
+        # Zero padded 100 Hz timesteps BEFORE pre_stem AND BEFORE stride-2 stem (exact pad invariance!)
+        mask_100_f = mask_bool.unsqueeze(1).to(dtype=x_feat.dtype)
+        x_clean = x_feat.transpose(1, 2) * mask_100_f
+        h_100 = F.gelu(self.pre_stem(x_clean)) * mask_100_f
+        h = self.stem(h_100)  # (B, d_model, L_50)
 
         # Exact stride-2 valid mask at 50 Hz
         valid_lens_100 = mask_bool.long().sum(dim=1)
@@ -450,10 +547,12 @@ class CraftCriticV4(nn.Module):
             raise ValueError(f"Invalid CraftCriticV4 checkpoint schema_version={ckpt.get('schema_version')!r}")
         cfg = ckpt["config"]
         model = cls(
+            in_channels=int(cfg.get("in_channels", CRITIC_IN_CHANNELS)),
             d_model=int(cfg["d_model"]),
             d_ff=int(cfg["d_ff"]),
             cond_dim=int(cfg["cond_dim"]),
             dilations=tuple(int(d) for d in cfg["dilations"]),
+            dropout=float(cfg.get("dropout", 0.0)),
             grad_checkpoint=bool(cfg.get("grad_checkpoint", False)),
             temperature=float(ckpt.get("temperature", 1.0)),
         )
@@ -673,7 +772,8 @@ def _corrupt_time_shift(
 ) -> CorruptedSample:
     sign = -1.0 if float(rng.random()) < 0.5 else 1.0
     delta = sign * float(rng.uniform(25.0, 65.0))
-    joint_shift = bool(float(rng.random()) < 0.5)
+    # 75% joint (chart + beat_grid) shift forces genuine audio-to-chart sync; 25% note-only off-grid shift
+    joint_shift = bool(float(rng.random()) < 0.75)
     dur_ms = float(salience.times_ms[-1]) if salience.times_ms.size > 0 else float(np.max(chart.end_ms) + 100.0)
 
     s = chart.start_ms.astype(np.float64).copy()
@@ -983,18 +1083,47 @@ def _corrupt_broken_flow(
             chart=neg, salience=salience, audio_ssm=audio_ssm, ssm_beat_grid=grid, meta={"sub_mode": sub_mode}
         )
 
-    # Pick ~25% of rows in 1-3 bursts
+    # Pick fast bursts for anchors/wrist_degen so broken flow is genuinely high-speed unnatural finger strain
     n_bursts = max(1, min(3, len(rows) // 16))
     if sub_mode == "anchors":
-        for _ in range(n_bursts):
-            run_len = int(rng.integers(7, 11))
-            r0 = int(rng.integers(0, max(1, len(rows) - run_len + 1)))
-            target_lane = np.uint8(int(rng.integers(0, 4)))
-            for grp in rows[r0 : min(len(rows), r0 + run_len)]:
-                l[grp[0]] = target_lane
-                if ln[grp[0]]:
-                    ln[grp[0]] = False
-                    e[grp[0]] = s[grp[0]]
+        r_times = np.array([float(s[grp[0]]) for grp in rows], dtype=np.float64)
+        fast_runs: list[tuple[int, int]] = []
+        run_s = 0
+        for ri in range(1, len(rows)):
+            if (r_times[ri] - r_times[ri - 1]) > 140.0:
+                if ri - run_s >= 8:
+                    fast_runs.append((run_s, ri))
+                run_s = ri
+        if len(rows) - run_s >= 8:
+            fast_runs.append((run_s, len(rows)))
+
+        n_anc_bursts = max(2, min(5, len(rows) // 25))
+        if fast_runs:
+            rng.shuffle(fast_runs)
+            for fr_start, fr_end in fast_runs[:n_anc_bursts]:
+                run_len = min(fr_end - fr_start, int(rng.integers(9, 16)))
+                r0 = int(rng.integers(fr_start, fr_end - run_len + 1))
+                target_lane = np.uint8(int(rng.integers(0, 4)))
+                for grp in rows[r0 : r0 + run_len]:
+                    # Keep chord size intact: only move grp[0] if target_lane isn't already occupied in this row
+                    row_lanes = [int(l[idx]) for idx in grp]
+                    if int(target_lane) not in row_lanes:
+                        l[grp[0]] = target_lane
+                        if ln[grp[0]]:
+                            ln[grp[0]] = False
+                            e[grp[0]] = s[grp[0]]
+        else:
+            for _ in range(n_anc_bursts):
+                run_len = min(len(rows), int(rng.integers(9, 15)))
+                r0 = int(rng.integers(0, max(1, len(rows) - run_len + 1)))
+                target_lane = np.uint8(int(rng.integers(0, 4)))
+                for grp in rows[r0 : min(len(rows), r0 + run_len)]:
+                    row_lanes = [int(l[idx]) for idx in grp]
+                    if int(target_lane) not in row_lanes:
+                        l[grp[0]] = target_lane
+                        if ln[grp[0]]:
+                            ln[grp[0]] = False
+                            e[grp[0]] = s[grp[0]]
     elif sub_mode == "wrist_degen":
         # Find fast consecutive-row runs (dt <= 120 ms) and REPLACE those rows with exact 2-key {0,1}/{2,3} chords!
         r_times = np.array([float(s[grp[0]]) for grp in rows], dtype=np.float64)
@@ -1201,6 +1330,65 @@ def _corrupt_layer_flip(
     r_slots = np.rint(r_beats * 8.0).astype(np.int64)
     occ_slots: set[int] = set(r_slots.tolist())
     r_bars = grid.bar_index(r_times)
+
+    # 30% section-dynamics flattening sub-mode (when >=12 bars): thin loud chorus bars & thicken quiet verse bars
+    n_bars_ssm = int(audio_ssm.adjacent_bar_sim.size)
+    if n_bars_ssm >= 12 and len(rows) >= 24 and float(rng.random()) < 0.30:
+        bar_sal = np.zeros(n_bars_ssm, dtype=np.float64)
+        f_bars = np.clip(grid.bar_index(t_frames), 0, n_bars_ssm - 1)
+        np.add.at(bar_sal, f_bars, salience.salience.astype(np.float64))
+        f_cnt = np.bincount(f_bars, minlength=n_bars_ssm).astype(np.float64)
+        bar_sal = bar_sal / np.maximum(f_cnt, 1.0)
+        act_b = np.flatnonzero(f_cnt > 0)
+        if act_b.size >= 8:
+            hi_thr = float(np.percentile(bar_sal[act_b], 75))
+            lo_thr = float(np.percentile(bar_sal[act_b], 40))
+            in_hi = (r_bars >= 0) & (r_bars < n_bars_ssm) & (bar_sal[np.clip(r_bars, 0, n_bars_ssm - 1)] >= hi_thr)
+            in_lo = (r_bars >= 0) & (r_bars < n_bars_ssm) & (bar_sal[np.clip(r_bars, 0, n_bars_ssm - 1)] <= lo_thr)
+            hi_rows = np.flatnonzero(in_hi)
+            lo_rows = np.flatnonzero(in_lo)
+            if hi_rows.size >= 8 and lo_rows.size >= 6:
+                drop_idx: set[int] = set()
+                n_drop_r = max(1, int(round(0.45 * hi_rows.size)))
+                for ri in rng.choice(hi_rows, size=min(hi_rows.size, n_drop_r), replace=False):
+                    drop_idx.update(rows[int(ri)])
+                add_s_l: list[float] = []
+                add_l_l: list[int] = []
+                n_thick_r = max(1, int(round(0.55 * lo_rows.size)))
+                for ri in rng.choice(lo_rows, size=min(lo_rows.size, n_thick_r), replace=False):
+                    grp = rows[int(ri)]
+                    occ_l = {int(chart.lane[idx]) for idx in grp}
+                    free_l = [k for k in range(4) if k not in occ_l]
+                    if free_l:
+                        add_s_l.append(float(s[grp[0]]))
+                        add_l_l.append(int(free_l[int(rng.integers(0, len(free_l)))]))
+                keep_m = np.ones(s.size, dtype=bool)
+                if drop_idx:
+                    keep_m[list(drop_idx)] = False
+                if np.any(keep_m) and (len(drop_idx) > 0 or len(add_s_l) > 0):
+                    ns = s[keep_m]
+                    ne = e[keep_m]
+                    nl = chart.lane[keep_m]
+                    nln = chart.is_ln[keep_m]
+                    nhs = chart.hitsound[keep_m]
+                    nv = chart.volume[keep_m]
+                    if add_s_l:
+                        as_arr = np.array(add_s_l, dtype=np.float64)
+                        al_arr = np.array(add_l_l, dtype=np.uint8)
+                        ns = np.concatenate([ns, as_arr])
+                        ne = np.concatenate([ne, as_arr])
+                        nl = np.concatenate([nl, al_arr])
+                        nln = np.concatenate([nln, np.zeros(as_arr.size, dtype=bool)])
+                        nhs = np.concatenate([nhs, np.zeros(as_arr.size, dtype=np.uint8)])
+                        nv = np.concatenate([nv, np.full(as_arr.size, 80, dtype=np.uint8)])
+                    neg_flat = _rebuild_chart(chart, ns, ne, nl, nln, nhs, nv)
+                    return CorruptedSample(
+                        chart=neg_flat,
+                        salience=salience,
+                        audio_ssm=audio_ssm,
+                        ssm_beat_grid=grid,
+                        meta={"sub_mode": "section_flatten"},
+                    )
 
     bf = salience.band_flux
     bf_win = maximum_filter1d(bf, size=5, axis=0, mode="nearest") if n_t >= 5 else bf
@@ -1651,7 +1839,8 @@ def _collate_critic_batch_cpu(
         else:
             max_t = min(MAX_CRITIC_FRAMES, raw_max_t)
     max_s = max(len(x[3]) for x in items)
-    x_arr = np.zeros((bsz, max_t, 24), dtype=np.float32)
+    in_c = int(items[0][0].shape[1]) if items else CRITIC_IN_CHANNELS
+    x_arr = np.zeros((bsz, max_t, in_c), dtype=np.float32)
     m_arr = np.zeros((bsz, max_t), dtype=bool)
     d_arr = np.zeros(bsz, dtype=np.int64)
     mo_arr = np.zeros(bsz, dtype=np.int64)
@@ -1948,10 +2137,12 @@ def train_craft_critic(
 
     base_grad_ckpt = bool(cfg.get("grad_checkpoint", True))
     model = CraftCriticV4(
+        in_channels=CRITIC_IN_CHANNELS,
         d_model=int(cfg.get("d_model", 256)),
         d_ff=int(cfg.get("d_ff", 768)),
         cond_dim=int(cfg.get("cond_dim", 128)),
         dilations=tuple(int(d) for d in cfg.get("dilations", [1, 2, 4, 8, 16, 32])),
+        dropout=float(cfg.get("dropout", 0.10)),
         grad_checkpoint=base_grad_ckpt,
         temperature=1.0,
     ).to(device)
@@ -1998,6 +2189,8 @@ def train_craft_critic(
 
             pos_c = entry.chart
             base_grid = pos_c.beat_grid
+            # 4K horizontal lane-mirror augmentation (exact symmetry on non-pitch-relevant charts!)
+            do_mirror = (not entry.meta.is_pitch_relevant) and (float(rng.random()) < 0.5)
             # For #1 time_shift, apply symmetric jitter BEFORE note-only shift; for others AFTER grid-snapped corruption.
             # Always evaluate bar_broadcast_ssm on base_grid with negative shift offset to prevent BeatGrid t_bar0 +/-1 wrap!
             if fam == "time_shift":
@@ -2040,6 +2233,10 @@ def train_craft_critic(
                 pos_ssm_offset = -jitter_d
                 neg_ssm_grid = base_grid
                 neg_ssm_offset = float(cor.ssm_crop_offset_ms) - jitter_d
+
+            if do_mirror:
+                pos_used = replace(pos_used, lane=(3 - pos_used.lane).astype(np.uint8))
+                neg_used = replace(neg_used, lane=(3 - neg_used.lane).astype(np.uint8))
 
             f_pos = build_critic_frame_features(
                 pos_used,

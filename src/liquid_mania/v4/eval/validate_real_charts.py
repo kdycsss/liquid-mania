@@ -78,6 +78,41 @@ def _compute_dan_median_sunny_sr(train_meta: Sequence[CorpusChartMetaRow]) -> di
     return {tier: float(interp_vals[i]) for i, tier in enumerate(DAN_TIERS)}
 
 
+def _chart_salience_lag_ms(chart: EvalChart, salience: AudioSalience) -> float | None:
+    """Estimate continuous acoustic attack lag argmax_d mean(salience(r_t + d)) over [-50..+50] ms.
+
+    Avoids nearest-peak wrapping bias on fast 16th-note streams where inter-note intervals (~75 ms)
+    cause sparse peak_times_ms differences to wrap across adjacent notes.
+    """
+    t_ms = np.asarray(salience.times_ms, dtype=np.float64)
+    sal = np.asarray(salience.salience, dtype=np.float64)
+    starts = np.asarray(chart.start_ms, dtype=np.float64)
+    starts = starts[np.isfinite(starts) & (starts >= 0.0)]
+    if t_ms.size < 3 or sal.size != t_ms.size or starts.size == 0:
+        return None
+    starts = np.sort(starts)
+    rows = [float(starts[0])]
+    anchor = float(starts[0])
+    for t in starts[1:]:
+        tf = float(t)
+        if tf - anchor > 2.0:
+            rows.append(tf)
+            anchor = tf
+    r_arr = np.array(rows, dtype=np.float64)
+    grid_d = np.arange(-50.0, 55.0, 5.0, dtype=np.float64)
+    prof = np.array([float(np.mean(np.interp(r_arr + d, t_ms, sal))) for d in grid_d], dtype=np.float64)
+    if float(np.max(prof)) - float(np.min(prof)) <= 1e-9:
+        return 0.0
+    bi = int(np.argmax(prof))
+    lag = float(grid_d[bi])
+    if 0 < bi < grid_d.size - 1:
+        y_l, y_c, y_r = float(prof[bi - 1]), float(prof[bi]), float(prof[bi + 1])
+        denom = y_l - 2.0 * y_c + y_r
+        if denom < -1e-12:
+            lag += float(np.clip(0.5 * (y_l - y_r) / denom, -0.5, 0.5)) * 5.0
+    return lag
+
+
 def _chart_median_peak_offset_ms(chart: EvalChart, salience: AudioSalience) -> float | None:
     """Compute median(nearest_peak_ms(r_t) - r_t) over 2ms-grouped note rows."""
     peaks = salience.peak_times_ms
@@ -241,6 +276,7 @@ def run_real_chart_validation_gate(
     cal_charts = load_eval_charts(cdir, cal_subset, grids=cal_grids)
 
     train_diags: list[OfflineDiagnostics] = []
+    train_lags: list[float] = []
     for meta in cal_subset:
         chart = cal_charts.get(meta.chart_id)
         if chart is None:
@@ -249,6 +285,10 @@ def run_real_chart_validation_gate(
         train_diags.append(
             compute_offline_diagnostics(chart, None, audio_ssm=ssm, salience=sal, osu_text=None)
         )
+        lag_t = _chart_salience_lag_ms(chart, sal)
+        if lag_t is not None:
+            train_lags.append(lag_t)
+    train_ref_lag_ms = float(np.median(train_lags)) if train_lags else 0.0
 
     if not train_diags:
         raise RuntimeError("Failed to compute any train diagnostics during calibration")
@@ -494,14 +534,15 @@ def run_real_chart_validation_gate(
     for meta in valid_val_dedup:
         chart = val_charts[meta.chart_id]
         sal, _ = val_feats[meta.chart_id]
-        med_off = _chart_median_peak_offset_ms(chart, sal)
-        if med_off is None:
+        val_lag = _chart_salience_lag_ms(chart, sal)
+        if val_lag is None:
             continue
+        rel_off = float(val_lag - train_ref_lag_ms)
         if meta.audio_filename.lower().endswith(".mp3"):
-            mp3_offsets.append(med_off)
+            mp3_offsets.append(rel_off)
         else:
-            non_mp3_offsets.append(med_off)
-        if abs(med_off) <= 5.0:
+            non_mp3_offsets.append(rel_off)
+        if abs(rel_off) <= 5.0:
             ood_cands.append(meta)
 
     ood_cands.sort(key=lambda r: r.chart_id)
