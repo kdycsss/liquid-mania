@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 import math
 import os
@@ -1631,12 +1632,17 @@ def _apply_condition_dropout(
     return out_diff, out_style
 
 
-def _collate_critic_batch(
+def _collate_critic_batch_cpu(
     items: Sequence[tuple[np.ndarray, int, int, list[int]]],
-    device: torch.device,
+    *,
+    pad_multiple: int = 1,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     bsz = len(items)
-    max_t = max(int(x[0].shape[0]) for x in items)
+    raw_max_t = max(int(x[0].shape[0]) for x in items)
+    if pad_multiple > 1:
+        max_t = min(MAX_CRITIC_FRAMES, ((raw_max_t + pad_multiple - 1) // pad_multiple) * pad_multiple)
+    else:
+        max_t = raw_max_t
     max_s = max(len(x[3]) for x in items)
     x_arr = np.zeros((bsz, max_t, 24), dtype=np.float32)
     m_arr = np.zeros((bsz, max_t), dtype=bool)
@@ -1651,11 +1657,27 @@ def _collate_critic_batch(
         mo_arr[i] = mo_id
         st_arr[i, : len(s_ids)] = s_ids
     return (
-        torch.from_numpy(x_arr).to(device=device, non_blocking=True),
-        torch.from_numpy(m_arr).to(device=device, non_blocking=True),
-        torch.from_numpy(d_arr).to(device=device, non_blocking=True),
-        torch.from_numpy(mo_arr).to(device=device, non_blocking=True),
-        torch.from_numpy(st_arr).to(device=device, non_blocking=True),
+        torch.from_numpy(x_arr),
+        torch.from_numpy(m_arr),
+        torch.from_numpy(d_arr),
+        torch.from_numpy(mo_arr),
+        torch.from_numpy(st_arr),
+    )
+
+
+def _collate_critic_batch(
+    items: Sequence[tuple[np.ndarray, int, int, list[int]]],
+    device: torch.device,
+    *,
+    pad_multiple: int = 1,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    x_c, m_c, d_c, mo_c, st_c = _collate_critic_batch_cpu(items, pad_multiple=pad_multiple)
+    return (
+        x_c.to(device=device, non_blocking=True),
+        m_c.to(device=device, non_blocking=True),
+        d_c.to(device=device, non_blocking=True),
+        mo_c.to(device=device, non_blocking=True),
+        st_c.to(device=device, non_blocking=True),
     )
 
 
@@ -1880,10 +1902,15 @@ def train_craft_critic(
             tag_counts[t] += 1
     tag_frequencies = {t: float(tag_counts.get(t, 0)) for t in STYLE_TAGS}
 
-    # Length bucketing (4 quartiles) to minimize padding waste & keep VRAM < 3.5 GB
+    # Fine length bucketing (up to 16 quantiles) to minimize padding waste & CUDA allocator fragmentation
     use_buckets = bool(cfg.get("length_bucket", True))
     fit_sorted = sorted(fit_entries, key=lambda e: e.n_frames)
-    n_buckets = 4 if (use_buckets and len(fit_sorted) >= 32) else 1
+    if use_buckets and len(fit_sorted) >= 128:
+        n_buckets = 16
+    elif use_buckets and len(fit_sorted) >= 32:
+        n_buckets = 4
+    else:
+        n_buckets = 1
     buckets: list[list[_LoadedEntry]] = [list(b) for b in np.array_split(fit_sorted, n_buckets) if len(b) > 0]
     bucket_probs = np.array([len(b) for b in buckets], dtype=np.float64)
     bucket_probs /= float(np.sum(bucket_probs))
@@ -1903,6 +1930,8 @@ def train_craft_critic(
     amp_dtype = torch.float32
     use_scaler = False
     if use_amp:
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
         req_amp = str(cfg.get("amp_dtype", "bf16")).lower()
         if req_amp == "bf16" and torch.cuda.is_bf16_supported():
             amp_dtype = torch.bfloat16
@@ -1910,12 +1939,13 @@ def train_craft_critic(
             amp_dtype = torch.float16
             use_scaler = True
 
+    base_grad_ckpt = bool(cfg.get("grad_checkpoint", True))
     model = CraftCriticV4(
         d_model=int(cfg.get("d_model", 256)),
         d_ff=int(cfg.get("d_ff", 768)),
         cond_dim=int(cfg.get("cond_dim", 128)),
         dilations=tuple(int(d) for d in cfg.get("dilations", [1, 2, 4, 8, 16, 32])),
-        grad_checkpoint=bool(cfg.get("grad_checkpoint", True)),
+        grad_checkpoint=base_grad_ckpt,
         temperature=1.0,
     ).to(device)
 
@@ -1945,22 +1975,9 @@ def train_craft_critic(
     )
     t_start = time.perf_counter()
 
-    print(
-        f"[critic] start training: device={device}, amp={amp_dtype}, fit={len(fit_entries)}, "
-        f"critic_dev={len(dev_entries)}, steps={total_steps}, pairs/step={n_pairs}"
-    )
+    pad_mult = 512 if device.type == "cuda" else 1
 
-    for step in range(1, total_steps + 1):
-        model.train()
-        # LR schedule: linear warmup + cosine decay to min_lr
-        if step <= warmup_steps:
-            cur_lr = lr * float(step) / float(max(1, warmup_steps))
-        else:
-            prog = float(step - warmup_steps) / float(max(1, total_steps - warmup_steps))
-            cur_lr = min_lr + 0.5 * (lr - min_lr) * (1.0 + math.cos(math.pi * min(1.0, prog)))
-        for pg in optimizer.param_groups:
-            pg["lr"] = cur_lr
-
+    def _build_step_batch_cpu() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         b_idx = int(rng.choice(len(buckets), p=bucket_probs))
         bucket = buckets[b_idx]
         # Uniform 1/8 family assignment across 8 pairs (shuffled each step)
@@ -2058,64 +2075,102 @@ def train_craft_critic(
             m_neg = encode_mode_token(neg_used.rc_ln_mode)
             batch_items.append((f_pos, d_pos, m_pos, s_pos))
             batch_items.append((f_neg, d_neg, m_neg, s_neg))
+        return _collate_critic_batch_cpu(batch_items, pad_multiple=pad_mult)
 
-        x_b, m_b, d_b, mo_b, st_b = _collate_critic_batch(batch_items, device)
-        optimizer.zero_grad(set_to_none=True)
+    print(
+        f"[critic] start training: device={device}, amp={amp_dtype}, fit={len(fit_entries)}, "
+        f"critic_dev={len(dev_entries)}, buckets={len(buckets)}, steps={total_steps}, pairs/step={n_pairs}"
+    )
 
-        with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
-            logits = model(x_b, m_b, d_b, mo_b, st_b)
-            z_pos = logits[0::2].float()
-            z_neg = logits[1::2].float()
-            t_pos = torch.full_like(z_pos, 1.0 - eps_ls)
-            t_neg = torch.full_like(z_neg, eps_ls)
-            loss_bce = 0.5 * (
-                F.binary_cross_entropy_with_logits(z_pos, t_pos)
-                + F.binary_cross_entropy_with_logits(z_neg, t_neg)
-            )
-            p_pos = torch.sigmoid(z_pos)
-            p_neg = torch.sigmoid(z_neg)
-            loss_margin = F.relu(prob_margin - (p_pos - p_neg)).mean()
-            loss = bce_w * loss_bce + margin_w * loss_margin
+    with ThreadPoolExecutor(max_workers=1) as prefetch_pool:
+        next_fut = prefetch_pool.submit(_build_step_batch_cpu) if total_steps > 0 else None
+        for step in range(1, total_steps + 1):
+            x_c, m_c, d_c, mo_c, st_c = next_fut.result()  # type: ignore[union-attr]
+            if step < total_steps:
+                next_fut = prefetch_pool.submit(_build_step_batch_cpu)
 
-        if use_scaler:
-            scaler.scale(loss).backward()
-            scaler.unscale_(optimizer)
-            torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
-            scaler.step(optimizer)
-            scaler.update()
-        else:
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
-            optimizer.step()
+            model.train()
+            # Adaptive checkpointing on CUDA: skip recompute on <=16384-frame batches (<=5.5 GB VRAM, ~30% faster)
+            if device.type == "cuda" and base_grad_ckpt:
+                model.grad_checkpoint = int(x_c.shape[1]) > 16_384
+            else:
+                model.grad_checkpoint = base_grad_ckpt
 
-        if step % 250 == 0 or step == 1:
-            elapsed = time.perf_counter() - t_start
-            print(
-                f"[critic] step={step:5d}/{total_steps} lr={cur_lr:.2e} loss={float(loss.item()):.4f} "
-                f"bce={float(loss_bce.item()):.4f} margin={float(loss_margin.item()):.4f} elapsed={elapsed:.1f}s"
-            )
+            # LR schedule: linear warmup + cosine decay to min_lr
+            if step <= warmup_steps:
+                cur_lr = lr * float(step) / float(max(1, warmup_steps))
+            else:
+                prog = float(step - warmup_steps) / float(max(1, total_steps - warmup_steps))
+                cur_lr = min_lr + 0.5 * (lr - min_lr) * (1.0 + math.cos(math.pi * min(1.0, prog)))
+            for pg in optimizer.param_groups:
+                pg["lr"] = cur_lr
 
-        if step % val_every == 0 or step == total_steps:
-            min_wr, auc, fam_wr, p_arr, n_arr = _evaluate_critic_dev(
-                model,
-                dev_entries,
-                tag_frequencies=tag_frequencies,
-                eval_seed=eval_seed,
-                device=device,
-                prebuilt_items=dev_suite,
-                batch_size=batch_size,
-                amp_dtype=amp_dtype,
-                use_amp=use_amp,
-            )
-            metric = (min_wr, auc)
-            print(
-                f"[critic_dev] step={step:5d} min_fam_wr={min_wr:.4f} roc_auc={auc:.4f} "
-                f"per_fam={ {k: round(v, 3) for k, v in fam_wr.items()} }"
-            )
-            if metric > best_metric:
-                best_metric = metric
-                best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+            x_b = x_c.to(device=device, non_blocking=True)
+            m_b = m_c.to(device=device, non_blocking=True)
+            d_b = d_c.to(device=device, non_blocking=True)
+            mo_b = mo_c.to(device=device, non_blocking=True)
+            st_b = st_c.to(device=device, non_blocking=True)
+            optimizer.zero_grad(set_to_none=True)
 
+            with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+                logits = model(x_b, m_b, d_b, mo_b, st_b)
+                z_pos = logits[0::2].float()
+                z_neg = logits[1::2].float()
+                t_pos = torch.full_like(z_pos, 1.0 - eps_ls)
+                t_neg = torch.full_like(z_neg, eps_ls)
+                loss_bce = 0.5 * (
+                    F.binary_cross_entropy_with_logits(z_pos, t_pos)
+                    + F.binary_cross_entropy_with_logits(z_neg, t_neg)
+                )
+                p_pos = torch.sigmoid(z_pos)
+                p_neg = torch.sigmoid(z_neg)
+                loss_margin = F.relu(prob_margin - (p_pos - p_neg)).mean()
+                loss = bce_w * loss_bce + margin_w * loss_margin
+
+            if use_scaler:
+                scaler.scale(loss).backward()
+                scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
+                scaler.step(optimizer)
+                scaler.update()
+            else:
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
+                optimizer.step()
+
+            if step % 250 == 0 or step == 1:
+                elapsed = time.perf_counter() - t_start
+                vram_gb = (torch.cuda.max_memory_reserved() / 1e9) if device.type == "cuda" else 0.0
+                print(
+                    f"[critic] step={step:5d}/{total_steps} lr={cur_lr:.2e} loss={float(loss.item()):.4f} "
+                    f"bce={float(loss_bce.item()):.4f} margin={float(loss_margin.item()):.4f} "
+                    f"vram_resv={vram_gb:.2f}GB elapsed={elapsed:.1f}s"
+                )
+
+            if step % val_every == 0 or step == total_steps:
+                min_wr, auc, fam_wr, p_arr, n_arr = _evaluate_critic_dev(
+                    model,
+                    dev_entries,
+                    tag_frequencies=tag_frequencies,
+                    eval_seed=eval_seed,
+                    device=device,
+                    prebuilt_items=dev_suite,
+                    batch_size=batch_size,
+                    amp_dtype=amp_dtype,
+                    use_amp=use_amp,
+                )
+                metric = (min_wr, auc)
+                print(
+                    f"[critic_dev] step={step:5d} min_fam_wr={min_wr:.4f} roc_auc={auc:.4f} "
+                    f"per_fam={ {k: round(v, 3) for k, v in fam_wr.items()} }"
+                )
+                if metric > best_metric:
+                    best_metric = metric
+                    best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+                    model.grad_checkpoint = base_grad_ckpt
+                    model.save_checkpoint(out_ckpt)
+
+    model.grad_checkpoint = base_grad_ckpt
     if best_state is not None:
         model.load_state_dict(best_state, strict=True)
 
