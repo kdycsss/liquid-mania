@@ -1233,3 +1233,180 @@ def test_real_corpus_100_random_osu_semantic_lossless_round_trip() -> None:
             )
 
 
+# ---------------------------------------------------------------------------
+# Group 4: Audio-Free Sidecar v4, STYLE_TAGS & Stratified ablation_subset_2k
+# ---------------------------------------------------------------------------
+
+
+def test_sidecar_dan_override_grid_tags_ablation_and_mma_fallbacks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+    import subprocess
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from liquid_mania.v4.dataset import build_sidecar as bs
+    from liquid_mania.v4.dataset.osu_lossless import LosslessNote, LosslessTimingPoint
+    from liquid_mania.v4.dataset.schema import (
+        charts_pa_schema,
+        events_pa_schema,
+        timing_points_pa_schema,
+    )
+
+    # 1. Half-up rc_dan_numeric discretization
+    assert bs.discretize_rc_dan_numeric(None) is None
+    assert bs.discretize_rc_dan_numeric(0.4) is None
+    assert bs.discretize_rc_dan_numeric(0.6) == "1st"
+    assert bs.discretize_rc_dan_numeric(10.4) == "10th"
+    assert bs.discretize_rc_dan_numeric(10.6) == "alpha"
+    assert bs.discretize_rc_dan_numeric(13.6) == "delta"
+    assert bs.discretize_rc_dan_numeric(17.6) == "tachyon"
+
+    # 2. Priority-outer dan_single Dan-Title override
+    assert bs.extract_dan_title_override("dan_single", "Dan ~ REFORM ~ Gamma", "1st Song - Fastest Crash") == "gamma"
+    assert bs.extract_dan_title_override("dan_single", "Dan ~ REFORM ~ MissingMap", "Endless Dream ~ 3rd ~") == "3rd"
+    assert bs.extract_dan_title_override("dan_single", "Dan ~ REFORM ~ Pack 2025", "1st Song - Track 2025") is None
+    assert bs.extract_dan_title_override("dan_single", "Dan ~ REFORM ~ Gamma", "Fastest Crash 1.15x ~ Gamma ~") is None
+    assert bs.extract_dan_title_override("ranked", "Dan ~ REFORM ~ Gamma", "Fastest Crash ~ Gamma ~") is None
+
+    # 3. Unified _RedlineGrid (bl >= 30.0 ms), dominant_bpm, polystream, and DECO_LN
+    tps = [
+        LosslessTimingPoint(0, 0.0, 300.0, 4, 1, 0, 100, True, 0),
+        LosslessTimingPoint(1, 2000.0, 10.0, 4, 1, 0, 100, True, 0),    # > 2000 BPM filtered
+        LosslessTimingPoint(2, 5000.0, 250.0, 4, 1, 0, 100, True, 0),   # 240 BPM
+    ]
+    grid = bs._RedlineGrid(tps)
+    assert len(grid.times) == 2
+    assert grid.dominant_bpm(1000.0, 40000.0, 50.0) == pytest.approx(240.0, abs=0.01)
+
+    poly_notes = [
+        LosslessNote(i * 300.0 + (k / 5.0) * 300.0, i * 300.0 + (k / 5.0) * 300.0, k % 4, False, 0, 1, 1, 0, 100)
+        for i in range(10) for k in range(5)
+    ]
+    assert bs.compute_non_duple_row_fraction(poly_notes, bs._RedlineGrid([tps[0]])) > 0.70
+
+    # All 4 chart_mode_v4 classes + 0.0 on ln_count == 0
+    pure_rc_notes = [LosslessNote(i * 300.0, i * 300.0, i % 4, False, 0, 1, 1, 0, 100) for i in range(60)]
+    assert bs.compute_ln_geometry_and_mode(pure_rc_notes, bs._RedlineGrid([tps[0]])) == (0.0, 0.0, "PURE_RC")
+
+    deco_notes = [LosslessNote(i * 300.0, i * 300.0, i % 4, False, 0, 1, 1, 0, 100) for i in range(95)]
+    deco_notes += [LosslessNote(30000.0 + i * 600.0, 30000.0 + i * 600.0 + 450.0, i % 4, True, 0, 1, 1, 0, 100) for i in range(5)]
+    med_b, stub_f, mode_d = bs.compute_ln_geometry_and_mode(deco_notes, bs._RedlineGrid([tps[0]]))
+    assert med_b == pytest.approx(1.5) and stub_f == 0.0 and mode_d == "DECO_LN"
+
+    # Stubby LNs (< 0.95 beats >= 20%) -> HYBRID instead of DECO_LN
+    stub_notes = [LosslessNote(i * 300.0, i * 300.0, i % 4, False, 0, 1, 1, 0, 100) for i in range(95)]
+    stub_notes += [LosslessNote(30000.0 + i * 600.0, 30000.0 + i * 600.0 + 150.0, i % 4, True, 0, 1, 1, 0, 100) for i in range(5)]
+    _, stub_f2, mode_h = bs.compute_ln_geometry_and_mode(stub_notes, bs._RedlineGrid([tps[0]]))
+    assert stub_f2 == 1.0 and mode_h == "HYBRID"
+
+    full_ln_notes = [LosslessNote(i * 400.0, i * 400.0 + 300.0, i % 4, True, 0, 1, 1, 0, 100) for i in range(60)]
+    assert bs.compute_ln_geometry_and_mode(full_ln_notes, bs._RedlineGrid([tps[0]]))[2] == "FULL_LN"
+
+    # 4. End-to-end build_sidecar_v4 with mocked MMA covering:
+    #    - normal MMA ok + etterna_8d: null
+    #    - MMA ok: false on dan_single (Dan-Title override still yields "gamma"!)
+    #    - TimeoutExpired binary-split isolation (vibro metadata still caught by Layers 3-4!)
+    #    - ablation_subset_2k 1-row-per-cluster + eligibility filtering
+    can_dir = tmp_path / "canonical"
+    can_dir.mkdir()
+
+    def _chart_row(cid: str, sha: str, clus: str, split: str, tier: str, title: str, version: str, grows: int = 100, ln_r: float = 0.0) -> dict:
+        return {
+            "chart_id": cid, "audio_sha256": sha, "cluster_id": clus, "pattern_fp": "a" * 24,
+            "split": split, "source_tier": tier, "keycount": 4, "duration_sec": 150.0,
+            "note_count": 80, "grouped_rows_1ms": grows, "ln_ratio": ln_r,
+            "overall_difficulty": 5.0, "hp_drain_rate": 8.0, "preview_time_ms": 0,
+            "audio_filename": "a.mp3", "general_sample_set": "Normal", "has_nontrivial_hitsounds": False,
+            "title": title, "title_unicode": title, "artist": "Art", "artist_unicode": "Art",
+            "creator": "C", "version": version, "beatmap_id": None, "beatmapset_id": None,
+            "source_origin": "lazer",
+        }
+
+    charts_rows = [
+        _chart_row("c1_ok_ett_null", "s1" * 32, "cl1", "train", "tech_pack", "Tech Map", "4K"),
+        _chart_row("c2_same_clus", "s1" * 32, "cl1", "train", "ranked", "Tech Map Alt", "4K Easy"),
+        _chart_row("c3_dan_fail_mma", "s3" * 32, "cl3", "train", "dan_single", "Dan ~ REFORM ~ Gamma", "1st Song - Fastest Crash"),
+        _chart_row("c4_timeout_vibro", "s4" * 32, "cl4", "train", "graveyard", "Super Vibro Map", "Vibro 4K"),
+        _chart_row("c5_too_long_rows", "s5" * 32, "cl5", "train", "ranked", "Long Map", "4K", grows=9000),
+        _chart_row("c6_val_rc", "s6" * 32, "cl6", "val", "ranked", "Val Map", "4K"),
+    ]
+    pq.write_table(pa.Table.from_pylist(charts_rows, schema=charts_pa_schema()), can_dir / "charts.parquet")
+
+    tp_rows = [
+        {"chart_id": r["chart_id"], "tp_order": 0, "time_ms": 0.0, "beat_length_ms": 300.0,
+         "meter": 4, "sample_set": 1, "sample_index": 0, "volume": 100, "uninherited": True, "effects": 0}
+        for r in charts_rows
+    ]
+    pq.write_table(pa.Table.from_pylist(tp_rows, schema=timing_points_pa_schema()), can_dir / "timing_points.parquet")
+
+    for sp in ("train", "val", "benchmark_holdout"):
+        ev_rows = []
+        for r in charts_rows:
+            if r["split"] != sp:
+                continue
+            for i in range(80):
+                t = 500.0 + i * 150.0
+                ev_rows.append({
+                    "chart_id": r["chart_id"], "start_time_ms": t, "end_time_ms": t,
+                    "lane": (i * 3 + (i // 4)) % 4, "is_ln": False, "hitsound": 0,
+                    "normal_set": 1, "addition_set": 1, "sample_index": 0, "volume": 100, "filename": None,
+                })
+        pq.write_table(pa.Table.from_pylist(ev_rows, schema=events_pa_schema()), can_dir / f"events_{sp}.parquet")
+
+    # Mock subprocess.run inside build_sidecar to simulate TimeoutExpired on multi-chart batch containing c4_timeout_vibro!
+    def _fake_run(cmd, *, capture_output=True, timeout=60.0, check=False):
+        in_p = Path(cmd[cmd.index("--input-jsonl") + 1])
+        out_p = Path(cmd[cmd.index("--output-jsonl") + 1])
+        items = [json.loads(line) for line in in_p.read_text(encoding="utf-8").splitlines() if line.strip()]
+        cids = [it["osu_hash"] for it in items]
+        if "c4_timeout_vibro" in cids:
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=timeout)
+        out_lines = []
+        for cid in cids:
+            if cid == "c3_dan_fail_mma":
+                out_lines.append(json.dumps({"osu_hash": cid, "ok": False, "error": "boom"}))
+            elif cid == "c1_ok_ett_null":
+                out_lines.append(json.dumps({
+                    "osu_hash": cid, "ok": True, "rc_dan_numeric": 13.6,
+                    "etterna_8d": None,
+                    "core_6d": {"Stream": 0.4, "Chordstream": 0.0, "Coordination": 0.0},
+                    "subtype_20d": {"Jumpstream": 0.3, "Handstream": 0.0, "Chordjacks": 0.0, "Minijacks": 0.2},
+                }))
+            else:
+                out_lines.append(json.dumps({
+                    "osu_hash": cid, "ok": True, "rc_dan_numeric": 5.2,
+                    "etterna_8d": {"Overall": 20.0, "Stream": 23.0, "Stamina": 21.0, "Technical": 19.0, "JackSpeed": 10.0},
+                    "core_6d": {"Stream": 0.3, "Chordstream": 0.0, "Coordination": 0.0},
+                    "subtype_20d": {"Jumpstream": 0.0, "Handstream": 0.3, "Chordjacks": 0.0, "Minijacks": 0.0},
+                }))
+        out_p.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+    monkeypatch.setattr(bs.subprocess, "run", _fake_run)
+    rep = bs.build_sidecar_v4(canonical_dir=can_dir, workers=1, seed=42)
+    assert rep["total_charts"] == 6
+    assert rep["mma_error_count"] == 2  # c3_dan_fail_mma + c4_timeout_vibro (isolated via binary split!)
+    assert rep["mma_etterna_null_count"] == 1
+    assert rep["vibro_spam_count"] == 1  # c4_timeout_vibro caught by Layer 3 even after MMA TimeoutExpired!
+
+    s_tbl = pq.read_table(can_dir / "sidecar_v4.parquet")
+    by_cid = {r["chart_id"]: r for r in s_tbl.to_pylist()}
+    # Sunny 6-rate curve at pinned od=8.0 increases monotonically across [0.88..1.18]
+    rates = by_cid["c1_ok_ett_null"]["sunny_sr_rates"]
+    assert len(rates) == 6 and rates[0] < rates[2] < rates[-1]
+    assert by_cid["c1_ok_ett_null"]["sunny_sr"] == pytest.approx(rates[2], abs=1e-5)
+    assert by_cid["c1_ok_ett_null"]["dan_tier"] == "delta"
+    assert set(by_cid["c1_ok_ett_null"]["tags"]) >= {"tech", "stream", "jumpstream", "minijack"}
+    # Priority-outer Dan-Title override beats MMA ok:false!
+    assert by_cid["c3_dan_fail_mma"]["dan_tier"] == "gamma"
+    assert by_cid["c4_timeout_vibro"]["is_vibro_spam"] is True
+
+    # ablation_subset_2k: strictly 1 per cluster (c1 wins over c2 by SOURCE_TIER_PRIORITY: tech_pack > ranked),
+    # excludes vibro (c4), >8000 rows (c5), and val (c6) -> exactly {c1_ok_ett_null, c3_dan_fail_mma}!
+    ab_tbl = pq.read_table(can_dir / "ablation_subset_2k.parquet")
+    assert set(ab_tbl["chart_id"].to_pylist()) == {"c1_ok_ett_null", "c3_dan_fail_mma"}
+    assert len(set(ab_tbl["cluster_id"].to_pylist())) == ab_tbl.num_rows
+    assert len(set(ab_tbl["audio_sha256"].to_pylist())) == ab_tbl.num_rows
+
+
+

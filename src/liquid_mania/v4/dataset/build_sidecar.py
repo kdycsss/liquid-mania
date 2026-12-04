@@ -1,0 +1,982 @@
+"""Audio-free Sidecar v4 & stratified ablation_subset_2k.parquet builder for Liquid-Mania v4.
+
+Streams canonical events_{split}.parquet in <=1,000-chart batches, computes pinned od=8.0
+Sunny Rebirth 6-rate curves, unified _RedlineGrid DECO_LN/dominant_bpm/polystream geometry,
+headless Node.js MMA/Etterna metrics (with proportional timeout & binary-split fallback),
+4-layer Vibro clearing, priority-outer Dan-Title override, all 10 audio-free STYLE_TAGS,
+and deterministic 1-row-per-cluster stratified ablation_subset_2k.parquet.
+"""
+
+from __future__ import annotations
+
+import argparse
+import bisect
+from collections import Counter, defaultdict
+from concurrent.futures import ProcessPoolExecutor
+import json
+import math
+import os
+from pathlib import Path
+import random
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Any, Iterator, Mapping, Sequence
+
+import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+from liquid_mania.v4.dataset.dedup import extract_rate_factor
+from liquid_mania.v4.dataset.osu_lossless import (
+    LosslessNote,
+    LosslessOsuChart,
+    LosslessTimingPoint,
+    sanitize_notes_for_sunny,
+    serialize_osu_lossless,
+)
+from liquid_mania.v4.dataset.schema import (
+    DAN_TIERS,
+    SOURCE_TIER_PRIORITY,
+    SPLITS,
+    STYLE_TAGS,
+    ablation_subset_pa_schema,
+    sidecar_pa_schema,
+)
+
+SUNNY_RATE_ANCHORS: tuple[float, ...] = (0.88, 0.94, 1.00, 1.06, 1.12, 1.18)
+_STUB_HIST_EDGES: tuple[float, ...] = (0.0, 0.05, 0.10, 0.15, 0.20, 0.30, 0.50, 1.01)
+_TIER_RANK: dict[str, int] = {t: idx for idx, t in enumerate(SOURCE_TIER_PRIORITY)}
+
+# Dynamically construct Dan-Title priority-outer regexes strictly from schema.DAN_TIERS
+_ORDINAL_TIERS: tuple[str, ...] = tuple(t for t in DAN_TIERS if t[0].isdigit())
+_NAMED_TIERS: tuple[str, ...] = tuple(t for t in DAN_TIERS if not t[0].isdigit())
+_ORD_ALT = "|".join(re.escape(t) for t in _ORDINAL_TIERS)
+_NAMED_ALT = "|".join(re.escape(t) for t in _NAMED_TIERS)
+
+_DAN_PASS1_NAMED_RE = re.compile(rf"(?i)\b({_NAMED_ALT})\b")
+_DAN_PASS1_ORD_EXPLICIT_RE = re.compile(
+    rf"(?i)(?:\b({_ORD_ALT})\s*dan\b|\breform\s*[~:\-]+\s*(?:extra[\s\-]*)?({_ORD_ALT})\b)"
+)
+_DAN_PASS2_BARE_ORD_RE = re.compile(
+    rf"(?i)\b({_ORD_ALT})\b(?!(?:\s*(?:song|track|map|stage|part|section|chart|mix|ver|edition)\b))"
+)
+
+# Precomputed beat-fraction grids for "polystream" non-duple detection
+_DUPLE_8 = tuple(k / 8.0 for k in range(9))
+_DUPLE_16 = tuple(k / 16.0 for k in range(17))
+_NON_DUPLE = tuple(sorted({k / float(d) for d in (3, 5, 6, 7, 12) for k in range(1, d)}))
+
+_DEFAULT_MMA_BRIDGE = Path(__file__).resolve().parents[4] / "tools" / "mma_bridge" / "analyze_batch.mjs"
+
+
+class _RedlineGrid:
+    """Unified uninherited redline grid matching BeatGrid.from_timing_points (bl >= 30.0 ms)."""
+
+    def __init__(self, timing_points: Sequence[LosslessTimingPoint]) -> None:
+        valid = [
+            (tp.time_ms, tp.tp_order, tp.beat_length_ms)
+            for tp in timing_points
+            if tp.uninherited
+            and math.isfinite(tp.time_ms)
+            and math.isfinite(tp.beat_length_ms)
+            and tp.beat_length_ms >= 30.0
+        ]
+        if not valid:
+            self.times = [0.0]
+            self.bls = [500.0]
+            self.cum_beats = [0.0]
+            return
+
+        valid.sort(key=lambda x: (x[0], x[1]))
+        dedup: list[tuple[float, float]] = []
+        for t, _order, bl in valid:
+            if dedup and dedup[-1][0] == t:
+                dedup[-1] = (t, bl)
+            else:
+                dedup.append((t, bl))
+
+        self.times = [t for t, _ in dedup]
+        self.bls = [bl for _, bl in dedup]
+        cum = [0.0]
+        for i in range(1, len(dedup)):
+            cum.append(cum[-1] + (self.times[i] - self.times[i - 1]) / self.bls[i - 1])
+        self.cum_beats = cum
+
+    def ms_to_beat(self, t_ms: float) -> float:
+        if t_ms < self.times[0]:
+            return (t_ms - self.times[0]) / self.bls[0]
+        idx = bisect.bisect_right(self.times, t_ms) - 1
+        return self.cum_beats[idx] + (t_ms - self.times[idx]) / self.bls[idx]
+
+    def beat_length_at(self, t_ms: float) -> float:
+        if t_ms < self.times[0]:
+            return self.bls[0]
+        idx = bisect.bisect_right(self.times, t_ms) - 1
+        return self.bls[idx]
+
+    def dominant_bpm(self, first_note_ms: float | None, last_note_ms: float | None, duration_sec: float) -> float:
+        if len(self.times) == 1:
+            return 60000.0 / self.bls[0]
+        if first_note_ms is None or last_note_ms is None:
+            return 60000.0 / self.bls[0]
+
+        span_lo = max(0.0, float(first_note_ms))
+        span_hi = min(float(duration_sec) * 1000.0, float(last_note_ms))
+        if span_hi <= span_lo:
+            return 60000.0 / self.bls[0]
+
+        weights: dict[float, float] = {}
+        n_seg = len(self.times)
+        for i in range(n_seg):
+            seg_lo = -math.inf if i == 0 else self.times[i]
+            seg_hi = math.inf if i == n_seg - 1 else self.times[i + 1]
+            ov = min(seg_hi, span_hi) - max(seg_lo, span_lo)
+            if ov > 0.0:
+                bpm_key = round(60000.0 / self.bls[i], 2)
+                weights[bpm_key] = weights.get(bpm_key, 0.0) + ov
+
+        if not weights:
+            return 60000.0 / self.bls[0]
+        return float(max(weights.items(), key=lambda kv: (kv[1], kv[0]))[0])
+
+
+def discretize_rc_dan_numeric(rc_dan_numeric: float | None) -> str | None:
+    """Half-up integer discretization of MMA rc_dan_numeric into DAN_TIERS."""
+    if rc_dan_numeric is None:
+        return None
+    try:
+        val = float(rc_dan_numeric)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(val):
+        return None
+    tier_int = int(math.floor(val + 0.5))
+    if tier_int < 1:
+        return None
+    if tier_int >= 18:
+        return "tachyon"
+    return DAN_TIERS[tier_int - 1]
+
+
+def extract_dan_title_override(source_tier: str, title: str, version: str) -> str | None:
+    """Strict priority-outer Dan-Title override gated to source_tier == 'dan_single' at ~1.0x rate."""
+    if source_tier != "dan_single":
+        return None
+    rate, has_rate_tag = extract_rate_factor(title, version)
+    if has_rate_tag and abs(rate - 1.0) > 0.02:
+        return None
+
+    # Pass 1: High-priority named tiers (alpha..tachyon) or explicit "<ord> dan" / "reform ~ <ord>"
+    for text in (version or "", title or ""):
+        m_named = _DAN_PASS1_NAMED_RE.search(text)
+        if m_named:
+            return m_named.group(1).lower()
+        m_exp = _DAN_PASS1_ORD_EXPLICIT_RE.search(text)
+        if m_exp:
+            return (m_exp.group(1) or m_exp.group(2)).lower()
+
+    # Pass 2: Bare ordinals ONLY if Pass 1 found nothing (excluding track-slot nouns like "1st Song")
+    for text in (version or "", title or ""):
+        m_ord = _DAN_PASS2_BARE_ORD_RE.search(text)
+        if m_ord:
+            return m_ord.group(1).lower()
+
+    return None
+
+
+def compute_ln_geometry_and_mode(
+    notes: Sequence[LosslessNote],
+    grid: _RedlineGrid,
+    *,
+    deco_ln_max_stub_frac: float = 0.20,
+) -> tuple[float, float, str]:
+    """Compute `(ln_median_beats, ln_stub_frac_095, chart_mode_v4)` via unified _RedlineGrid."""
+    total_notes = len(notes)
+    ln_durs = [
+        grid.ms_to_beat(n.end_time_ms) - grid.ms_to_beat(n.start_time_ms)
+        for n in notes
+        if n.is_ln and n.end_time_ms > n.start_time_ms
+    ]
+    ln_count = len(ln_durs)
+    ln_ratio = float(ln_count) / float(max(1, total_notes))
+    if ln_count == 0:
+        return 0.0, 0.0, "PURE_RC"
+
+    arr = np.asarray(ln_durs, dtype=np.float64)
+    ln_median_beats = float(np.median(arr))
+    ln_stub_frac_095 = float(np.sum(arr < 0.95)) / float(ln_count)
+
+    if ln_ratio <= 0.08 and ln_median_beats >= 1.0 and ln_stub_frac_095 < deco_ln_max_stub_frac:
+        mode = "DECO_LN"
+    elif ln_ratio >= 0.45:
+        mode = "FULL_LN"
+    else:
+        mode = "HYBRID"
+    return ln_median_beats, ln_stub_frac_095, mode
+
+
+def compute_non_duple_row_fraction(notes: Sequence[LosslessNote], grid: _RedlineGrid) -> float:
+    """Anchor-grouped <= 1.0 ms non-duple (1/3, 1/5, 1/6, 1/7, 1/12) beat-row fraction."""
+    if not notes:
+        return 0.0
+    times = sorted(n.start_time_ms for n in notes)
+    anchors = [times[0]]
+    cur = times[0]
+    for t in times[1:]:
+        if (t - cur) > 1.0:
+            anchors.append(t)
+            cur = t
+
+    non_duple = 0
+    for t in anchors:
+        bl = grid.beat_length_at(t)
+        frac = grid.ms_to_beat(t) % 1.0
+        tol_beats = min(0.015, 6.0 / bl)
+        d8 = min(abs(frac - g) for g in _DUPLE_8)
+        if d8 <= tol_beats:
+            continue
+        d_nd = min(abs(frac - g) for g in _NON_DUPLE)
+        if d_nd > tol_beats:
+            continue
+        d16 = min(abs(frac - g) for g in _DUPLE_16)
+        if d_nd < d16 and d16 > min(0.008, tol_beats):
+            non_duple += 1
+
+    return float(non_duple) / float(max(1, len(anchors)))
+
+
+def _safe_float_map(mapping: Any, key: str) -> float:
+    if not isinstance(mapping, Mapping):
+        return 0.0
+    v = mapping.get(key)
+    if v is None:
+        return 0.0
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return 0.0
+    return f if math.isfinite(f) else 0.0
+
+
+def derive_audio_free_style_tags(
+    *,
+    source_tier: str,
+    duration_sec: float,
+    dominant_bpm: float,
+    non_duple_frac: float,
+    mma_rec: Mapping[str, Any] | None,
+) -> list[str]:
+    """Deterministic derivation of all 10 audio-free STYLE_TAGS in canonical STYLE_TAGS order."""
+    ok = bool(mma_rec and mma_rec.get("ok"))
+    core_6d = (mma_rec.get("core_6d") if ok else None) if mma_rec else None
+    sub_20d = (mma_rec.get("subtype_20d") if ok else None) if mma_rec else None
+    ett_8d = (mma_rec.get("etterna_8d") if ok else None) if mma_rec else None
+
+    active: set[str] = set()
+    if source_tier == "tech_pack" or _safe_float_map(ett_8d, "Technical") >= 18.0:
+        active.add("tech")
+    if _safe_float_map(core_6d, "Stream") >= 0.25:
+        active.add("stream")
+    if _safe_float_map(sub_20d, "Jumpstream") >= 0.25:
+        active.add("jumpstream")
+    if _safe_float_map(sub_20d, "Handstream") >= 0.25:
+        active.add("handstream")
+    if _safe_float_map(sub_20d, "Chordjacks") >= 0.25:
+        active.add("chordjack")
+    if _safe_float_map(ett_8d, "Stream") >= 22.0 and dominant_bpm >= 190.0:
+        active.add("speed")
+    if _safe_float_map(ett_8d, "Stamina") >= 20.0 and duration_sec >= 120.0:
+        active.add("stamina")
+    if _safe_float_map(core_6d, "Coordination") >= 0.25 and (
+        _safe_float_map(sub_20d, "Jumpstream") + _safe_float_map(sub_20d, "Handstream") < 0.30
+    ):
+        active.add("broken")
+    if _safe_float_map(sub_20d, "Minijacks") >= 0.15:
+        active.add("minijack")
+    if _safe_float_map(core_6d, "Chordstream") >= 0.25 and non_duple_frac >= 0.10:
+        active.add("polystream")
+
+    return [t for t in STYLE_TAGS if t in active]
+
+
+def _run_mma_batch_recursive(
+    items: list[dict[str, Any]],
+    *,
+    mma_dir: Path,
+    mma_bridge: Path,
+    work_dir: Path,
+    mma_workers: int,
+    depth: int = 0,
+) -> dict[str, dict[str, Any]]:
+    """Run analyze_batch.mjs with proportional timeout and binary-split fallback on error/timeout."""
+    if not items:
+        return {}
+
+    sub_dir = work_dir / f"run_{depth}_{len(items)}_{items[0]['osu_hash'][:8]}"
+    sub_dir.mkdir(parents=True, exist_ok=True)
+    in_jsonl = sub_dir / "in.jsonl"
+    out_jsonl = sub_dir / "out.jsonl"
+    timeout_sec = max(15.0, min(180.0, 15.0 + 0.35 * len(items)))
+
+    try:
+        with open(in_jsonl, "w", encoding="utf-8") as fh:
+            for it in items:
+                fh.write(json.dumps(it, ensure_ascii=False) + "\n")
+
+        cmd = [
+            "node",
+            str(mma_bridge),
+            "--mma-dir",
+            str(mma_dir),
+            "--input-jsonl",
+            str(in_jsonl),
+            "--output-jsonl",
+            str(out_jsonl),
+            "--workers",
+            str(max(1, min(mma_workers, len(items)))),
+        ]
+        failed = False
+        err_reason = ""
+        try:
+            proc = subprocess.run(cmd, capture_output=True, timeout=timeout_sec, check=False)
+            if proc.returncode != 0 or not out_jsonl.is_file():
+                failed = True
+                err_reason = f"mma_exit_{proc.returncode}"
+        except subprocess.TimeoutExpired:
+            failed = True
+            err_reason = "mma_timeout"
+        except OSError as exc:
+            failed = True
+            err_reason = f"mma_oserror_{exc}"
+
+        if not failed:
+            results: dict[str, dict[str, Any]] = {}
+            with open(out_jsonl, "r", encoding="utf-8") as fh:
+                for line in fh:
+                    s = line.strip()
+                    if not s:
+                        continue
+                    try:
+                        rec = json.loads(s)
+                    except json.JSONDecodeError:
+                        continue
+                    cid = str(rec.get("osu_hash") or "")
+                    if cid:
+                        results[cid] = rec
+            if len(results) == len(items):
+                return results
+            # Partial output -> fill missing items via binary split or single-item failure
+            missing = [it for it in items if str(it["osu_hash"]) not in results]
+            if len(items) == 1:
+                cid = str(items[0]["osu_hash"])
+                results[cid] = {"osu_hash": cid, "ok": False, "error": "mma_missing_output"}
+                return results
+            for m_it in missing:
+                results.update(
+                    _run_mma_batch_recursive(
+                        [m_it],
+                        mma_dir=mma_dir,
+                        mma_bridge=mma_bridge,
+                        work_dir=work_dir,
+                        mma_workers=1,
+                        depth=depth + 1,
+                    )
+                )
+            return results
+
+        if len(items) == 1:
+            cid = str(items[0]["osu_hash"])
+            return {cid: {"osu_hash": cid, "ok": False, "error": err_reason}}
+
+        mid = len(items) // 2
+        left = _run_mma_batch_recursive(
+            items[:mid],
+            mma_dir=mma_dir,
+            mma_bridge=mma_bridge,
+            work_dir=work_dir,
+            mma_workers=max(1, mma_workers // 2),
+            depth=depth + 1,
+        )
+        right = _run_mma_batch_recursive(
+            items[mid:],
+            mma_dir=mma_dir,
+            mma_bridge=mma_bridge,
+            work_dir=work_dir,
+            mma_workers=max(1, mma_workers // 2),
+            depth=depth + 1,
+        )
+        left.update(right)
+        return left
+    finally:
+        shutil.rmtree(sub_dir, ignore_errors=True)
+
+
+def _score_chart_worker(payload: dict[str, Any]) -> dict[str, Any]:
+    """Bounded worker computing Sunny 6-rate curve (od=8.0), 4-layer Vibro, Dan tier, mode & tags."""
+    # Lazy protocol imports (parent protocol/__init__.py pulls torch; bounded to max_workers=4!)
+    from liquid_mania.protocol.pattern_taxonomy_v3 import detect_vibro_4layer
+    from liquid_mania.protocol.schema import ManiaNote
+    from liquid_mania.protocol.sunny_rebirth import analyze_sunny_rebirth
+
+    cid = str(payload["chart_id"])
+    meta = payload["meta"]
+    raw_notes: list[LosslessNote] = payload["notes"]
+    tps: list[LosslessTimingPoint] = payload["tps"]
+    mma_rec: dict[str, Any] | None = payload["mma_rec"]
+    deco_ln_max_stub_frac = float(payload["deco_ln_max_stub_frac"])
+
+    # 1. Shared sanitize_notes_for_sunny -> pinned od=8.0 6-rate Sunny Rebirth curve
+    sanitized = sanitize_notes_for_sunny(
+        [(n.start_time_ms, n.end_time_ms, n.lane, n.is_ln) for n in raw_notes]
+    )
+    mania_notes = [
+        ManiaNote(lane=lane, start_time_ms=s, end_time_ms=e, is_ln=is_ln)
+        for s, e, lane, is_ln in sanitized
+    ]
+    sr_rates = [
+        float(
+            analyze_sunny_rebirth(
+                mania_notes,
+                keycount=4,
+                od=8.0,
+                speed_rate=rate,
+                with_interlude=False,
+            ).star_rating
+        )
+        for rate in SUNNY_RATE_ANCHORS
+    ]
+    sunny_sr = sr_rates[2]  # 1.00x
+
+    # 2. Unified _RedlineGrid geometry (DECO_LN / dominant_bpm / polystream)
+    grid = _RedlineGrid(tps)
+    ln_med_beats, ln_stub_frac, chart_mode_v4 = compute_ln_geometry_and_mode(
+        raw_notes,
+        grid,
+        deco_ln_max_stub_frac=deco_ln_max_stub_frac,
+    )
+    first_ms = min((n.start_time_ms for n in raw_notes), default=None)
+    last_ms = max((n.end_time_ms for n in raw_notes), default=None)
+    dom_bpm = grid.dominant_bpm(first_ms, last_ms, float(meta["duration_sec"]))
+    non_duple_frac = compute_non_duple_row_fraction(raw_notes, grid)
+
+    # 3. 4-layer Vibro clearing (ALWAYS invoked even when MMA ok==False so Layers 3–4 run!)
+    mma_ok = bool(mma_rec and mma_rec.get("ok"))
+    is_vibro, _ = detect_vibro_4layer(
+        title=str(meta["title"]),
+        version=str(meta["version"]),
+        creator=str(meta["creator"]),
+        mma_metrics=mma_rec if mma_ok else None,
+        notes=mania_notes,
+        keycount=4,
+    )
+
+    # 4. dan_tier: priority-outer dan_single Dan-Title override strictly precedes MMA!
+    override_tier = extract_dan_title_override(
+        str(meta["source_tier"]),
+        str(meta["title"]),
+        str(meta["version"]),
+    )
+    if override_tier is not None:
+        dan_tier: str | None = override_tier
+    elif mma_ok and mma_rec is not None:
+        dan_tier = discretize_rc_dan_numeric(mma_rec.get("rc_dan_numeric"))
+    else:
+        dan_tier = None
+
+    # 5. All 10 audio-free STYLE_TAGS
+    tags = derive_audio_free_style_tags(
+        source_tier=str(meta["source_tier"]),
+        duration_sec=float(meta["duration_sec"]),
+        dominant_bpm=dom_bpm,
+        non_duple_frac=non_duple_frac,
+        mma_rec=mma_rec,
+    )
+
+    return {
+        "chart_id": cid,
+        "sunny_sr": float(sunny_sr),
+        "sunny_sr_rates": [float(v) for v in sr_rates],
+        "dan_tier": dan_tier,
+        "is_vibro_spam": bool(is_vibro),
+        "ln_median_beats": float(ln_med_beats),
+        "ln_stub_frac_095": float(ln_stub_frac),
+        "chart_mode_v4": chart_mode_v4,
+        "tags": tags,
+        "_mma_ok": mma_ok,
+        "_mma_etterna_null": bool(mma_ok and mma_rec is not None and mma_rec.get("etterna_8d") is None),
+        "_ln_ratio": float(meta["ln_ratio"]),
+    }
+
+
+def _primary_style_for_ablation(tags: Sequence[str]) -> str:
+    tag_set = set(tags)
+    for st in ("tech", "chordjack", "handstream", "jumpstream", "stream"):
+        if st in tag_set:
+            return st
+    return "other"
+
+
+def _source_tier_group(source_tier: str) -> str:
+    if source_tier in ("dan_single", "tech_pack", "tournament"):
+        return source_tier
+    if source_tier in ("ranked", "loved", "approved", "qualified"):
+        return "ranked_loved"
+    return "unranked"
+
+
+def build_ablation_subset_2k(
+    charts_by_id: Mapping[str, Mapping[str, Any]],
+    sidecar_rows: Sequence[Mapping[str, Any]],
+    *,
+    subset_size: int = 2000,
+    seed: int = 42,
+) -> list[dict[str, Any]]:
+    """Build deterministic 1-row-per-cluster/song stratified ablation_subset_2k rows."""
+    # Filter eligible train RC/DECO_LN non-vibro charts with grouped_rows_1ms <= 8000
+    eligible_by_cluster: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for srow in sidecar_rows:
+        cid = str(srow["chart_id"])
+        meta = charts_by_id.get(cid)
+        if meta is None:
+            continue
+        if str(meta["split"]) != "train":
+            continue
+        if str(srow["chart_mode_v4"]) not in ("PURE_RC", "DECO_LN"):
+            continue
+        if bool(srow["is_vibro_spam"]):
+            continue
+        if int(meta["grouped_rows_1ms"]) > 8000:
+            continue
+        eligible_by_cluster[str(meta["cluster_id"])].append(
+            {
+                "chart_id": cid,
+                "audio_sha256": str(meta["audio_sha256"]),
+                "cluster_id": str(meta["cluster_id"]),
+                "source_tier": str(meta["source_tier"]),
+                "sunny_sr": float(srow["sunny_sr"]),
+                "primary_stratum": f"{_source_tier_group(str(meta['source_tier']))}:{_primary_style_for_ablation(srow['tags'])}",
+            }
+        )
+
+    def _rep_key(rec: dict[str, Any]) -> tuple[Any, ...]:
+        return (
+            _TIER_RANK.get(rec["source_tier"], len(SOURCE_TIER_PRIORITY)),
+            -round(rec["sunny_sr"], 6),
+            rec["chart_id"],
+        )
+
+    # 1 primary chart per cluster_id, and defensively 1 per unique audio_sha256
+    cluster_reps = [min(rows, key=_rep_key) for rows in eligible_by_cluster.values()]
+    by_audio: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for rep in cluster_reps:
+        by_audio[rep["audio_sha256"]].append(rep)
+    unique_reps = [min(rows, key=_rep_key) for rows in by_audio.values()]
+
+    n_avail = len(unique_reps)
+    target_n = min(max(0, int(subset_size)), n_avail)
+    if target_n == 0:
+        return []
+
+    by_stratum: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for rep in unique_reps:
+        by_stratum[rep["primary_stratum"]].append(rep)
+    for rows in by_stratum.values():
+        rows.sort(key=lambda r: r["chart_id"])
+
+    strata_keys = sorted(by_stratum.keys())
+    quotas: dict[str, int] = {}
+    remainders: list[tuple[float, str]] = []
+    allocated = 0
+    for sk in strata_keys:
+        exact = float(target_n) * float(len(by_stratum[sk])) / float(n_avail)
+        base = int(math.floor(exact))
+        quotas[sk] = base
+        allocated += base
+        remainders.append((-(exact - base), sk))
+
+    remainders.sort()
+    rem_slots = target_n - allocated
+    for _, sk in remainders:
+        if rem_slots <= 0:
+            break
+        if quotas[sk] < len(by_stratum[sk]):
+            quotas[sk] += 1
+            rem_slots -= 1
+
+    rng = random.Random(seed)
+    selected: list[dict[str, Any]] = []
+    for sk in strata_keys:
+        q = quotas[sk]
+        if q <= 0:
+            continue
+        chosen = rng.sample(by_stratum[sk], q) if q < len(by_stratum[sk]) else list(by_stratum[sk])
+        for rec in chosen:
+            selected.append(
+                {
+                    "chart_id": rec["chart_id"],
+                    "audio_sha256": rec["audio_sha256"],
+                    "cluster_id": rec["cluster_id"],
+                    "source_tier": rec["source_tier"],
+                    "primary_stratum": rec["primary_stratum"],
+                }
+            )
+
+    selected.sort(key=lambda r: r["chart_id"])
+    return selected
+
+
+def _iter_chart_events_batches(
+    canonical_dir: Path,
+    *,
+    batch_size: int = 1000,
+) -> Iterator[list[tuple[str, list[LosslessNote]]]]:
+    """Stream events_{split}.parquet in <=batch_size chart groups without loading full corpus."""
+    batch: list[tuple[str, list[LosslessNote]]] = []
+    for sp in SPLITS:
+        ev_path = canonical_dir / f"events_{sp}.parquet"
+        if not ev_path.is_file():
+            continue
+        pf = pq.ParquetFile(ev_path)
+        cur_cid: str | None = None
+        cur_notes: list[LosslessNote] = []
+
+        for rec_batch in pf.iter_batches(batch_size=131_072):
+            cids = rec_batch["chart_id"].to_pylist()
+            starts = rec_batch["start_time_ms"].to_pylist()
+            ends = rec_batch["end_time_ms"].to_pylist()
+            lanes = rec_batch["lane"].to_pylist()
+            is_lns = rec_batch["is_ln"].to_pylist()
+            hss = rec_batch["hitsound"].to_pylist()
+            nsets = rec_batch["normal_set"].to_pylist()
+            asets = rec_batch["addition_set"].to_pylist()
+            sidxs = rec_batch["sample_index"].to_pylist()
+            vols = rec_batch["volume"].to_pylist()
+            fnames = rec_batch["filename"].to_pylist()
+
+            for cid, st, et, ln, iln, hs, ns, as_, si, vol, fn in zip(
+                cids, starts, ends, lanes, is_lns, hss, nsets, asets, sidxs, vols, fnames
+            ):
+                if cid != cur_cid:
+                    if cur_cid is not None:
+                        batch.append((cur_cid, cur_notes))
+                        if len(batch) >= batch_size:
+                            yield batch
+                            batch = []
+                    cur_cid = cid
+                    cur_notes = []
+                cur_notes.append(
+                    LosslessNote(
+                        start_time_ms=float(st),
+                        end_time_ms=float(et),
+                        lane=int(ln),
+                        is_ln=bool(iln),
+                        hitsound=int(hs),
+                        normal_set=int(ns),
+                        addition_set=int(as_),
+                        sample_index=int(si),
+                        volume=int(vol),
+                        filename=str(fn) if fn is not None else None,
+                    )
+                )
+
+        if cur_cid is not None:
+            batch.append((cur_cid, cur_notes))
+            if len(batch) >= batch_size:
+                yield batch
+                batch = []
+
+    if batch:
+        yield batch
+
+
+def _write_table_atomic(table: pa.Table, out_path: Path) -> None:
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = out_path.with_suffix(out_path.suffix + ".tmp")
+    pq.write_table(table, tmp_path, compression="zstd")
+    os.replace(tmp_path, out_path)
+
+
+def _compute_stub_frac_histogram(results: Sequence[Mapping[str, Any]]) -> dict[str, int]:
+    labels = [
+        f"[{_STUB_HIST_EDGES[i]:.2f},{_STUB_HIST_EDGES[i + 1]:.2f})"
+        for i in range(len(_STUB_HIST_EDGES) - 1)
+    ]
+    hist = {lbl: 0 for lbl in labels}
+    for r in results:
+        if float(r["_ln_ratio"]) <= 0.0:
+            continue
+        val = float(r["ln_stub_frac_095"])
+        for i in range(len(_STUB_HIST_EDGES) - 1):
+            if _STUB_HIST_EDGES[i] <= val < _STUB_HIST_EDGES[i + 1]:
+                hist[labels[i]] += 1
+                break
+    return hist
+
+
+def build_sidecar_v4(
+    *,
+    canonical_dir: Path,
+    mma_dir: Path = Path(r"E:\liquid_mania_v4\_deps\osumania_map_analyser"),
+    mma_bridge: Path = _DEFAULT_MMA_BRIDGE,
+    deco_ln_max_stub_frac: float = 0.20,
+    ablation_subset_size: int = 2000,
+    workers: int = 4,
+    mma_workers: int | None = None,
+    batch_size: int = 1000,
+    seed: int = 42,
+    scratch_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Compute audio-free sidecar_v4.parquet, sidecar_report.json, and ablation_subset_2k.parquet."""
+    canonical_dir = Path(canonical_dir)
+    mma_dir = Path(mma_dir)
+    mma_bridge = Path(mma_bridge)
+    eff_scratch = Path(scratch_dir) if scratch_dir is not None else (canonical_dir / "_tmp")
+    eff_mma_workers = int(mma_workers) if mma_workers is not None else min(8, max(2, int(workers) * 2))
+    eff_batch_size = max(1, min(1000, int(batch_size)))
+
+    old_tmp = {k: os.environ.get(k) for k in ("TMP", "TEMP", "TMPDIR")}
+    old_tempdir = tempfile.tempdir
+
+    try:
+        if os.name == "nt" or scratch_dir is not None:
+            eff_scratch.mkdir(parents=True, exist_ok=True)
+            s_dir = str(eff_scratch)
+            os.environ["TMP"] = s_dir
+            os.environ["TEMP"] = s_dir
+            os.environ["TMPDIR"] = s_dir
+            tempfile.tempdir = s_dir
+        else:
+            eff_scratch.mkdir(parents=True, exist_ok=True)
+
+        # Load charts.parquet metadata and timing_points.parquet
+        charts_tbl = pq.read_table(canonical_dir / "charts.parquet")
+        charts_by_id: dict[str, dict[str, Any]] = {}
+        for row in charts_tbl.to_pylist():
+            charts_by_id[str(row["chart_id"])] = row
+
+        tps_tbl = pq.read_table(canonical_dir / "timing_points.parquet")
+        tps_by_id: dict[str, list[LosslessTimingPoint]] = defaultdict(list)
+        for row in tps_tbl.to_pylist():
+            tps_by_id[str(row["chart_id"])].append(
+                LosslessTimingPoint(
+                    tp_order=int(row["tp_order"]),
+                    time_ms=float(row["time_ms"]),
+                    beat_length_ms=float(row["beat_length_ms"]),
+                    meter=int(row["meter"]),
+                    sample_set=int(row["sample_set"]),
+                    sample_index=int(row["sample_index"]),
+                    volume=int(row["volume"]),
+                    uninherited=bool(row["uninherited"]),
+                    effects=int(row["effects"]),
+                )
+            )
+
+        all_results: list[dict[str, Any]] = []
+        seen_cids: set[str] = set()
+        t_start = time.perf_counter()
+        total_charts = len(charts_by_id)
+
+        def _process_batch(
+            chart_batch: list[tuple[str, list[LosslessNote]]],
+            pool: ProcessPoolExecutor | None,
+        ) -> None:
+            mma_dir_batch = eff_scratch / "mma_batch"
+            shutil.rmtree(mma_dir_batch, ignore_errors=True)
+            mma_dir_batch.mkdir(parents=True, exist_ok=True)
+            try:
+                mma_items: list[dict[str, Any]] = []
+                batch_meta_notes: list[tuple[str, dict[str, Any], list[LosslessNote], list[LosslessTimingPoint]]] = []
+
+                for cid, notes in chart_batch:
+                    meta = charts_by_id.get(cid)
+                    if meta is None:
+                        continue
+                    seen_cids.add(cid)
+                    tps = tps_by_id.get(cid, [])
+                    chart_obj = LosslessOsuChart(
+                        title=str(meta["title"]),
+                        title_unicode=str(meta["title_unicode"]),
+                        artist=str(meta["artist"]),
+                        artist_unicode=str(meta["artist_unicode"]),
+                        creator=str(meta["creator"]),
+                        version=str(meta["version"]),
+                        tags="",
+                        beatmap_id=meta["beatmap_id"],
+                        beatmapset_id=meta["beatmapset_id"],
+                        audio_filename=str(meta["audio_filename"]),
+                        preview_time_ms=int(meta["preview_time_ms"]),
+                        general_sample_set=str(meta["general_sample_set"]),
+                        overall_difficulty=float(meta["overall_difficulty"]),
+                        hp_drain_rate=float(meta["hp_drain_rate"]),
+                        keycount=4,
+                        timing_points=tuple(tps),
+                        notes=tuple(notes),
+                    )
+                    osu_path = mma_dir_batch / f"{cid}.osu"
+                    osu_path.write_text(serialize_osu_lossless(chart_obj, include_green_sv=True), encoding="utf-8")
+                    mma_items.append(
+                        {
+                            "beatmap_id": str(meta["beatmap_id"] or ""),
+                            "osu_hash": cid,
+                            "osu_path": str(osu_path),
+                            "title": str(meta["title"]),
+                            "version": str(meta["version"]),
+                        }
+                    )
+                    batch_meta_notes.append((cid, meta, notes, tps))
+
+                mma_results = _run_mma_batch_recursive(
+                    mma_items,
+                    mma_dir=mma_dir,
+                    mma_bridge=mma_bridge,
+                    work_dir=mma_dir_batch,
+                    mma_workers=eff_mma_workers,
+                )
+
+                payloads = [
+                    {
+                        "chart_id": cid,
+                        "meta": meta,
+                        "notes": notes,
+                        "tps": tps,
+                        "mma_rec": mma_results.get(cid),
+                        "deco_ln_max_stub_frac": deco_ln_max_stub_frac,
+                    }
+                    for cid, meta, notes, tps in batch_meta_notes
+                ]
+
+                if pool is not None and len(payloads) >= 16:
+                    scored = list(pool.map(_score_chart_worker, payloads, chunksize=8))
+                else:
+                    scored = [_score_chart_worker(p) for p in payloads]
+                all_results.extend(scored)
+            finally:
+                shutil.rmtree(mma_dir_batch, ignore_errors=True)
+
+        use_pool = int(workers) > 1 and total_charts >= 32
+        if use_pool:
+            with ProcessPoolExecutor(max_workers=int(workers)) as pool:
+                for chart_batch in _iter_chart_events_batches(canonical_dir, batch_size=eff_batch_size):
+                    _process_batch(chart_batch, pool)
+                    print(
+                        f"[build_sidecar] Processed {len(all_results)}/{total_charts} charts in {time.perf_counter() - t_start:.1f}s",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+        else:
+            for chart_batch in _iter_chart_events_batches(canonical_dir, batch_size=eff_batch_size):
+                _process_batch(chart_batch, None)
+
+        # Handle any degenerate 0-note charts present in charts.parquet (defensive)
+        missing_cids = [cid for cid in sorted(charts_by_id.keys()) if cid not in seen_cids]
+        if missing_cids:
+            _process_batch([(cid, []) for cid in missing_cids], None)
+
+        all_results.sort(key=lambda r: str(r["chart_id"]))
+
+        # Write sidecar_v4.parquet atomically
+        sidecar_clean = [
+            {
+                "chart_id": r["chart_id"],
+                "sunny_sr": r["sunny_sr"],
+                "sunny_sr_rates": r["sunny_sr_rates"],
+                "dan_tier": r["dan_tier"],
+                "is_vibro_spam": r["is_vibro_spam"],
+                "ln_median_beats": r["ln_median_beats"],
+                "ln_stub_frac_095": r["ln_stub_frac_095"],
+                "chart_mode_v4": r["chart_mode_v4"],
+                "tags": r["tags"],
+            }
+            for r in all_results
+        ]
+        _write_table_atomic(
+            pa.Table.from_pylist(sidecar_clean, schema=sidecar_pa_schema()),
+            canonical_dir / "sidecar_v4.parquet",
+        )
+
+        # Build and write ablation_subset_2k.parquet atomically
+        ablation_rows = build_ablation_subset_2k(
+            charts_by_id,
+            sidecar_clean,
+            subset_size=ablation_subset_size,
+            seed=seed,
+        )
+        _write_table_atomic(
+            pa.Table.from_pylist(ablation_rows, schema=ablation_subset_pa_schema()),
+            canonical_dir / "ablation_subset_2k.parquet",
+        )
+
+        # Build sidecar_report.json
+        counts_by_mode = Counter(str(r["chart_mode_v4"]) for r in all_results)
+        counts_by_dan = Counter(str(r["dan_tier"]) for r in all_results if r["dan_tier"] is not None)
+        counts_by_tag: Counter[str] = Counter()
+        for r in all_results:
+            for t in r["tags"]:
+                counts_by_tag[str(t)] += 1
+
+        report = {
+            "total_charts": len(all_results),
+            "mma_ok_count": sum(1 for r in all_results if r["_mma_ok"]),
+            "mma_error_count": sum(1 for r in all_results if not r["_mma_ok"]),
+            "mma_etterna_null_count": sum(1 for r in all_results if r["_mma_etterna_null"]),
+            "vibro_spam_count": sum(1 for r in all_results if r["is_vibro_spam"]),
+            "counts_by_chart_mode": dict(sorted(counts_by_mode.items())),
+            "counts_by_dan_tier": dict(sorted(counts_by_dan.items())),
+            "counts_by_tag": dict(sorted(counts_by_tag.items())),
+            "ablation_subset_count": len(ablation_rows),
+            "stub_frac_histogram": _compute_stub_frac_histogram(all_results),
+        }
+        rep_tmp = canonical_dir / "sidecar_report.json.tmp"
+        rep_tmp.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+        os.replace(rep_tmp, canonical_dir / "sidecar_report.json")
+        return report
+    finally:
+        for k, prev_v in old_tmp.items():
+            if prev_v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = prev_v
+        tempfile.tempdir = old_tempdir
+        shutil.rmtree(eff_scratch, ignore_errors=True)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Build audio-free Sidecar v4 and ablation_subset_2k.parquet.")
+    parser.add_argument("--canonical-dir", type=Path, required=True)
+    parser.add_argument(
+        "--mma-dir",
+        type=Path,
+        default=Path(r"E:\liquid_mania_v4\_deps\osumania_map_analyser"),
+    )
+    parser.add_argument("--mma-bridge", type=Path, default=_DEFAULT_MMA_BRIDGE)
+    parser.add_argument("--deco-ln-max-stub-frac", type=float, default=0.20)
+    parser.add_argument("--ablation-subset-size", type=int, default=2000)
+    parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument("--mma-workers", type=int, default=None)
+    parser.add_argument("--batch-size", type=int, default=1000)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--scratch-dir", type=Path, default=None)
+    args = parser.parse_args(argv)
+
+    rep = build_sidecar_v4(
+        canonical_dir=args.canonical_dir,
+        mma_dir=args.mma_dir,
+        mma_bridge=args.mma_bridge,
+        deco_ln_max_stub_frac=args.deco_ln_max_stub_frac,
+        ablation_subset_size=args.ablation_subset_size,
+        workers=args.workers,
+        mma_workers=args.mma_workers,
+        batch_size=args.batch_size,
+        seed=args.seed,
+        scratch_dir=args.scratch_dir,
+    )
+    print(json.dumps(rep, indent=2, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
