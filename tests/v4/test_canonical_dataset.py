@@ -1670,7 +1670,7 @@ def test_pack_webdataset_mix_opus_alignment_resume_and_demucs(
     ]
     pq.write_table(pa.Table.from_pylist(sidecar_rows, schema=sidecar_pa_schema()), can_dir / "sidecar_v4.parquet")
 
-    # 2. Pack stereo 112k Opus mix shards via CLI main() (tiny max_shard_mb forces 1 song per shard!)
+    # 2. Pack stereo 112k Opus mix shards via CLI main() with parallel workers (tiny max_shard_mb -> 1 song/shard!)
     rc = pw.main(
         [
             "--mode", "mix",
@@ -1678,6 +1678,7 @@ def test_pack_webdataset_mix_opus_alignment_resume_and_demucs(
             "--out-dir", str(mix_dir),
             "--bitrate", "112k",
             "--max-shard-mb", "0.001",
+            "--workers", "2",
             "--temp-dir", str(tmp_path / "pw_tmp"),
         ]
     )

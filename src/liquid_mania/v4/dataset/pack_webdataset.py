@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 import io
 import json
 import os
@@ -219,6 +220,7 @@ def pack_mix_webdataset(
     out_dir: Path,
     bitrate: str = "112k",
     max_shard_mb: float = 512.0,
+    workers: int = 1,
 ) -> dict[str, Any]:
     """Pack genuine stereo 48 kHz Opus mix shards with per-shard atomic resume & PAX-safe audio_index."""
     canonical_dir = Path(canonical_dir)
@@ -278,27 +280,43 @@ def pack_mix_webdataset(
     next_shard_idx = max_shard_idx + 1
     max_shard_bytes = max(1, int(float(max_shard_mb) * 1024 * 1024))
     codec = f"opus_{bitrate}_stereo_48k"
+    eff_workers = max(1, int(workers))
 
-    cur_members: list[tuple[str, bytes]] = []
+    # Stream directly to shard_XXXX.tar.tmp on disk (zero 512 MB RAM buffer!)
+    cur_tf: tarfile.TarFile | None = None
+    cur_sname: str = ""
+    cur_tmp_path: Path | None = None
     cur_shas: list[str] = []
     cur_bytes = 0
     shards_written = 0
     songs_packed_now = 0
     t0 = time.perf_counter()
 
+    def _open_new_shard() -> None:
+        nonlocal cur_tf, cur_sname, cur_tmp_path
+        cur_sname = f"shard_{next_shard_idx:04d}.tar"
+        cur_tmp_path = out_dir / f"{cur_sname}.tmp"
+        cur_tf = tarfile.open(cur_tmp_path, "w", format=tarfile.PAX_FORMAT)
+
     def _flush_shard() -> None:
-        nonlocal next_shard_idx, cur_bytes, shards_written
-        if not cur_members:
+        nonlocal cur_tf, cur_sname, cur_tmp_path, next_shard_idx, cur_bytes, shards_written
+        if cur_tf is None or not cur_shas or cur_tmp_path is None:
             return
-        sname = f"shard_{next_shard_idx:04d}.tar"
-        offsets = _finalize_pax_shard(out_dir, sname, cur_members)
+        cur_tf.close()
+        cur_tf = None
+        offsets: dict[str, tuple[int, int]] = {}
+        with tarfile.open(cur_tmp_path, "r") as rtf:
+            for info in rtf.getmembers():
+                offsets[info.name] = (int(info.offset_data), int(info.size))
+        os.replace(cur_tmp_path, out_dir / cur_sname)
+        cur_tmp_path = None
         for sha_m in cur_shas:
             mname = f"{sha_m}.opus"
             off, sz = offsets[mname]
             existing_rows.append(
                 {
                     "audio_sha256": sha_m,
-                    "shard_name": sname,
+                    "shard_name": cur_sname,
                     "offset_bytes": off,
                     "size_bytes": sz,
                     "codec": codec,
@@ -306,28 +324,60 @@ def pack_mix_webdataset(
             )
         existing_rows.sort(key=lambda r: str(r["audio_sha256"]))
         _write_table_atomic(pa.Table.from_pylist(existing_rows, schema=audio_index_pa_schema()), idx_path)
-        cur_members.clear()
         cur_shas.clear()
         cur_bytes = 0
         next_shard_idx += 1
         shards_written += 1
 
-    for sha in todo_shas:
-        opus_bytes = _encode_file_stereo_opus_48k(song_paths[sha], bitrate=bitrate)
-        if cur_members and (cur_bytes + len(opus_bytes) > max_shard_bytes):
+    def _consume_encoded(sha: str, opus_bytes: bytes) -> None:
+        nonlocal cur_bytes, songs_packed_now
+        if cur_shas and (cur_bytes + len(opus_bytes) > max_shard_bytes):
             _flush_shard()
-        cur_members.append((f"{sha}.opus", opus_bytes))
+        if cur_tf is None:
+            _open_new_shard()
+        assert cur_tf is not None
+        ti = tarfile.TarInfo(name=f"{sha}.opus")
+        ti.size = len(opus_bytes)
+        cur_tf.addfile(ti, io.BytesIO(opus_bytes))
         cur_shas.append(sha)
         cur_bytes += len(opus_bytes)
         songs_packed_now += 1
         if len(todo_shas) >= 100 and (songs_packed_now % 250 == 0 or songs_packed_now == len(todo_shas)):
+            elapsed = max(time.perf_counter() - t0, 1e-6)
+            rate = songs_packed_now / elapsed
+            eta_min = (len(todo_shas) - songs_packed_now) / max(rate, 1e-6) / 60.0
             print(
-                f"[pack_webdataset:mix] Encoded {songs_packed_now}/{len(todo_shas)} songs in {time.perf_counter() - t0:.1f}s",
+                f"[pack_webdataset:mix] Encoded {songs_packed_now}/{len(todo_shas)} songs "
+                f"({shards_written} shards flushed, {rate:.1f} songs/s, ETA {eta_min:.1f}m) in {elapsed:.1f}s",
                 file=sys.stderr,
                 flush=True,
             )
 
-    _flush_shard()
+    try:
+        if eff_workers == 1 or len(todo_shas) <= 1:
+            for sha in todo_shas:
+                _consume_encoded(sha, _encode_file_stereo_opus_48k(song_paths[sha], bitrate=bitrate))
+        else:
+            # Bounded chunked ThreadPoolExecutor consumed in exact sorted todo_shas order (100% deterministic!)
+            chunk_sz = max(eff_workers * 4, 32)
+            with ThreadPoolExecutor(max_workers=eff_workers) as pool:
+                for start in range(0, len(todo_shas), chunk_sz):
+                    batch = todo_shas[start : start + chunk_sz]
+                    futs = [
+                        pool.submit(_encode_file_stereo_opus_48k, song_paths[sha], bitrate=bitrate)
+                        for sha in batch
+                    ]
+                    for sha, fut in zip(batch, futs):
+                        _consume_encoded(sha, fut.result())
+        _flush_shard()
+    finally:
+        if cur_tf is not None:
+            try:
+                cur_tf.close()
+            except Exception:
+                pass
+        if cur_tmp_path is not None and cur_tmp_path.exists():
+            cur_tmp_path.unlink(missing_ok=True)
     if (len(existing_rows) != prev_row_count) or (not idx_path.is_file()):
         existing_rows.sort(key=lambda r: str(r["audio_sha256"]))
         _write_table_atomic(pa.Table.from_pylist(existing_rows, schema=audio_index_pa_schema()), idx_path)
@@ -543,6 +593,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--device", type=str, default="auto")
     parser.add_argument("--bitrate", type=str, default=None)
     parser.add_argument("--max-shard-mb", type=float, default=512.0)
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=min(16, max(2, (os.cpu_count() or 4) // 2)),
+        help="Parallel ffmpeg workers for --mode mix (deterministic sorted order)",
+    )
     parser.add_argument("--temp-dir", type=Path, default=None)
     args = parser.parse_args(argv)
 
@@ -570,6 +626,7 @@ def main(argv: list[str] | None = None) -> int:
                 out_dir=args.out_dir,
                 bitrate=args.bitrate or "112k",
                 max_shard_mb=args.max_shard_mb,
+                workers=args.workers,
             )
         else:
             rep = pack_demucs_webdataset(
