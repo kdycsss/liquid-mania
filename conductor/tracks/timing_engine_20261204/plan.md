@@ -20,13 +20,13 @@
 
 ---
 
-## Phase 2: Sample-Rate-Invariant 4-Band Parseval Flux (`flux.py`)
+## Phase 2: Sample-Rate-Invariant 4-Band Parseval Flux (`flux.py`) [checkpoint: 4ba9717]
 
-- [ ] Task: Implement `FLUX_BANDS_HZ`, `compute_4band_log_features_from_power`, and chunked 5 ms STFT (`src/liquid_mania/v4/timing/flux.py`) via TDD
-  - [ ] Red: Write failing flux unit tests in `tests/v4/test_timing_engine.py` (Parseval invariance across `48 kHz`/`44.1 kHz`/`22.05 kHz` and `win=1024` vs `n_fft=2048`, chunk-boundary carry equivalence vs full-track pass, `T == 0` empty handling, multi-sub-hop click-train `< 1.0 ms` mean peak alignment, `3.5 s` linear-energy `macro_rms_db`, and pure `440 Hz` sine ripple rejection below `0.05`)
-  - [ ] Green: Implement `src/liquid_mania/v4/timing/flux.py` (`win_ms=20.0`, `hop_ms=5.0`, `center=False`, `np.hanning(win)`, unwindowed `norm_frame_rms`, `macro_rms_db`, `+0.72 * win` timestamp shift) until all flux tests pass
-  - [ ] Refactor & verify memory/determinism, commit code + attach Git Note + record commit SHA
-- [ ] Task: Phase Verification & Checkpoint (Refer to workflow.md)
+- [x] Task: Implement `FLUX_BANDS_HZ`, `compute_4band_log_features_from_power`, and chunked 5 ms STFT (`src/liquid_mania/v4/timing/flux.py`) via TDD `4ba9717`
+  - [x] Red: Write failing flux unit tests in `tests/v4/test_timing_engine.py` (Parseval invariance across `48 kHz`/`44.1 kHz`/`22.05 kHz` and `win=1024` vs `n_fft=2048`, chunk-boundary carry equivalence vs full-track pass, `T == 0` empty handling, multi-sub-hop click-train `< 1.0 ms` mean peak alignment, `3.5 s` linear-energy `macro_rms_db`, and pure `440 Hz` sine ripple rejection below `0.05`)
+  - [x] Green: Implement `src/liquid_mania/v4/timing/flux.py` (`win_ms=20.0`, `hop_ms=5.0`, `center=False`, `np.hanning(win)`, unwindowed `norm_frame_rms`, `macro_rms_db`, `+0.72 * win` timestamp shift) until all flux tests pass
+  - [x] Refactor & verify memory/determinism, commit code + attach Git Note + record commit SHA
+- [x] Task: Phase Verification & Checkpoint (Refer to workflow.md)
 
 ---
 
