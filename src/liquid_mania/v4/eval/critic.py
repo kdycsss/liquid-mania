@@ -2089,8 +2089,14 @@ def train_craft_critic(
         f"critic_dev={len(dev_entries)}, buckets={len(buckets)}, steps={total_steps}, pairs/step={n_pairs}"
     )
 
-    eval_bsz = min(batch_size, 8) if device.type == "cuda" else batch_size
-    vram_cap_bytes = 4_500_000_000
+    total_vram = (
+        int(torch.cuda.get_device_properties(device).total_memory)
+        if device.type == "cuda"
+        else 0
+    )
+    is_datacenter_gpu = device.type == "cuda" and total_vram >= 24_000_000_000
+    eval_bsz = batch_size if is_datacenter_gpu else (min(batch_size, 8) if device.type == "cuda" else batch_size)
+    vram_cap_bytes = int(total_vram * 0.80) if is_datacenter_gpu else 4_500_000_000
 
     with ThreadPoolExecutor(max_workers=1) as prefetch_pool:
         next_fut = prefetch_pool.submit(_build_step_batch_cpu) if total_steps > 0 else None
@@ -2113,9 +2119,9 @@ def train_craft_critic(
 
             optimizer.zero_grad(set_to_none=True)
 
-            # Exact-gradient microbatching on long sequences (T > 20480) locks peak VRAM <= 3.0 GB on CUDA
+            # Exact-gradient microbatching on long sequences (T > 20480) on <=16GB GPUs locks peak VRAM <= 3.0 GB
             t_cur = int(x_c.shape[1])
-            if device.type == "cuda" and t_cur > 20_480 and n_pairs >= 2:
+            if device.type == "cuda" and not is_datacenter_gpu and t_cur > 20_480 and n_pairs >= 2:
                 mid_p = n_pairs // 2
                 pair_slices = ((0, mid_p), (mid_p, n_pairs))
             else:
