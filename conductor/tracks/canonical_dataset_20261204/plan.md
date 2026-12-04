@@ -16,20 +16,20 @@
 
 ---
 
-## Phase 2: Two-Pass Streaming Canonical Builder, `AudioLoader` & Local Corpus Materialization
+## Phase 2: Two-Pass Streaming Canonical Builder, `AudioLoader` & Local Corpus Materialization [checkpoint: a557689]
 
-- [~] Task: Implement `build_canonical.py`, `audio_loader.py`, and `dataset/__init__.py` via TDD
-  - [ ] Red: Write failing Group 2 (AI quarantine, `.osz` Zip Slip + `200 MB`/`2 GB` caps, `bl >= 30.0 ms` redline filter, global `(chart_id, tp_order)` sort, `--dry-run` `--scratch-dir` zero persistent writes) and Group 5 `AudioLoader` tests (`48 kHz` mono & `44.1 kHz` stereo decode, `max_duration_sec` cap, `canonical_dir=None` webdataset mode, 4-stem `has_demucs()`, `separate_stereo_44k1_to_4stems_48k` `HF_HOME`/`HF_HUB_CACHE`/`TORCH_HOME` redirection, `model.sources.index(stem)` reordering, AST + runtime import isolation)
-  - [ ] Green: Implement `src/liquid_mania/v4/dataset/build_canonical.py`, `audio_loader.py`, and `src/liquid_mania/v4/dataset/__init__.py`
-  - [ ] Stage `LazerIndex.exe` & MMA deps into `E:\liquid_mania_v4\`, run `--dry-run` audit to verify/freeze all ~35 curated holdout entries in `configs/v4/benchmark_holdout.yaml`, execute real `E:\liquid_mania_v4\canonical\` build, and pass Group 6 (100 random real `.osu` round-trip)
-  - [ ] Commit code + frozen holdout manifest + attach Git Note + record commit SHA
-- [ ] Task: Phase Verification & Checkpoint (Refer to workflow.md)
+- [x] Task: Implement `build_canonical.py`, `audio_loader.py`, and `dataset/__init__.py` via TDD `a557689`
+  - [x] Red: Write failing Group 2 (AI quarantine, `.osz` Zip Slip + `200 MB`/`2 GB` caps, `bl >= 30.0 ms` redline filter, global `(chart_id, tp_order)` sort, `--dry-run` `--scratch-dir` zero persistent writes) and Group 5 `AudioLoader` tests (`48 kHz` mono & `44.1 kHz` stereo decode, `max_duration_sec` cap, `canonical_dir=None` webdataset mode, 4-stem `has_demucs()`, `separate_stereo_44k1_to_4stems_48k` `HF_HOME`/`HF_HUB_CACHE`/`TORCH_HOME` redirection, `model.sources.index(stem)` reordering, AST + runtime import isolation)
+  - [x] Green: Implement `src/liquid_mania/v4/dataset/build_canonical.py`, `audio_loader.py`, and `src/liquid_mania/v4/dataset/__init__.py`
+  - [x] Stage `LazerIndex.exe` & MMA deps into `E:\liquid_mania_v4\`, run `--dry-run` audit to verify/freeze all ~35 curated holdout entries in `configs/v4/benchmark_holdout.yaml`, execute real `E:\liquid_mania_v4\canonical\` build, and pass Group 6 (100 random real `.osu` round-trip)
+  - [x] Commit code + frozen holdout manifest + attach Git Note + record commit SHA
+- [x] Task: Phase Verification & Checkpoint (Refer to workflow.md)
 
 ---
 
 ## Phase 3: Audio-Free Sidecar v4 & `ablation_subset_2k.parquet` (`build_sidecar.py`)
 
-- [ ] Task: Implement `src/liquid_mania/v4/dataset/build_sidecar.py` via TDD and build real `sidecar_v4.parquet`
+- [~] Task: Implement `src/liquid_mania/v4/dataset/build_sidecar.py` via TDD and build real `sidecar_v4.parquet`
   - [ ] Red: Write failing Group 4 tests (`od=8.0` 6-rate Sunny curve, half-up `rc_dan_numeric`, priority-outer `dan_single` Dan-Title override excluding `"1st Song"`/`"2025"`, MMA `ok: false` & `TimeoutExpired` binary-split fallback, `etterna_8d: null`, unified `_RedlineGrid` `bl >= 30.0 ms` for `ln_median_beats`/`ln_stub_frac_095`/`chart_mode_v4`/`dominant_bpm`/`"polystream"`, all 10 `STYLE_TAGS`, and 1-row-per-cluster stratified `ablation_subset_2k.parquet`)
   - [ ] Green: Implement `src/liquid_mania/v4/dataset/build_sidecar.py` and pass all Group 4 tests
   - [ ] Run `build_sidecar` against `E:\liquid_mania_v4\canonical` (`--workers 4 --seed 42`) and verify `< 15 min` runtime & `sidecar_report.json`

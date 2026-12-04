@@ -44,9 +44,9 @@
 
 > **Prerequisite**: Run after `canonical_dataset_20261204` Phase 2 materializes `E:\liquid_mania_v4\canonical\`.
 
-- [ ] Task: Implement `scripts/benchmark_timing_v4.py` via TDD and run real 50-song `val` benchmark
-  - [ ] Red: Write failing tests covering `--split benchmark_holdout` `ValueError`, `max_bpm - min_bpm <= 0.01` & phase delta `<= 5.0 ms` constant-BPM filtering, `macro_rms_db > -30.0` active-beat circular phase error, `null` empty exact-BPM metrics, and `false_variable_bpm_rate` JSON schema
-  - [ ] Green: Implement `scripts/benchmark_timing_v4.py` using `AudioLoader(mode="local_ref")` and verify all benchmark tests pass
+- [~] Task: Implement `scripts/benchmark_timing_v4.py` via TDD and run real 50-song `val` benchmark
+  - [x] Red: Write failing tests covering `--split benchmark_holdout` `ValueError`, `max_bpm - min_bpm <= 0.01` & phase delta `<= 5.0 ms` constant-BPM filtering, `macro_rms_db > -30.0` active-beat circular phase error, `null` empty exact-BPM metrics, and `false_variable_bpm_rate` JSON schema
+  - [x] Green: Implement `scripts/benchmark_timing_v4.py` using `AudioLoader(mode="local_ref")` and verify all benchmark tests pass
   - [ ] Execute 50-song `val` benchmark to `E:\liquid_mania_v4\reports\timing_val_benchmark.json` and verify Success Criterion #2 (`>= 92%` exact BPM, `>= 96%` octave-aligned, median `<= 5.0 ms`, P90 `<= 12.0 ms`, `p95_latency_sec < 1.0 s`)
   - [ ] Commit code + attach Git Note + record commit SHA
 - [ ] Task: Phase Verification & Checkpoint (Refer to workflow.md)
