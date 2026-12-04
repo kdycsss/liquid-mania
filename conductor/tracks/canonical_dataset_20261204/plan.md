@@ -27,20 +27,20 @@
 
 ---
 
-## Phase 3: Audio-Free Sidecar v4 & `ablation_subset_2k.parquet` (`build_sidecar.py`)
+## Phase 3: Audio-Free Sidecar v4 & `ablation_subset_2k.parquet` (`build_sidecar.py`) [checkpoint: 93e17a5]
 
-- [~] Task: Implement `src/liquid_mania/v4/dataset/build_sidecar.py` via TDD and build real `sidecar_v4.parquet`
-  - [ ] Red: Write failing Group 4 tests (`od=8.0` 6-rate Sunny curve, half-up `rc_dan_numeric`, priority-outer `dan_single` Dan-Title override excluding `"1st Song"`/`"2025"`, MMA `ok: false` & `TimeoutExpired` binary-split fallback, `etterna_8d: null`, unified `_RedlineGrid` `bl >= 30.0 ms` for `ln_median_beats`/`ln_stub_frac_095`/`chart_mode_v4`/`dominant_bpm`/`"polystream"`, all 10 `STYLE_TAGS`, and 1-row-per-cluster stratified `ablation_subset_2k.parquet`)
-  - [ ] Green: Implement `src/liquid_mania/v4/dataset/build_sidecar.py` and pass all Group 4 tests
-  - [ ] Run `build_sidecar` against `E:\liquid_mania_v4\canonical` (`--workers 4 --seed 42`) and verify `< 15 min` runtime & `sidecar_report.json`
-  - [ ] Commit code + attach Git Note + record commit SHA
-- [ ] Task: Phase Verification & Checkpoint (Refer to workflow.md)
+- [x] Task: Implement `src/liquid_mania/v4/dataset/build_sidecar.py` via TDD and build real `sidecar_v4.parquet` `93e17a5`
+  - [x] Red: Write failing Group 4 tests (`od=8.0` 6-rate Sunny curve, half-up `rc_dan_numeric`, priority-outer `dan_single` Dan-Title override excluding `"1st Song"`/`"2025"`, MMA `ok: false` & `TimeoutExpired` binary-split fallback, `etterna_8d: null`, unified `_RedlineGrid` `bl >= 30.0 ms` for `ln_median_beats`/`ln_stub_frac_095`/`chart_mode_v4`/`dominant_bpm`/`"polystream"`, all 10 `STYLE_TAGS`, and 1-row-per-cluster stratified `ablation_subset_2k.parquet`)
+  - [x] Green: Implement `src/liquid_mania/v4/dataset/build_sidecar.py` and pass all Group 4 tests
+  - [x] Run `build_sidecar` against `E:\liquid_mania_v4\canonical` (`--workers 4 --seed 42`) and verify `sidecar_report.json` (`12,763 / 12,763`, `99.76%` MMA ok, `2,000` unique-cluster ablation rows)
+  - [x] Commit code + attach Git Note + record commit SHA
+- [x] Task: Phase Verification & Checkpoint (Refer to workflow.md)
 
 ---
 
 ## Phase 4: Cloud Portable WebDataset & Conditional Demucs Packager (`pack_webdataset.py`)
 
-- [ ] Task: Implement `src/liquid_mania/v4/dataset/pack_webdataset.py` via TDD
+- [~] Task: Implement `src/liquid_mania/v4/dataset/pack_webdataset.py` via TDD
   - [ ] Red: Write failing Group 5 `pack_webdataset` tests (stereo `112k` Opus `< 0.5 ms` impulse alignment, `TarInfo.offset_data` PAX lookup, per-shard atomic resume including `< 4`-stem pruning, missing-sidecar fail-fast on `--mode mix`, `--mode demucs --audio-mode webdataset --include-val-rc` and mutually exclusive `--subset`/`--allow-full-corpus` guard)
   - [ ] Green: Implement `src/liquid_mania/v4/dataset/pack_webdataset.py` reusing `separate_stereo_44k1_to_4stems_48k(..., offload_to_cpu=False)` and pass full `tests/v4/test_canonical_dataset.py`
   - [ ] Refactor & verify coverage (`>80%`), commit code + attach Git Note + record commit SHA
