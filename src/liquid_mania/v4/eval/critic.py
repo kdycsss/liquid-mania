@@ -1382,7 +1382,7 @@ def _corrupt_broken_flow(
 
         # Never corrupt chordjack/minijack charts with row_gap==1 jacks when fast alt_spans exist;
         # on slow charts with zero dt<=125ms spans, fall back cleanly to consecutive single-lane streaks (never a g_alt=0 no-op!)
-        want_alt = True if is_jack_style else bool(float(rng.random()) < 0.70)
+        want_alt = True if is_jack_style else bool(float(rng.random()) < 0.80)
         use_alt_anchor = bool(want_alt and len(alt_spans) > 0)
         cand_wins: list[tuple[int, int]] = []
         if use_alt_anchor:
@@ -1783,6 +1783,53 @@ def _corrupt_layer_flip(
                             ssm_beat_grid=grid,
                             meta={"sub_mode": "section_flatten"},
                         )
+
+        if sub_roll < 0.60:
+            # Pure accent-destroying chord_bloat: stuff extra simultaneous taps onto unaccented (<= p65 salience) rows!
+            r_fidx_cb = np.clip(np.searchsorted(t_frames, r_times, side="left"), 0, n_t - 1)
+            sal_cb = np.asarray(salience.onset_salience, dtype=np.float32)
+            r_sal = sal_cb[r_fidx_cb]
+            sal_thr = float(np.percentile(r_sal, 65))
+            cand_cb = [
+                ri
+                for ri in range(len(rows))
+                if len(rows[ri]) <= 2 and float(r_sal[ri]) <= sal_thr
+            ]
+            if len(cand_cb) >= 8:
+                bloat_frac = float(rng.uniform(0.35, 0.55))
+                n_pick = max(4, int(round(bloat_frac * len(cand_cb))))
+                add_s_cb: list[float] = []
+                add_l_cb: list[int] = []
+                for ri in rng.choice(cand_cb, size=min(len(cand_cb), n_pick), replace=False):
+                    grp = rows[int(ri)]
+                    occ_l = {int(chart.lane[idx]) for idx in grp}
+                    free_l = [k for k in range(4) if k not in occ_l]
+                    if free_l:
+                        k_add = 2 if (len(grp) == 1 and len(free_l) >= 2 and float(rng.random()) < 0.30) else 1
+                        picked = [int(x) for x in rng.choice(free_l, size=k_add, replace=False)]
+                        t_r = float(s[grp[0]])
+                        for lk in picked:
+                            add_s_cb.append(t_r)
+                            add_l_cb.append(lk)
+                if add_s_cb:
+                    as_arr = np.array(add_s_cb, dtype=np.float64)
+                    al_arr = np.array(add_l_cb, dtype=np.uint8)
+                    neg_cb = _rebuild_chart(
+                        chart,
+                        np.concatenate([s, as_arr]),
+                        np.concatenate([e, as_arr]),
+                        np.concatenate([chart.lane, al_arr]),
+                        np.concatenate([chart.is_ln, np.zeros(as_arr.size, dtype=bool)]),
+                        np.concatenate([chart.hitsound, np.zeros(as_arr.size, dtype=np.uint8)]),
+                        np.concatenate([chart.volume, np.full(as_arr.size, 80, dtype=np.uint8)]),
+                    )
+                    return CorruptedSample(
+                        chart=neg_cb,
+                        salience=salience,
+                        audio_ssm=audio_ssm,
+                        ssm_beat_grid=grid,
+                        meta={"sub_mode": "chord_bloat"},
+                    )
 
     bf = salience.band_flux
     bf_win = maximum_filter1d(bf, size=5, axis=0, mode="nearest") if n_t >= 5 else bf
@@ -2599,13 +2646,15 @@ def train_craft_critic(
     def _build_step_batch_cpu() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         b_idx = int(rng.choice(len(buckets), p=bucket_probs))
         bucket = buckets[b_idx]
-        # Balanced family assignment: 5-submode composite broken_flow gets an extra slot on 50% of steps
-        # (18.75% vs 10.94% for the 4 single-mode families that saturate >=0.98 AUC early).
+        # Balanced family assignment: 35% extra slot to 5-submode composite broken_flow + 15% extra slot to time_shift
+        # (for strong +/-20ms OOD drift headroom), borrowed uniformly from the 4 saturated >=0.98 AUC families.
         fam_order = list(CORRUPTION_FAMILIES)
-        if n_pairs >= len(fam_order) and float(rng.random()) < 0.50:
-            sat_fams = ("wrong_song", "layer_flip", "air_stuffing", "chorus_hole")
-            drop_fam = sat_fams[int(rng.integers(0, len(sat_fams)))]
-            fam_order[fam_order.index(drop_fam)] = "broken_flow"
+        if n_pairs >= len(fam_order):
+            slot_roll = float(rng.random())
+            if slot_roll < 0.50:
+                sat_fams = ("wrong_song", "layer_flip", "air_stuffing", "chorus_hole")
+                drop_fam = sat_fams[int(rng.integers(0, len(sat_fams)))]
+                fam_order[fam_order.index(drop_fam)] = "broken_flow" if slot_roll < 0.35 else "time_shift"
         rng.shuffle(fam_order)
 
         batch_items: list[tuple[np.ndarray, int, int, list[int]]] = []
