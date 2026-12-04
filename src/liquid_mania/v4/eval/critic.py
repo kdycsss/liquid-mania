@@ -334,8 +334,8 @@ class _ConvNeXtBlock1D(nn.Module):
         out = h_masked + res
         if self.film is not None:
             gamma_raw, beta_raw = self.film(cond).chunk(2, dim=-1)
-            gamma = 0.5 * torch.tanh(gamma_raw)
-            beta = 0.5 * torch.tanh(beta_raw)
+            gamma = 0.35 * torch.tanh(gamma_raw)
+            beta = 0.35 * torch.tanh(beta_raw)
             out = out * (1.0 + gamma.unsqueeze(-1)) + beta.unsqueeze(-1)
         return out * mask_f
 
@@ -2776,7 +2776,7 @@ def train_craft_critic(
                     auc_mat = z_pos.unsqueeze(1) - z_neg.unsqueeze(0)
                     mb_margin = (
                         F.relu(prob_margin - (p_pos - p_neg)).mean()
-                        + 0.25 * F.softplus(1.5 - auc_mat).mean()
+                        + 0.45 * F.softplus(1.5 - auc_mat).mean()
                     )
                     mb_loss = (bce_w * mb_bce + margin_w * mb_margin) * weight
 
