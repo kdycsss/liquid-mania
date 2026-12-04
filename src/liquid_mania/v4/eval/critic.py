@@ -2574,8 +2574,9 @@ def train_craft_critic(
     scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
 
     rng = np.random.default_rng(seed + 1337)
-    best_metric: tuple[float, float] = (-1.0, -1.0)
+    best_metric: tuple[int, float, float] = (-1, -1.0, -1.0)
     best_state: dict[str, torch.Tensor] | None = None
+    ema_state: dict[str, torch.Tensor] = {k: v.detach().clone() for k, v in model.state_dict().items()}
     dev_suite = _prebuild_critic_dev_pairs(
         dev_entries, tag_frequencies=tag_frequencies, eval_seed=eval_seed
     )
@@ -2766,8 +2767,8 @@ def train_craft_critic(
                     auc_mat = z_pos.unsqueeze(1) - z_neg.unsqueeze(0)
                     mb_margin = (
                         F.relu(prob_margin - (p_pos - p_neg)).mean()
-                        + 0.20 * F.softplus(1.8 - auc_mat).mean()
-                        + 0.10 * F.softplus(2.0 - (z_pos - z_neg)).mean()
+                        + 0.25 * F.softplus(1.6 - auc_mat).mean()
+                        + 0.08 * F.softplus(2.0 - (z_pos - z_neg)).mean()
                     )
                     mb_loss = (bce_w * mb_bce + margin_w * mb_margin) * weight
 
@@ -2789,6 +2790,17 @@ def train_craft_critic(
                 torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
                 optimizer.step()
 
+            # Smooth Polyak EMA weights (zero inference cost, eliminates late-step mini-batch variance!)
+            with torch.no_grad():
+                ema_decay = 0.995 if step > warmup_steps else 0.90
+                msd = model.state_dict()
+                for k_ema, ema_v in ema_state.items():
+                    src_v = msd[k_ema]
+                    if ema_v.is_floating_point():
+                        ema_v.mul_(ema_decay).add_(src_v, alpha=1.0 - ema_decay)
+                    else:
+                        ema_v.copy_(src_v)
+
             if device.type == "cuda" and torch.cuda.memory_reserved() > vram_cap_bytes:
                 torch.cuda.empty_cache()
 
@@ -2803,6 +2815,8 @@ def train_craft_critic(
                 )
 
             if step % val_every == 0 or step == total_steps:
+                raw_state = {k: v.detach().clone() for k, v in model.state_dict().items()}
+                model.load_state_dict(ema_state, strict=True)
                 min_wr, auc, fam_wr, p_arr, n_arr = _evaluate_critic_dev(
                     model,
                     dev_entries,
@@ -2814,9 +2828,10 @@ def train_craft_critic(
                     amp_dtype=amp_dtype,
                     use_amp=use_amp,
                 )
-                metric = (min_wr, auc)
+                # Once all 8 families clear >= 0.95 on critic_dev, prioritize pooled ROC-AUC over 1-chart min_wr noise!
+                metric = (1, auc, min_wr) if min_wr >= 0.95 else (0, min_wr, auc)
                 print(
-                    f"[critic_dev] step={step:5d} min_fam_wr={min_wr:.4f} roc_auc={auc:.4f} "
+                    f"[critic_dev:ema] step={step:5d} min_fam_wr={min_wr:.4f} roc_auc={auc:.4f} "
                     f"per_fam={ {k: round(v, 3) for k, v in fam_wr.items()} }"
                 )
                 if metric > best_metric:
@@ -2824,6 +2839,7 @@ def train_craft_critic(
                     best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
                     model.grad_checkpoint = base_grad_ckpt
                     model.save_checkpoint(out_ckpt)
+                model.load_state_dict(raw_state, strict=True)
                 if device.type == "cuda" and torch.cuda.memory_reserved() > vram_cap_bytes:
                     torch.cuda.empty_cache()
 
