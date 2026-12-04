@@ -17,6 +17,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -248,13 +249,22 @@ def pack_mix_webdataset(
         else:
             song_paths[sha_l] = canonical_dir / str(rel)
 
+    missing_songs = sorted(non_vibro_shas - song_paths.keys())
+    if missing_songs:
+        raise ValueError(
+            f"songs.parquet is missing {len(missing_songs)} audio_sha256(s) referenced by charts.parquet "
+            f"(first 5: {missing_songs[:5]})"
+        )
+
     # Idempotent shard-level resume: keep rows whose shard exists on disk
     idx_path = out_dir / "audio_index.parquet"
     existing_rows: list[dict[str, Any]] = []
     packed_shas: set[str] = set()
     max_shard_idx = -1
+    prev_row_count = 0
     if idx_path.is_file():
         prev_tbl = pq.read_table(idx_path)
+        prev_row_count = int(prev_tbl.num_rows)
         for row in prev_tbl.to_pylist():
             sname = str(row["shard_name"])
             if (out_dir / sname).is_file():
@@ -318,7 +328,8 @@ def pack_mix_webdataset(
             )
 
     _flush_shard()
-    if not idx_path.is_file():
+    if (len(existing_rows) != prev_row_count) or (not idx_path.is_file()):
+        existing_rows.sort(key=lambda r: str(r["audio_sha256"]))
         _write_table_atomic(pa.Table.from_pylist(existing_rows, schema=audio_index_pa_schema()), idx_path)
 
     return {
@@ -390,9 +401,11 @@ def pack_demucs_webdataset(
     packed_shas: set[str] = set()
     max_shard_idx = -1
     pruned_partial_songs = 0
+    prev_row_count = 0
 
     if idx_path.is_file():
         prev_tbl = pq.read_table(idx_path)
+        prev_row_count = int(prev_tbl.num_rows)
         by_sha: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for row in prev_tbl.to_pylist():
             sname = str(row["shard_name"])
@@ -498,7 +511,7 @@ def pack_demucs_webdataset(
                 offload_htdemucs_cache(torch_home)
 
     _flush_shard()
-    if pruned_partial_songs > 0 or not idx_path.is_file():
+    if pruned_partial_songs > 0 or (len(valid_existing_rows) != prev_row_count) or (not idx_path.is_file()):
         valid_existing_rows.sort(key=lambda r: (str(r["audio_sha256"]), STEM_ORDER.index(str(r["stem_name"]))))
         _write_table_atomic(pa.Table.from_pylist(valid_existing_rows, schema=demucs_index_pa_schema()), idx_path)
 
@@ -535,9 +548,14 @@ def main(argv: list[str] | None = None) -> int:
 
     old_tmp = {k: os.environ.get(k) for k in ("TMP", "TEMP", "TMPDIR")}
     old_tempdir = tempfile.tempdir
+    auto_tmp_dir: Path | None = None
     try:
         if os.name == "nt" or args.temp_dir is not None:
-            t_dir = Path(args.temp_dir) if args.temp_dir is not None else (args.out_dir / "_tmp")
+            if args.temp_dir is not None:
+                t_dir = Path(args.temp_dir)
+            else:
+                t_dir = args.out_dir / "_tmp"
+                auto_tmp_dir = t_dir
             t_dir.mkdir(parents=True, exist_ok=True)
             s_dir = str(t_dir)
             os.environ["TMP"] = s_dir
@@ -577,6 +595,8 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 os.environ[k] = prev_v
         tempfile.tempdir = old_tempdir
+        if auto_tmp_dir is not None:
+            shutil.rmtree(auto_tmp_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":

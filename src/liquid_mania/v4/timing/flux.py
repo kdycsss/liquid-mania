@@ -138,11 +138,27 @@ def _empty_timing_features(sample_rate: int) -> TimingFeatures:
     )
 
 
+def compute_global_rms(waveform: np.ndarray, *, block_size: int = 480_000) -> float:
+    """Compute exact float64 RMS in bounded-RAM blocks (~3.8 MB peak)."""
+    x = np.asarray(waveform)
+    n = x.size
+    if n == 0:
+        return 0.0
+    total_sq = 0.0
+    step = max(1, int(block_size))
+    for start in range(0, n, step):
+        blk = np.asarray(x[start : start + step], dtype=np.float64)
+        total_sq += float(np.dot(blk, blk))
+    return math.sqrt(total_sq / float(n))
+
+
 def extract_timing_features(
     waveform: np.ndarray,
     sample_rate: int,
+    *,
+    global_rms: float | None = None,
 ) -> TimingFeatures:
-    """Run chunked 5 ms uncentered Hann STFT, 4-band flux, macro RMS, and peak picking."""
+    """Run chunked 5 ms uncentered Hann STFT, 4-band flux, macro RMS, and peak picking (< 50 MB RAM)."""
     x = np.ascontiguousarray(waveform, dtype=np.float32)
     win = _next_pow2(int(round(_WIN_MS / 1000.0 * sample_rate)))
     hop = max(1, int(round(_HOP_MS / 1000.0 * sample_rate)))
@@ -151,41 +167,47 @@ def extract_timing_features(
     if x.size < win:
         return _empty_timing_features(sample_rate)
 
-    global_rms = math.sqrt(float(np.mean(x.astype(np.float64) ** 2)))
-    x_norm = (x / max(global_rms, 1e-6)).astype(np.float32, copy=False)
+    rms_val = compute_global_rms(x) if global_rms is None else float(global_rms)
+    inv_rms = 1.0 / max(rms_val, 1e-6)
 
-    n_frames = (x_norm.size - win) // hop + 1
+    n_frames = (x.size - win) // hop + 1
     hann = np.hanning(win).astype(np.float32)
     inv_hann_sum_sq = np.float32(1.0 / (float(np.sum(hann.astype(np.float64))) ** 2))
+    # Fold 1/global_rms into Hann window so zero full-track x_norm copy is allocated!
+    hann_scaled = (hann * np.float32(inv_rms)).astype(np.float32)
     freqs_hz = np.fft.rfftfreq(win, d=1.0 / float(sample_rate))
 
-    # O(N) exact float64 prefix-sum unwindowed frame RMS (avoids 288 MB float64 frame copies)
-    cs_sq = np.empty(x_norm.size + 1, dtype=np.float64)
-    cs_sq[0] = 0.0
-    np.cumsum(x_norm.astype(np.float64) ** 2, out=cs_sq[1:])
-    starts = np.arange(n_frames, dtype=np.int64) * hop
-    frame_mean_sq = np.maximum(0.0, (cs_sq[starts + win] - cs_sq[starts]) / float(win))
-    norm_frame_rms = np.sqrt(frame_mean_sq).astype(np.float32)
-
+    norm_frame_rms = np.empty(n_frames, dtype=np.float32)
     band_log_energy = np.empty((n_frames, 4), dtype=np.float32)
     band_flux = np.empty((n_frames, 4), dtype=np.float32)
 
     chunk_frames = max(1, int(round(_CHUNK_SEC * fps)))
     carry: np.ndarray | None = None
-    stride_bytes = x_norm.strides[0]
+    stride_bytes = x.strides[0]
 
     for start_f in range(0, n_frames, chunk_frames):
         end_f = min(n_frames, start_f + chunk_frames)
         n_c = end_f - start_f
         start_sample = start_f * hop
-        sub = x_norm[start_sample:]
+        end_sample = (end_f - 1) * hop + win
+        sub = x[start_sample:end_sample]
+
+        # Per-chunk float64 prefix-sum unwindowed frame RMS (~3.8 MB transient peak)
+        cs_sq = np.empty(sub.size + 1, dtype=np.float64)
+        cs_sq[0] = 0.0
+        sub64 = sub.astype(np.float64)
+        np.cumsum(sub64 * sub64, out=cs_sq[1:])
+        rel_starts = np.arange(n_c, dtype=np.int64) * hop
+        frame_mean_sq = np.maximum(0.0, (cs_sq[rel_starts + win] - cs_sq[rel_starts]) / float(win))
+        norm_frame_rms[start_f:end_f] = (np.sqrt(frame_mean_sq) * inv_rms).astype(np.float32)
+
         frames = np.lib.stride_tricks.as_strided(
             sub,
             shape=(n_c, win),
             strides=(stride_bytes * hop, stride_bytes),
         )
         # Native float32 pocketfft rfft (2.5-3x faster than np.fft.rfft float64 upcast)
-        spec = scipy_rfft(frames * hann[None, :], axis=1)
+        spec = scipy_rfft(frames * hann_scaled[None, :], axis=1)
         power = (spec.real * spec.real + spec.imag * spec.imag) * inv_hann_sum_sq
         c_log_e, c_flux = compute_4band_log_features_from_power(
             power,

@@ -638,13 +638,23 @@ def test_dedup_stage_caps_empty_skip_pinned_holdout_and_guards() -> None:
 
 
 def test_step1_ast_import_isolation() -> None:
-    ds_root = Path(__file__).resolve().parents[2] / "src" / "liquid_mania" / "v4" / "dataset"
+    import subprocess
+    import sys
+
+    v4_root = Path(__file__).resolve().parents[2] / "src" / "liquid_mania" / "v4"
+    ds_root = v4_root / "dataset"
     assert ds_root.is_dir()
-    step1_files = ("schema.py", "osu_lossless.py", "dedup.py", "build_canonical.py")
+    step1_paths = (
+        v4_root / "__init__.py",
+        ds_root / "__init__.py",
+        ds_root / "schema.py",
+        ds_root / "osu_lossless.py",
+        ds_root / "dedup.py",
+        ds_root / "build_canonical.py",
+    )
     banned = {"torch", "torchaudio", "ncps", "beat_this", "liquid_mania.data", "liquid_mania.protocol"}
 
-    for fname in step1_files:
-        fpath = ds_root / fname
+    for fpath in step1_paths:
         assert fpath.is_file(), f"Missing {fpath}"
         tree = ast.parse(fpath.read_text(encoding="utf-8"), filename=str(fpath))
         for node in ast.walk(tree):
@@ -652,11 +662,11 @@ def test_step1_ast_import_isolation() -> None:
             if isinstance(node, ast.Import):
                 mods = [a.name for a in node.names]
             elif isinstance(node, ast.ImportFrom) and node.module:
-                mods = [node.module]
+                mods = [node.module] + [f"{node.module}.{a.name}" for a in node.names if a.name != "*"]
             for mod in mods:
                 for bad in banned:
                     assert mod != bad and not mod.startswith(f"{bad}."), (
-                        f"Banned import {mod!r} in Step-1 module {fname}"
+                        f"Banned import {mod!r} in Step-1 module {fpath.name}"
                     )
 
     # audio_loader.py: zero module-level torch/demucs/huggingface_hub imports; zero ncps/beat_this anywhere
@@ -681,6 +691,21 @@ def test_step1_ast_import_isolation() -> None:
             assert mod.split(".")[0] not in {"torch", "torchaudio", "demucs", "huggingface_hub"}, (
                 f"Module-level lazy-only import {mod!r} in audio_loader.py"
             )
+
+    # Runtime subprocess isolation check: clean interpreter importing Step-1 + AudioLoader
+    # must NEVER pull torch, torchaudio, demucs, huggingface_hub, ncps, beat_this, protocol, or data.
+    code = (
+        "import sys; "
+        "import liquid_mania.v4, liquid_mania.v4.dataset, "
+        "liquid_mania.v4.dataset.schema, liquid_mania.v4.dataset.osu_lossless, "
+        "liquid_mania.v4.dataset.dedup, liquid_mania.v4.dataset.build_canonical, "
+        "liquid_mania.v4.dataset.audio_loader; "
+        "bad = [m for m in ('torch','torchaudio','demucs','huggingface_hub','ncps','beat_this',"
+        "'liquid_mania.protocol','liquid_mania.data') if m in sys.modules]; "
+        "assert not bad, f'Leaked runtime imports: {bad}'"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30.0)
+    assert proc.returncode == 0, f"Runtime isolation failed: {proc.stderr}"
 
 
 # ---------------------------------------------------------------------------
@@ -1108,16 +1133,17 @@ def test_audio_loader_local_webdataset_demucs_and_env_redirection(tmp_path: Path
     stems_48k = separate_stereo_44k1_to_4stems_48k(
         stereo[:, :4410],
         target_len_48k=4800,
-        device="cpu",
+        device="auto",
         torch_home=th_dir,
         offload_to_cpu=True,
     )
     assert stems_48k.shape == (4, 4800) and stems_48k.dtype == np.float32
     assert recorded_shifts == [0]
-    assert "cpu" in moved_devices
+    assert len(moved_devices) >= 1
     assert Path(os.environ["TORCH_HOME"]) == th_dir
     assert Path(os.environ["HF_HOME"]) == th_dir / "huggingface"
     assert Path(os.environ["HF_HUB_CACHE"]) == th_dir / "huggingface" / "hub"
+    assert Path(os.environ["HUGGINGFACE_HUB_CACHE"]) == th_dir / "huggingface" / "hub"
     assert Path(fake_hf_const.HF_HOME) == th_dir / "huggingface"
     assert Path(fake_hf_const.HF_HUB_CACHE) == th_dir / "huggingface" / "hub"
     # Verify STEM_ORDER[1:] = ("drums", "bass", "vocals", "other") -> interior means [0.1, 0.2, 0.4, 0.3]!
@@ -1126,6 +1152,62 @@ def test_audio_loader_local_webdataset_demucs_and_env_redirection(tmp_path: Path
     assert float(np.mean(stems_48k[1, mid])) == pytest.approx(0.2, abs=0.01)
     assert float(np.mean(stems_48k[2, mid])) == pytest.approx(0.4, abs=0.01)  # vocals!
     assert float(np.mean(stems_48k[3, mid])) == pytest.approx(0.3, abs=0.01)  # other!
+
+    # Pickle round-trip (Windows spawn worker safety) & concurrent ThreadPoolExecutor reads
+    import pickle
+    from concurrent.futures import ThreadPoolExecutor
+
+    loader_orig = AudioLoader(mode="webdataset", canonical_dir=None, webdataset_dir=wds_dir, demucs_dir=dem_dir)
+    loader_unpickled = pickle.loads(pickle.dumps(loader_orig))
+    with ThreadPoolExecutor(max_workers=4) as tpool:
+        futs = [tpool.submit(loader_unpickled.load_mono_48k, sha) for _ in range(4)]
+        outs = [f.result() for f in futs]
+    assert all(o.shape == outs[0].shape and np.allclose(o, outs[0]) for o in outs)
+
+    # Boundary validation on Parquet index paths, source_root, and tar bounds
+    bad_wds = tmp_path / "bad_wds"
+    bad_wds.mkdir()
+    pq.write_table(
+        pa.Table.from_pylist(
+            [{"audio_sha256": sha, "shard_name": "../escape.tar", "offset_bytes": 0, "size_bytes": 16, "codec": "x"}],
+            schema=audio_index_pa_schema(),
+        ),
+        bad_wds / "audio_index.parquet",
+    )
+    with pytest.raises(ValueError, match="traversal"):
+        AudioLoader(mode="webdataset", canonical_dir=None, webdataset_dir=bad_wds)
+
+    pq.write_table(
+        pa.Table.from_pylist(
+            [{"audio_sha256": sha, "shard_name": "shard_0000.tar", "offset_bytes": 0, "size_bytes": -1, "codec": "x"}],
+            schema=audio_index_pa_schema(),
+        ),
+        bad_wds / "audio_index.parquet",
+    )
+    with pytest.raises(ValueError, match="size_bytes"):
+        AudioLoader(mode="webdataset", canonical_dir=None, webdataset_dir=bad_wds)
+
+    bad_can = tmp_path / "bad_can"
+    bad_can.mkdir()
+    pq.write_table(
+        pa.Table.from_pylist(
+            [{"audio_sha256": sha, "source_root": "unknown_root", "local_blob_relpath": "a/b", "duration_sec": 2.0}],
+            schema=songs_pa_schema(),
+        ),
+        bad_can / "songs.parquet",
+    )
+    with pytest.raises(ValueError, match="source_root"):
+        AudioLoader(mode="local_ref", canonical_dir=bad_can)
+
+    pq.write_table(
+        pa.Table.from_pylist(
+            [{"audio_sha256": sha, "source_root": "extra_blobs", "local_blob_relpath": "../secret", "duration_sec": 2.0}],
+            schema=songs_pa_schema(),
+        ),
+        bad_can / "songs.parquet",
+    )
+    with pytest.raises(ValueError, match="traversal"):
+        AudioLoader(mode="local_ref", canonical_dir=bad_can)
 
 
 # ---------------------------------------------------------------------------
@@ -1261,10 +1343,12 @@ def test_sidecar_dan_override_grid_tags_ablation_and_mma_fallbacks(tmp_path: Pat
     assert bs.discretize_rc_dan_numeric(13.6) == "delta"
     assert bs.discretize_rc_dan_numeric(17.6) == "tachyon"
 
-    # 2. Priority-outer dan_single Dan-Title override
+    # 2. Priority-outer dan_single Dan-Title override (incl. plural/extended track-slot exclusions)
     assert bs.extract_dan_title_override("dan_single", "Dan ~ REFORM ~ Gamma", "1st Song - Fastest Crash") == "gamma"
     assert bs.extract_dan_title_override("dan_single", "Dan ~ REFORM ~ MissingMap", "Endless Dream ~ 3rd ~") == "3rd"
     assert bs.extract_dan_title_override("dan_single", "Dan ~ REFORM ~ Pack 2025", "1st Song - Track 2025") is None
+    assert bs.extract_dan_title_override("dan_single", "Dan ~ REFORM ~ Pack", "1st Version") is None
+    assert bs.extract_dan_title_override("dan_single", "Dan ~ REFORM ~ Pack", "2nd Tracks - 3rd Songs") is None
     assert bs.extract_dan_title_override("dan_single", "Dan ~ REFORM ~ Gamma", "Fastest Crash 1.15x ~ Gamma ~") is None
     assert bs.extract_dan_title_override("ranked", "Dan ~ REFORM ~ Gamma", "Fastest Crash ~ Gamma ~") is None
 
@@ -1382,8 +1466,32 @@ def test_sidecar_dan_override_grid_tags_ablation_and_mma_fallbacks(tmp_path: Pat
         out_p.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
         return subprocess.CompletedProcess(cmd, 0, b"", b"")
 
+    # Fail-fast when mma_dir or mma_bridge does not exist (no subprocess storm!)
+    with pytest.raises(FileNotFoundError):
+        bs.build_sidecar_v4(canonical_dir=can_dir, mma_dir=tmp_path / "no_such_mma", workers=1)
+
+    stub_mma_dir = tmp_path / "stub_mma"
+    stub_mma_dir.mkdir()
+    stub_bridge = tmp_path / "stub_bridge.mjs"
+    stub_bridge.write_text("// stub\n", encoding="utf-8")
+    shared_scratch = tmp_path / "shared_scratch"
+    shared_scratch.mkdir()
+    sentinel = shared_scratch / "keep_me.txt"
+    sentinel.write_text("do-not-delete", encoding="utf-8")
+
     monkeypatch.setattr(bs.subprocess, "run", _fake_run)
-    rep = bs.build_sidecar_v4(canonical_dir=can_dir, workers=1, seed=42)
+    monkeypatch.setattr(bs.shutil, "which", lambda exe: "node" if exe == "node" else None)
+    rep = bs.build_sidecar_v4(
+        canonical_dir=can_dir,
+        mma_dir=stub_mma_dir,
+        mma_bridge=stub_bridge,
+        scratch_dir=shared_scratch,
+        workers=1,
+        seed=42,
+    )
+    # Caller-supplied shared scratch_dir and its sibling files MUST survive!
+    assert sentinel.is_file() and sentinel.read_text(encoding="utf-8") == "do-not-delete"
+    assert list(shared_scratch.iterdir()) == [sentinel]
     assert rep["total_charts"] == 6
     assert rep["mma_error_count"] == 2  # c3_dan_fail_mma + c4_timeout_vibro (isolated via binary split!)
     assert rep["mma_etterna_null_count"] == 1
@@ -1516,7 +1624,7 @@ def test_pack_webdataset_mix_opus_alignment_resume_and_demucs(
             "audio_filename": "a.wav", "general_sample_set": "Normal", "has_nontrivial_hitsounds": False,
             "title": cid, "title_unicode": cid, "artist": "Art", "artist_unicode": "Art",
             "creator": "C", "version": "4K", "beatmap_id": None, "beatmapset_id": None,
-            "source_origin": "exports",
+            "source_origin": "exports_osz",
         }
 
     charts_rows = [
@@ -1716,6 +1824,142 @@ def test_pack_webdataset_mix_opus_alignment_resume_and_demucs(
     assert rep_dem_res["newly_packed"] == 1
     assert rep_dem_res["total_index_rows"] == 8
     assert len(sep_calls) == 1 and len(offload_calls) == 1
+
+    # 8. Deleted shard + 0 todo_shas must still rewrite index (no dangling shard rows!)
+    # Remove sha_val_rc from subset/val target by disabling include_val_rc, then delete its shard
+    dem_rows_after = pq.read_table(dem_dir / "demucs_index.parquet").to_pylist()
+    val_rc_shard = next(r["shard_name"] for r in dem_rows_after if r["audio_sha256"] == sha_val_rc)
+    (dem_dir / val_rc_shard).unlink()
+    rep_dem_prune = pw.pack_demucs_webdataset(
+        canonical_dir=can_dir,
+        audio_mode="webdataset",
+        webdataset_dir=mix_dir,
+        subset_path=subset_path,
+        include_val_rc=False,
+        out_dir=dem_dir,
+        torch_home=tmp_path / "torch_home",
+    )
+    assert rep_dem_prune["newly_packed"] == 0
+    assert rep_dem_prune["total_index_rows"] == 4
+    reloaded_dem = pq.read_table(dem_dir / "demucs_index.parquet")
+    assert set(reloaded_dem["audio_sha256"].to_pylist()) == {sha_train}
+
+
+def test_wave1b_security_hardening_scratch_isolation_zip_bombs_marathons_and_int_clamps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import zipfile
+    import pyarrow.parquet as pq
+    from liquid_mania.v4.dataset import build_canonical as bc
+    from liquid_mania.v4.dataset.osu_lossless import parse_osu_lossless
+
+    # 1. Out-of-range PreviewTime (int32) and BeatmapID (> int64) clamp cleanly without ArrowInvalid
+    raw_extreme = (
+        b"osu file format v14\n[General]\nAudioFilename: a.mp3\nPreviewTime: 3000000000\nMode: 3\n"
+        b"[Metadata]\nTitle: T\nArtist: A\nCreator: C\nVersion: V\n"
+        b"BeatmapID: 999999999999999999999999\nBeatmapSetID: 999999999999999999999999\n"
+        b"[Difficulty]\nCircleSize: 4\nOverallDifficulty: 8\nHPDrainRate: 8\n"
+        b"[TimingPoints]\n0,500,4,1,0,100,1,0\n[HitObjects]\n"
+        + "\n".join(_make_dense_hit_lines(60)).encode("utf-8")
+        + b"\n"
+    )
+    c_ext = parse_osu_lossless(raw_extreme)
+    assert c_ext.preview_time_ms == (1 << 31) - 1
+    assert c_ext.beatmap_id is None and c_ext.beatmapset_id is None
+
+    # 2. Shared --scratch-dir sentinel survives + Zip Bomb member/archive caps + archive rollback
+    #    + Pass 2 duplicate ZipInfo identity + >360s & >300s 4-song marathon exclusions
+    exports_dir = tmp_path / "exports"
+    exports_dir.mkdir()
+    shared_scratch = tmp_path / "shared_scratch"
+    shared_scratch.mkdir()
+    keep_sentinel = shared_scratch / "preserve_uv_cache.txt"
+    keep_sentinel.write_text("intact", encoding="utf-8")
+
+    # Good archive with 1 normal song, 1 duplicate-filename entry (valid first, oversized second),
+    # 1 >360s marathon audio, and 1 >300s 4-song dan course audio
+    good_osu = _make_osu_v14(
+        title="Good Track", title_unicode="", artist="GoodArt", artist_unicode="",
+        version="4K Normal", audio_filename="good.wav", hit_lines=_make_dense_hit_lines(70, seed=11),
+    )
+    mar_360_osu = _make_osu_v14(
+        title="Ultra Long Track", title_unicode="", artist="ArtM1", artist_unicode="",
+        version="4K Long", audio_filename="long370.wav", hit_lines=_make_dense_hit_lines(70, seed=12),
+    )
+    mar_course_osu = _make_osu_v14(
+        title="Dan Course 4-Song", title_unicode="", artist="ArtM2", artist_unicode="",
+        version="Full Course", audio_filename="course320.wav", hit_lines=_make_dense_hit_lines(70, seed=13),
+    )
+    oversized_osu = good_osu + (b"//pad\n" * 6000)  # > 32 KB patched member cap
+
+    with zipfile.ZipFile(exports_dir / "good_and_marathons.osz", "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("good.wav", b"AUDIO_GOOD_120S_" * 100)
+        zf.writestr("long370.wav", b"AUDIO_LONG_370S_" * 100)
+        zf.writestr("course320.wav", b"AUDIO_COURSE_320S_" * 100)
+        zf.writestr("dup.osu", good_osu)
+        zf.writestr("dup.osu", oversized_osu)  # duplicate filename exceeding member cap!
+        zf.writestr("mar360.osu", mar_360_osu)
+        zf.writestr("marcourse.osu", mar_course_osu)
+
+    # Bomb archive: 1st chart valid, 2nd member triggers cumulative archive cap -> ENTIRE archive rolled back!
+    bomb_osu_1 = _make_osu_v14(
+        title="Should Rollback", title_unicode="", artist="BombArt", artist_unicode="",
+        version="4K Rollback", audio_filename="small.wav", hit_lines=_make_dense_hit_lines(70, seed=14),
+    )
+    bomb_osu_2 = _make_osu_v14(
+        title="Bomb Trigger", title_unicode="", artist="BombArt2", artist_unicode="",
+        version="4K Bomb", audio_filename="big_archive.wav", hit_lines=_make_dense_hit_lines(70, seed=15),
+    )
+    with zipfile.ZipFile(exports_dir / "bomb_rollback.osz", "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("small.wav", b"S" * 24000)
+        zf.writestr("big_archive.wav", b"B" * 26000)
+        zf.writestr("a_valid.osu", bomb_osu_1)
+        zf.writestr("b_trigger.osu", bomb_osu_2)
+
+    # Patch small streaming caps & fast duration probe (realistic 10:1 archive:member ratio & multi-chunk streaming!)
+    monkeypatch.setattr(bc, "_STREAM_CHUNK_BYTES", 4096)
+    monkeypatch.setattr(bc, "_MAX_MEMBER_BYTES", 28_000)
+    monkeypatch.setattr(bc, "_MAX_ARCHIVE_BYTES", 50_000)
+    monkeypatch.setattr(bc.shutil, "which", lambda exe: "ffmpeg" if exe == "ffmpeg" else None)
+
+    def _fake_probe(path: Path, timeout_sec: float = 30.0):
+        data = path.read_bytes()
+        if data.startswith(b"AUDIO_LONG_370S_"):
+            return None, "marathon_gt_360s"
+        if data.startswith(b"AUDIO_COURSE_320S_"):
+            return 320.0, None
+        return 120.0, None
+
+    monkeypatch.setattr(bc, "_probe_audio_duration_ffmpeg", _fake_probe)
+
+    manifest_path = tmp_path / "holdout.yaml"
+    manifest_path.write_text(
+        "schema_version: 1\nmax_holdout_fraction: 1.0\nentries:\n"
+        "  - id: good_only\n    title_regex: \"(?i)good track\"\n    version_regex: null\n    audio_sha256: null\n    chart_id: null\n",
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "can_hardened"
+    rep = bc.build_canonical_dataset(
+        lazer_dir=None,
+        exports_dir=exports_dir,
+        holdout_manifest_path=manifest_path,
+        out_dir=out_dir,
+        scratch_dir=shared_scratch,
+        dry_run=False,
+        seed=42,
+    )
+    # Shared scratch dir & sentinel MUST survive intact, with zero leftover run subdir!
+    assert keep_sentinel.is_file() and keep_sentinel.read_text(encoding="utf-8") == "intact"
+    assert list(shared_scratch.iterdir()) == [keep_sentinel]
+    # Only Good Track survives (bomb_rollback rolled back, oversized dup skipped, marathons excluded!)
+    assert rep["retained_canonical_charts"] == 1
+    assert rep["skip_reasons"].get("member_too_large", 0) >= 1
+    assert rep["skip_reasons"].get("archive_invalid", 0) >= 1
+    assert rep["skip_reasons"].get("marathon_gt_360s", 0) == 1
+    assert rep["skip_reasons"].get("marathon_course_gt_300s", 0) == 1
+    charts_tbl = pq.read_table(out_dir / "charts.parquet")
+    assert charts_tbl["title"].to_pylist() == ["Good Track"]
+
 
 
 

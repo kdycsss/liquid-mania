@@ -102,6 +102,11 @@ def _parse_finite_int(val: str, reason: str, *, default_if_empty: int | None = N
     return int(round(_parse_finite_float(s, reason)))
 
 
+_MIN_INT32 = -(1 << 31)
+_MAX_INT32 = (1 << 31) - 1
+_MAX_INT64 = (1 << 63) - 1
+
+
 def _parse_optional_positive_id(val: str | None) -> int | None:
     if val is None:
         return None
@@ -112,7 +117,7 @@ def _parse_optional_positive_id(val: str | None) -> int | None:
         v = int(s)
     except ValueError:
         return None
-    return v if v > 0 else None
+    return v if 0 < v <= _MAX_INT64 else None
 
 
 def _fmt_float(val: float, decimals: int) -> str:
@@ -174,10 +179,16 @@ def parse_osu_lossless(
     if keycount != 4:
         raise OsuParseError("not_4k", f"Unsupported Mania keycount={keycount} (require 4)")
 
-    preview_time_ms = _parse_finite_int(
-        general.get("PreviewTime", "-1"),
-        "malformed_general",
-        default_if_empty=-1,
+    preview_time_ms = max(
+        _MIN_INT32,
+        min(
+            _MAX_INT32,
+            _parse_finite_int(
+                general.get("PreviewTime", "-1"),
+                "malformed_general",
+                default_if_empty=-1,
+            ),
+        ),
     )
     ss_name, general_ss_int = _SAMPLE_SET_MAP.get(
         general.get("SampleSet", "").strip().lower(),

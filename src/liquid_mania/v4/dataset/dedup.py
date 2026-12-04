@@ -271,7 +271,7 @@ def load_holdout_manifest(source: Path | str | Mapping[str, Any]) -> HoldoutMani
             raise ValueError(f"Holdout manifest must be a YAML mapping: {path}")
 
     sv = raw.get("schema_version")
-    if sv != 1:
+    if type(sv) is not int or sv != 1:
         raise ValueError(f"Unsupported holdout manifest schema_version={sv!r} (require 1)")
 
     max_frac_raw = raw.get("max_holdout_fraction")

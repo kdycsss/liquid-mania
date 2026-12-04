@@ -10,7 +10,12 @@ import math
 import numpy as np
 from scipy.signal import find_peaks
 
-from liquid_mania.v4.timing.flux import TimingFeatures, _next_pow2, extract_timing_features
+from liquid_mania.v4.timing.flux import (
+    TimingFeatures,
+    _next_pow2,
+    compute_global_rms,
+    extract_timing_features,
+)
 from liquid_mania.v4.timing.interface import RedLine, TimingCandidate, TimingResult
 
 _HARMONIC_RATIOS: tuple[float, ...] = (
@@ -416,7 +421,7 @@ def _lock_downbeat(bpm: float, phi: float, feats: TimingFeatures) -> float:
         dtype=np.float64,
     )
     d_star = int(np.argmax(scores_d))
-    return float(_wrap_phase(phi, bl) + float(d_star) * bl)
+    return _wrap_phase(_wrap_phase(phi, bl) + float(d_star) * bl, 4.0 * bl)
 
 
 def _check_variable_bpm(
@@ -550,12 +555,7 @@ class ArrowVortexTimingEngine:
         max_duration_sec: float = 360.0,
     ) -> TimingResult:
         """Analyze mono audio waveform and return constant-BPM TimingResult."""
-        wav = np.asarray(waveform, dtype=np.float32)
-        if wav.ndim != 1:
-            raise ValueError(f"Expected 1D mono waveform, got shape={wav.shape}")
-        if not np.all(np.isfinite(wav)):
-            raise ValueError("Waveform contains NaN or Inf values")
-
+        # Validate O(1) scalar arguments and DoS duration/shape bounds BEFORE full-array copy/scan!
         if (
             isinstance(sample_rate, bool)
             or not isinstance(sample_rate, (int, np.integer))
@@ -567,12 +567,6 @@ class ArrowVortexTimingEngine:
         max_dur = float(max_duration_sec)
         if not (math.isfinite(max_dur) and max_dur > 0.0):
             raise ValueError(f"max_duration_sec must be finite and > 0, got {max_duration_sec}")
-
-        dur_sec = float(wav.size) / float(sr)
-        if dur_sec > max_dur + 1e-9:
-            raise ValueError(
-                f"Waveform duration {dur_sec:.2f}s exceeds max_duration_sec={max_dur:.2f}s"
-            )
 
         if len(bpm_range) != 2:
             raise ValueError(f"bpm_range must have length 2, got {bpm_range!r}")
@@ -599,6 +593,19 @@ class ArrowVortexTimingEngine:
                 raise ValueError(
                     f"user_offset_ms must be finite with |offset| <= {max_dur * 1000.0}, got {user_offset_ms}"
                 )
+
+        raw_wav = np.asarray(waveform)
+        if raw_wav.ndim != 1:
+            raise ValueError(f"Expected 1D mono waveform, got shape={raw_wav.shape}")
+        dur_sec = float(raw_wav.size) / float(sr)
+        if dur_sec > max_dur + 1e-9:
+            raise ValueError(
+                f"Waveform duration {dur_sec:.2f}s exceeds max_duration_sec={max_dur:.2f}s"
+            )
+
+        wav = np.asarray(raw_wav, dtype=np.float32)
+        if not np.all(np.isfinite(wav)):
+            raise ValueError("Waveform contains NaN or Inf values")
 
         # Full override short-circuit (even on short/silent fixtures)
         if u_bpm is not None and u_off is not None:
@@ -644,11 +651,13 @@ class ArrowVortexTimingEngine:
             )
 
         win = _next_pow2(int(round(0.020 * sr)))
-        global_rms = math.sqrt(float(np.mean(wav.astype(np.float64) ** 2))) if wav.size > 0 else 0.0
-        if dur_sec < 5.0 or wav.size < win or global_rms < 1e-5:
+        if dur_sec < 5.0 or wav.size < win:
+            return _degenerate_result()
+        global_rms = compute_global_rms(wav)
+        if global_rms < 1e-5:
             return _degenerate_result()
 
-        feats = extract_timing_features(wav, sr)
+        feats = extract_timing_features(wav, sr, global_rms=global_rms)
         peak_t = feats.peak_times_ms
         peak_w = feats.peak_weights
         if peak_t.size < 4 or feats.times_ms.size == 0:
@@ -729,14 +738,19 @@ class ArrowVortexTimingEngine:
         top_ac_centers = _nms_bpms(screened_ac, min_sep_bpm=1.5, max_k=6)
 
         coarse_evals: dict[float, tuple[float, float]] = {}
+        seen_coarse: set[tuple[int, float]] = set()
         for _, b_center, _ in top_ac_centers:
-            pt15, pw15, ref_w15, t15_s, t15_e = win15_slices[seed_best_win[b_center]]
+            w_idx = seed_best_win[b_center]
+            pt15, pw15, ref_w15, t15_s, t15_e = win15_slices[w_idx]
             span = max(2.0, 0.025 * b_center)
             lo_b = max(bpm_min, b_center - span)
             hi_b = min(bpm_max, b_center + span)
             n_pts = max(1, int(round((hi_b - lo_b) / 0.20)) + 1)
             for b_raw in np.linspace(lo_b, hi_b, n_pts):
-                b = round(float(b_raw), 2)
+                b = min(bpm_max, max(bpm_min, round(float(b_raw), 2)))
+                if (w_idx, b) in seen_coarse:
+                    continue
+                seen_coarse.add((w_idx, b))
                 phi = _fast_phase(pt15, pw15, 60000.0 / b, sigma_ms=9.0)
                 f1, _, _ = _eval_f1_grid(
                     b, phi, pt15, pw15, ref_w15, feats.macro_rms_db, t0_ms, dt_frame_ms, t15_s, t15_e
@@ -776,7 +790,7 @@ class ArrowVortexTimingEngine:
             n_pts = max(1, int(round((hi_b - lo_b) / 0.05)) + 1)
             best_b_local, best_sc_local = b0, -1.0
             for b_raw in np.linspace(lo_b, hi_b, n_pts):
-                b = round(float(b_raw), 3)
+                b = min(bpm_max, max(bpm_min, round(float(b_raw), 3)))
                 if b not in seen_45:
                     phi = _fast_phase(pt45, pw45, 60000.0 / b, sigma_ms=6.0)
                     f1, _, _ = _eval_f1_grid(
@@ -867,16 +881,18 @@ class ArrowVortexTimingEngine:
 
         # Step 5: Downbeat lock across ALL top-K candidates
         locked_candidates: list[TimingCandidate] = []
-        for sc_k, bpm_k, phi_k in top_k:
+        auto_phi = phi_top1
+        for k_idx, (sc_k, bpm_k, phi_k) in enumerate(top_k):
             bl_k = 60000.0 / bpm_k
             phi_polished = _refine_phase_mean_shift(peak_t, peak_w, phi_k, bl_k)
+            if k_idx == 0:
+                auto_phi = phi_polished
             off_k = _lock_downbeat(bpm_k, phi_polished, feats)
             locked_candidates.append(
                 TimingCandidate(bpm=bpm_k, offset_ms=off_k, score=sc_k)
             )
 
         # Step 6: Drift check strictly against auto-detected (bpm_top1, auto_phi)
-        auto_phi = _refine_phase_mean_shift(peak_t, peak_w, phi_top1, 60000.0 / bpm_top1)
         is_variable = _check_variable_bpm(bpm_top1, auto_phi, feats, dur_sec)
 
         if u_off is not None:

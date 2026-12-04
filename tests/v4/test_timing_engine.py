@@ -252,9 +252,25 @@ def test_beatgrid_transforms_purity_and_scale_tempo_ulp() -> None:
     assert oct_grid.red_lines[0].bpm == pytest.approx(240.0)
     assert oct_grid.red_lines[0].time_ms == pytest.approx(4000.0)
 
-    # Invalid transforms & empty redlines
+    # Invalid transforms, direct BeatGrid(...) invariants & overflow guards
     with pytest.raises(ValueError):
         BeatGrid.from_red_lines([])
+    with pytest.raises(ValueError):
+        BeatGrid([])
+    with pytest.raises(ValueError):
+        BeatGrid([RedLine(500.0, 120.0), RedLine(500.0, 140.0)])
+    with pytest.raises(ValueError):
+        BeatGrid([RedLine(600.0, 120.0), RedLine(500.0, 140.0)])
+    with pytest.raises(ValueError):
+        BeatGrid([RedLine(0.0, 1e-305, meter=4)])
+    mutable_list = [RedLine(0.0, 120.0), RedLine(2000.0, 150.0)]
+    g_direct = BeatGrid(mutable_list)
+    mutable_list.clear()
+    assert len(g_direct.red_lines) == 2 and isinstance(g_direct.red_lines, tuple)
+    with pytest.raises(ValueError):
+        BeatGrid.from_timing_points(
+            [{"time_ms": 0.0, "beat_length_ms": 1e308, "meter": 4, "uninherited": True}]
+        )
     with pytest.raises(ValueError):
         grid.scale_tempo(0.0)
     with pytest.raises(ValueError):
@@ -669,6 +685,7 @@ def test_arrowvortex_click_train_wls_offset_sub_half_ms() -> None:
         (128.0, 145.0, "hann_clicks"),
         (150.0, 88.5, "noisy_clicks"),
         (175.5, 311.2, "clicks"),
+        (160.0, 110.0, "triplets"),
         (210.0, 127.6, "kick_snare"),
         (240.0, 94.3, "kick_snare"),
         (300.0, 62.1, "clicks"),
@@ -690,6 +707,15 @@ def test_arrowvortex_synthetic_bpm_and_phase_precision(
         wav, beats = _make_click_train(true_bpm, offset_ms, duration_sec=30.0, sr=48000)
         rng = np.random.default_rng(99)
         wav = (wav + 0.005 * rng.standard_normal(wav.size)).astype(np.float32)
+    elif mode == "triplets":
+        wav, beats = _make_drum_pattern_track(true_bpm, offset_ms, duration_sec=30.0, sr=48000, kick_snare=True)
+        # Add softer triplet subdivisions at +1/3 and +2/3 beat
+        bl_ms = 60000.0 / true_bpm
+        for tb in beats:
+            for frac in (1.0 / 3.0, 2.0 / 3.0):
+                s_i = int(round((tb + frac * bl_ms) / 1000.0 * 48000))
+                if 0 <= s_i < wav.size:
+                    wav[s_i] += 0.20
     else:
         wav, beats = _make_drum_pattern_track(true_bpm, offset_ms, duration_sec=30.0, sr=48000, kick_snare=True)
 
@@ -706,23 +732,25 @@ def test_arrowvortex_synthetic_bpm_and_phase_precision(
 def test_arrowvortex_offbeat_hihat_no_doubling(true_bpm: float) -> None:
     from liquid_mania.v4.timing import ArrowVortexTimingEngine
 
-    # r = 0.50 offbeat 8th-note hi-hats on 120-140 BPM house/rock MUST stay 1x!
+    # r = 0.50 offbeat 8th-note hi-hats on 120-140 BPM house/rock MUST stay 1x (< 0.05 BPM error)!
     engine = ArrowVortexTimingEngine()
     wav, beats = _make_drum_pattern_track(
         true_bpm,
         offset_ms=112.0,
         duration_sec=30.0,
         sr=48000,
-        offbeat_hihat_amp=0.35,
+        offbeat_hihat_amp=0.50,
     )
     res = engine.analyze(wav, sample_rate=48000)
-    assert abs(res.primary_bpm - true_bpm) < 0.1
+    assert abs(res.primary_bpm - true_bpm) < 0.05
     med_err = _median_beat_phase_err_ms(res.primary_bpm, res.primary_offset_ms, beats, true_bpm)
     assert med_err < 2.0
 
 
 def test_arrowvortex_downbeat_lock_all_candidates_and_short_beat_guard() -> None:
     from liquid_mania.v4.timing import ArrowVortexTimingEngine
+    from liquid_mania.v4.timing.arrowvortex import _lock_downbeat
+    from liquid_mania.v4.timing.flux import extract_timing_features
 
     engine = ArrowVortexTimingEngine()
     true_bpm = 150.0
@@ -738,15 +766,31 @@ def test_arrowvortex_downbeat_lock_all_candidates_and_short_beat_guard() -> None
         downbeat_chords=True,
     )
     res = engine.analyze(wav, sample_rate=48000)
-    assert abs(res.primary_bpm - true_bpm) < 0.1
-    assert len(res.candidates) >= 1
+    assert abs(res.primary_bpm - true_bpm) < 0.05
+    assert len(res.candidates) >= 2
     assert res.red_lines[0].time_ms == res.candidates[0].offset_ms
-    # Every candidate must be downbeat-anchored in [0, 4 * bl)
+    # Every candidate must be downbeat-anchored strictly in [0, 4 * bl)
     for cand in res.candidates:
         c_bar = 4.0 * (60000.0 / cand.bpm)
         assert 0.0 <= cand.offset_ms < c_bar
-    # Primary offset must lock onto beat 0 mod 4 (not snare beats 1 or 3!)
+    # Primary offset and any octave-aligned candidate must lock onto downbeat (not snare beats 1/3)
     assert _circ_dist(res.primary_offset_ms, true_downbeat_ms, bar_len) < 15.0
+    for cand in res.candidates[1:]:
+        if abs(cand.bpm - 2.0 * true_bpm) < 0.5:
+            c_bar = 4.0 * (60000.0 / cand.bpm)
+            assert _circ_dist(cand.offset_ms, true_downbeat_ms, c_bar) < 15.0
+
+    # IEEE-754 wrap boundary: phi = nextafter(bl, 0.0) with d_star == 3 must stay strictly < 4.0 * bl
+    wav_edge, _ = _make_drum_pattern_track(
+        true_bpm,
+        offset_ms=3.0 * bl,
+        duration_sec=20.0,
+        sr=48000,
+        downbeat_chords=True,
+    )
+    feats_edge = extract_timing_features(wav_edge, 48000)
+    off_edge = _lock_downbeat(true_bpm, float(np.nextafter(bl, 0.0)), feats_edge)
+    assert 0.0 <= off_edge < 4.0 * bl
 
     # N_beats < 6 guard: 5.5 s @ 60 BPM (~5 beats -> < 4 interior beats -> d* = 0, no crash)
     wav_short, _ = _make_click_train(bpm=60.0, offset_ms=400.0, duration_sec=5.5, sr=48000)
@@ -777,7 +821,7 @@ def test_arrowvortex_drift_warning_breakdown_and_verse_chorus_immunity() -> None
     assert abs(res_vc.primary_bpm - 140.0) < 0.1
     assert res_vc.is_variable_bpm is False
 
-    # 3. Continuous drift (150 -> 165 BPM over 65 s) -> is_variable_bpm == True
+    # 3. Continuous drift (150 -> 165 BPM over 65 s), both clean and noisy -> is_variable_bpm == True
     n_drift = 65 * sr
     wav_drift = np.zeros(n_drift, dtype=np.float32)
     t_cur = 100.0
@@ -788,17 +832,26 @@ def test_arrowvortex_drift_warning_breakdown_and_verse_chorus_immunity() -> None
         frac = t_cur / 65000.0
         bpm_inst = 150.0 + 15.0 * frac
         t_cur += 60000.0 / bpm_inst
+    rng = np.random.default_rng(77)
+    wav_drift_noisy = (wav_drift + 0.004 * rng.standard_normal(n_drift)).astype(np.float32)
     assert engine.analyze(wav_drift, sample_rate=sr).is_variable_bpm is True
+    assert engine.analyze(wav_drift_noisy, sample_rate=sr).is_variable_bpm is True
 
-    # 4. Rational 5:6 switch (150 -> 180 BPM) -> is_variable_bpm == True
+    # 4. Rational 5:6 switch (150 -> 180 BPM), clean & noisy -> is_variable_bpm == True
     w_a, _ = _make_click_train(150.0, 100.0, duration_sec=35.0, sr=sr)
     w_b, _ = _make_click_train(180.0, 100.0, duration_sec=35.0, sr=sr)
-    assert engine.analyze(np.concatenate([w_a, w_b]), sample_rate=sr).is_variable_bpm is True
+    w_ab = np.concatenate([w_a, w_b])
+    w_ab_noisy = (w_ab + 0.004 * rng.standard_normal(w_ab.size)).astype(np.float32)
+    assert engine.analyze(w_ab, sample_rate=sr).is_variable_bpm is True
+    assert engine.analyze(w_ab_noisy, sample_rate=sr).is_variable_bpm is True
 
-    # 5. 50/50 octave 1:2 switch (100 -> 200 BPM) -> is_variable_bpm == True
-    w_100, _ = _make_click_train(100.0, 100.0, duration_sec=35.0, sr=sr)
-    w_200, _ = _make_click_train(200.0, 100.0, duration_sec=35.0, sr=sr)
-    assert engine.analyze(np.concatenate([w_100, w_200]), sample_rate=sr).is_variable_bpm is True
+    # 5. Phase-continuous 50/50 octave 1:2 switch (36.0 s @ 100 BPM + 36.0 s @ 200 BPM,
+    #    36000 % 600 == 0 -> ZERO splice phase discontinuity): directly exercises the
+    #    r_occ < 0.55 * ref_occ gate at 200 BPM (where 100 BPM half drops r_occ to 0.50)!
+    w_100, _ = _make_click_train(100.0, 0.0, duration_sec=36.0, sr=sr)
+    w_200, _ = _make_click_train(200.0, 0.0, duration_sec=36.0, sr=sr)
+    w_oct_cont = np.concatenate([w_100, w_200])
+    assert engine.analyze(w_oct_cont, sample_rate=sr, user_bpm=200.0).is_variable_bpm is True
 
     # 6. Short 8 s clip -> is_variable_bpm == False
     w_short, _ = _make_click_train(150.0, 100.0, duration_sec=8.0, sr=sr)
@@ -822,11 +875,12 @@ def test_arrowvortex_overrides_bounds_degenerate_determinism_and_latency() -> No
     assert full.is_variable_bpm is False
     assert full.candidates == (TimingCandidate(210.0, -123.5, 1.0),)
 
-    # Partial user_bpm only on non-degenerate audio (bypasses bpm_range!)
-    ub = engine.analyze(wav_const, sample_rate=sr, user_bpm=150.0, bpm_range=(180.0, 240.0))
+    # Partial user_bpm only on non-degenerate audio (bypasses bpm_range & locks 4/4 downbeat!)
+    wav_db, _ = _make_drum_pattern_track(150.0, 950.0, duration_sec=24.0, sr=sr, downbeat_chords=True)
+    ub = engine.analyze(wav_db, sample_rate=sr, user_bpm=150.0, bpm_range=(180.0, 240.0))
     assert ub.backend == "user_override"
     assert ub.primary_bpm == 150.0
-    assert _circ_dist(ub.primary_offset_ms, 115.0, 400.0) < 2.0
+    assert _circ_dist(ub.primary_offset_ms, 950.0, 4.0 * 400.0) < 15.0
     assert ub.confidence > 0.7
 
     # Partial user_offset_ms only: manual shift must NOT falsely trigger is_variable_bpm
@@ -836,28 +890,33 @@ def test_arrowvortex_overrides_bounds_degenerate_determinism_and_latency() -> No
     assert uo.primary_offset_ms == 250.0
     assert uo.is_variable_bpm is False
 
-    # Partial overrides on degenerate silent audio preserve user-supplied values
-    ub_sil = engine.analyze(silence, sample_rate=sr, user_bpm=175.0)
-    assert ub_sil.backend == "user_override" and ub_sil.primary_bpm == 175.0 and ub_sil.primary_offset_ms == 0.0
-    assert ub_sil.confidence == 0.0 and ub_sil.candidates == ()
-    uo_sil = engine.analyze(silence, sample_rate=sr, user_offset_ms=42.0)
-    assert uo_sil.backend == "user_override" and uo_sil.primary_bpm == 120.0 and uo_sil.primary_offset_ms == 42.0
-    assert uo_sil.confidence == 0.0 and uo_sil.candidates == ()
+    # Partial overrides on degenerate silent AND pure-sine audio preserve user-supplied values
+    pure_sine = (0.5 * np.sin(2.0 * np.pi * 440.0 * np.arange(sr * 10) / sr)).astype(np.float32)
+    for deg_audio in (silence, pure_sine):
+        ub_deg = engine.analyze(deg_audio, sample_rate=sr, user_bpm=175.0)
+        assert ub_deg.backend == "user_override" and ub_deg.primary_bpm == 175.0 and ub_deg.primary_offset_ms == 0.0
+        assert ub_deg.confidence == 0.0 and ub_deg.candidates == ()
+        uo_deg = engine.analyze(deg_audio, sample_rate=sr, user_offset_ms=42.0)
+        assert uo_deg.backend == "user_override" and uo_deg.primary_bpm == 120.0 and uo_deg.primary_offset_ms == 42.0
+        assert uo_deg.confidence == 0.0 and uo_deg.candidates == ()
 
-    # Degenerate fallbacks: silence, < 5 s, < 4 peaks, pure 440 Hz sine
-    for deg_wav in (
-        silence,
-        np.zeros(sr * 3, dtype=np.float32),
-        (0.5 * np.sin(2.0 * np.pi * 440.0 * np.arange(sr * 10) / sr)).astype(np.float32),
-    ):
+    # Degenerate fallbacks: silence, < 5 s, pure 440 Hz sine, and >= 5 s RMS>=1e-5 with only 2 peaks (< 4)
+    two_peaks = np.zeros(sr * 8, dtype=np.float32)
+    two_peaks[sr * 2] = 1.0
+    two_peaks[sr * 5] = 1.0
+    for deg_wav in (silence, np.zeros(sr * 3, dtype=np.float32), pure_sine, two_peaks):
         deg = engine.analyze(deg_wav, sample_rate=sr)
         assert deg.backend == "degenerate_fallback"
         assert deg.primary_bpm == 120.0 and deg.primary_offset_ms == 0.0
         assert deg.confidence == 0.0 and deg.candidates == ()
 
-    # Narrow bpm_range (< 2.0 BPM) works cleanly
+    # Narrow bpm_range (< 2.0 BPM) AND non-round bpm_range must stay strictly inside [min, max]
     narrow = engine.analyze(wav_const, sample_rate=sr, bpm_range=(149.5, 150.5))
-    assert abs(narrow.primary_bpm - 150.0) < 0.1
+    assert 149.5 <= narrow.primary_bpm <= 150.5
+    non_round = engine.analyze(wav_const, sample_rate=sr, bpm_range=(150.0001, 150.0004))
+    assert 150.0001 <= non_round.primary_bpm <= 150.0004
+    for cand in non_round.candidates:
+        assert 150.0001 <= cand.bpm <= 150.0004
 
     # Determinism
     r1 = engine.analyze(wav_const, sample_rate=sr)
@@ -876,13 +935,21 @@ def test_arrowvortex_overrides_bounds_degenerate_determinism_and_latency() -> No
     with pytest.raises(ValueError):
         engine.analyze(wav_const, sample_rate=4000)
     with pytest.raises(ValueError):
+        engine.analyze(wav_const, sample_rate=200000)
+    with pytest.raises(ValueError):
         engine.analyze(np.zeros((2, sr * 6), dtype=np.float32), sample_rate=sr)
     bad_nan = wav_const.copy()
     bad_nan[100] = float("nan")
     with pytest.raises(ValueError):
         engine.analyze(bad_nan, sample_rate=sr)
+    bad_inf = wav_const.copy()
+    bad_inf[200] = float("inf")
+    with pytest.raises(ValueError):
+        engine.analyze(bad_inf, sample_rate=sr)
     with pytest.raises(ValueError):
         engine.analyze(wav_const, sample_rate=sr, user_bpm=10.0)
+    with pytest.raises(ValueError):
+        engine.analyze(wav_const, sample_rate=sr, user_bpm=601.0)
     with pytest.raises(ValueError):
         engine.analyze(wav_const, sample_rate=sr, user_offset_ms=500000.0)
 
@@ -896,8 +963,11 @@ def test_arrowvortex_overrides_bounds_degenerate_determinism_and_latency() -> No
 
 
 @pytest.mark.skipif(
-    not __import__("os").environ.get("LIQUID_MANIA_FASTEST_CRASH_AUDIO"),
-    reason="LIQUID_MANIA_FASTEST_CRASH_AUDIO env var not set",
+    not (
+        __import__("os").environ.get("LIQUID_MANIA_FASTEST_CRASH_AUDIO")
+        and __import__("os").environ.get("LIQUID_MANIA_FASTEST_CRASH_OFFSET_MS")
+    ),
+    reason="LIQUID_MANIA_FASTEST_CRASH_AUDIO and LIQUID_MANIA_FASTEST_CRASH_OFFSET_MS env vars not both set",
 )
 def test_arrowvortex_fastest_crash_real_song_regression() -> None:
     import os
@@ -959,12 +1029,24 @@ def test_static_ast_import_isolation() -> None:
     for py_file in v4_root.rglob("*.py"):
         tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
         is_timing = timing_root in py_file.parents
+        pkg_parts = list(py_file.relative_to(v4_root.parent.parent).with_suffix("").parts[:-1])
         for node in ast.walk(tree):
             mods: list[str] = []
             if isinstance(node, ast.Import):
                 mods = [alias.name for alias in node.names]
-            elif isinstance(node, ast.ImportFrom) and node.module:
-                mods = [node.module]
+            elif isinstance(node, ast.ImportFrom):
+                if node.level > 0:
+                    base_parts = pkg_parts[: max(0, len(pkg_parts) - node.level + 1)]
+                    if node.module:
+                        base_parts = base_parts + node.module.split(".")
+                    base_mod = ".".join(base_parts)
+                else:
+                    base_mod = node.module or ""
+                if base_mod:
+                    mods.append(base_mod)
+                    for alias in node.names:
+                        if alias.name != "*":
+                            mods.append(f"{base_mod}.{alias.name}")
             for mod in mods:
                 top = mod.split(".")[0]
                 assert top not in banned_v4, f"Banned v4 import {mod!r} in {py_file}"

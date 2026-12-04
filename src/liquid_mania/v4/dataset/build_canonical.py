@@ -10,7 +10,7 @@ Zero torch, beat_this, ncps, liquid_mania.data, or liquid_mania.protocol imports
 from __future__ import annotations
 
 import argparse
-from collections import Counter
+from collections import Counter, OrderedDict
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 import hashlib
@@ -26,7 +26,9 @@ import tempfile
 import threading
 import time
 from typing import Any
+import uuid
 import zipfile
+import zlib
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -56,8 +58,9 @@ from liquid_mania.v4.dataset.schema import (
 
 _MAX_MEMBER_BYTES = 200 * 1024 * 1024  # 200 MB per archive member
 _MAX_ARCHIVE_BYTES = 2 * 1024 * 1024 * 1024  # 2 GB compressed or cumulative streamed uncompressed
-_STREAM_CHUNK_BYTES = 262144
+_STREAM_CHUNK_BYTES = 65536
 _ROW_GROUP_SIZE = 131_072
+_MAX_INT64 = (1 << 63) - 1
 
 _AI_GENERAL_RE = re.compile(
     r"(?i)(mapperatorinator|liquid[-_ ]mania|\(ai\)|\bai[-_ ]generated\b)"
@@ -143,7 +146,7 @@ def _is_safe_zip_member(name: str) -> bool:
 
 
 def _normalize_zip_key(name: str) -> str:
-    return PurePosixPath(name.replace("\\", "/")).as_posix().lstrip("./").lower()
+    return PurePosixPath(name.replace("\\", "/")).as_posix().lstrip("/").lower()
 
 
 def _probe_audio_duration_ffmpeg(path: Path, timeout_sec: float = 30.0) -> tuple[float | None, str | None]:
@@ -169,6 +172,8 @@ def _probe_audio_duration_ffmpeg(path: Path, timeout_sec: float = 30.0) -> tuple
     timed_out = False
     try:
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    except FileNotFoundError:
+        raise
     except OSError:
         return None, "corrupt_audio"
 
@@ -193,6 +198,12 @@ def _probe_audio_duration_ffmpeg(path: Path, timeout_sec: float = 30.0) -> tuple
         rc = proc.wait()
     finally:
         timer.cancel()
+        if proc.poll() is None:
+            try:
+                proc.kill()
+                proc.wait()
+            except OSError:
+                pass
         if proc.stdout is not None:
             proc.stdout.close()
 
@@ -214,7 +225,7 @@ def _coerce_pos_int(val: Any) -> int | None:
         v = int(str(val).strip())
     except ValueError:
         return None
-    return v if v > 0 else None
+    return v if 0 < v <= _MAX_INT64 else None
 
 
 def _hash_relpath(prefix: str, sha_hex: str) -> str:
@@ -245,6 +256,7 @@ class _ChartLocator:
     file_path: Path  # .osu path (lazer) or .osz archive path (exports_osz)
     member_name: str  # "" for lazer, zip member name for exports_osz
     archive_name: str  # "" for lazer, .osz filename for exports_osz
+    member_header_offset: int = -1  # exact ZipInfo.header_offset for exports_osz
 
 
 def _read_zip_member_streamed(
@@ -270,7 +282,7 @@ def _read_zip_member_streamed(
                     return None, "member_too_large", used
                 if used > max_archive_bytes:
                     return None, "archive_invalid", used
-    except (zipfile.BadZipFile, RuntimeError, OSError):
+    except (zipfile.BadZipFile, zlib.error, EOFError, RuntimeError, OSError):
         return None, "archive_invalid", used
     return bytes(buf), None, used
 
@@ -291,58 +303,63 @@ def _extract_audio_member_to_scratch(
     hasher = hashlib.sha256()
     member_bytes = 0
     used = archive_bytes_used
+    moved_or_cleaned = False
     try:
-        with zf.open(info, "r") as src, open(tmp_path, "wb") as dst:
-            while True:
-                chunk = src.read(_STREAM_CHUNK_BYTES)
-                if not chunk:
-                    break
-                member_bytes += len(chunk)
-                used += len(chunk)
-                if member_bytes > max_member_bytes:
-                    return None, "member_too_large", used
-                if used > max_archive_bytes:
-                    return None, "archive_invalid", used
-                hasher.update(chunk)
-                dst.write(chunk)
-    except (zipfile.BadZipFile, RuntimeError, OSError):
-        if tmp_path.exists():
+        try:
+            with zf.open(info, "r") as src, open(tmp_path, "wb") as dst:
+                while True:
+                    chunk = src.read(_STREAM_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    member_bytes += len(chunk)
+                    used += len(chunk)
+                    if member_bytes > max_member_bytes:
+                        return None, "member_too_large", used
+                    if used > max_archive_bytes:
+                        return None, "archive_invalid", used
+                    hasher.update(chunk)
+                    dst.write(chunk)
+        except (zipfile.BadZipFile, zlib.error, EOFError, RuntimeError, OSError):
+            return None, "archive_invalid", used
+
+        sha = hasher.hexdigest().lower()
+        if lazer_files_dir is not None:
+            lazer_blob = lazer_files_dir / sha[0] / sha[:2] / sha
+            if lazer_blob.is_file():
+                tmp_path.unlink(missing_ok=True)
+                moved_or_cleaned = True
+                return (
+                    _AudioSourceInfo(
+                        audio_sha256=sha,
+                        source_root="lazer",
+                        local_blob_relpath=_hash_relpath("files", sha),
+                        probe_path=lazer_blob,
+                    ),
+                    None,
+                    used,
+                )
+
+        dest_probe = probe_root / sha[0] / sha[:2] / sha
+        dest_probe.parent.mkdir(parents=True, exist_ok=True)
+        if dest_probe.exists():
             tmp_path.unlink(missing_ok=True)
-        return None, "archive_invalid", used
+        else:
+            os.replace(tmp_path, dest_probe)
+        moved_or_cleaned = True
 
-    sha = hasher.hexdigest().lower()
-    if lazer_files_dir is not None:
-        lazer_blob = lazer_files_dir / sha[0] / sha[:2] / sha
-        if lazer_blob.is_file():
+        return (
+            _AudioSourceInfo(
+                audio_sha256=sha,
+                source_root="extra_blobs",
+                local_blob_relpath=_hash_relpath("extra_blobs", sha),
+                probe_path=dest_probe,
+            ),
+            None,
+            used,
+        )
+    finally:
+        if not moved_or_cleaned:
             tmp_path.unlink(missing_ok=True)
-            return (
-                _AudioSourceInfo(
-                    audio_sha256=sha,
-                    source_root="lazer",
-                    local_blob_relpath=_hash_relpath("files", sha),
-                    probe_path=lazer_blob,
-                ),
-                None,
-                used,
-            )
-
-    dest_probe = probe_root / sha[0] / sha[:2] / sha
-    dest_probe.parent.mkdir(parents=True, exist_ok=True)
-    if dest_probe.exists():
-        tmp_path.unlink(missing_ok=True)
-    else:
-        os.replace(tmp_path, dest_probe)
-
-    return (
-        _AudioSourceInfo(
-            audio_sha256=sha,
-            source_root="extra_blobs",
-            local_blob_relpath=_hash_relpath("extra_blobs", sha),
-            probe_path=dest_probe,
-        ),
-        None,
-        used,
-    )
 
 
 def _run_lazer_indexer(lazer_dir: Path, lazer_index_bin: Path, scratch_dir: Path) -> list[dict[str, Any]]:
@@ -540,7 +557,8 @@ def build_canonical_dataset(
 
     out_dir = Path(out_dir)
     if scratch_dir is not None:
-        eff_scratch = Path(scratch_dir)
+        # Isolate inside a run-scoped subdir so caller-owned shared scratch_dir is NEVER wiped!
+        eff_scratch = Path(scratch_dir) / f"_lm_scratch_{os.getpid()}_{uuid.uuid4().hex[:8]}"
     elif dry_run:
         eff_scratch = out_dir.parent / f"{out_dir.name}.dryrun_tmp"
     else:
@@ -647,6 +665,9 @@ def build_canonical_dataset(
                     osu_infos = [i for i in safe_infos if i.filename.lower().endswith(".osu")]
                     archive_bytes_used = 0
                     archive_audio_cache: dict[str, _AudioSourceInfo] = {}
+                    archive_candidates: list[dict[str, Any]] = []
+                    archive_audio_sources: dict[str, _AudioSourceInfo] = {}
+                    archive_aborted = False
 
                     for oinfo in osu_infos:
                         if _DELETE_DIFF_RE.search(oinfo.filename):
@@ -663,6 +684,7 @@ def build_canonical_dataset(
                         if err is not None:
                             skip_reasons[err] += 1
                             if err == "archive_invalid":
+                                archive_aborted = True
                                 break
                             continue
                         assert raw_osu is not None
@@ -706,6 +728,7 @@ def build_canonical_dataset(
                             if a_err is not None:
                                 skip_reasons[a_err] += 1
                                 if a_err == "archive_invalid":
+                                    archive_aborted = True
                                     break
                                 continue
                             assert src_info is not None
@@ -717,6 +740,7 @@ def build_canonical_dataset(
                             file_path=osz_path,
                             member_name=oinfo.filename,
                             archive_name=archive_name,
+                            member_header_offset=int(oinfo.header_offset),
                         )
                         rec, skip = _extract_candidate_meta(
                             chart,
@@ -733,9 +757,16 @@ def build_canonical_dataset(
                             skip_reasons[skip] += 1
                             continue
                         assert rec is not None
-                        candidates.append(rec)
-                        if src_info.audio_sha256 not in audio_sources:
-                            audio_sources[src_info.audio_sha256] = src_info
+                        archive_candidates.append(rec)
+                        if src_info.audio_sha256 not in archive_audio_sources:
+                            archive_audio_sources[src_info.audio_sha256] = src_info
+
+                    # Commit archive candidates/audio ONLY if archive completed without bomb/corruption!
+                    if not archive_aborted:
+                        candidates.extend(archive_candidates)
+                        for sha_a, info_a in archive_audio_sources.items():
+                            if sha_a not in audio_sources:
+                                audio_sources[sha_a] = info_a
             print(
                 f"[build_canonical] Pass 1B: parsed {len(candidates) - before_exp} valid exports candidates in {time.perf_counter() - t_p1b:.1f}s",
                 file=sys.stderr,
@@ -748,6 +779,8 @@ def build_canonical_dataset(
         audio_errors: dict[str, str] = {}
 
         if referenced_audio:
+            if shutil.which("ffmpeg") is None:
+                raise FileNotFoundError("ffmpeg executable not found on PATH; cannot verify canonical audio")
             t_p1c = time.perf_counter()
             n_aud = len(referenced_audio)
             done_aud = 0
@@ -948,7 +981,7 @@ def build_canonical_dataset(
         ev_written = {sp: False for sp in SPLITS}
         tp_written = False
 
-        open_zips: dict[Path, zipfile.ZipFile] = {}
+        open_zips: OrderedDict[Path, tuple[zipfile.ZipFile, dict[int, zipfile.ZipInfo]]] = OrderedDict()
         try:
             n_surv = len(surviving)
             for idx_r, r in enumerate(surviving, 1):
@@ -958,15 +991,42 @@ def build_canonical_dataset(
                 if loc_r.source_origin == "lazer":
                     raw_osu = loc_r.file_path.read_bytes()
                 else:
-                    zf_handle = open_zips.get(loc_r.file_path)
-                    if zf_handle is None:
-                        if len(open_zips) >= 16:
-                            old_k, old_zf = next(iter(open_zips.items()))
+                    entry = open_zips.get(loc_r.file_path)
+                    if entry is None:
+                        if len(open_zips) >= 64:
+                            _, (old_zf, _) = open_zips.popitem(last=False)
                             old_zf.close()
-                            del open_zips[old_k]
-                        zf_handle = zipfile.ZipFile(loc_r.file_path, "r")
-                        open_zips[loc_r.file_path] = zf_handle
-                    raw_osu = zf_handle.read(loc_r.member_name)
+                        zfh = zipfile.ZipFile(loc_r.file_path, "r")
+                        info_by_off = {int(zi.header_offset): zi for zi in zfh.infolist()}
+                        entry = (zfh, info_by_off)
+                        open_zips[loc_r.file_path] = entry
+                    else:
+                        open_zips.move_to_end(loc_r.file_path)
+                    zf_handle, info_by_off = entry
+                    zinfo = (
+                        info_by_off.get(loc_r.member_header_offset)
+                        if loc_r.member_header_offset >= 0
+                        else zf_handle.getinfo(loc_r.member_name)
+                    )
+                    if zinfo is None:
+                        raise RuntimeError(
+                            f"Pass 2 missing ZipInfo offset={loc_r.member_header_offset} in {loc_r.file_path}"
+                        )
+                    raw_osu_opt, p2_err, _ = _read_zip_member_streamed(
+                        zf_handle,
+                        zinfo,
+                        max_member_bytes=_MAX_MEMBER_BYTES,
+                        archive_bytes_used=0,
+                        max_archive_bytes=_MAX_ARCHIVE_BYTES,
+                    )
+                    if p2_err is not None or raw_osu_opt is None:
+                        raise RuntimeError(
+                            f"Pass 2 bounded read failed ({p2_err}) for {loc_r.member_name} in {loc_r.file_path}"
+                        )
+                    raw_osu = raw_osu_opt
+
+                if hashlib.sha256(raw_osu).hexdigest().lower() != cid:
+                    raise RuntimeError(f"Pass 2 SHA-256 mismatch for chart_id={cid} ({loc_r.file_path})")
 
                 chart_p2 = parse_osu_lossless(raw_osu)
                 ec = ev_cols[sp]
@@ -1035,7 +1095,7 @@ def build_canonical_dataset(
             tp_writer.close()
             os.replace(tp_tmp_path, out_dir / "timing_points.parquet")
         finally:
-            for zfh in open_zips.values():
+            for zfh, _ in open_zips.values():
                 try:
                     zfh.close()
                 except Exception:

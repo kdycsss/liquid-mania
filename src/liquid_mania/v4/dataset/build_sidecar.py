@@ -25,6 +25,7 @@ import sys
 import tempfile
 import time
 from typing import Any, Iterator, Mapping, Sequence
+import uuid
 
 import numpy as np
 import pyarrow as pa
@@ -62,7 +63,7 @@ _DAN_PASS1_ORD_EXPLICIT_RE = re.compile(
     rf"(?i)(?:\b({_ORD_ALT})\s*dan\b|\breform\s*[~:\-]+\s*(?:extra[\s\-]*)?({_ORD_ALT})\b)"
 )
 _DAN_PASS2_BARE_ORD_RE = re.compile(
-    rf"(?i)\b({_ORD_ALT})\b(?!(?:\s*(?:song|track|map|stage|part|section|chart|mix|ver|edition)\b))"
+    rf"(?i)\b({_ORD_ALT})\b(?!(?:\s*(?:song|track|map|stage|part|section|chart|mix|ver|edition)))"
 )
 
 # Precomputed beat-fraction grids for "polystream" non-duple detection
@@ -349,6 +350,8 @@ def _run_mma_batch_recursive(
         except subprocess.TimeoutExpired:
             failed = True
             err_reason = "mma_timeout"
+        except FileNotFoundError:
+            raise
         except OSError as exc:
             failed = True
             err_reason = f"mma_oserror_{exc}"
@@ -717,6 +720,45 @@ def _compute_stub_frac_histogram(results: Sequence[Mapping[str, Any]]) -> dict[s
     return hist
 
 
+def _load_batch_timing_points(
+    tp_path: Path,
+    batch_cids: list[str],
+) -> dict[str, list[LosslessTimingPoint]]:
+    """Load timing_points for a <=1,000-chart batch via predicate pushdown (zero full-corpus RAM load)."""
+    out: dict[str, list[LosslessTimingPoint]] = defaultdict(list)
+    if not batch_cids or not tp_path.is_file():
+        return out
+    tbl = pq.read_table(tp_path, filters=[("chart_id", "in", batch_cids)])
+    if tbl.num_rows == 0:
+        return out
+    for cid, order, t_ms, bl_ms, meter, ss, sidx, vol, uninh, eff in zip(
+        tbl["chart_id"].to_pylist(),
+        tbl["tp_order"].to_pylist(),
+        tbl["time_ms"].to_pylist(),
+        tbl["beat_length_ms"].to_pylist(),
+        tbl["meter"].to_pylist(),
+        tbl["sample_set"].to_pylist(),
+        tbl["sample_index"].to_pylist(),
+        tbl["volume"].to_pylist(),
+        tbl["uninherited"].to_pylist(),
+        tbl["effects"].to_pylist(),
+    ):
+        out[str(cid)].append(
+            LosslessTimingPoint(
+                tp_order=int(order),
+                time_ms=float(t_ms),
+                beat_length_ms=float(bl_ms),
+                meter=int(meter),
+                sample_set=int(ss),
+                sample_index=int(sidx),
+                volume=int(vol),
+                uninherited=bool(uninh),
+                effects=int(eff),
+            )
+        )
+    return out
+
+
 def build_sidecar_v4(
     *,
     canonical_dir: Path,
@@ -734,7 +776,19 @@ def build_sidecar_v4(
     canonical_dir = Path(canonical_dir)
     mma_dir = Path(mma_dir)
     mma_bridge = Path(mma_bridge)
-    eff_scratch = Path(scratch_dir) if scratch_dir is not None else (canonical_dir / "_tmp")
+    if not mma_bridge.is_file():
+        raise FileNotFoundError(f"MMA bridge script not found: {mma_bridge}")
+    if not mma_dir.is_dir():
+        raise FileNotFoundError(f"MMA package directory not found: {mma_dir}")
+    if shutil.which("node") is None:
+        raise FileNotFoundError("Node.js ('node') executable not found on PATH; required for Sidecar v4 MMA analysis")
+
+    # Isolate caller-supplied scratch_dir in a run-scoped subdir so shared directories are NEVER wiped!
+    eff_scratch = (
+        Path(scratch_dir) / f"_lm_sidecar_{os.getpid()}_{uuid.uuid4().hex[:8]}"
+        if scratch_dir is not None
+        else (canonical_dir / "_tmp")
+    )
     eff_mma_workers = int(mma_workers) if mma_workers is not None else min(8, max(2, int(workers) * 2))
     eff_batch_size = max(1, min(1000, int(batch_size)))
 
@@ -752,28 +806,12 @@ def build_sidecar_v4(
         else:
             eff_scratch.mkdir(parents=True, exist_ok=True)
 
-        # Load charts.parquet metadata and timing_points.parquet
+        # Load lightweight charts.parquet metadata; timing_points.parquet is streamed per <=1,000-chart batch!
         charts_tbl = pq.read_table(canonical_dir / "charts.parquet")
         charts_by_id: dict[str, dict[str, Any]] = {}
         for row in charts_tbl.to_pylist():
             charts_by_id[str(row["chart_id"])] = row
-
-        tps_tbl = pq.read_table(canonical_dir / "timing_points.parquet")
-        tps_by_id: dict[str, list[LosslessTimingPoint]] = defaultdict(list)
-        for row in tps_tbl.to_pylist():
-            tps_by_id[str(row["chart_id"])].append(
-                LosslessTimingPoint(
-                    tp_order=int(row["tp_order"]),
-                    time_ms=float(row["time_ms"]),
-                    beat_length_ms=float(row["beat_length_ms"]),
-                    meter=int(row["meter"]),
-                    sample_set=int(row["sample_set"]),
-                    sample_index=int(row["sample_index"]),
-                    volume=int(row["volume"]),
-                    uninherited=bool(row["uninherited"]),
-                    effects=int(row["effects"]),
-                )
-            )
+        tp_path = canonical_dir / "timing_points.parquet"
 
         all_results: list[dict[str, Any]] = []
         seen_cids: set[str] = set()
@@ -788,6 +826,8 @@ def build_sidecar_v4(
             shutil.rmtree(mma_dir_batch, ignore_errors=True)
             mma_dir_batch.mkdir(parents=True, exist_ok=True)
             try:
+                batch_cids = [cid for cid, _ in chart_batch if cid in charts_by_id]
+                batch_tps_by_id = _load_batch_timing_points(tp_path, batch_cids)
                 mma_items: list[dict[str, Any]] = []
                 batch_meta_notes: list[tuple[str, dict[str, Any], list[LosslessNote], list[LosslessTimingPoint]]] = []
 
@@ -796,7 +836,7 @@ def build_sidecar_v4(
                     if meta is None:
                         continue
                     seen_cids.add(cid)
-                    tps = tps_by_id.get(cid, [])
+                    tps = batch_tps_by_id.get(cid, [])
                     chart_obj = LosslessOsuChart(
                         title=str(meta["title"]),
                         title_unicode=str(meta["title_unicode"]),
@@ -827,7 +867,16 @@ def build_sidecar_v4(
                             "version": str(meta["version"]),
                         }
                     )
-                    batch_meta_notes.append((cid, meta, notes, tps))
+                    # Pass ONLY valid uninherited redlines to worker IPC (avoid pickling millions of green SVs!)
+                    redlines_only = [
+                        tp
+                        for tp in tps
+                        if tp.uninherited
+                        and math.isfinite(tp.time_ms)
+                        and math.isfinite(tp.beat_length_ms)
+                        and tp.beat_length_ms >= 30.0
+                    ]
+                    batch_meta_notes.append((cid, meta, notes, redlines_only))
 
                 mma_results = _run_mma_batch_recursive(
                     mma_items,

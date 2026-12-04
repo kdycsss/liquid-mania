@@ -25,6 +25,7 @@ import pyarrow.parquet as pq
 from liquid_mania.v4.dataset.audio_loader import AudioLoader
 from liquid_mania.v4.timing.arrowvortex import ArrowVortexTimingEngine
 from liquid_mania.v4.timing.flux import extract_timing_features
+from liquid_mania.v4.timing.interface import BeatGrid
 
 
 def _circ_dist_ms(a: float, b: float, period: float) -> float:
@@ -35,39 +36,26 @@ def _circ_dist_ms(a: float, b: float, period: float) -> float:
 def _extract_constant_bpm_gt(
     raw_tps: list[tuple[int, float, float, bool]],
 ) -> tuple[float, float] | None:
-    """Return `(gt_bpm, gt_offset_ms)` iff valid redlines are constant-BPM & phase-aligned.
-
-    Input tuples are `(tp_order, time_ms, beat_length_ms, uninherited)`.
-    Valid uninherited redlines satisfy `isfinite(time_ms) and isfinite(bl) and bl >= 30.0`,
-    stably sorted by `(time_ms, tp_order)` with last-wins on duplicate `time_ms`.
-    """
-    valid = [
-        (t, order, bl)
+    """Return `(gt_bpm, gt_offset_ms)` iff valid redlines are constant-BPM & phase-aligned."""
+    rows = [
+        {"tp_order": order, "time_ms": t, "beat_length_ms": bl, "uninherited": uninh, "meter": 4}
         for order, t, bl, uninh in raw_tps
-        if uninh and math.isfinite(t) and math.isfinite(bl) and bl >= 30.0
     ]
-    if not valid:
+    try:
+        grid = BeatGrid.from_timing_points(rows)
+    except ValueError:
         return None
-    valid.sort(key=lambda x: (x[0], x[1]))
-
-    # Last-wins deduplication on duplicate time_ms (matching BeatGrid.from_timing_points)
-    dedup: list[tuple[float, float]] = []
-    for t, _order, bl in valid:
-        if dedup and dedup[-1][0] == t:
-            dedup[-1] = (t, bl)
-        else:
-            dedup.append((t, bl))
-
-    bpms = [60000.0 / bl for _, bl in dedup]
+    rls = grid.red_lines
+    bpms = [rl.bpm for rl in rls]
     if (max(bpms) - min(bpms)) > 0.01:
         return None
 
-    t0, bl0 = dedup[0]
-    for t_i, _ in dedup[1:]:
-        if _circ_dist_ms(t_i, t0, bl0) > 5.0:
+    t0, bl0 = rls[0].time_ms, rls[0].beat_length_ms
+    for rl in rls[1:]:
+        if _circ_dist_ms(rl.time_ms, t0, bl0) > 5.0:
             return None
 
-    return 60000.0 / bl0, t0
+    return rls[0].bpm, t0
 
 
 def _evaluate_active_beat_phase(

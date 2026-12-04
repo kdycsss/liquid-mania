@@ -110,21 +110,30 @@ class BeatGrid:
         "_bar_origins",
     )
 
-    def __init__(self, red_lines: tuple[RedLine, ...]) -> None:
-        if not red_lines:
+    def __init__(self, red_lines: Sequence[RedLine]) -> None:
+        rl_tuple = tuple(red_lines)
+        if not rl_tuple:
             raise ValueError("BeatGrid requires >= 1 RedLine")
-        # Ensure canonical sorted & deduplicated invariant even on direct init.
-        self._red_lines: tuple[RedLine, ...] = red_lines
-        n = len(red_lines)
+        for idx, rl in enumerate(rl_tuple):
+            if not isinstance(rl, RedLine):
+                raise ValueError(f"Expected RedLine at index {idx}, got {type(rl).__name__}")
+            if idx > 0 and not (rl.time_ms > rl_tuple[idx - 1].time_ms):
+                raise ValueError("BeatGrid red_lines must have strictly increasing time_ms")
+        self._red_lines: tuple[RedLine, ...] = rl_tuple
+        n = len(rl_tuple)
 
-        t = np.array([rl.time_ms for rl in red_lines], dtype=np.float64)
-        bl = np.array([rl.beat_length_ms for rl in red_lines], dtype=np.float64)
-        m = np.array([rl.meter for rl in red_lines], dtype=np.int32)
+        t = np.array([rl.time_ms for rl in rl_tuple], dtype=np.float64)
+        bl = np.array([rl.beat_length_ms for rl in rl_tuple], dtype=np.float64)
+        m = np.array([rl.meter for rl in rl_tuple], dtype=np.int32)
         m_f = m.astype(np.float64)
+        if not (np.all(np.isfinite(bl)) and np.all(bl > 0.0) and np.all(np.isfinite(m_f * bl))):
+            raise ValueError("BeatGrid red_lines produce non-finite beat_length_ms or bar_len")
 
         cum_b = np.zeros(n, dtype=np.float64)
         if n > 1:
             cum_b[1:] = np.cumsum((t[1:] - t[:-1]) / bl[:-1])
+            if not np.all(np.isfinite(cum_b)):
+                raise ValueError("BeatGrid cumulative beats overflowed float64")
 
         # First segment overlapping [0, +inf): smallest i with t_{i+1} > 0.0 (t_R = +inf).
         s0 = 0
@@ -132,6 +141,8 @@ class BeatGrid:
             s0 += 1
 
         bar_len = float(m_f[s0] * bl[s0])
+        if not (math.isfinite(bar_len) and bar_len > 0.0):
+            raise ValueError(f"Invalid non-finite bar_len={bar_len}")
         k_shift = math.floor(-float(t[s0]) / bar_len + 1e-9)
         if s0 < n - 1 and k_shift > 0:
             max_shift = max(0, math.floor((float(t[s0 + 1]) - float(t[s0])) / bar_len - 1e-9))
@@ -219,6 +230,8 @@ class BeatGrid:
                 meter_val = 4
             if meter_val <= 0:
                 meter_val = 4
+            if not math.isfinite(float(meter_val) * bl_ms):
+                continue
 
             raw_order = _extract_tp_field(row, "tp_order", None)
             tp_order = int(raw_order) if raw_order is not None else idx

@@ -21,6 +21,41 @@ from scipy.signal import resample_poly
 from liquid_mania.v4.dataset.schema import STEM_ORDER
 
 _HTDEMUCS_CACHE: dict[str, Any] = {}
+_MAX_TAR_SLICE_BYTES: int = 200 * 1024 * 1024
+_VALID_SOURCE_ROOTS: frozenset[str] = frozenset({"lazer", "extra_blobs"})
+
+
+def _safe_shard_name(shard_name: str) -> str:
+    s = str(shard_name)
+    if not s or "/" in s or "\\" in s or s in (".", "..") or Path(s).name != s:
+        raise ValueError(f"Invalid shard_name (path traversal rejected): {shard_name!r}")
+    return s
+
+
+def _safe_rel_path(base_dir: Path, rel: str) -> Path:
+    s = str(rel).replace("\\", "/")
+    if not s or s.startswith("/") or (len(s) >= 2 and s[1] == ":"):
+        raise ValueError(f"Invalid absolute local_blob_relpath: {rel!r}")
+    parts = [p for p in s.split("/") if p]
+    if not parts or any(p == ".." for p in parts):
+        raise ValueError(f"Invalid traversal local_blob_relpath: {rel!r}")
+    base_res = base_dir.resolve()
+    full_res = (base_res / Path(*parts)).resolve()
+    if not full_res.is_relative_to(base_res):
+        raise ValueError(f"Path {rel!r} escapes root {base_dir}")
+    return full_res
+
+
+def _validate_tar_bounds(offset_bytes: int, size_bytes: int) -> tuple[int, int]:
+    off = int(offset_bytes)
+    sz = int(size_bytes)
+    if off < 0:
+        raise ValueError(f"Negative tar offset_bytes={off}")
+    if sz <= 0 or sz > _MAX_TAR_SLICE_BYTES:
+        raise ValueError(
+            f"Invalid tar size_bytes={sz} (must be in 1..{_MAX_TAR_SLICE_BYTES})"
+        )
+    return off, sz
 
 
 def _validate_max_duration(max_duration_sec: float | None) -> float | None:
@@ -64,7 +99,7 @@ def _run_ffmpeg_decode(
         raise RuntimeError("ffmpeg produced empty audio output")
 
     usable = (len(raw) // frame_bytes) * frame_bytes
-    arr = np.frombuffer(raw[:usable], dtype=np.float32)
+    arr = np.frombuffer(raw, dtype=np.float32, count=usable // 4)
 
     if channels == 1:
         wav = arr.copy()
@@ -171,12 +206,13 @@ def decode_bytes_stereo_44k1(
 
 
 def _read_tar_slice(shard_path: Path, offset_bytes: int, size_bytes: int) -> bytes:
+    off, sz = _validate_tar_bounds(offset_bytes, size_bytes)
     with open(shard_path, "rb") as fh:
-        fh.seek(offset_bytes)
-        blob = fh.read(size_bytes)
-    if len(blob) != size_bytes:
+        fh.seek(off)
+        blob = fh.read(sz)
+    if len(blob) != sz:
         raise RuntimeError(
-            f"Truncated shard read in {shard_path}: expected {size_bytes} bytes at {offset_bytes}, got {len(blob)}"
+            f"Truncated shard read in {shard_path}: expected {sz} bytes at {off}, got {len(blob)}"
         )
     return blob
 
@@ -232,11 +268,20 @@ class AudioLoader:
             ):
                 sha_l = str(sha).lower()
                 root_s = str(root)
-                self._local_index[sha_l] = (root_s, str(rel))
+                if root_s not in _VALID_SOURCE_ROOTS:
+                    raise ValueError(f"Unsupported source_root={root_s!r} in songs.parquet")
+                rel_s = str(rel)
                 if root_s == "lazer":
                     needs_lazer = True
-            if needs_lazer and self.lazer_dir is None:
-                raise ValueError("lazer_dir is required because songs.parquet contains source_root=='lazer' entries")
+                else:
+                    _safe_rel_path(self.canonical_dir, rel_s)
+                self._local_index[sha_l] = (root_s, rel_s)
+            if needs_lazer:
+                if self.lazer_dir is None:
+                    raise ValueError("lazer_dir is required because songs.parquet contains source_root=='lazer' entries")
+                for root_s, rel_s in self._local_index.values():
+                    if root_s == "lazer":
+                        _safe_rel_path(self.lazer_dir, rel_s)
         else:
             if self.webdataset_dir is None:
                 raise ValueError("webdataset_dir is required for mode='webdataset'")
@@ -250,7 +295,9 @@ class AudioLoader:
                 tbl["offset_bytes"].to_pylist(),
                 tbl["size_bytes"].to_pylist(),
             ):
-                self._wds_index[str(sha).lower()] = (str(shard), int(off), int(sz))
+                s_name = _safe_shard_name(str(shard))
+                v_off, v_sz = _validate_tar_bounds(int(off), int(sz))
+                self._wds_index[str(sha).lower()] = (s_name, v_off, v_sz)
 
         if self.demucs_dir is not None:
             d_idx = self.demucs_dir / "demucs_index.parquet"
@@ -267,7 +314,9 @@ class AudioLoader:
                 dtbl["offset_bytes"].to_pylist(),
                 dtbl["size_bytes"].to_pylist(),
             ):
-                self._demucs_index.setdefault(str(sha).lower(), {})[str(stem)] = (str(shard), int(off), int(sz))
+                s_name = _safe_shard_name(str(shard))
+                v_off, v_sz = _validate_tar_bounds(int(off), int(sz))
+                self._demucs_index.setdefault(str(sha).lower(), {})[str(stem)] = (s_name, v_off, v_sz)
 
     def __enter__(self) -> AudioLoader:
         return self
@@ -286,9 +335,9 @@ class AudioLoader:
         root, rel = self._local_index[key]
         if root == "lazer":
             assert self.lazer_dir is not None
-            return self.lazer_dir / rel
+            return _safe_rel_path(self.lazer_dir, rel)
         assert self.canonical_dir is not None
-        return self.canonical_dir / rel
+        return _safe_rel_path(self.canonical_dir, rel)
 
     def _read_wds_mix_bytes(self, audio_sha256: str) -> bytes:
         key = audio_sha256.lower()
@@ -350,6 +399,7 @@ def _redirect_demucs_caches(torch_home: Path) -> None:
     os.environ["TORCH_HOME"] = str(torch_home)
     os.environ["HF_HOME"] = str(hf_home)
     os.environ["HF_HUB_CACHE"] = str(hf_hub_cache)
+    os.environ["HUGGINGFACE_HUB_CACHE"] = str(hf_hub_cache)
 
     import torch
 
@@ -394,8 +444,8 @@ def separate_stereo_44k1_to_4stems_48k(
 ) -> np.ndarray:
     """Single source of truth for genuine-stereo htdemucs 4-stem separation -> (4, S) 48 kHz float32."""
     arr = np.asarray(stereo_44k1, dtype=np.float32)
-    if arr.ndim != 2 or arr.shape[0] != 2:
-        raise ValueError(f"Expected 2D stereo (2, S) array, got shape={arr.shape}")
+    if arr.ndim != 2 or arr.shape[0] != 2 or arr.shape[1] == 0:
+        raise ValueError(f"Expected non-empty 2D stereo (2, S) array, got shape={arr.shape}")
     if not np.all(np.isfinite(arr)):
         raise ValueError("stereo_44k1 contains NaN or Inf values")
 
@@ -423,7 +473,7 @@ def separate_stereo_44k1_to_4stems_48k(
         _HTDEMUCS_CACHE[cache_key] = model
 
     if resolved_device.startswith("cuda") and torch.cuda.is_available():
-        major, _ = torch.cuda.get_device_capability()
+        major, _ = torch.cuda.get_device_capability(resolved_device)
         amp_dtype = torch.bfloat16 if major >= 8 else torch.float16
         amp_ctx: Any = torch.autocast(device_type="cuda", dtype=amp_dtype)
     else:
