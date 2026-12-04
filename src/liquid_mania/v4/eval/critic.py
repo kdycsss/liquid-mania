@@ -516,7 +516,7 @@ def _compute_global_align_features(x_feat: torch.Tensor, mask_bool: torch.Tensor
         else:
             g_alt_anchor = torch.zeros(bsz, device=x_feat.device, dtype=torch.float32)
 
-    g_struct = torch.stack(
+    g_struct = 2.0 * torch.stack(
         [
             g_sec_contrast,
             g_sec_consist,
@@ -1289,7 +1289,10 @@ def _corrupt_broken_flow(
                 modes.append("pr_inversion")
                 break
 
-    sub_mode = str(modes[int(rng.integers(0, len(modes)))])
+    if len(modes) == 4:
+        sub_mode = str(rng.choice(modes, p=[0.32, 0.22, 0.23, 0.23]))
+    else:
+        sub_mode = str(rng.choice(modes, p=[0.28, 0.18, 0.18, 0.18, 0.18]))
 
     if sub_mode == "pr_inversion" and pr_window_rows is not None:
         r0, r1 = pr_window_rows
@@ -2763,7 +2766,8 @@ def train_craft_critic(
                     auc_mat = z_pos.unsqueeze(1) - z_neg.unsqueeze(0)
                     mb_margin = (
                         F.relu(prob_margin - (p_pos - p_neg)).mean()
-                        + 0.25 * F.softplus(1.5 - auc_mat).mean()
+                        + 0.20 * F.softplus(1.8 - auc_mat).mean()
+                        + 0.10 * F.softplus(2.0 - (z_pos - z_neg)).mean()
                     )
                     mb_loss = (bce_w * mb_bce + margin_w * mb_margin) * weight
 
