@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from liquid_mania.v4.timing.arrowvortex import ArrowVortexTimingEngine
 from liquid_mania.v4.timing.flux import (
     FLUX_BANDS_HZ,
     compute_4band_log_features_from_power,
@@ -14,6 +15,7 @@ from liquid_mania.v4.timing.interface import (
 )
 
 __all__ = [
+    "ArrowVortexTimingEngine",
     "BeatGrid",
     "FLUX_BANDS_HZ",
     "RedLine",

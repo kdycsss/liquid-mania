@@ -508,3 +508,468 @@ def test_flux_click_train_alignment_macro_rms_and_pure_sine_rejection() -> None:
     sine = (0.5 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
     sine_feats = extract_timing_features(sine, sample_rate=sr)
     assert sine_feats.peak_times_ms.size < 4
+
+
+# ---------------------------------------------------------------------------
+# Group 2B–6: ArrowVortexTimingEngine, Drift, Overrides, Real Song & AST
+# ---------------------------------------------------------------------------
+
+
+def _circ_dist(a: float, b: float, period: float) -> float:
+    d = abs(a - b) % period
+    return min(d, period - d)
+
+
+def _median_beat_phase_err_ms(
+    pred_bpm: float,
+    pred_offset_ms: float,
+    true_beats_ms: np.ndarray,
+    true_bpm: float,
+) -> float:
+    bl_pred = 60000.0 / pred_bpm
+    bl_true = 60000.0 / true_bpm
+    errs = []
+    for tb in true_beats_ms:
+        n = round((tb - pred_offset_ms) / bl_pred)
+        tp = pred_offset_ms + n * bl_pred
+        errs.append(_circ_dist(tp, tb, bl_true))
+    return float(np.median(errs))
+
+
+def _make_drum_pattern_track(
+    bpm: float,
+    offset_ms: float,
+    duration_sec: float,
+    sr: int = 48000,
+    *,
+    offbeat_hihat_amp: float = 0.0,
+    kick_snare: bool = False,
+    downbeat_chords: bool = False,
+    noise_std: float = 0.0,
+    seed: int = 42,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Synthesize realistic kick/snare/hi-hat/chord tracks for tempo & downbeat tests."""
+    rng = np.random.default_rng(seed)
+    n_samples = int(round(duration_sec * sr))
+    wav = (rng.standard_normal(n_samples) * noise_std).astype(np.float32) if noise_std > 0 else np.zeros(n_samples, dtype=np.float32)
+
+    # Pre-synthesize crisp percussive voices
+    def _kick(amp: float = 1.0) -> np.ndarray:
+        ln = int(0.060 * sr)
+        tt = np.arange(ln, dtype=np.float64) / sr
+        freq = 55.0 + 110.0 * np.exp(-tt / 0.012)
+        phase = 2.0 * np.pi * np.cumsum(freq) / sr
+        env = np.exp(-tt / 0.022)
+        click = 0.25 * np.exp(-tt / 0.002) * rng.standard_normal(ln)
+        return (amp * (np.sin(phase) * env + click)).astype(np.float32)
+
+    def _snare(amp: float = 0.85) -> np.ndarray:
+        ln = int(0.055 * sr)
+        tt = np.arange(ln, dtype=np.float64) / sr
+        body = 0.55 * np.sin(2.0 * np.pi * 210.0 * tt) * np.exp(-tt / 0.015)
+        noise = 0.70 * rng.standard_normal(ln) * np.exp(-tt / 0.020)
+        return (amp * (body + noise)).astype(np.float32)
+
+    def _hihat(amp: float = 0.5) -> np.ndarray:
+        ln = int(0.022 * sr)
+        tt = np.arange(ln, dtype=np.float64) / sr
+        n_raw = rng.standard_normal(ln)
+        # First-difference high-pass emphasizes high band (>2.5 kHz)
+        hp = np.diff(n_raw, prepend=0.0)
+        hp /= max(float(np.max(np.abs(hp))), 1e-6)
+        return (amp * hp * np.exp(-tt / 0.006)).astype(np.float32)
+
+    kick_strong = _kick(1.0)
+    kick_med = _kick(0.75)
+    snare_v = _snare(0.85)
+    hihat_v = _hihat(offbeat_hihat_amp) if offbeat_hihat_amp > 0.0 else None
+
+    bl_ms = 60000.0 / bpm
+    beats: list[float] = []
+    beat_idx = 0
+    chord_roots = (220.0, 261.63, 293.66, 329.63)
+
+    while True:
+        t_ms = offset_ms + beat_idx * bl_ms
+        if t_ms >= duration_sec * 1000.0 - 80.0:
+            break
+        s0 = int(round(t_ms / 1000.0 * sr))
+        if s0 >= 0:
+            beats.append(t_ms)
+            b_mod = beat_idx % 4
+            if downbeat_chords:
+                # Bar-start strong kick + sustained chord shift every 4 beats; beats 1/3 snares
+                voice = kick_strong if b_mod == 0 else (snare_v if b_mod in (1, 3) else kick_med * 0.5)
+                if b_mod == 0:
+                    bar_idx = beat_idx // 4
+                    f_root = chord_roots[bar_idx % len(chord_roots)]
+                    bar_len_s = int(round(4.0 * bl_ms / 1000.0 * sr))
+                    c_end = min(n_samples, s0 + bar_len_s)
+                    tt_c = np.arange(c_end - s0, dtype=np.float64) / sr
+                    # Distinct timbre per bar (alternate mid-range vs bright-range chord)
+                    if bar_idx % 2 == 0:
+                        chord = 0.20 * (np.sin(2.0 * np.pi * f_root * tt_c) + np.sin(2.0 * np.pi * 1.5 * f_root * tt_c))
+                    else:
+                        chord = 0.22 * (
+                            np.sin(2.0 * np.pi * 3.0 * f_root * tt_c)
+                            + np.sin(2.0 * np.pi * 5.0 * f_root * tt_c)
+                        )
+                    wav[s0:c_end] += (chord * np.exp(-tt_c / 0.8)).astype(np.float32)
+            elif kick_snare:
+                voice = kick_strong if (beat_idx % 2 == 0) else snare_v
+            else:
+                voice = kick_strong
+
+            end = min(n_samples, s0 + voice.size)
+            wav[s0:end] += voice[: end - s0]
+
+            if hihat_v is not None:
+                s_half = int(round((t_ms + 0.5 * bl_ms) / 1000.0 * sr))
+                if 0 <= s_half < n_samples:
+                    h_end = min(n_samples, s_half + hihat_v.size)
+                    wav[s_half:h_end] += hihat_v[: h_end - s_half]
+
+        beat_idx += 1
+
+    peak = float(np.max(np.abs(wav)))
+    if peak > 1.0:
+        wav /= peak
+    return wav, np.asarray(beats, dtype=np.float64)
+
+
+def test_arrowvortex_click_train_wls_offset_sub_half_ms() -> None:
+    from liquid_mania.v4.timing import ArrowVortexTimingEngine
+
+    engine = ArrowVortexTimingEngine()
+    # Multi-sub-hop click trains (non-5ms-locked beat lengths sweep all sub-hop phases)
+    for bpm, offset_ms in ((157.0, 137.2), (175.5, 241.7), (210.0, 319.4), (133.0, 88.3)):
+        wav, _ = _make_click_train(bpm=bpm, offset_ms=offset_ms, duration_sec=24.0, sr=48000)
+        res = engine.analyze(wav, sample_rate=48000)
+        assert res.backend == "arrowvortex"
+        assert abs(res.primary_bpm - bpm) < 0.05
+        bl = 60000.0 / bpm
+        assert _circ_dist(res.primary_offset_ms, offset_ms, bl) < 0.5
+
+    # Even on 5ms-phase-locked 160 BPM, uniform sub-hop offsets average < 0.5 ms error
+    locked_errs: list[float] = []
+    bl_160 = 60000.0 / 160.0
+    for sub_ms in (0.0, 1.0, 2.0, 3.0, 4.0):
+        off = 120.0 + sub_ms
+        wav, _ = _make_click_train(bpm=160.0, offset_ms=off, duration_sec=24.0, sr=48000)
+        res = engine.analyze(wav, sample_rate=48000)
+        locked_errs.append(_circ_dist(res.primary_offset_ms, off, bl_160))
+    assert float(np.mean(locked_errs)) < 0.5
+    assert float(np.max(locked_errs)) < 1.0
+
+
+@pytest.mark.parametrize(
+    ("true_bpm", "offset_ms", "mode"),
+    [
+        (105.0, 213.4, "clicks"),
+        (128.0, 145.0, "hann_clicks"),
+        (150.0, 88.5, "noisy_clicks"),
+        (175.5, 311.2, "clicks"),
+        (210.0, 127.6, "kick_snare"),
+        (240.0, 94.3, "kick_snare"),
+        (300.0, 62.1, "clicks"),
+    ],
+)
+def test_arrowvortex_synthetic_bpm_and_phase_precision(
+    true_bpm: float,
+    offset_ms: float,
+    mode: str,
+) -> None:
+    from liquid_mania.v4.timing import ArrowVortexTimingEngine
+
+    engine = ArrowVortexTimingEngine()
+    if mode == "clicks":
+        wav, beats = _make_click_train(true_bpm, offset_ms, duration_sec=30.0, sr=48000)
+    elif mode == "hann_clicks":
+        wav, beats = _make_click_train(true_bpm, offset_ms, duration_sec=30.0, sr=48000, hann_click_ms=4.0)
+    elif mode == "noisy_clicks":
+        wav, beats = _make_click_train(true_bpm, offset_ms, duration_sec=30.0, sr=48000)
+        rng = np.random.default_rng(99)
+        wav = (wav + 0.005 * rng.standard_normal(wav.size)).astype(np.float32)
+    else:
+        wav, beats = _make_drum_pattern_track(true_bpm, offset_ms, duration_sec=30.0, sr=48000, kick_snare=True)
+
+    res = engine.analyze(wav, sample_rate=48000)
+    assert res.backend == "arrowvortex"
+    assert abs(res.primary_bpm - true_bpm) < 0.05
+    med_err = _median_beat_phase_err_ms(res.primary_bpm, res.primary_offset_ms, beats, true_bpm)
+    assert med_err < 2.0
+    assert not res.is_variable_bpm
+    assert 0.0 < res.confidence <= 1.0
+
+
+@pytest.mark.parametrize("true_bpm", [120.0, 136.0])
+def test_arrowvortex_offbeat_hihat_no_doubling(true_bpm: float) -> None:
+    from liquid_mania.v4.timing import ArrowVortexTimingEngine
+
+    # r = 0.50 offbeat 8th-note hi-hats on 120-140 BPM house/rock MUST stay 1x!
+    engine = ArrowVortexTimingEngine()
+    wav, beats = _make_drum_pattern_track(
+        true_bpm,
+        offset_ms=112.0,
+        duration_sec=30.0,
+        sr=48000,
+        offbeat_hihat_amp=0.35,
+    )
+    res = engine.analyze(wav, sample_rate=48000)
+    assert abs(res.primary_bpm - true_bpm) < 0.1
+    med_err = _median_beat_phase_err_ms(res.primary_bpm, res.primary_offset_ms, beats, true_bpm)
+    assert med_err < 2.0
+
+
+def test_arrowvortex_downbeat_lock_all_candidates_and_short_beat_guard() -> None:
+    from liquid_mania.v4.timing import ArrowVortexTimingEngine
+
+    engine = ArrowVortexTimingEngine()
+    true_bpm = 150.0
+    bl = 60000.0 / true_bpm
+    bar_len = 4.0 * bl
+    # Start downbeat on beat 2 offset relative to t=0 (i.e., 950.0 ms = 2.375 beats)
+    true_downbeat_ms = 950.0
+    wav, _ = _make_drum_pattern_track(
+        true_bpm,
+        offset_ms=true_downbeat_ms,
+        duration_sec=32.0,
+        sr=48000,
+        downbeat_chords=True,
+    )
+    res = engine.analyze(wav, sample_rate=48000)
+    assert abs(res.primary_bpm - true_bpm) < 0.1
+    assert len(res.candidates) >= 1
+    assert res.red_lines[0].time_ms == res.candidates[0].offset_ms
+    # Every candidate must be downbeat-anchored in [0, 4 * bl)
+    for cand in res.candidates:
+        c_bar = 4.0 * (60000.0 / cand.bpm)
+        assert 0.0 <= cand.offset_ms < c_bar
+    # Primary offset must lock onto beat 0 mod 4 (not snare beats 1 or 3!)
+    assert _circ_dist(res.primary_offset_ms, true_downbeat_ms, bar_len) < 15.0
+
+    # N_beats < 6 guard: 5.5 s @ 60 BPM (~5 beats -> < 4 interior beats -> d* = 0, no crash)
+    wav_short, _ = _make_click_train(bpm=60.0, offset_ms=400.0, duration_sec=5.5, sr=48000)
+    res_short = engine.analyze(wav_short, sample_rate=48000, bpm_range=(50.0, 120.0))
+    assert res_short.backend == "arrowvortex"
+    assert 0.0 <= res_short.primary_offset_ms < 4.0 * (60000.0 / res_short.primary_bpm)
+
+
+def test_arrowvortex_drift_warning_breakdown_and_verse_chorus_immunity() -> None:
+    from liquid_mania.v4.timing import ArrowVortexTimingEngine
+
+    engine = ArrowVortexTimingEngine()
+    sr = 48000
+
+    # 1. Constant BPM with 20 s silent breakdown -> is_variable_bpm == False
+    wav_bd, _ = _make_click_train(bpm=160.0, offset_ms=100.0, duration_sec=70.0, sr=sr)
+    wav_bd[25 * sr : 45 * sr] = 0.0
+    res_bd = engine.analyze(wav_bd, sample_rate=sr)
+    assert abs(res_bd.primary_bpm - 160.0) < 0.1
+    assert res_bd.is_variable_bpm is False
+
+    # 2. Constant BPM quiet verse -> loud 8th-note chorus -> is_variable_bpm == False
+    wav_verse, _ = _make_drum_pattern_track(140.0, 120.0, duration_sec=70.0, sr=sr, offbeat_hihat_amp=0.0)
+    wav_chorus, _ = _make_drum_pattern_track(140.0, 120.0, duration_sec=70.0, sr=sr, offbeat_hihat_amp=0.35)
+    split_s = 35 * sr
+    wav_vc = np.concatenate([0.25 * wav_verse[:split_s], wav_chorus[split_s:]]).astype(np.float32)
+    res_vc = engine.analyze(wav_vc, sample_rate=sr)
+    assert abs(res_vc.primary_bpm - 140.0) < 0.1
+    assert res_vc.is_variable_bpm is False
+
+    # 3. Continuous drift (150 -> 165 BPM over 65 s) -> is_variable_bpm == True
+    n_drift = 65 * sr
+    wav_drift = np.zeros(n_drift, dtype=np.float32)
+    t_cur = 100.0
+    while t_cur < 64900.0:
+        idx = int(round(t_cur / 1000.0 * sr))
+        if idx < n_drift:
+            wav_drift[idx] = 1.0
+        frac = t_cur / 65000.0
+        bpm_inst = 150.0 + 15.0 * frac
+        t_cur += 60000.0 / bpm_inst
+    assert engine.analyze(wav_drift, sample_rate=sr).is_variable_bpm is True
+
+    # 4. Rational 5:6 switch (150 -> 180 BPM) -> is_variable_bpm == True
+    w_a, _ = _make_click_train(150.0, 100.0, duration_sec=35.0, sr=sr)
+    w_b, _ = _make_click_train(180.0, 100.0, duration_sec=35.0, sr=sr)
+    assert engine.analyze(np.concatenate([w_a, w_b]), sample_rate=sr).is_variable_bpm is True
+
+    # 5. 50/50 octave 1:2 switch (100 -> 200 BPM) -> is_variable_bpm == True
+    w_100, _ = _make_click_train(100.0, 100.0, duration_sec=35.0, sr=sr)
+    w_200, _ = _make_click_train(200.0, 100.0, duration_sec=35.0, sr=sr)
+    assert engine.analyze(np.concatenate([w_100, w_200]), sample_rate=sr).is_variable_bpm is True
+
+    # 6. Short 8 s clip -> is_variable_bpm == False
+    w_short, _ = _make_click_train(150.0, 100.0, duration_sec=8.0, sr=sr)
+    assert engine.analyze(w_short, sample_rate=sr).is_variable_bpm is False
+
+
+def test_arrowvortex_overrides_bounds_degenerate_determinism_and_latency() -> None:
+    from liquid_mania.v4.timing import ArrowVortexTimingEngine
+
+    engine = ArrowVortexTimingEngine()
+    sr = 48000
+    wav_const, _ = _make_click_train(150.0, 115.0, duration_sec=20.0, sr=sr)
+    silence = np.zeros(sr * 10, dtype=np.float32)
+
+    # Full override (including negative offset & silent audio)
+    full = engine.analyze(silence, sample_rate=sr, user_bpm=210.0, user_offset_ms=-123.5)
+    assert full.backend == "user_override"
+    assert full.primary_bpm == 210.0
+    assert full.primary_offset_ms == -123.5
+    assert full.confidence == 1.0
+    assert full.is_variable_bpm is False
+    assert full.candidates == (TimingCandidate(210.0, -123.5, 1.0),)
+
+    # Partial user_bpm only on non-degenerate audio (bypasses bpm_range!)
+    ub = engine.analyze(wav_const, sample_rate=sr, user_bpm=150.0, bpm_range=(180.0, 240.0))
+    assert ub.backend == "user_override"
+    assert ub.primary_bpm == 150.0
+    assert _circ_dist(ub.primary_offset_ms, 115.0, 400.0) < 2.0
+    assert ub.confidence > 0.7
+
+    # Partial user_offset_ms only: manual shift must NOT falsely trigger is_variable_bpm
+    uo = engine.analyze(wav_const, sample_rate=sr, user_offset_ms=250.0)
+    assert uo.backend == "user_override"
+    assert abs(uo.primary_bpm - 150.0) < 0.1
+    assert uo.primary_offset_ms == 250.0
+    assert uo.is_variable_bpm is False
+
+    # Partial overrides on degenerate silent audio preserve user-supplied values
+    ub_sil = engine.analyze(silence, sample_rate=sr, user_bpm=175.0)
+    assert ub_sil.backend == "user_override" and ub_sil.primary_bpm == 175.0 and ub_sil.primary_offset_ms == 0.0
+    assert ub_sil.confidence == 0.0 and ub_sil.candidates == ()
+    uo_sil = engine.analyze(silence, sample_rate=sr, user_offset_ms=42.0)
+    assert uo_sil.backend == "user_override" and uo_sil.primary_bpm == 120.0 and uo_sil.primary_offset_ms == 42.0
+    assert uo_sil.confidence == 0.0 and uo_sil.candidates == ()
+
+    # Degenerate fallbacks: silence, < 5 s, < 4 peaks, pure 440 Hz sine
+    for deg_wav in (
+        silence,
+        np.zeros(sr * 3, dtype=np.float32),
+        (0.5 * np.sin(2.0 * np.pi * 440.0 * np.arange(sr * 10) / sr)).astype(np.float32),
+    ):
+        deg = engine.analyze(deg_wav, sample_rate=sr)
+        assert deg.backend == "degenerate_fallback"
+        assert deg.primary_bpm == 120.0 and deg.primary_offset_ms == 0.0
+        assert deg.confidence == 0.0 and deg.candidates == ()
+
+    # Narrow bpm_range (< 2.0 BPM) works cleanly
+    narrow = engine.analyze(wav_const, sample_rate=sr, bpm_range=(149.5, 150.5))
+    assert abs(narrow.primary_bpm - 150.0) < 0.1
+
+    # Determinism
+    r1 = engine.analyze(wav_const, sample_rate=sr)
+    r2 = engine.analyze(wav_const, sample_rate=sr)
+    assert r1 == r2
+
+    # Validation & DoS bounds
+    with pytest.raises(ValueError):
+        engine.analyze(wav_const, sample_rate=sr, bpm_range=(15.0, 200.0))
+    with pytest.raises(ValueError):
+        engine.analyze(wav_const, sample_rate=sr, bpm_range=(100.0, 650.0))
+    with pytest.raises(ValueError):
+        engine.analyze(wav_const, sample_rate=sr, bpm_range=(200.0, 150.0))
+    with pytest.raises(ValueError):
+        engine.analyze(wav_const, sample_rate=sr, max_duration_sec=10.0)
+    with pytest.raises(ValueError):
+        engine.analyze(wav_const, sample_rate=4000)
+    with pytest.raises(ValueError):
+        engine.analyze(np.zeros((2, sr * 6), dtype=np.float32), sample_rate=sr)
+    bad_nan = wav_const.copy()
+    bad_nan[100] = float("nan")
+    with pytest.raises(ValueError):
+        engine.analyze(bad_nan, sample_rate=sr)
+    with pytest.raises(ValueError):
+        engine.analyze(wav_const, sample_rate=sr, user_bpm=10.0)
+    with pytest.raises(ValueError):
+        engine.analyze(wav_const, sample_rate=sr, user_offset_ms=500000.0)
+
+    # Latency SLA: < 1.0 s on 3-min 48 kHz track even at bpm_min=20.0
+    wav_3m, _ = _make_click_train(185.0, 140.0, duration_sec=180.0, sr=sr)
+    t0 = time.perf_counter()
+    res_3m = engine.analyze(wav_3m, sample_rate=sr, bpm_range=(20.0, 320.0))
+    elapsed = time.perf_counter() - t0
+    assert abs(res_3m.primary_bpm - 185.0) < 0.05
+    assert elapsed < 1.0, f"3-min track latency exceeded 1.0s SLA: {elapsed:.3f}s"
+
+
+@pytest.mark.skipif(
+    not __import__("os").environ.get("LIQUID_MANIA_FASTEST_CRASH_AUDIO"),
+    reason="LIQUID_MANIA_FASTEST_CRASH_AUDIO env var not set",
+)
+def test_arrowvortex_fastest_crash_real_song_regression() -> None:
+    import os
+    import subprocess
+    from liquid_mania.v4.timing import ArrowVortexTimingEngine
+
+    audio_path = os.environ["LIQUID_MANIA_FASTEST_CRASH_AUDIO"]
+    gt_offset_ms = float(os.environ["LIQUID_MANIA_FASTEST_CRASH_OFFSET_MS"])
+    proc = subprocess.run(
+        [
+            "ffmpeg",
+            "-nostdin",
+            "-vn",
+            "-v",
+            "error",
+            "-i",
+            audio_path,
+            "-ac",
+            "1",
+            "-ar",
+            "48000",
+            "-f",
+            "f32le",
+            "-",
+        ],
+        capture_output=True,
+        check=True,
+        timeout=30.0,
+    )
+    wav = np.frombuffer(proc.stdout, dtype=np.float32)
+    res = ArrowVortexTimingEngine().analyze(wav, sample_rate=48000)
+    assert abs(res.primary_bpm - 210.0) <= 0.1
+    bl_gt = 60000.0 / 210.0
+    dur_ms = len(wav) / 48000.0 * 1000.0
+    gt_beats = np.arange(gt_offset_ms, dur_ms, bl_gt, dtype=np.float64)
+    med_err = _median_beat_phase_err_ms(res.primary_bpm, res.primary_offset_ms, gt_beats, 210.0)
+    assert med_err <= 5.0
+
+
+def test_static_ast_import_isolation() -> None:
+    import ast
+    from pathlib import Path
+
+    v4_root = Path(__file__).resolve().parents[2] / "src" / "liquid_mania" / "v4"
+    timing_root = v4_root / "timing"
+    assert timing_root.is_dir()
+
+    banned_v4 = {"beat_this", "ncps"}
+    banned_timing = {
+        "torch",
+        "torchaudio",
+        "ncps",
+        "beat_this",
+        "liquid_mania.v4.dataset",
+        "liquid_mania.protocol",
+        "liquid_mania.inference",
+    }
+
+    for py_file in v4_root.rglob("*.py"):
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        is_timing = timing_root in py_file.parents
+        for node in ast.walk(tree):
+            mods: list[str] = []
+            if isinstance(node, ast.Import):
+                mods = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                mods = [node.module]
+            for mod in mods:
+                top = mod.split(".")[0]
+                assert top not in banned_v4, f"Banned v4 import {mod!r} in {py_file}"
+                if is_timing:
+                    for bad in banned_timing:
+                        assert mod != bad and not mod.startswith(f"{bad}."), (
+                            f"Banned timing import {mod!r} in {py_file}"
+                        )
