@@ -1364,10 +1364,10 @@ def _corrupt_broken_flow(
         run_a = 0
         for ri in range(1, len(rows)):
             if (r_times[ri] - r_times[ri - 1]) > 125.0:
-                if ri - run_a >= 12:
+                if ri - run_a >= 16:
                     alt_spans.append((run_a, ri))
                 run_a = ri
-        if len(rows) - run_a >= 12:
+        if len(rows) - run_a >= 16:
             alt_spans.append((run_a, len(rows)))
 
         seg_spans: list[tuple[int, int]] = []
@@ -1382,13 +1382,13 @@ def _corrupt_broken_flow(
 
         # Never corrupt chordjack/minijack charts with row_gap==1 jacks when fast alt_spans exist;
         # on slow charts with zero dt<=125ms spans, fall back cleanly to consecutive single-lane streaks (never a g_alt=0 no-op!)
-        want_alt = True if is_jack_style else bool(float(rng.random()) < 0.55)
+        want_alt = True if is_jack_style else bool(float(rng.random()) < 0.70)
         use_alt_anchor = bool(want_alt and len(alt_spans) > 0)
         cand_wins: list[tuple[int, int]] = []
         if use_alt_anchor:
             for a, b in alt_spans:
                 pos = a
-                while pos + 12 <= b:
+                while pos + 16 <= b:
                     w = min(b - pos, int(rng.integers(16, 25)))
                     cand_wins.append((pos, pos + w))
                     pos += w + 2
@@ -2599,8 +2599,13 @@ def train_craft_critic(
     def _build_step_batch_cpu() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         b_idx = int(rng.choice(len(buckets), p=bucket_probs))
         bucket = buckets[b_idx]
-        # Uniform 1/8 family assignment across 8 pairs (shuffled each step)
+        # Balanced family assignment: 5-submode composite broken_flow gets an extra slot on 50% of steps
+        # (18.75% vs 10.94% for the 4 single-mode families that saturate >=0.98 AUC early).
         fam_order = list(CORRUPTION_FAMILIES)
+        if n_pairs >= len(fam_order) and float(rng.random()) < 0.50:
+            sat_fams = ("wrong_song", "layer_flip", "air_stuffing", "chorus_hole")
+            drop_fam = sat_fams[int(rng.integers(0, len(sat_fams)))]
+            fam_order[fam_order.index(drop_fam)] = "broken_flow"
         rng.shuffle(fam_order)
 
         batch_items: list[tuple[np.ndarray, int, int, list[int]]] = []
