@@ -5,7 +5,7 @@ val_every: 500
 val_max_charts: 200
 eval_seed: 42
 
-# Architecture (~2.89M params, lean 23-ch + regularized 30->32 global align, pure 50Hz backbone RF = 7.6 s)
+# Architecture (~2.89M params, lean 23-ch + regularized 31->32 global align, pure 50Hz backbone RF = 7.6 s)
 d_model: 256
 d_ff: 768
 cond_dim: 128
