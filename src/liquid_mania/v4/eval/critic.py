@@ -583,7 +583,7 @@ class CraftCriticV4(nn.Module):
         # Regularized bottleneck prevents any single g_align scalar from hijacking the ConvNeXt backbone!
         self.g_align_proj = nn.Sequential(
             nn.LayerNorm(_GLOBAL_ALIGN_DIM),
-            nn.Dropout(0.15),
+            nn.Dropout(0.05),
             nn.Linear(_GLOBAL_ALIGN_DIM, 32),
             nn.SiLU(),
         )
@@ -1266,7 +1266,7 @@ def _corrupt_broken_flow(
     if len(rows) < 8:
         return _corrupt_time_shift(chart, salience, audio_ssm, rng)
 
-    modes = ["anchors", "anchors", "wrist_degen", "snap_thrash", "stub_ln"]
+    modes = ["anchors", "wrist_degen", "snap_thrash", "stub_ln"]
     pr_window_rows: tuple[int, int] | None = None
     if is_pitch_relevant and len(rows) >= 16:
         # Gate (d) strictly to windows where |local_pr_corr| >= 0.45
@@ -1343,8 +1343,20 @@ def _corrupt_broken_flow(
     # Spec: sample across ~10-25% of bars/rows for unconditional structural flow defects (catches moderate ~10% spam too!)
     target_edit_rows = max(8, int(round(float(rng.uniform(0.10, 0.25)) * len(rows))))
     if sub_mode == "anchors":
-        # Reassign 8-12 consecutive rows strictly onto 1 single lane (pure unnatural single-lane anchor streaks, NOT chordjacks!)
+        # Chord-preserving alternating anchors (dt <= 125ms so row_gap==2 strictly <= 250ms!) vs single-lane jack streaks
         r_times = np.array([float(s[grp[0]]) for grp in rows], dtype=np.float64)
+        is_jack_style = bool(set(chart.style_tags) & {"chordjack", "minijack"})
+        # Build fast spans (dt <= 125 ms -> 2-row gap <= 250 ms) for alternating anchors and general spans (dt <= 180 ms)
+        alt_spans: list[tuple[int, int]] = []
+        run_a = 0
+        for ri in range(1, len(rows)):
+            if (r_times[ri] - r_times[ri - 1]) > 125.0:
+                if ri - run_a >= 12:
+                    alt_spans.append((run_a, ri))
+                run_a = ri
+        if len(rows) - run_a >= 12:
+            alt_spans.append((run_a, len(rows)))
+
         seg_spans: list[tuple[int, int]] = []
         run_s = 0
         for ri in range(1, len(rows)):
@@ -1355,27 +1367,31 @@ def _corrupt_broken_flow(
         if len(rows) - run_s >= 8:
             seg_spans.append((run_s, len(rows)))
 
-        # Break long fast spans into candidate non-overlapping windows
-        is_jack_style = bool(set(chart.style_tags) & {"chordjack", "minijack"})
-        # Never corrupt chordjack/minijack charts with consecutive row_gap==1 jacks (would penalize valid chordjacks!);
-        # on non-jack styles use 80% chord-preserving alternating anchors + 20% unmistakable 14-20-hit single-lane streaks
-        use_alt_anchor = True if is_jack_style else bool(float(rng.random()) < 0.80)
-        min_w = 12 if use_alt_anchor else 14
-        max_w = 16 if use_alt_anchor else 21
+        # Never corrupt chordjack/minijack charts with row_gap==1 jacks when fast alt_spans exist;
+        # on slow charts with zero dt<=125ms spans, fall back cleanly to consecutive single-lane streaks (never a g_alt=0 no-op!)
+        want_alt = True if is_jack_style else bool(float(rng.random()) < 0.55)
+        use_alt_anchor = bool(want_alt and len(alt_spans) > 0)
         cand_wins: list[tuple[int, int]] = []
-        if seg_spans:
-            for a, b in seg_spans:
+        if use_alt_anchor:
+            for a, b in alt_spans:
                 pos = a
-                while pos + min_w <= b:
-                    w = min(b - pos, int(rng.integers(min_w, max_w)))
+                while pos + 12 <= b:
+                    w = min(b - pos, int(rng.integers(12, 18)))
                     cand_wins.append((pos, pos + w))
                     pos += w + 2
-        if not cand_wins:
-            pos = 0
-            while pos + 8 <= len(rows):
-                w = min(len(rows) - pos, int(rng.integers(min(len(rows) - pos, min_w), max(min_w + 1, max_w))))
-                cand_wins.append((pos, pos + w))
-                pos += w + 2
+        else:
+            for a, b in seg_spans:
+                pos = a
+                while pos + 10 <= b:
+                    w = min(b - pos, int(rng.integers(12, 17)))
+                    cand_wins.append((pos, pos + w))
+                    pos += w + 2
+            if not cand_wins:
+                pos = 0
+                while pos + 8 <= len(rows):
+                    w = min(len(rows) - pos, int(rng.integers(10, 15)))
+                    cand_wins.append((pos, pos + w))
+                    pos += w + 2
         rng.shuffle(cand_wins)
 
         drop_note_idx: set[int] = set()
@@ -2743,7 +2759,12 @@ def train_craft_critic(
                     )
                     p_pos = torch.sigmoid(z_pos)
                     p_neg = torch.sigmoid(z_neg)
-                    mb_margin = F.relu(prob_margin - (p_pos - p_neg)).mean() + 0.10 * F.softplus(2.0 - (z_pos - z_neg)).mean()
+                    # Matched pairwise margin + all-pairs (N_pos x N_neg) differentiable cross-chart AUC surrogate!
+                    auc_mat = z_pos.unsqueeze(1) - z_neg.unsqueeze(0)
+                    mb_margin = (
+                        F.relu(prob_margin - (p_pos - p_neg)).mean()
+                        + 0.25 * F.softplus(1.5 - auc_mat).mean()
+                    )
                     mb_loss = (bce_w * mb_bce + margin_w * mb_margin) * weight
 
                 if use_scaler:
