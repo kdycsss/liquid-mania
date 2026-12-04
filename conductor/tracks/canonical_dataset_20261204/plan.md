@@ -38,10 +38,10 @@
 
 ---
 
-## Phase 4: Cloud Portable WebDataset & Conditional Demucs Packager (`pack_webdataset.py`)
+## Phase 4: Cloud Portable WebDataset & Conditional Demucs Packager (`pack_webdataset.py`) [checkpoint: 5d0a0e8]
 
-- [~] Task: Implement `src/liquid_mania/v4/dataset/pack_webdataset.py` via TDD
-  - [ ] Red: Write failing Group 5 `pack_webdataset` tests (stereo `112k` Opus `< 0.5 ms` impulse alignment, `TarInfo.offset_data` PAX lookup, per-shard atomic resume including `< 4`-stem pruning, missing-sidecar fail-fast on `--mode mix`, `--mode demucs --audio-mode webdataset --include-val-rc` and mutually exclusive `--subset`/`--allow-full-corpus` guard)
-  - [ ] Green: Implement `src/liquid_mania/v4/dataset/pack_webdataset.py` reusing `separate_stereo_44k1_to_4stems_48k(..., offload_to_cpu=False)` and pass full `tests/v4/test_canonical_dataset.py`
-  - [ ] Refactor & verify coverage (`>80%`), commit code + attach Git Note + record commit SHA
-- [ ] Task: Phase Verification & Checkpoint (Refer to workflow.md)
+- [x] Task: Implement `src/liquid_mania/v4/dataset/pack_webdataset.py` via TDD `5d0a0e8`
+  - [x] Red: Write failing Group 5 `pack_webdataset` tests (stereo `112k` Opus `< 0.5 ms` impulse alignment, `TarInfo.offset_data` PAX lookup, per-shard atomic resume including `< 4`-stem pruning, missing-sidecar fail-fast on `--mode mix`, `--mode demucs --audio-mode webdataset --include-val-rc` and mutually exclusive `--subset`/`--allow-full-corpus` guard)
+  - [x] Green: Implement `src/liquid_mania/v4/dataset/pack_webdataset.py` reusing `separate_stereo_44k1_to_4stems_48k(..., offload_to_cpu=False)` and pass full `tests/v4/test_canonical_dataset.py`
+  - [x] Refactor & verify coverage (`91.6% > 80%`), commit code + attach Git Note + record commit SHA
+- [x] Task: Phase Verification & Checkpoint (Refer to workflow.md)

@@ -9,5 +9,5 @@ This file tracks all major tracks for the project. Each track has its own detail
 
 ---
 
-- [~] **Track: Wave 1B — Canonical Dataset (`canonical-dataset`: Lossless Raw Audio, .osu v14 Parquet, Sidecar & WebDataset)**
+- [x] **Track: Wave 1B — Canonical Dataset (`canonical-dataset`: Lossless Raw Audio, .osu v14 Parquet, Sidecar & WebDataset)**
   *Link: [./tracks/canonical_dataset_20261204/index.md](./tracks/canonical_dataset_20261204/index.md)*
