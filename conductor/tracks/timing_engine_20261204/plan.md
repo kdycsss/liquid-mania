@@ -12,11 +12,11 @@
   - [x] Edit `pyproject.toml` to add `scipy>=1.11` and `pyarrow>=15.0` and remove `addopts = "--basetemp=.pytest_tmp"`
   - [x] Install/verify updated editable environment via `uv pip install` with `UV_CACHE_DIR` & `TEMP`/`TMP` on `E:\liquid_mania_v4\tmp\`
   - [x] Create `src/liquid_mania/v4/__init__.py` and verify legacy `pytest tests/test_timing.py` stays green
-- [ ] Task: Implement `RedLine`, `TimingCandidate`, `TimingResult`, and pure `BeatGrid` (`src/liquid_mania/v4/timing/interface.py`) via TDD
-  - [ ] Red: Write failing Group-1 `BeatGrid` & dataclass contract tests in `tests/v4/test_timing_engine.py` (bijection `atol=1e-9 ms`, `-1e-17` IEEE-754 edge, positive `t_0 > bar_len`, single/multi negative redlines, pure `shift_offset` & `NaN`/`Inf` validation, `scale_tempo` ULP invariance, `1143 ms @ 210 BPM` overhang `nextafter` clamp & `bar_bounds_ms(0)[1] == 1143.0`, `from_timing_points` `tp_order` + dataclass + `bl >= 30.0` filter, `num_bars` non-finite guard, uniform `meter_at`, odd meters, `L=42,000` `< 1 ms` parity, `base_beat_grid_hash`, `TimingResult.__post_init__`)
-  - [ ] Green: Implement `src/liquid_mania/v4/timing/interface.py` so all Group-1 tests pass
-  - [ ] Refactor & check coverage (`>80%`), commit code + attach Git Note + record commit SHA
-- [ ] Task: Phase Verification & Checkpoint (Refer to workflow.md)
+- [x] Task: Implement `RedLine`, `TimingCandidate`, `TimingResult`, and pure `BeatGrid` (`src/liquid_mania/v4/timing/interface.py`) via TDD `afe767f`
+  - [x] Red: Write failing Group-1 `BeatGrid` & dataclass contract tests in `tests/v4/test_timing_engine.py` (bijection `atol=1e-9 ms`, `-1e-17` IEEE-754 edge, positive `t_0 > bar_len`, single/multi negative redlines, pure `shift_offset` & `NaN`/`Inf` validation, `scale_tempo` ULP invariance, `1143 ms @ 210 BPM` overhang `nextafter` clamp & `bar_bounds_ms(0)[1] == 1143.0`, `from_timing_points` `tp_order` + dataclass + `bl >= 30.0` filter, `num_bars` non-finite guard, uniform `meter_at`, odd meters, `L=42,000` `< 1 ms` parity, `base_beat_grid_hash`, `TimingResult.__post_init__`)
+  - [x] Green: Implement `src/liquid_mania/v4/timing/interface.py` so all Group-1 tests pass
+  - [x] Refactor & check coverage (`>80%`), commit code + attach Git Note + record commit SHA
+- [~] Task: Phase Verification & Checkpoint (Refer to workflow.md)
 
 ---
 
