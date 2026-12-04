@@ -404,11 +404,11 @@ def _compute_global_align_features(x_feat: torch.Tensor, mask_bool: torch.Tensor
         torch.full((bsz,), 0.5, device=x_feat.device, dtype=torch.float32),
     ).clamp(0.0, 1.0)
 
-    # 4) Non-musical repetition mean + localized 5.0s (500-frame, catches fast-BPM 4-bar loops; exact pad-invariant!)
+    # 4) Non-musical repetition mean + localized 4.0s (400-frame, catches up to 240 BPM 4-bar loops; exact pad-invariant!)
     w_nonrep = (x32[:, :, 8] < 0.80).to(dtype=torch.float32) * mask_f
     g_mech_loop = ((x32[:, :, 20] * w_nonrep).sum(dim=1) / w_nonrep.sum(dim=1).clamp(min=1.0)).clamp(0.0, 1.0)
     is_loop_f = ((x32[:, :, 20] > 0.98) & (x32[:, :, 8] < 0.80)).to(dtype=torch.float32) * mask_f
-    win_k = 500
+    win_k = 400
     cs_loop = torch.cumsum(is_loop_f, dim=1)
     if t_len > win_k:
         cs_prev = F.pad(cs_loop[:, :-win_k], (win_k, 0), mode="constant", value=0.0)
@@ -2697,7 +2697,7 @@ def train_craft_critic(
                     )
                     p_pos = torch.sigmoid(z_pos)
                     p_neg = torch.sigmoid(z_neg)
-                    mb_margin = F.relu(prob_margin - (p_pos - p_neg)).mean() + 0.15 * F.softplus(1.5 - (z_pos - z_neg)).mean()
+                    mb_margin = F.relu(prob_margin - (p_pos - p_neg)).mean() + 0.10 * F.softplus(2.0 - (z_pos - z_neg)).mean()
                     mb_loss = (bce_w * mb_bce + margin_w * mb_margin) * weight
 
                 if use_scaler:
