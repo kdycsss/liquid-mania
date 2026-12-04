@@ -954,10 +954,28 @@ const LN_ONLY_KEYS = new Set(["ln_release", "ln_wall", "ln_inverse", "Release", 
 
 // Empirical cross-scale regression constants from the 9,231 zero-leak v3 corpus
 const MODE_REG = {
-  RC: { s2o: [0.8268, 0.3428], o2s: [1.1051, 0.2126], s2nps: [2.8448, -0.6544], rc2s: [0.4233, 2.1916], rc2o: [0.3481, 2.1751], lr: 0.008 },
-  HB: { s2o: [1.0659, -0.9913], o2s: [0.8618, 1.3102], s2nps: [2.4844, -1.2352], ln2s: [0.4336, 2.0615], ln2o: [0.4693, 1.1476], lr: 0.391 },
-  LN: { s2o: [1.3037, -2.7542], o2s: [0.6822, 2.6004], s2nps: [3.6571, -10.1958], ln2s: [0.3498, 3.0124], ln2o: [0.4542, 1.1919], lr: 0.962 },
+  RC: { s2o: [0.8268, 0.3428], o2s: [1.1051, 0.2126], s2nps: [2.9995, -1.0163], rc2s: [0.4233, 2.1916], rc2o: [0.3481, 2.1751], lr: 0.008 },
+  HB: { s2o: [1.0659, -0.9913], o2s: [0.8618, 1.3102], s2nps: [2.5334, -1.1848], ln2s: [0.4336, 2.0615], ln2o: [0.4693, 1.1476], lr: 0.391 },
+  LN: { s2o: [1.3037, -2.7542], o2s: [0.6822, 2.6004], s2nps: [3.7955, -10.6901], ln2s: [0.3498, 3.0124], ln2o: [0.4542, 1.1919], lr: 0.962 },
 };
+const SKILL_REG = {
+  rc_jack:         { label: "Jack",    d2s: [0.4701, 1.5773], d2o: [0.3859, 1.9169], s2o: [0.8228, 0.6069], s2nps: [2.8545, -0.1760], s2cd: [0.0343, 0.1881] },
+  rc_tech:         { label: "Tech",    d2s: [0.3766, 2.5545], d2o: [0.2507, 2.7638], s2o: [0.6698, 1.0412], s2nps: [2.3449,  1.5057], s2cd: [-0.0033, 0.1711] },
+  rc_speed:        { label: "Speed",   d2s: [0.3782, 2.5796], d2o: [0.1775, 3.5726], s2o: [0.4482, 2.5072], s2nps: [0.8978, 12.1042], s2cd: [-0.0354, 0.3508] },
+  rc_stamina:      { label: "Stamina", d2s: [0.5392, 0.5803], d2o: [0.4397, 0.7472], s2o: [0.8011, 0.3958], s2nps: [2.1088,  5.7291], s2cd: [0.0065, 0.1447] },
+  hb_coordination: { label: "Coord",   d2s: [0.4742, 1.9607], d2o: [0.5597, 0.5176], s2o: [1.1378, -1.5892], s2nps: [2.7015, -2.9557], s2cd: [0.0019, 0.1522] },
+  ln_wall:         { label: "Wall",    d2s: [0.3479, 3.0281], d2o: [0.4635, 1.1119], s2o: [1.3403, -2.9741], s2nps: [3.8088, -11.1039], s2cd: [0.0051, 0.1466] },
+  ln_inverse:      { label: "Inverse", d2s: [0.3637, 2.8391], d2o: [0.3697, 2.2823], s2o: [1.0158, -0.5981], s2nps: [2.4830, -1.4109], s2cd: [-0.0282, 0.4709] },
+};
+function getActiveSkillRegs(mode) {
+  const pref = mode === "RC" ? "rc_" : (mode === "HB" ? "hb_" : "ln_");
+  const out = [];
+  selectedPatterns.forEach(p => {
+    const k = String(p).toLowerCase();
+    if (k.startsWith(pref) && SKILL_REG[k]) out.push(SKILL_REG[k]);
+  });
+  return out;
+}
 
 const DAN_BASE = {
   intro: 0, intro1: 0, intro2: 0, intro3: 0,
@@ -1064,15 +1082,40 @@ function updateCrossScaleAndWarnings() {
   const reg = MODE_REG[m] || MODE_REG.RC;
   const warns = [];
 
+  const skRegs = getActiveSkillRegs(m);
+  const skTag = skRegs.length ? ("+" + skRegs.map(r => r.label).join("/")) : "";
+
   if (sc === "sunny" || sc === "osu") {
     const v = Number($("srInput").value);
     if (Number.isFinite(v) && v > 0.5) {
-      const sun = sc === "sunny" ? v : (reg.o2s[0] * v + reg.o2s[1]);
-      const osu = sc === "osu" ? v : (reg.s2o[0] * v + reg.s2o[1]);
-      const nps = Math.max(3, reg.s2nps[0] * sun + reg.s2nps[1]);
-      $("srCrossHint").textContent = sc === "sunny"
-        ? `≈ osu! ${osu.toFixed(1)}* · ~${nps.toFixed(1)} NPS`
-        : `≈ Sunny ${sun.toFixed(1)}* · ~${nps.toFixed(1)} NPS`;
+      let sun, osu;
+      if (sc === "sunny") {
+        sun = v;
+        osu = skRegs.length
+          ? skRegs.reduce((acc, r) => acc + (r.s2o[0] * sun + r.s2o[1]), 0) / skRegs.length
+          : (reg.s2o[0] * sun + reg.s2o[1]);
+      } else {
+        osu = v;
+        sun = skRegs.length
+          ? skRegs.reduce((acc, r) => acc + ((osu - r.s2o[1]) / Math.max(0.25, r.s2o[0])), 0) / skRegs.length
+          : (reg.o2s[0] * osu + reg.o2s[1]);
+      }
+      const nps = Math.max(
+        3,
+        skRegs.length
+          ? skRegs.reduce((acc, r) => acc + (r.s2nps[0] * sun + r.s2nps[1]), 0) / skRegs.length
+          : (reg.s2nps[0] * sun + reg.s2nps[1])
+      );
+      const cdVal = skRegs.length
+        ? Math.max(0.05, Math.min(0.65, skRegs.reduce((acc, r) => acc + (r.s2cd[0] * sun + r.s2cd[1]), 0) / skRegs.length))
+        : null;
+      const cdStr = cdVal != null ? ` · cd ~${cdVal.toFixed(2)}` : "";
+      const hintCore = sc === "sunny"
+        ? `≈ osu! ${osu.toFixed(1)}* · ~${nps.toFixed(1)} NPS${cdStr}`
+        : `≈ Sunny ${sun.toFixed(1)}* · ~${nps.toFixed(1)} NPS${cdStr}`;
+      $("srCrossHint").textContent = skRegs.length
+        ? `${hintCore}（已按 ${skTag.slice(1)} 键型修正，生成时联合补齐）`
+        : `${hintCore}（生成时将结合所选键型动态换算）`;
     } else {
       $("srCrossHint").textContent = "";
     }
@@ -1082,9 +1125,25 @@ function updateCrossScaleAndWarnings() {
   const rcEl = $("rcDanPreview");
   $("rcDanInput").setAttribute("aria-invalid", rcInfo.err ? "true" : "false");
   if (rcInfo.ok) {
-    const sun = reg.rc2s ? (reg.rc2s[0] * rcInfo.val + reg.rc2s[1]) : (0.42 * rcInfo.val + 2.2);
-    const osu = reg.rc2o ? (reg.rc2o[0] * rcInfo.val + reg.rc2o[1]) : (0.35 * rcInfo.val + 2.1);
-    rcEl.textContent = `${rcInfo.text} → 预期 Sunny ~${sun.toFixed(1)}* / osu! ~${osu.toFixed(1)}*`;
+    const rcSk = getActiveSkillRegs("RC");
+    const sun = rcSk.length
+      ? rcSk.reduce((acc, r) => acc + (r.d2s[0] * rcInfo.val + r.d2s[1]), 0) / rcSk.length
+      : (reg.rc2s ? (reg.rc2s[0] * rcInfo.val + reg.rc2s[1]) : (0.42 * rcInfo.val + 2.2));
+    const osu = rcSk.length
+      ? rcSk.reduce((acc, r) => acc + (r.d2o[0] * rcInfo.val + r.d2o[1]), 0) / rcSk.length
+      : (reg.rc2o ? (reg.rc2o[0] * rcInfo.val + reg.rc2o[1]) : (0.35 * rcInfo.val + 2.1));
+    const nps = Math.max(
+      3,
+      rcSk.length
+        ? rcSk.reduce((acc, r) => acc + (r.s2nps[0] * sun + r.s2nps[1]), 0) / rcSk.length
+        : (MODE_REG.RC.s2nps[0] * sun + MODE_REG.RC.s2nps[1])
+    );
+    const cdVal = rcSk.length
+      ? Math.max(0.05, Math.min(0.65, rcSk.reduce((acc, r) => acc + (r.s2cd[0] * sun + r.s2cd[1]), 0) / rcSk.length))
+      : null;
+    rcEl.textContent = rcSk.length
+      ? `${rcInfo.text} (${rcSk.map(r => r.label).join("/")}) → 生成时联合补齐 Sunny ~${sun.toFixed(1)}* / osu! ~${osu.toFixed(1)}* · ~${nps.toFixed(1)} NPS · cd ~${cdVal.toFixed(2)}`
+      : `${rcInfo.text} → 生成时按所选键型动态换算（均态参考 Sunny ~${sun.toFixed(1)}* / osu! ~${osu.toFixed(1)}*）`;
     rcEl.className = "dan-preview ok";
   } else {
     rcEl.textContent = rcInfo.text;
@@ -1104,11 +1163,19 @@ function updateCrossScaleAndWarnings() {
       lnEl.className = "dan-preview err";
       $("lnDanInput").setAttribute("aria-invalid", "true");
     } else {
-      const mLn = m === "LN" ? MODE_REG.LN : MODE_REG.HB;
-      const sun = mLn.ln2s[0] * v + mLn.ln2s[1];
-      const osu = mLn.ln2o[0] * v + mLn.ln2o[1];
+      const effLnMode = m === "LN" ? "LN" : "HB";
+      const mLn = MODE_REG[effLnMode];
+      const lnSk = getActiveSkillRegs(effLnMode);
+      const sun = lnSk.length
+        ? lnSk.reduce((acc, r) => acc + (r.d2s[0] * v + r.d2s[1]), 0) / lnSk.length
+        : (mLn.ln2s[0] * v + mLn.ln2s[1]);
+      const osu = lnSk.length
+        ? lnSk.reduce((acc, r) => acc + (r.d2o[0] * v + r.d2o[1]), 0) / lnSk.length
+        : (mLn.ln2o[0] * v + mLn.ln2o[1]);
       const zone = (v >= 10 && v <= 13) ? " · HB主力甜蜜区" : "";
-      lnEl.textContent = `→ LN ${v}${zone} · 预期 Sunny ~${sun.toFixed(1)}* / osu! ~${osu.toFixed(1)}*`;
+      lnEl.textContent = lnSk.length
+        ? `→ LN ${v}${zone} (${lnSk.map(r => r.label).join("/")}) · 生成时补齐 Sunny ~${sun.toFixed(1)}* / osu! ~${osu.toFixed(1)}*`
+        : `→ LN ${v}${zone} · 生成时结合键型补齐（参考 Sunny ~${sun.toFixed(1)}* / osu! ~${osu.toFixed(1)}*）`;
       lnEl.className = "dan-preview ok";
       $("lnDanInput").setAttribute("aria-invalid", "false");
     }

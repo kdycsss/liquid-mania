@@ -34,6 +34,19 @@ def _local_beat_len_fn(timing_points: list[TimingPoint] | None):
     return _fn
 
 
+def _local_beat_anchor_fn(timing_points: list[TimingPoint] | None):
+    redlines = sorted((tp for tp in (timing_points or []) if tp.uninherited and tp.beat_length > 0), key=lambda tp: tp.time_ms)
+    if not redlines:
+        return None
+    red_times_sec = np.array([tp.time_ms / 1000.0 for tp in redlines], dtype=np.float64)
+
+    def _fn(t_sec: float) -> float:
+        idx = int(np.clip(np.searchsorted(red_times_sec, t_sec, side="right") - 1, 0, len(red_times_sec) - 1))
+        return float(red_times_sec[idx])
+
+    return _fn
+
+
 def _snap_single_ms(
     t_f: float,
     tp_start: float,
@@ -566,6 +579,7 @@ class HybridLiquidManiaNet(nn.Module):
                     t_start_sec=t_start_sec,
                     max_time_sec=max_time_sec,
                     beat_lengths_fn=_local_beat_len_fn(resolved_tps),
+                    beat_anchor_fn=_local_beat_anchor_fn(resolved_tps),
                     section_ctx=section_ctx,
                     temperature=temperature,
                     time_temperature=time_temperature,

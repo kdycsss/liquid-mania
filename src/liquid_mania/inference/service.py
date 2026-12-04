@@ -59,6 +59,7 @@ from .timing import (
     extract_raw_beats_beat_this,
     resolve_timing_points,
     strip_model_sv_points,
+    verify_timing_with_acoustic_comb,
 )
 
 DEFAULT_MMA_DIR = Path(r"E:\liquid_mania_4k_shards\_deps\osumania_map_analyser")
@@ -434,6 +435,7 @@ def compute_chart_stats(
     beatmap: ManiaBeatmap,
     gen: dict[str, Any] | None = None,
     fps: float = 100.0,
+    target_is_jack: bool = False,
 ) -> dict[str, Any]:
     """Compute note counts, chord breakdown, peak NPS, and lightweight preview data for the Web UI."""
     notes = beatmap.notes
@@ -540,6 +542,7 @@ def compute_chart_stats(
             m_key = "RC" if ln_ratio <= 0.15 else ("LN" if ln_ratio >= 0.90 else "HB")
             playability_diag = evaluate_beatmap_playability(
                 beatmap,
+                target_is_jack=target_is_jack,
                 human_band=bands.get(m_key),
             )
         except Exception:
@@ -1168,6 +1171,10 @@ class InferenceEngine:
                         )
                         is_multi = sum(1 for tp in tps if tp.uninherited) > 1
                         timing_source = "beat_this_const" if lock_constant_bpm else "beat_this_dyn"
+                    if tps:
+                        tps, is_multi, comb_meta = verify_timing_with_acoustic_comb(wav, sr, tps, is_multi)
+                        if comb_meta.get("corrected"):
+                            timing_source = f"acoustic_comb_const"
                     if cached_bt:
                         timing_source += "_cached"
 
@@ -1512,15 +1519,23 @@ class InferenceEngine:
                         raw_beats, downbeat_times_sec=raw_dbs, duration_ms=audio_dur_ms
                     )
                     tag = "smart_multi_bpm" if is_multi else "smart_const_bpm"
-                    return tps_in, (f"beat_this_cached_{tag}" if cached_bt else f"beat_this_{tag}"), is_multi
-                tps_in = beats_to_timing_points(
-                    raw_beats, downbeat_times_sec=raw_dbs, bpm_change_threshold=4.0, constant_bpm=lock_constant_bpm
-                )
-                is_multi = False
-                if not lock_constant_bpm:
-                    tps_in = apply_constant_scroll_compensation(tps_in, duration_ms=audio_dur_ms)
-                    is_multi = sum(1 for tp in tps_in if tp.uninherited) > 1
-                tag = "const" if lock_constant_bpm else "dyn_const_scroll"
+                else:
+                    tps_in = beats_to_timing_points(
+                        raw_beats, downbeat_times_sec=raw_dbs, bpm_change_threshold=4.0, constant_bpm=lock_constant_bpm
+                    )
+                    is_multi = False
+                    if not lock_constant_bpm:
+                        tps_in = apply_constant_scroll_compensation(tps_in, duration_ms=audio_dur_ms)
+                        is_multi = sum(1 for tp in tps_in if tp.uninherited) > 1
+                    tag = "const" if lock_constant_bpm else "dyn_const_scroll"
+                if tps_in:
+                    try:
+                        wav_v, sr_v = self._load_mono_waveform(copied_audio, target_sr=self.cfg.protocol.sample_rate)
+                        tps_in, is_multi, comb_meta = verify_timing_with_acoustic_comb(wav_v, sr_v, tps_in, is_multi)
+                        if comb_meta.get("corrected"):
+                            tag = "acoustic_comb_const"
+                    except Exception:
+                        pass
                 return tps_in, (f"beat_this_cached_{tag}" if cached_bt else f"beat_this_{tag}"), is_multi
             return None, "native_head", False
 
@@ -1622,7 +1637,12 @@ class InferenceEngine:
         }
         torch.save(state_payload, job_dir / "state.pt")
 
-        stats = compute_chart_stats(beatmap, gen=gen, fps=eff_fps)
+        pats_saved = params_saved.get("patterns") or []
+        if isinstance(pats_saved, str):
+            pats_saved = [x.strip() for x in pats_saved.replace(",", " ").split() if x.strip()]
+        pats_lower = {str(x).split("=", 1)[0].strip().lower() for x in pats_saved}
+        stats_is_jack = bool(pats_lower & {"jack", "jacks", "rc_jack", "chordjacks", "longjacks", "minijacks", "gluts"})
+        stats = compute_chart_stats(beatmap, gen=gen, fps=eff_fps, target_is_jack=stats_is_jack)
         stats["cleaned_micro_lns"] = cleaned_micro_lns
         stats["strip_model_sv"] = strip_model_sv
         stats["guidance_mode"] = eff_guidance

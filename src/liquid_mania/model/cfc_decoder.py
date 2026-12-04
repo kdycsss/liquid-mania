@@ -423,6 +423,60 @@ def build_metrical_slot_mask(
     return mask
 
 
+def build_metrical_phase_mask(
+    snap_divisor: int = 48,
+    forbid_triplets: bool = False,
+) -> torch.Tensor:
+    """Build boolean mask `(48,)` of legal absolute within-beat landing phases (0..47 ticks/beat).
+
+    Unlike relative dt-only masking (where e.g. 1/6 + 1/8 = 14/48 drifts off all standard osu!mania
+    beat grids for the rest of the chart), landing-phase masking guarantees algebraic closure on
+    standard musical subdivisions (`1/1, 1/2, 1/3, 1/4, 1/6, 1/8, 1/12, 1/16`) with zero phase drift.
+    """
+    div = int(snap_divisor)
+    allowed: list[bool] = []
+    for p in range(METRICAL_TICKS_PER_BEAT):
+        if forbid_triplets:
+            if div == 1:
+                ok = (p % 48 == 0)
+            elif div == 2:
+                ok = (p % 24 == 0)
+            elif div == 4:
+                ok = (p % 12 == 0)
+            elif div == 8:
+                ok = (p % 6 == 0)
+            else:
+                ok = (p % 3 == 0)
+        elif div in (0, 48):
+            # All standard osu!mania snaps: 1/1, 1/2, 1/3, 1/4, 1/6, 1/8, 1/12, 1/16
+            ok = (p % 3 == 0) or (p % 4 == 0)
+        elif div == 24:
+            # 1/1, 1/2, 1/3, 1/4, 1/6, 1/8 (excludes non-musical 5/24, 7/24, 11/24)
+            ok = (p % 6 == 0) or (p % 8 == 0)
+        elif div == 12:
+            # 1/1, 1/2, 1/3, 1/4
+            ok = (p % 12 == 0) or (p % 16 == 0)
+        elif div == 8:
+            ok = (p % 6 == 0)
+        elif div == 6:
+            ok = (p % 8 == 0)
+        elif div == 4:
+            ok = (p % 12 == 0)
+        elif div == 3:
+            ok = (p % 16 == 0)
+        elif div == 2:
+            ok = (p % 24 == 0)
+        elif div == 1:
+            ok = (p % 48 == 0)
+        else:
+            ok = (p % 3 == 0) or (p % 4 == 0)
+        allowed.append(ok)
+    mask = torch.tensor(allowed, dtype=torch.bool)
+    if not bool(mask.any().item()):
+        mask[0] = True
+    return mask
+
+
 def sanitize_stitched_events(
     timestamps_ms: np.ndarray,
     lane_states: np.ndarray,
@@ -734,6 +788,11 @@ class LiquidMetricalTimeHead(nn.Module):
             dtype=torch.float32,
         )
         self.register_buffer("slot_beats", slot_beats, persistent=False)
+        self.register_buffer(
+            "slot_ticks_long",
+            torch.tensor(METRICAL_SLOT_TICKS, dtype=torch.long),
+            persistent=False,
+        )
 
         self.cur_lane_emb = nn.Embedding(NUM_STATES, 16)
         self.cur_pattern_proj = nn.Linear(max_keycount * 16, 48)
@@ -943,6 +1002,8 @@ class LiquidMetricalTimeHead(nn.Module):
         stage_a_onset_sec: np.ndarray | None = None,
         allowed_slot_mask: torch.Tensor | None = None,
         song_end_sec: float | None = None,
+        beat_anchor_sec: float | None = None,
+        phase_valid_mask: torch.Tensor | None = None,
     ) -> float | None:
         """Sample next exact 48-tick metrical timestamp (or jump across break / terminate at EOS)."""
         min_dt = max(0.005, float(min_step_sec))
@@ -967,11 +1028,28 @@ class LiquidMetricalTimeHead(nn.Module):
 
         eff = _blend_guided_logits(logits, cfg_scale=cfg_scale, style_cfg_scale=style_cfg_scale)[0]
 
-        # Mask slots that violate min_step_sec, overshoot max_time_sec, or are disallowed by snap/forbid_triplets
+        # Mask slots that violate min_step_sec, overshoot max_time_sec, or land off musical beat phase
         slot_dts = self.slot_beats.to(device=h_i.device, dtype=torch.float32) * float(beat_len_sec)
-        invalid_slots = (slot_dts < min_dt) | ((float(t_cur_sec) + slot_dts) > float(max_time_sec))
-        if allowed_slot_mask is not None:
-            invalid_slots = invalid_slots | (~allowed_slot_mask.to(device=h_i.device, dtype=torch.bool))
+        base_invalid = (slot_dts < min_dt) | ((float(t_cur_sec) + slot_dts) > float(max_time_sec))
+        cur_tick_abs: int | None = None
+        if beat_anchor_sec is not None and phase_valid_mask is not None and float(beat_len_sec) > 1e-4:
+            cur_tick_abs = int(
+                round(((float(t_cur_sec) - float(beat_anchor_sec)) / float(beat_len_sec)) * float(METRICAL_TICKS_PER_BEAT))
+            )
+            cur_phase = cur_tick_abs % METRICAL_TICKS_PER_BEAT
+            land_phases = (cur_phase + self.slot_ticks_long.to(device=h_i.device)) % METRICAL_TICKS_PER_BEAT
+            pm = phase_valid_mask.to(device=h_i.device, dtype=torch.bool)
+            phase_invalid = base_invalid | (~pm[land_phases])
+            if not bool(phase_invalid.all().item()):
+                invalid_slots = phase_invalid
+            elif allowed_slot_mask is not None:
+                invalid_slots = base_invalid | (~allowed_slot_mask.to(device=h_i.device, dtype=torch.bool))
+            else:
+                invalid_slots = base_invalid
+        else:
+            invalid_slots = base_invalid
+            if allowed_slot_mask is not None:
+                invalid_slots = invalid_slots | (~allowed_slot_mask.to(device=h_i.device, dtype=torch.bool))
         eff = eff.clone()
         eff[: self.num_slots] = eff[: self.num_slots].masked_fill(invalid_slots, -1e9)
         eff_song_end = float(song_end_sec) if song_end_sec is not None else float(max_time_sec)
@@ -1002,6 +1080,11 @@ class LiquidMetricalTimeHead(nn.Module):
                 return jump_floor
             return None
 
+        if cur_tick_abs is not None and beat_anchor_sec is not None:
+            next_tick_abs = cur_tick_abs + int(self.slot_ticks_long[cls].item())
+            t_exact = float(beat_anchor_sec) + (float(next_tick_abs) / float(METRICAL_TICKS_PER_BEAT)) * float(beat_len_sec)
+            if t_exact > t_cur_sec + 1e-4:
+                return min(max_time_sec, t_exact)
         dt_chosen = float(slot_dts[cls].item())
         return min(max_time_sec, t_cur_sec + dt_chosen)
 
@@ -2038,6 +2121,7 @@ class EventCfCDecoder(nn.Module):
         t_start_sec: float,
         max_time_sec: float,
         beat_lengths_fn: object | None = None,
+        beat_anchor_fn: object | None = None,
         section_ctx: torch.Tensor | None = None,
         temperature: float = 0.85,
         time_temperature: float = 0.5,
@@ -2080,6 +2164,11 @@ class EventCfCDecoder(nn.Module):
 
         allowed_slot_mask = (
             build_metrical_slot_mask(snap_divisor=snap_divisor, forbid_triplets=forbid_triplets).to(device=device)
+            if use_metrical
+            else None
+        )
+        phase_valid_mask = (
+            build_metrical_phase_mask(snap_divisor=snap_divisor, forbid_triplets=forbid_triplets).to(device=device)
             if use_metrical
             else None
         )
@@ -2281,6 +2370,8 @@ class EventCfCDecoder(nn.Module):
                         stage_a_onset_sec=stage_a_onset_sec,
                         allowed_slot_mask=allowed_slot_mask,
                         song_end_sec=float(max_time_sec),
+                        beat_anchor_sec=float(beat_anchor_fn(t_prev)) if callable(beat_anchor_fn) else None,
+                        phase_valid_mask=phase_valid_mask,
                     )
                     if cand_next is not None and cand_next >= t_cur - 0.005:
                         t_cur = cand_next
@@ -2388,6 +2479,8 @@ class EventCfCDecoder(nn.Module):
                     stage_a_onset_sec=stage_a_onset_sec,
                     allowed_slot_mask=allowed_slot_mask,
                     song_end_sec=float(max_time_sec),
+                    beat_anchor_sec=float(beat_anchor_fn(t_cur)) if callable(beat_anchor_fn) else None,
+                    phase_valid_mask=phase_valid_mask,
                 )
             else:
                 t_next = self.hawkes_head.sample_next_time_sec(

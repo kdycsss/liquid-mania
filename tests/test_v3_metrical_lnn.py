@@ -580,3 +580,62 @@ def test_v3_configs_yaml_load_cleanly() -> None:
     assert cfg.train.mode_targets["LN"] == pytest.approx(0.10)
     assert cfg.train.max_oversample_cap == pytest.approx(3.5)
 
+
+def test_v3_acoustic_comb_timing_verifier() -> None:
+    """Verify acoustic onset-comb verifier fixes high-BPM harmonic aliasing without breaking ballads or multi-BPM."""
+    from liquid_mania.protocol.timing import verify_timing_with_acoustic_comb
+
+    sr = 24000
+    dur = 30.0
+    t = np.arange(int(sr * dur), dtype=np.float32) / float(sr)
+
+    def _synth_click_track(beat_times_s: np.ndarray, amps: np.ndarray | None = None) -> np.ndarray:
+        rng = np.random.default_rng(42)
+        wav = rng.normal(0.0, 0.005, size=t.size).astype(np.float32)
+        burst_len = int(0.018 * sr)
+        burst = np.hanning(burst_len).astype(np.float32) * rng.normal(0.0, 0.8, size=burst_len).astype(np.float32)
+        for i, bt in enumerate(beat_times_s):
+            idx = int(round(bt * sr))
+            if 0 <= idx and idx + burst_len <= wav.size:
+                a = float(amps[i]) if amps is not None else 1.0
+                wav[idx : idx + burst_len] += a * burst
+        return wav
+
+    # Case 1: Constant 210 BPM (offset 12ms) with hallucinated Beat-This 150/105/140/280 multi-BPM redlines
+    bl_210 = 60.0 / 210.0
+    beats_210 = np.arange(0.012, dur - 0.5, bl_210)
+    amps_210 = np.array([1.0 if i % 2 == 0 else 0.90 for i in range(beats_210.size)], dtype=np.float32)
+    wav_210 = _synth_click_track(beats_210, amps_210)
+    bad_bt = [
+        TimingPoint(time_ms=680.0, beat_length=60000.0 / 150.0, meter=4, uninherited=True),
+        TimingPoint(time_ms=8000.0, beat_length=60000.0 / 105.0, meter=4, uninherited=True),
+        TimingPoint(time_ms=16000.0, beat_length=60000.0 / 140.0, meter=4, uninherited=True),
+    ]
+    fixed_tps, is_m, meta = verify_timing_with_acoustic_comb(wav_210, sr, bad_bt, is_multi=True)
+    assert meta["corrected"] is True
+    assert is_m is False
+    assert len(fixed_tps) == 1
+    assert 60000.0 / fixed_tps[0].beat_length == pytest.approx(210.0, abs=0.2)
+
+    # Case 2: Genuine 105 BPM ballad (weak 8th-note offbeats) must NOT be falsely doubled to 210 BPM
+    beats_105 = np.arange(0.020, dur - 0.5, 60.0 / 105.0)
+    wav_105 = _synth_click_track(beats_105)
+    good_105 = [TimingPoint(time_ms=20.0, beat_length=60000.0 / 105.0, meter=4, uninherited=True)]
+    tps_105, is_m2, meta2 = verify_timing_with_acoustic_comb(wav_105, sr, good_105, is_multi=False)
+    assert is_m2 is False
+    assert 60000.0 / tps_105[0].beat_length == pytest.approx(105.0, abs=0.5)
+
+    # Case 3: Genuine multi-BPM song (140 BPM first 15s -> 185 BPM last 15s) must STAY multi-BPM!
+    b_a = np.arange(0.05, 15.0, 60.0 / 140.0)
+    b_b = np.arange(15.0, dur - 0.5, 60.0 / 185.0)
+    wav_multi = _synth_click_track(np.concatenate([b_a, b_b]))
+    true_multi = [
+        TimingPoint(time_ms=50.0, beat_length=60000.0 / 140.0, meter=4, uninherited=True),
+        TimingPoint(time_ms=15000.0, beat_length=60000.0 / 185.0, meter=4, uninherited=True),
+    ]
+    tps_m, is_m3, meta3 = verify_timing_with_acoustic_comb(wav_multi, sr, true_multi, is_multi=True)
+    assert meta3["corrected"] is False
+    assert is_m3 is True
+    assert len(tps_m) == 2
+
+

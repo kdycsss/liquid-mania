@@ -81,7 +81,9 @@ def compute_playability_reward(
     else:
         parts["r_ln_ratio"] = 0.5
 
-    # 2. Hard feasibility penalties (non-jack <85ms bullets, micro-LN <40ms, loop collapse)
+    # 2. Hard feasibility penalties (BPM-aware non-jack bullets, micro-LN <40ms, loop collapse)
+    quarter_ms = 60000.0 / max(40.0, float(dominant_bpm)) / 4.0
+    eff_bullet_ms = min(85.0, max(58.0, 0.90 * quarter_ms))
     hits = (ls == STATE_TAP) | (ls == STATE_LN_HEAD)
     last_hit = [-1e9] * keycount
     open_ln = [-1.0] * keycount
@@ -106,7 +108,7 @@ def compute_playability_reward(
                     l_hits += 1
                 else:
                     r_hits += 1
-                if (t - last_hit[k]) < 85.0:
+                if (t - last_hit[k]) < eff_bullet_ms:
                     bullets += 1
                 last_hit[k] = t
                 if st == STATE_LN_HEAD:
@@ -121,7 +123,7 @@ def compute_playability_reward(
             row_times.append(t)
 
     bullet_rate = bullets / float(max(1, total_hits))
-    bullet_tol = 0.08 if target_is_jack else 0.005
+    bullet_tol = 0.08 if target_is_jack else (0.012 if float(dominant_bpm) >= 185.0 else 0.005)
     parts["p_bullet"] = -2.0 * max(0.0, bullet_rate - bullet_tol)
 
     micro_ln_rate = micro_lns / float(max(1, total_lns)) if total_lns > 0 else 0.0

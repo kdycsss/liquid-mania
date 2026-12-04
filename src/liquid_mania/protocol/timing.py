@@ -453,3 +453,312 @@ def estimate_timing_from_logits(
         bpm_change_threshold=bpm_change_threshold,
         constant_bpm=constant_bpm,
     )
+
+
+def _compute_onset_flux_100hz(wav: np.ndarray, sr: int) -> tuple[np.ndarray, float]:
+    """Compute positive z-scored ~100 Hz spectral flux onset envelope from mono waveform."""
+    w = np.asarray(wav, dtype=np.float32).reshape(-1)
+    hop = max(1, int(round(float(sr) / 100.0)))
+    fps = float(sr) / float(hop)
+    n_fft = 1024 if sr >= 16000 else 512
+    if w.size < n_fft + hop * 16:
+        return np.zeros(0, dtype=np.float32), fps
+    n_frames = (w.size - n_fft) // hop
+    frames = np.lib.stride_tricks.as_strided(
+        w,
+        shape=(n_frames, n_fft),
+        strides=(w.strides[0] * hop, w.strides[0]),
+    )
+    win = np.hanning(n_fft).astype(np.float32)
+    mag = np.abs(np.fft.rfft(frames * win[None, :], axis=-1))
+    log_mag = np.log1p(mag)
+    flux = np.maximum(0.0, np.diff(log_mag, axis=0)).mean(axis=-1)
+    flux = np.concatenate([np.zeros(1, dtype=np.float32), flux.astype(np.float32)])
+    std = float(flux.std())
+    if std < 1e-6:
+        return np.zeros_like(flux), fps
+    flux_pos = np.maximum(0.0, (flux - float(flux.mean())) / std).astype(np.float32)
+    return flux_pos, fps
+
+
+def _eval_bpm_comb_curve(
+    flux_pos: np.ndarray,
+    t_ms: np.ndarray,
+    bpm: float,
+    half_win_ms: int = 5,
+) -> tuple[float, float, np.ndarray]:
+    """Vectorized 1ms-resolution phase-binned comb alignment curve for candidate `bpm`."""
+    bl = 60000.0 / float(bpm)
+    n_bins = max(16, int(round(bl)))
+    ph = np.mod(t_ms, bl)
+    b_idx = np.clip(np.floor(ph * (float(n_bins) / bl)).astype(np.int64), 0, n_bins - 1)
+    sum_f = np.bincount(b_idx, weights=flux_pos, minlength=n_bins).astype(np.float64)
+    cnt_f = np.bincount(b_idx, minlength=n_bins).astype(np.float64)
+
+    hw = max(1, int(half_win_ms))
+    # Circular window sum over [-hw, +hw] ms via prefix sums (O(n_bins))
+    k_len = 2 * hw + 1
+    pad_s = np.concatenate([sum_f[-hw:], sum_f, sum_f[:hw]])
+    pad_c = np.concatenate([cnt_f[-hw:], cnt_f, cnt_f[:hw]])
+    cs_s = np.concatenate([[0.0], np.cumsum(pad_s)])
+    cs_c = np.concatenate([[0.0], np.cumsum(pad_c)])
+    win_s = cs_s[k_len:] - cs_s[:-k_len]
+    win_c = cs_c[k_len:] - cs_c[:-k_len]
+    curve = win_s / np.maximum(win_c, 1.0)
+    best_i = int(np.argmax(curve))
+    best_off = float(best_i) * (bl / float(n_bins))
+    return float(curve[best_i]), best_off, curve
+
+
+def _eval_timing_points_comb(
+    flux_pos: np.ndarray,
+    fps: float,
+    timing_points: Sequence[TimingPoint],
+    dur_ms: float,
+) -> float:
+    """Measure average onset flux alignment along an existing redline sequence."""
+    redlines = sorted(
+        (tp for tp in timing_points if tp.uninherited and tp.beat_length > 0),
+        key=lambda tp: tp.time_ms,
+    )
+    if not redlines or flux_pos.size == 0:
+        return 0.0
+    beat_times_ms: list[float] = []
+    for i, tp in enumerate(redlines):
+        t0 = max(0.0, float(tp.time_ms))
+        t1 = float(redlines[i + 1].time_ms) if i + 1 < len(redlines) else dur_ms
+        bl = float(tp.beat_length)
+        if t1 <= t0 or bl <= 50.0:
+            continue
+        k_n = int((t1 - t0) / bl) + 1
+        if k_n > 0:
+            beat_times_ms.extend((t0 + np.arange(k_n, dtype=np.float64) * bl).tolist())
+    if not beat_times_ms:
+        return 0.0
+    bt = np.asarray(beat_times_ms, dtype=np.float64)
+    bt = bt[(bt >= 0.0) & (bt <= dur_ms)]
+    if bt.size == 0:
+        return 0.0
+    idx = np.clip(np.round(bt * (fps / 1000.0)).astype(np.int64), 0, flux_pos.size - 1)
+    return float(flux_pos[idx].mean())
+
+
+def _circ_phase_dist_ms(a: float, b: float, period: float) -> float:
+    d = abs(a - b) % period
+    return min(d, period - d)
+
+
+def verify_timing_with_acoustic_comb(
+    wav: np.ndarray,
+    sr: int,
+    timing_points: Sequence[TimingPoint],
+    is_multi: bool,
+    *,
+    min_bpm: float = 65.0,
+    max_bpm: float = 280.0,
+) -> tuple[list[TimingPoint], bool, dict[str, float | bool | str]]:
+    """Verify Beat-This! redlines against global audio onset flux to eliminate high-BPM harmonic aliasing.
+
+    High-BPM rhythm-game tracks (e.g. 200-260 BPM) often cause Beat-This! to jump between 1/2x,
+    2/3x, and 2x harmonics (e.g. 105 / 140 / 150 / 420 BPM on a constant 210 BPM track), triggering
+    false multi-BPM splits. This fast (<150ms) acoustic onset-comb verifier checks whether a single
+    phase-locked BPM explains all active song quarters cleanly while leaving genuine multi-BPM songs
+    and true half-time ballads completely intact.
+    """
+    tps_list = list(timing_points)
+    meta: dict[str, float | bool | str] = {"corrected": False, "reason": "kept_original"}
+    if not tps_list:
+        return tps_list, is_multi, meta
+
+    flux_pos, fps = _compute_onset_flux_100hz(wav, sr)
+    dur_ms = (float(flux_pos.size) / max(1.0, fps)) * 1000.0
+    if flux_pos.size < 800 or float(flux_pos.max()) <= 0.0:
+        return tps_list, is_multi, meta
+
+    t_ms = np.arange(flux_pos.size, dtype=np.float64) * (1000.0 / fps)
+
+    # 1. Gather candidate BPMs from: (a) Beat-This redline harmonic family, (b) FFT onset autocorrelation
+    cand_set: set[float] = set()
+    bt_redlines = [tp for tp in tps_list if tp.uninherited and tp.beat_length > 0]
+    bt_bpms = [60000.0 / float(tp.beat_length) for tp in bt_redlines]
+    for b in bt_bpms:
+        for mult in (0.5, 2.0 / 3.0, 0.75, 1.0, 4.0 / 3.0, 1.5, 2.0):
+            bm = b * mult
+            if min_bpm <= bm <= max_bpm:
+                cand_set.add(round(bm, 2))
+                if abs(bm - round(bm)) <= 1.2:
+                    cand_set.add(float(round(bm)))
+
+    # FFT autocorrelation peaks (phase-invariant across full song, catches any fractional BPM!)
+    n_ac = 1 << int(np.ceil(np.log2(max(2, flux_pos.size * 2))))
+    spec = np.fft.rfft(flux_pos.astype(np.float64), n=n_ac)
+    ac = np.fft.irfft(spec * np.conj(spec), n=n_ac)[: flux_pos.size]
+    lag_min = max(2, int(np.floor(fps * 60.0 / max_bpm)))
+    lag_max = min(flux_pos.size // 2, int(np.ceil(fps * 60.0 / min_bpm)))
+    if lag_max > lag_min + 2:
+        ac_seg = ac[lag_min : lag_max + 1]
+        # Local maxima of autocorrelation
+        loc_max = [
+            i for i in range(1, ac_seg.size - 1)
+            if ac_seg[i] >= ac_seg[i - 1] and ac_seg[i] >= ac_seg[i + 1]
+        ]
+        loc_max.sort(key=lambda i: float(ac_seg[i]), reverse=True)
+        for idx_l in loc_max[:8]:
+            # Parabolic sub-frame lag interpolation
+            y0, y1, y2 = float(ac_seg[idx_l - 1]), float(ac_seg[idx_l]), float(ac_seg[idx_l + 1])
+            denom = y0 - 2.0 * y1 + y2
+            delta = float(np.clip(0.5 * (y0 - y2) / denom, -0.5, 0.5)) if abs(denom) > 1e-9 else 0.0
+            lag_f = float(lag_min + idx_l) + delta
+            if lag_f > 1.0:
+                b_ac = 60.0 * fps / lag_f
+                for mult in (0.5, 1.0, 2.0):
+                    bm = b_ac * mult
+                    if min_bpm <= bm <= max_bpm:
+                        cand_set.add(round(bm, 2))
+                        cand_set.add(float(round(bm)))
+
+    if not cand_set:
+        return tps_list, is_multi, meta
+
+    # 2. Score coarse candidates and refine around top-5 peaks (0.04 BPM step -> catches fractional BPMs!)
+    scored_coarse: list[tuple[float, float, float]] = []
+    for b in sorted(cand_set):
+        sc, off, _ = _eval_bpm_comb_curve(flux_pos, t_ms, b, half_win_ms=6)
+        scored_coarse.append((sc, b, off))
+    scored_coarse.sort(key=lambda x: x[0], reverse=True)
+
+    refined_pool: dict[float, tuple[float, float, np.ndarray]] = {}
+    top_centers: list[float] = []
+    for _, b0, _ in scored_coarse:
+        if all(abs(b0 - c) >= 1.5 for c in top_centers):
+            top_centers.append(b0)
+        if len(top_centers) >= 5:
+            break
+
+    for b0 in top_centers:
+        # Fine local sweep +-0.40 BPM (step 0.04) + exact integer neighbor
+        grid = list(np.round(np.arange(max(min_bpm, b0 - 0.40), min(max_bpm, b0 + 0.401), 0.04), 3))
+        b_int = float(round(b0))
+        if min_bpm <= b_int <= max_bpm:
+            grid.append(b_int)
+        for b in set(grid):
+            if b not in refined_pool:
+                refined_pool[b] = _eval_bpm_comb_curve(flux_pos, t_ms, b, half_win_ms=5)
+
+    best_bpm, (best_sc, best_off, best_curve) = max(refined_pool.items(), key=lambda kv: kv[1][0])
+
+    # 3. Octave / half-time disambiguation:
+    # If best_bpm < 130 and 2*best_bpm <= max_bpm has strong odd-beat punch (odd/even >= 0.72),
+    # promote half-time (e.g. 105) to the true double-time rhythm-game beat (e.g. 210)!
+    if best_bpm < 130.0 and (best_bpm * 2.0) <= max_bpm:
+        n_b = best_curve.size
+        bl_cur = 60000.0 / best_bpm
+        even_i = int(round(best_off * (float(n_b) / bl_cur))) % n_b
+        odd_i = (even_i + n_b // 2) % n_b
+        odd_ratio = float(best_curve[odd_i]) / max(1e-4, float(best_curve[even_i]))
+        if odd_ratio >= 0.72:
+            b2_center = best_bpm * 2.0
+            b2_cands = [round(b2_center + d, 3) for d in np.arange(-0.12, 0.121, 0.02)]
+            if min_bpm <= round(b2_center) <= max_bpm:
+                b2_cands.append(float(round(b2_center)))
+            b2_best_sc, b2_best_b, b2_best_off, b2_best_curve = -1e9, b2_center, best_off, best_curve
+            for b2 in set(b2_cands):
+                if min_bpm <= b2 <= max_bpm:
+                    s2, o2, c2 = _eval_bpm_comb_curve(flux_pos, t_ms, b2, half_win_ms=5)
+                    if s2 > b2_best_sc:
+                        b2_best_sc, b2_best_b, b2_best_off, b2_best_curve = s2, b2, o2, c2
+            if b2_best_sc >= best_sc * 0.85:
+                best_bpm, best_sc, best_off, best_curve = b2_best_b, b2_best_sc, b2_best_off, b2_best_curve
+                meta["octave_promoted"] = True
+                meta["odd_beat_ratio"] = round(odd_ratio, 3)
+
+    # 4. Clean integer BPM snap when exact integer holds >= 95% of full-song comb alignment
+    if abs(best_bpm - round(best_bpm)) <= 0.12:
+        b_int = float(round(best_bpm))
+        if min_bpm <= b_int <= max_bpm:
+            s_int, o_int, c_int = _eval_bpm_comb_curve(flux_pos, t_ms, b_int, half_win_ms=5)
+            if s_int >= best_sc * 0.95:
+                best_bpm, best_sc, best_off, best_curve = b_int, s_int, o_int, c_int
+
+    # 5. Prominence check against non-harmonic neighbor BPMs (+-1.5, +-2.5 BPM)
+    nbr_scores = [
+        _eval_bpm_comb_curve(flux_pos, t_ms, b_n, half_win_ms=5)[0]
+        for b_n in (best_bpm - 2.5, best_bpm - 1.5, best_bpm + 1.5, best_bpm + 2.5)
+        if min_bpm <= b_n <= max_bpm
+    ]
+    nbr_med = float(np.median(nbr_scores)) if nbr_scores else 0.5
+    prominence = best_sc / max(1e-4, nbr_med)
+
+    # 6. 4-quarter cross-song phase-lock check (protects genuine multi-BPM songs!)
+    n_q = 4
+    q_len = flux_pos.size // n_q
+    global_mean = float(flux_pos.mean())
+    bl_best = 60000.0 / best_bpm
+    active_q = 0
+    locked_q = 0
+    for qi in range(n_q):
+        s_i = qi * q_len
+        e_i = flux_pos.size if qi == n_q - 1 else (qi + 1) * q_len
+        qf = flux_pos[s_i:e_i]
+        qt = t_ms[s_i:e_i]
+        if qf.size < 100 or float(qf.mean()) < 0.35 * global_mean:
+            continue
+        active_q += 1
+        q_sc, q_off, q_curve = _eval_bpm_comb_curve(qf, qt, best_bpm, half_win_ms=5)
+        q_idx_glob = int(round(best_off * (float(q_curve.size) / bl_best))) % q_curve.size
+        q_sc_glob = float(q_curve[q_idx_glob])
+        if q_sc_glob >= 0.85 and _circ_phase_dist_ms(q_off, best_off, bl_best) <= 18.0:
+            locked_q += 1
+    locked_ratio = float(locked_q) / float(max(1, active_q))
+
+    bt_score = _eval_timing_points_comb(flux_pos, fps, tps_list, dur_ms)
+    meta.update(
+        {
+            "comb_bpm": round(best_bpm, 2),
+            "comb_offset_ms": round(best_off, 1),
+            "comb_score": round(best_sc, 3),
+            "bt_score": round(bt_score, 3),
+            "prominence": round(prominence, 2),
+            "locked_quarters": f"{locked_q}/{active_q}",
+        }
+    )
+
+    strong_global_const = (
+        best_sc >= 1.25
+        and prominence >= 2.0
+        and active_q >= 2
+        and locked_ratio >= 0.75
+    )
+    if not strong_global_const:
+        return tps_list, is_multi, meta
+
+    should_override = False
+    reason = "kept_original"
+    if is_multi and best_sc >= bt_score * 0.92:
+        should_override = True
+        reason = "collapsed_false_multi_bpm_harmonics"
+    elif not is_multi and bt_bpms:
+        b_bt = bt_bpms[0]
+        # Octave correction (e.g. beat_this locked onto 105 instead of 210)
+        if b_bt < 130.0 and abs(best_bpm - 2.0 * b_bt) <= 2.0 and meta.get("octave_promoted"):
+            should_override = True
+            reason = "promoted_halftime_to_doubletime"
+        # Beat-This missed the beat grid completely while global comb is razor-sharp
+        elif abs(best_bpm - b_bt) >= 2.5 and best_sc >= max(1.35, bt_score * 1.40) and prominence >= 2.5:
+            should_override = True
+            reason = "corrected_wrong_single_bpm"
+
+    if not should_override:
+        return tps_list, is_multi, meta
+
+    refined_tp = [
+        TimingPoint(
+            time_ms=round(float(best_off), 2),
+            beat_length=round(60000.0 / float(best_bpm), 6),
+            meter=4,
+            uninherited=True,
+        )
+    ]
+    meta["corrected"] = True
+    meta["reason"] = reason
+    return refined_tp, False, meta

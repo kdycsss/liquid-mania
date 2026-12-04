@@ -15,6 +15,7 @@ from ..protocol.timing import (
     estimate_timing_from_logits,
     snap_timestamps_to_timing_points,
     strip_model_sv_points,
+    verify_timing_with_acoustic_comb,
 )
 
 
@@ -97,4 +98,5 @@ __all__ = [
     "resolve_timing_points",
     "snap_timestamps_to_timing_points",
     "strip_model_sv_points",
+    "verify_timing_with_acoustic_comb",
 ]

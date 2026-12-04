@@ -1,0 +1,78 @@
+{
+  "version": "v3.0",
+  "checkpoint": "best_v3_final.pt",
+  "checkpoint_winner": "grpo_ep4",
+  "tuning_unique_songs": {
+    "RC": 8,
+    "HB": 8,
+    "LN": 9
+  },
+  "presets": {
+    "RC": {
+      "params": {
+        "temperature": 0.9,
+        "time_temperature": 0.45,
+        "cfg_scale": 1.5,
+        "style_cfg_scale": 1.0,
+        "guidance_mode": "cfg",
+        "min_same_lane_gap_ms": 90.0,
+        "anti_bullet_mode": "adaptive",
+        "rerank_n": 2
+      },
+      "metrics": {
+        "feasibility_pass_rate": 1.0,
+        "mean_score": 0.9096,
+        "mean_reward": 0.9181,
+        "mean_sr_mae": 0.3996,
+        "mean_snap_6ms": 1.0,
+        "mean_bullet_85": 0.00472,
+        "mean_hand_imb": 0.0088,
+        "rank_key": 3.1392
+      }
+    },
+    "HB": {
+      "params": {
+        "temperature": 0.9,
+        "time_temperature": 0.45,
+        "cfg_scale": 1.8,
+        "style_cfg_scale": 1.25,
+        "guidance_mode": "dual",
+        "min_same_lane_gap_ms": 90.0,
+        "anti_bullet_mode": "adaptive",
+        "rerank_n": 2
+      },
+      "metrics": {
+        "feasibility_pass_rate": 1.0,
+        "mean_score": 0.9882,
+        "mean_reward": 0.9636,
+        "mean_sr_mae": 0.0843,
+        "mean_snap_6ms": 0.9999,
+        "mean_bullet_85": 0.00247,
+        "mean_hand_imb": 0.0104,
+        "rank_key": 3.2291
+      }
+    },
+    "LN": {
+      "params": {
+        "temperature": 0.9,
+        "time_temperature": 0.45,
+        "cfg_scale": 1.5,
+        "style_cfg_scale": 1.25,
+        "guidance_mode": "dual",
+        "min_same_lane_gap_ms": 85.0,
+        "anti_bullet_mode": "adaptive",
+        "rerank_n": 2
+      },
+      "metrics": {
+        "feasibility_pass_rate": 1.0,
+        "mean_score": 0.97,
+        "mean_reward": 0.9607,
+        "mean_sr_mae": 0.1632,
+        "mean_snap_6ms": 0.9993,
+        "mean_bullet_85": 0.00071,
+        "mean_hand_imb": 0.0079,
+        "rank_key": 3.2101
+      }
+    }
+  }
+}

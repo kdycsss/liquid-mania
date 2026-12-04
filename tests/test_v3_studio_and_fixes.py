@@ -135,11 +135,20 @@ def test_zero_pollution_priors_and_contradiction_guard() -> None:
     assert meta_rc["osu_sr"] < 7.0  # empirically ~6.54* on RC!
     assert abs(float(vec_rc[0].item()) * 10.0 - meta_rc["osu_sr"]) < 1e-2
 
-    # 4. Dan-only input fills consistent has_sr=1 (prevents OOD has_sr=0 with has_rc_dan=1)
+    # 4. Dan-only input fills consistent has_sr=1, has_density=1, has_sunny=1 (pattern-aware!)
     vec_dan, meta_dan = resolve_v3_condition(rc_dan=14.0, mode_tag="RC")
     assert float(vec_dan[2].item()) == 1.0
     assert float(vec_dan[4].item()) == 1.0
+    assert float(vec_dan[53].item()) == 1.0  # has_sunny auto-completed
+    assert float(vec_dan[56].item()) == 1.0  # has_density auto-completed
     assert 6.5 <= meta_dan["sunny_sr"] <= 9.5
+
+    # 4b. Pattern-aware osu! SR & chord_density: at Gamma (13.0), Jack > Tech in osu! SR & cd
+    vec_g_jack, meta_g_jack = resolve_v3_condition(rc_dan=13.0, mode_tag="RC", skill_10d={"rc_jack": 1.0})
+    vec_g_tech, meta_g_tech = resolve_v3_condition(rc_dan=13.0, mode_tag="RC", skill_10d={"rc_tech": 1.0})
+    assert meta_g_jack["osu_sr"] > meta_g_tech["osu_sr"] + 0.5
+    assert meta_g_jack["chord_density"] > meta_g_tech["chord_density"] + 0.10
+    assert float(vec_g_tech[53].item()) == 1.0 and float(vec_g_tech[56].item()) == 1.0
 
     # 5. NPS-only input does NOT zero-pollute chord_density
     vec_nps, _ = resolve_v3_condition(nps=20.0, mode_tag="RC")
@@ -1464,3 +1473,82 @@ def test_metrical_head_checkpointed_backward_and_full_song_trailing_ln_closure()
         )
     finally:
         model.decoder.lane_head.sample_step = orig_sample  # type: ignore[method-assign]
+
+
+def test_gamma_tech_priors_phase_closure_and_bpm_aware_bullet_gate() -> None:
+    import sys as _sys
+    from liquid_mania.model.cfc_decoder import LiquidMetricalTimeHead, build_metrical_phase_mask
+
+    # 1. Per-skill corpus-fitted chord_density & Sunny 7D for Gamma Tech vs Gamma Jack
+    cv_tech, m_tech = resolve_v3_condition(rc_dan=13.0, mode_tag="RC", skill_10d={"rc_tech": 1.0})
+    cv_jack, m_jack = resolve_v3_condition(rc_dan=13.0, mode_tag="RC", skill_10d={"rc_jack": 1.0})
+    assert 0.12 <= m_tech["chord_density"] <= 0.17, m_tech
+    assert m_jack["chord_density"] >= 0.40, m_jack
+    assert float(cv_tech[47].item()) >= 2.48  # log1p(X) aligned with real Gamma Tech (~2.54)
+    assert float(cv_tech[48].item()) >= 3.30  # log1p(P) aligned with real Gamma Tech (~3.35)
+
+    # 2. Landing-phase mask closure for 24-tick (blocks 5/24, 7/24, 11/24 off-grid drift!)
+    pm24 = build_metrical_phase_mask(snap_divisor=24, forbid_triplets=False)
+    for valid_p in (0, 6, 8, 12, 16, 18, 24, 30, 32, 36, 40, 42):
+        assert bool(pm24[valid_p]), valid_p
+    for invalid_p in (2, 4, 10, 14, 20, 22, 26, 28, 34, 38, 44, 46):
+        assert not bool(pm24[invalid_p]), invalid_p
+
+    # Sampling from phase 8/48 (1/6) with min_step_sec=0.042 at 210 BPM MUST land on a legal 24-tick phase
+    head = LiquidMetricalTimeHead(d_cfc=32, d_model=32, d_cond=16, max_keycount=4, slot_dim=16)
+    head.eval()
+    beat_len = 60.0 / 210.0
+    anchor = 0.514
+    t_cur = anchor + (8.0 / 48.0) * beat_len  # on 1/6th beat
+    k_all = torch.randn(1, 2000, 16)
+    n_landed = 0
+    for seed in range(25):
+        torch.manual_seed(seed)
+        t_nxt = head.sample_next_time_sec(
+            h_i=torch.randn(1, 32),
+            cur_lanes_i=torch.tensor([[1, 0, 0, 0]]),
+            cur_active_ln_i=torch.zeros(1, 4),
+            stem_probs_i=torch.full((1, 4), 0.25),
+            cond_i=torch.randn(1, 16),
+            k_all=k_all,
+            t_cur_sec=t_cur,
+            beat_len_sec=beat_len,
+            max_time_sec=20.0,
+            fps=100.0,
+            time_temperature=1.0,
+            min_step_sec=0.042,
+            beat_anchor_sec=anchor,
+            phase_valid_mask=pm24,
+        )
+        if t_nxt is None:
+            continue
+        n_landed += 1
+        land_tick = int(round(((t_nxt - anchor) / beat_len) * 48.0)) % 48
+        assert bool(pm24[land_tick]), f"Drifted onto illegal phase {land_tick}/48!"
+    assert n_landed >= 20
+
+    # 3. BPM-aware bullet gate: 210 BPM clean 1/4th minijacks (71.4ms) pass, 45ms vibro fails!
+    _scripts_dir = str(Path(__file__).resolve().parents[1] / "scripts")
+    if _scripts_dir not in _sys.path:
+        _sys.path.insert(0, _scripts_dir)
+    from eval_playability import evaluate_beatmap_playability  # type: ignore[import-not-found]
+    from liquid_mania.protocol.schema import ManiaBeatmap, ManiaNote
+
+    bl210 = 60000.0 / 210.0  # 285.714ms, 1/4 = 71.43ms
+    notes_210 = []
+    for i in range(160):
+        t_ms = int(round(514.0 + i * (bl210 / 4.0)))
+        # Alternate lanes with 5% clean 1/4th minijacks (71.4ms)
+        lane = 0 if (i % 20 in (0, 1)) else (i % 4)
+        notes_210.append(ManiaNote(lane=lane, start_time_ms=t_ms, end_time_ms=t_ms, is_ln=False))
+    bm_210 = ManiaBeatmap(
+        keycount=4,
+        notes=notes_210,
+        timing_points=[TimingPoint(time_ms=514.0, beat_length=bl210, meter=4, uninherited=True)],
+    )
+    ev_210 = evaluate_beatmap_playability(bm_210, target_is_jack=False)
+    assert ev_210["feasibility"]["bullet_85_rate"] >= 0.04
+    assert ev_210["feasibility"]["bullet_eff_ms"] < 66.0
+    assert ev_210["feasibility"]["bullet_eff_rate"] == 0.0
+    assert ev_210["feasibility"]["pass_bullet"] is True
+

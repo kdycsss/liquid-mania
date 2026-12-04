@@ -66,7 +66,8 @@ MODE_PRIORS_V3: dict[str, dict[str, Any]] = {
     "RC": {
         "sunny_to_osu": (0.8268, 0.3428),
         "osu_to_sunny": (1.1051, 0.2126),
-        "sunny_to_nps": (2.8448, -0.6544),
+        "sunny_to_nps": (2.9995, -1.0163),
+        "sunny_to_cd": (0.0484, -0.0223),
         "rc_dan_to_sunny": (0.4233, 2.1916),
         "rc_dan_to_osu": (0.3481, 2.1751),
         "ln_dan_to_sunny": (0.4233, 2.1916),
@@ -75,6 +76,16 @@ MODE_PRIORS_V3: dict[str, dict[str, Any]] = {
         "hb_row_ratio_p50": 0.002,
         "chord_density_p50": 0.229,
         "sunny_sr_p50": 6.82,
+        # Exact linear regressions from Sunny SR -> active p75 [log1pJ, log1pX, log1pP, A, log1pR, T, D/10]
+        "sunny_to_s7": [
+            (0.2478, 1.6579),
+            (0.2088, 0.8128),
+            (0.1518, 2.0884),
+            (-0.0158, 1.0716),
+            (-0.0687, 0.8451),
+            (0.0055, 0.2214),
+            (0.1102, -0.0175),
+        ],
         # [log1p(J), log1p(X), log1p(P), A, log1p(R), T, D/10]
         "sunny_7d_p50": [3.531, 2.412, 3.236, 0.915, 0.342, 0.282, 0.682],
         "sunny_7d_p10": [2.891, 1.860, 2.848, 0.804, 0.000, 0.250, 0.432],
@@ -83,7 +94,8 @@ MODE_PRIORS_V3: dict[str, dict[str, Any]] = {
     "HB": {
         "sunny_to_osu": (1.0659, -0.9913),
         "osu_to_sunny": (0.8618, 1.3102),
-        "sunny_to_nps": (2.4844, -1.2352),
+        "sunny_to_nps": (2.5334, -1.1848),
+        "sunny_to_cd": (0.0103, 0.1260),
         "rc_dan_to_sunny": (0.3698, 2.8881),
         "rc_dan_to_osu": (0.3974, 2.0629),
         "ln_dan_to_sunny": (0.4336, 2.0615),
@@ -92,6 +104,15 @@ MODE_PRIORS_V3: dict[str, dict[str, Any]] = {
         "hb_row_ratio_p50": 0.103,
         "chord_density_p50": 0.158,
         "sunny_sr_p50": 5.71,
+        "sunny_to_s7": [
+            (0.3267, 0.9060),
+            (0.2910, 0.0962),
+            (0.2001, 1.8596),
+            (-0.0032, 1.0135),
+            (0.0315, 1.2826),
+            (0.0228, 0.0732),
+            (0.1055, 0.0059),
+        ],
         "sunny_7d_p50": [3.043, 2.037, 3.174, 0.981, 1.618, 0.245, 0.571],
         "sunny_7d_p10": [2.134, 1.165, 2.636, 0.935, 1.479, 0.169, 0.340],
         "sunny_7d_p90": [3.459, 2.393, 3.389, 1.000, 1.743, 0.276, 0.754],
@@ -99,7 +120,8 @@ MODE_PRIORS_V3: dict[str, dict[str, Any]] = {
     "LN": {
         "sunny_to_osu": (1.3037, -2.7542),
         "osu_to_sunny": (0.6822, 2.6004),
-        "sunny_to_nps": (3.6571, -10.1958),
+        "sunny_to_nps": (3.7955, -10.6901),
+        "sunny_to_cd": (0.0081, 0.1526),
         "rc_dan_to_sunny": (0.3521, 3.1080),
         "rc_dan_to_osu": (0.4595, 1.2929),
         "ln_dan_to_sunny": (0.3498, 3.0124),
@@ -108,9 +130,136 @@ MODE_PRIORS_V3: dict[str, dict[str, Any]] = {
         "hb_row_ratio_p50": 0.011,
         "chord_density_p50": 0.173,
         "sunny_sr_p50": 6.50,
+        "sunny_to_s7": [
+            (0.4722, -0.2774),
+            (0.4175, -0.9230),
+            (0.0882, 2.6921),
+            (-0.0061, 1.0326),
+            (0.0717, 1.1091),
+            (0.0447, -0.1100),
+            (0.1055, 0.0178),
+        ],
         "sunny_7d_p50": [3.084, 2.078, 3.310, 0.979, 1.674, 0.224, 0.650],
         "sunny_7d_p10": [2.287, 1.235, 3.191, 0.922, 1.449, 0.107, 0.488],
         "sunny_7d_p90": [3.465, 2.409, 3.469, 1.000, 1.785, 0.252, 0.806],
+    },
+}
+
+# Pattern-specific regressions fitted directly on the 9,231-chart v3 corpus.
+# Captures real osu!mania physics: e.g. at Gamma (13.0, ~7.4* Sunny), rc_jack has osu~6.9* & cd~0.44,
+# rc_stamina has osu~6.5* & cd~0.19, rc_tech has osu~6.0* & cd~0.15, rc_speed has osu~5.9* & cd~0.09!
+SKILL_PRIORS_V3: dict[str, dict[str, Any]] = {
+    "rc_jack": {
+        "dan_to_sun": (0.4701, 1.5773),
+        "dan_to_osu": (0.3859, 1.9169),
+        "sun_to_osu": (0.8228, 0.6069),
+        "sun_to_nps": (2.8545, -0.1760),
+        "sun_to_cd": (0.0343, 0.1881),
+        "sun_to_s7": [
+            (0.1892, 2.2846),
+            (0.1830, 1.0933),
+            (0.1265, 2.3510),
+            (-0.0319, 1.1133),
+            (-0.0427, 0.6611),
+            (0.0040, 0.2407),
+            (0.1000, 0.0000),
+        ],
+    },
+    "rc_tech": {
+        "dan_to_sun": (0.3766, 2.5545),
+        "dan_to_osu": (0.2507, 2.7638),
+        "sun_to_osu": (0.6698, 1.0412),
+        "sun_to_nps": (2.3449, 1.5057),
+        "sun_to_cd": (-0.0033, 0.1711),
+        "sun_to_s7": [
+            (0.2441, 1.7927),
+            (0.2210, 0.9103),
+            (0.1666, 2.1177),
+            (-0.0171, 1.0533),
+            (-0.1040, 1.2642),
+            (0.0093, 0.2312),
+            (0.1000, 0.0000),
+        ],
+    },
+    "rc_speed": {
+        "dan_to_sun": (0.3782, 2.5796),
+        "dan_to_osu": (0.1775, 3.5726),
+        "sun_to_osu": (0.4482, 2.5072),
+        "sun_to_nps": (0.8978, 12.1042),
+        "sun_to_cd": (-0.0354, 0.3508),
+        "sun_to_s7": [
+            (0.1583, 2.3672),
+            (0.1274, 1.5894),
+            (0.1639, 2.1603),
+            (0.0004, 0.8859),
+            (0.0262, 0.1040),
+            (-0.0027, 0.3160),
+            (0.1000, 0.0000),
+        ],
+    },
+    "rc_stamina": {
+        "dan_to_sun": (0.5392, 0.5803),
+        "dan_to_osu": (0.4397, 0.7472),
+        "sun_to_osu": (0.8011, 0.3958),
+        "sun_to_nps": (2.1088, 5.7291),
+        "sun_to_cd": (0.0065, 0.1447),
+        "sun_to_s7": [
+            (0.1827, 2.2740),
+            (0.1307, 1.5880),
+            (0.1383, 2.3154),
+            (-0.0139, 0.9614),
+            (0.0019, 0.4004),
+            (-0.0034, 0.3145),
+            (0.1000, 0.0000),
+        ],
+    },
+    "hb_coordination": {
+        "dan_to_sun": (0.4742, 1.9607),
+        "dan_to_osu": (0.5597, 0.5176),
+        "sun_to_osu": (1.1378, -1.5892),
+        "sun_to_nps": (2.7015, -2.9557),
+        "sun_to_cd": (0.0019, 0.1522),
+        "sun_to_s7": [
+            (0.3848, 0.7027),
+            (0.3817, -0.2653),
+            (0.2033, 2.0203),
+            (-0.0085, 1.0329),
+            (-0.0159, 1.7304),
+            (0.0404, -0.0086),
+            (0.1000, 0.0000),
+        ],
+    },
+    "ln_wall": {
+        "dan_to_sun": (0.3479, 3.0281),
+        "dan_to_osu": (0.4635, 1.1119),
+        "sun_to_osu": (1.3403, -2.9741),
+        "sun_to_nps": (3.8088, -11.1039),
+        "sun_to_cd": (0.0051, 0.1466),
+        "sun_to_s7": [
+            (0.4567, 0.0117),
+            (0.4252, -0.7964),
+            (0.0728, 2.8398),
+            (-0.0215, 1.1104),
+            (0.0662, 1.2258),
+            (0.0481, -0.1052),
+            (0.1000, 0.0000),
+        ],
+    },
+    "ln_inverse": {
+        "dan_to_sun": (0.3637, 2.8391),
+        "dan_to_osu": (0.3697, 2.2823),
+        "sun_to_osu": (1.0158, -0.5981),
+        "sun_to_nps": (2.4830, -1.4109),
+        "sun_to_cd": (-0.0282, 0.4709),
+        "sun_to_s7": [
+            (0.2182, 1.7186),
+            (0.2235, 0.5623),
+            (0.0781, 2.8470),
+            (-0.0191, 1.0789),
+            (0.1377, 0.5607),
+            (0.0185, 0.0876),
+            (0.1000, 0.0000),
+        ],
     },
 }
 
@@ -160,6 +309,26 @@ def infer_effective_mode(
     return "RC"
 
 
+def _blend_skill_priors(
+    mode: str,
+    skill_10d: Mapping[str, float] | None,
+) -> list[tuple[float, dict[str, Any]]]:
+    """Return normalized (weight, SKILL_PRIORS_V3[k]) pairs compatible with `mode`."""
+    if not skill_10d:
+        return []
+    prefix = "rc_" if mode == "RC" else ("hb_" if mode == "HB" else "ln_")
+    items: list[tuple[float, dict[str, Any]]] = []
+    for k, w in skill_10d.items():
+        kl = str(k).strip().lower()
+        wv = float(w or 0.0)
+        if wv > 0.15 and kl.startswith(prefix) and kl in SKILL_PRIORS_V3:
+            items.append((wv, SKILL_PRIORS_V3[kl]))
+    total = sum(w for w, _ in items)
+    if total <= 1e-6:
+        return []
+    return [(w / total, d) for w, d in items]
+
+
 def estimate_sr_pair(
     mode: str,
     *,
@@ -167,69 +336,115 @@ def estimate_sr_pair(
     sr_scale: str = "sunny",
     rc_dan: float | None = None,
     ln_dan: float | None = None,
+    skill_10d: Mapping[str, float] | None = None,
 ) -> tuple[float | None, float | None, float]:
-    """Return `(osu_sr_cond, sunny_sr_cond, baseline_sunny_sr)` with empirical cross-scale conversion.
+    """Return `(osu_sr_cond, sunny_sr_cond, baseline_sunny_sr)` with pattern-aware cross-scale conversion.
 
-    Ensures `osu_sr` and `sunny_sr` stay physically consistent instead of naively setting them equal,
-    and fills matched SR priors when only RC Dan or LN Dan is specified (avoiding OOD `has_sr=0`).
+    Accounts for real osu!mania physics: `osu!mania SR` varies significantly across pattern families
+    at the same Dan / Sunny SR (e.g. Gamma Tech ~6.0* osu! vs Gamma Chordjack ~6.9* osu!).
     """
     mp = MODE_PRIORS_V3.get(mode, MODE_PRIORS_V3["RC"])
+    sk_blend = _blend_skill_priors(mode, skill_10d)
     scale = (sr_scale or "sunny").strip().lower()
 
     if star_rating is not None and math.isfinite(float(star_rating)):
         sr_v = float(star_rating)
         if scale == "osu":
-            a, b = mp["osu_to_sunny"]
             osu_v = _clamp(sr_v, 1.0, 12.5)
-            sun_v = _clamp(a * osu_v + b, 1.2, 13.0)
+            if sk_blend:
+                sun_est = 0.0
+                for w, sd in sk_blend:
+                    a_s2o, b_s2o = sd["sun_to_osu"]
+                    sun_est += w * ((osu_v - b_s2o) / max(0.25, a_s2o))
+                sun_v = _clamp(sun_est, 1.2, 13.0)
+            else:
+                a, b = mp["osu_to_sunny"]
+                sun_v = _clamp(a * osu_v + b, 1.2, 13.0)
         else:
-            a, b = mp["sunny_to_osu"]
             sun_v = _clamp(sr_v, 1.2, 13.0)
-            osu_v = _clamp(a * sun_v + b, 1.0, 12.5)
+            if sk_blend:
+                osu_v = _clamp(
+                    sum(w * (sd["sun_to_osu"][0] * sun_v + sd["sun_to_osu"][1]) for w, sd in sk_blend),
+                    1.0,
+                    12.5,
+                )
+            else:
+                a, b = mp["sunny_to_osu"]
+                osu_v = _clamp(a * sun_v + b, 1.0, 12.5)
         return round(osu_v, 3), round(sun_v, 3), round(sun_v, 3)
 
-    # Dan-only input: estimate consistent (osu_sr, sunny_sr) so difficulty block stays in-distribution
+    # Dan-only input: compute pattern-aware consistent (osu_sr, sunny_sr) at generation time
     if mode in ("HB", "LN") and ln_dan is not None and math.isfinite(float(ln_dan)):
-        as_, bs = mp["ln_dan_to_sunny"]
-        ao, bo = mp["ln_dan_to_osu"]
-        sun_v = _clamp(as_ * float(ln_dan) + bs, 1.5, 12.5)
-        osu_v = _clamp(ao * float(ln_dan) + bo, 1.2, 12.0)
+        dv = float(ln_dan)
+        if sk_blend:
+            sun_v = _clamp(sum(w * (sd["dan_to_sun"][0] * dv + sd["dan_to_sun"][1]) for w, sd in sk_blend), 1.5, 12.5)
+            osu_v = _clamp(sum(w * (sd["dan_to_osu"][0] * dv + sd["dan_to_osu"][1]) for w, sd in sk_blend), 1.2, 12.0)
+        else:
+            as_, bs = mp["ln_dan_to_sunny"]
+            ao, bo = mp["ln_dan_to_osu"]
+            sun_v = _clamp(as_ * dv + bs, 1.5, 12.5)
+            osu_v = _clamp(ao * dv + bo, 1.2, 12.0)
         return round(osu_v, 3), round(sun_v, 3), round(sun_v, 3)
 
     if rc_dan is not None and math.isfinite(float(rc_dan)):
-        as_, bs = mp["rc_dan_to_sunny"]
-        ao, bo = mp["rc_dan_to_osu"]
-        sun_v = _clamp(as_ * float(rc_dan) + bs, 1.5, 12.5)
-        osu_v = _clamp(ao * float(rc_dan) + bo, 1.2, 12.0)
+        dv = float(rc_dan)
+        if sk_blend:
+            sun_v = _clamp(sum(w * (sd["dan_to_sun"][0] * dv + sd["dan_to_sun"][1]) for w, sd in sk_blend), 1.5, 12.5)
+            osu_v = _clamp(sum(w * (sd["dan_to_osu"][0] * dv + sd["dan_to_osu"][1]) for w, sd in sk_blend), 1.2, 12.0)
+        else:
+            as_, bs = mp["rc_dan_to_sunny"]
+            ao, bo = mp["rc_dan_to_osu"]
+            sun_v = _clamp(as_ * dv + bs, 1.5, 12.5)
+            osu_v = _clamp(ao * dv + bo, 1.2, 12.0)
         return round(osu_v, 3), round(sun_v, 3), round(sun_v, 3)
 
     return None, None, float(mp["sunny_sr_p50"])
 
 
-def estimate_expected_nps(mode: str, sunny_sr: float) -> float:
+def estimate_expected_nps(
+    mode: str,
+    sunny_sr: float,
+    skill_10d: Mapping[str, float] | None = None,
+) -> float:
     mp = MODE_PRIORS_V3.get(mode, MODE_PRIORS_V3["RC"])
-    a, b = mp["sunny_to_nps"]
-    return _clamp(a * float(sunny_sr) + b, 3.0, 42.0)
+    sr_v = float(sunny_sr)
+    sk_blend = _blend_skill_priors(mode, skill_10d)
+    if sk_blend:
+        base = sum(w * (sd["sun_to_nps"][0] * sr_v + sd["sun_to_nps"][1]) for w, sd in sk_blend)
+    else:
+        a, b = mp["sunny_to_nps"]
+        base = a * sr_v + b
+    return round(_clamp(base, 3.0, 42.0), 2)
 
 
 def estimate_expected_chord_density(
     mode: str,
     skill_10d: Mapping[str, float] | None = None,
     sub_20d: Mapping[str, float] | None = None,
+    sunny_sr: float | None = None,
 ) -> float:
     mp = MODE_PRIORS_V3.get(mode, MODE_PRIORS_V3["RC"])
-    base = float(mp["chord_density_p50"])
-    active = set()
-    for d in (skill_10d, sub_20d):
-        if d:
-            for k, v in d.items():
-                if float(v or 0.0) > 0.2:
-                    active.add(k.strip().lower())
-    if active & _HEAVY_CHORD_PATS:
-        base = min(0.55, base + 0.12)
-    elif active & _LIGHT_STREAM_PATS:
-        base = max(0.06, base - 0.09)
-    return round(base, 3)
+    sr_v = float(sunny_sr) if sunny_sr is not None else float(mp["sunny_sr_p50"])
+    sk_blend = _blend_skill_priors(mode, skill_10d)
+    if sk_blend:
+        base = sum(w * (sd["sun_to_cd"][0] * sr_v + sd["sun_to_cd"][1]) for w, sd in sk_blend)
+    else:
+        if sunny_sr is not None and "sunny_to_cd" in mp:
+            ac, bc = mp["sunny_to_cd"]
+            base = ac * sr_v + bc
+        else:
+            base = float(mp["chord_density_p50"])
+        active = set()
+        for d in (skill_10d, sub_20d):
+            if d:
+                for k, v in d.items():
+                    if float(v or 0.0) > 0.2:
+                        active.add(k.strip().lower())
+        if active & _HEAVY_CHORD_PATS:
+            base += 0.12
+        elif active & _LIGHT_STREAM_PATS:
+            base -= 0.09
+    return round(_clamp(base, 0.05, 0.65), 3)
 
 
 def resolve_sunny_7d(
@@ -238,40 +453,15 @@ def resolve_sunny_7d(
     *,
     sunny_rel: Mapping[str, float] | None = None,
     sunny_axes_raw: Mapping[str, float] | None = None,
+    skill_10d: Mapping[str, float] | None = None,
+    auto_fill: bool = False,
 ) -> list[float] | None:
     """Resolve 7D Sunny Rebirth vector `[log1pJ, log1pX, log1pP, A, log1pR, T, D/10]`.
 
-    Prefers intuitive relative nudges `sunny_rel` in `[-1.0, +1.0]` anchored to the
-    empirical `(mode, expected_sunny_sr)` baseline; falls back to legacy raw `sunny_axes_raw`.
+    Anchored directly to the empirical `(mode, expected_sunny_sr, skill_10d)` active-window regressions
+    from the 9,231-chart v3 corpus, with optional user `sunny_rel` nudges in `[-1.0, +1.0]`.
     """
     mp = MODE_PRIORS_V3.get(mode, MODE_PRIORS_V3["RC"])
-    if sunny_rel:
-        has_nonzero = any(abs(float(sunny_rel.get(k, 0.0) or 0.0)) > 1e-3 for k in ("J", "X", "P", "A", "R"))
-        if not has_nonzero:
-            return None
-        p50 = list(mp["sunny_7d_p50"])
-        p10 = list(mp["sunny_7d_p10"])
-        p90 = list(mp["sunny_7d_p90"])
-        # Shift difficulty-coupled axes smoothly with expected_sunny_sr relative to mode median
-        sr_ratio = _clamp((expected_sunny_sr - float(mp["sunny_sr_p50"])) / 4.0, -1.0, 1.0)
-        base = list(p50)
-        for idx in (0, 1, 2):  # log1p(J), log1p(X), log1p(P)
-            span = max(0.2, (p90[idx] - p10[idx]) * 0.5)
-            base[idx] = _clamp(p50[idx] + 0.55 * sr_ratio * span, p10[idx] - 0.3, p90[idx] + 0.4)
-        base[6] = _clamp(expected_sunny_sr / 10.0, 0.15, 1.35)
-
-        key_to_idx = {"J": 0, "X": 1, "P": 2, "A": 3, "R": 4}
-        for key, idx in key_to_idx.items():
-            delta = _clamp(float(sunny_rel.get(key, 0.0) or 0.0), -1.0, 1.0)
-            span = max(0.05, (p90[idx] - p10[idx]) * 0.55)
-            if key == "A":
-                # Positive "more technical / awkward" raises A_bar toward 1.0 in Sunny Rebirth physics
-                # (uniform chordstream ~0.75-0.85; irregular tech ~0.95-1.00, r=+0.874 with rc_tech)
-                base[idx] = _clamp(base[idx] + delta * span, 0.72, 1.0)
-            else:
-                base[idx] = _clamp(base[idx] + delta * span, max(0.0, p10[idx] - 0.35), p90[idx] + 0.45)
-        return [round(float(x), 4) for x in base]
-
     if sunny_axes_raw:
         j_v = float(sunny_axes_raw.get("J", 20.0))
         x_v = float(sunny_axes_raw.get("X", 6.5))
@@ -289,7 +479,47 @@ def resolve_sunny_7d(
             _clamp(t_v, 0.05, 0.60),
             _clamp(d_v / 10.0, 0.1, 1.5),
         ]
-    return None
+
+    has_nonzero = bool(
+        sunny_rel
+        and any(abs(float(sunny_rel.get(k, 0.0) or 0.0)) > 1e-3 for k in ("J", "X", "P", "A", "R"))
+    )
+    if not has_nonzero and not auto_fill:
+        return None
+
+    p10 = list(mp["sunny_7d_p10"])
+    p90 = list(mp["sunny_7d_p90"])
+    sr_v = float(expected_sunny_sr)
+
+    sk_blend = _blend_skill_priors(mode, skill_10d)
+    if sk_blend:
+        base = [
+            sum(w * (sd["sun_to_s7"][idx][0] * sr_v + sd["sun_to_s7"][idx][1]) for w, sd in sk_blend)
+            for idx in range(7)
+        ]
+    else:
+        s2s7 = mp["sunny_to_s7"]
+        base = [a * sr_v + b for (a, b) in s2s7]
+
+    # Physical range clamps matching 9,231-chart corpus bounds
+    base[0] = _clamp(base[0], 0.5, 4.6)
+    base[1] = _clamp(base[1], 0.2, 3.6)
+    base[2] = _clamp(base[2], 1.5, 4.0)
+    base[3] = _clamp(base[3], 0.72, 1.0)
+    base[4] = _clamp(base[4], 0.0, 2.2)
+    base[5] = _clamp(base[5], 0.05, 0.55)
+    base[6] = _clamp(base[6], 0.15, 1.40)
+
+    if has_nonzero and sunny_rel:
+        key_to_idx = {"J": 0, "X": 1, "P": 2, "A": 3, "R": 4}
+        for key, idx in key_to_idx.items():
+            delta = _clamp(float(sunny_rel.get(key, 0.0) or 0.0), -1.0, 1.0)
+            span = max(0.05, (p90[idx] - p10[idx]) * 0.55)
+            if key == "A":
+                base[idx] = _clamp(base[idx] + delta * span, 0.72, 1.0)
+            else:
+                base[idx] = _clamp(base[idx] + delta * span, max(0.0, p10[idx] - 0.35), p90[idx] + 0.65)
+    return [round(float(x), 4) for x in base]
 
 
 def validate_v3_controls(
@@ -430,6 +660,7 @@ def resolve_v3_condition(
         sr_scale=sr_scale,
         rc_dan=rc_dan,
         ln_dan=ln_dan,
+        skill_10d=skill_10d,
     )
 
     # Zero-pollution mode_ln completion
@@ -447,20 +678,28 @@ def resolve_v3_condition(
             else:
                 eff_hb_row_ratio = round(max(0.06, min(0.30, 0.35 * min(eff_ln_ratio, 1.0 - eff_ln_ratio) + 0.04)), 4)
 
-    # Zero-pollution density completion
+    # Joint final-generation completion: whenever a difficulty target is provided (SR or Dan),
+    # populate in-distribution pattern-aware density (nps + chord_density) & Sunny 7D physics
+    # so the model receives the exact complete 74-dim signal it trained on (never zero-starved!).
+    diff_specified = bool(star_rating is not None or rc_dan is not None or ln_dan is not None)
     eff_nps = nps
     eff_cd = chord_density
     if eff_nps is not None and eff_cd is None:
-        eff_cd = estimate_expected_chord_density(eff_mode, skill_10d, sub_20d)
+        eff_cd = estimate_expected_chord_density(eff_mode, skill_10d, sub_20d, sunny_sr=expected_sunny_sr)
     elif eff_cd is not None and eff_nps is None:
-        eff_nps = round(estimate_expected_nps(eff_mode, expected_sunny_sr), 2)
+        eff_nps = estimate_expected_nps(eff_mode, expected_sunny_sr, skill_10d=skill_10d)
+    elif diff_specified and eff_nps is None and eff_cd is None:
+        eff_nps = estimate_expected_nps(eff_mode, expected_sunny_sr, skill_10d=skill_10d)
+        eff_cd = estimate_expected_chord_density(eff_mode, skill_10d, sub_20d, sunny_sr=expected_sunny_sr)
 
-    # Relative Sunny 5-axis (or legacy raw axes)
+    # Pattern-aware Sunny 7D physics (auto-filled when difficulty is specified, preserving user sunny_rel nudges)
     sunny_7d = resolve_sunny_7d(
         eff_mode,
         expected_sunny_sr,
         sunny_rel=sunny_rel,
         sunny_axes_raw=sunny_axes_raw,
+        skill_10d=skill_10d,
+        auto_fill=diff_specified,
     )
 
     # Only assert trait flag when user explicitly asks for a trait or multi-bpm is detected

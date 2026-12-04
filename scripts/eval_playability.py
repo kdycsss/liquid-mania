@@ -174,20 +174,30 @@ def evaluate_beatmap_playability(
         rows_t_np, beatmap.timing_points
     )
 
+    t_min, t_max = float(note_t_np[0]), float(note_t_np[-1])
+    dom_bpm = compute_dominant_bpm(beatmap.timing_points, duration_ms=max(t_max, 2000.0))
+    quarter_ms = 60000.0 / max(40.0, dom_bpm) / 4.0
+    # BPM-aware bullet floor: <=158 BPM keeps exact 85ms; high BPM (>=180) allows clean 1/4 minijacks
+    # (e.g. 71.4ms at 210 BPM >= 64.3ms) while still strictly blocking 1/6 & 1/8 vibro bullets!
+    eff_bullet_ms = min(85.0, max(58.0, 0.90 * quarter_ms))
+
     last_t = [-1e9] * K
     bullets_85 = 0
+    bullets_eff = 0
     for n in notes:
         dt = n.start_time_ms - last_t[n.lane]
         if 1.0 <= dt < 85.0:
             bullets_85 += 1
+        if 1.0 <= dt < eff_bullet_ms:
+            bullets_eff += 1
         last_t[n.lane] = n.start_time_ms
     bullet_85_rate = bullets_85 / float(max(1, total_notes))
+    bullet_eff_rate = bullets_eff / float(max(1, total_notes))
 
     lns = [n for n in notes if n.is_ln]
     micro_ln_rate = sum(1 for n in lns if n.duration_ms < 40) / float(max(1, len(lns))) if lns else 0.0
 
     # Local 1-second peak density spike vs song median active NPS
-    t_min, t_max = float(note_t_np[0]), float(note_t_np[-1])
     n_sec = max(1, int(math.ceil((t_max - t_min + 1.0) / 1000.0)))
     sec_bins = np.histogram(note_t_np, bins=n_sec, range=(t_min, t_min + n_sec * 1000.0))[0]
     active_sec = sec_bins[sec_bins > 0]
@@ -203,6 +213,8 @@ def evaluate_beatmap_playability(
         "snap_rate_6ms": snap_6ms,
         "timing_p99_ms": timing_p99_ms,
         "bullet_85_rate": round(bullet_85_rate, 5),
+        "bullet_eff_ms": round(eff_bullet_ms, 1),
+        "bullet_eff_rate": round(bullet_eff_rate, 5),
         "micro_ln_rate": round(micro_ln_rate, 5),
         "peak_nps": round(peak_nps, 2),
         "density_spike_ratio": round(density_spike_ratio, 3),
@@ -211,7 +223,7 @@ def evaluate_beatmap_playability(
         # Individual redline pass flags (kept separate — NEVER collapsed!)
         "pass_phase_offset": abs(delta_hat_ms) <= 8.0,
         "pass_timing_p99": timing_p99_ms <= 15.0,
-        "pass_bullet": bullet_85_rate <= (0.12 if target_is_jack else 0.015),
+        "pass_bullet": bullet_eff_rate <= (0.12 if target_is_jack else 0.015),
         "pass_micro_ln": micro_ln_rate <= 0.02,
         "pass_density_spike": peak_nps <= 45.0 and density_spike_ratio <= 4.5,
         "pass_no_loop_collapse": not has_loop,
