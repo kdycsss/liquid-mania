@@ -21,7 +21,7 @@ lr: 3.0e-4
 min_lr: 1.0e-5
 weight_decay: 0.025
 warmup_steps: 500
-total_steps: 11000
+total_steps: 8500
 grad_clip: 1.0
 
 # Label-smoothed BCE + pairwise probability margin loss

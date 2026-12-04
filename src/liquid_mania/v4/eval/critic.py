@@ -516,7 +516,7 @@ def _compute_global_align_features(x_feat: torch.Tensor, mask_bool: torch.Tensor
         else:
             g_alt_anchor = torch.zeros(bsz, device=x_feat.device, dtype=torch.float32)
 
-    g_struct = 2.0 * torch.stack(
+    g_struct = torch.stack(
         [
             g_sec_contrast,
             g_sec_consist,
@@ -1379,7 +1379,7 @@ def _corrupt_broken_flow(
             for a, b in alt_spans:
                 pos = a
                 while pos + 12 <= b:
-                    w = min(b - pos, int(rng.integers(12, 18)))
+                    w = min(b - pos, int(rng.integers(16, 25)))
                     cand_wins.append((pos, pos + w))
                     pos += w + 2
         else:
@@ -1404,16 +1404,16 @@ def _corrupt_broken_flow(
             target_lane = np.uint8(int(rng.integers(0, 4)))
             other_lanes = [k for k in range(4) if k != int(target_lane)]
             if use_alt_anchor and (w1 - w0) >= 12:
-                # Chord-preserving alternating anchor with randomized non-anchor lanes (zero deterministic cycle shortcut!)
+                # Alternating anchor capped at <=2 keys/row with randomized non-anchor lanes (clear even on 3-key chordjacks!)
                 prev_odd_single: int | None = None
                 for k_off, grp in enumerate(rows[w0:w1]):
-                    k_sz = len(grp)
+                    k_sz = min(len(grp), 2)
                     if k_off % 2 == 0:
-                        extra_k = max(0, min(k_sz - 1, 3))
+                        extra_k = max(0, k_sz - 1)
                         extras = [int(x) for x in rng.choice(other_lanes, size=extra_k, replace=False)] if extra_k > 0 else []
                         chosen_l = [int(target_lane)] + extras
                     else:
-                        pick_k = max(1, min(k_sz, 3))
+                        pick_k = max(1, k_sz)
                         if pick_k == 1 and prev_odd_single is not None:
                             cands_o = [x for x in other_lanes if x != prev_odd_single]
                             chosen_l = [int(cands_o[int(rng.integers(0, len(cands_o)))])]
@@ -2792,7 +2792,7 @@ def train_craft_critic(
 
             # Smooth Polyak EMA weights (zero inference cost, eliminates late-step mini-batch variance!)
             with torch.no_grad():
-                ema_decay = 0.995 if step > warmup_steps else 0.90
+                ema_decay = 0.990 if step > warmup_steps else 0.90
                 msd = model.state_dict()
                 for k_ema, ema_v in ema_state.items():
                     src_v = msd[k_ema]
