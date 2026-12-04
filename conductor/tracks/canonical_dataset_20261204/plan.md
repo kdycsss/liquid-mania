@@ -8,7 +8,7 @@
 
 ## Phase 1: Schema, Lossless `.osu` v14 Codec, Leak-Proof Dedup & Holdout Manifest
 
-- [ ] Task: Verify Wave-1 `pyproject.toml` deps (`pyarrow>=15.0`, `scipy>=1.11`, no `C:` `addopts`) and implement `schema.py`, `osu_lossless.py`, `dedup.py`, and `configs/v4/benchmark_holdout.yaml` via TDD
+- [~] Task: Verify Wave-1 `pyproject.toml` deps (`pyarrow>=15.0`, `scipy>=1.11`, no `C:` `addopts`) and implement `schema.py`, `osu_lossless.py`, `dedup.py`, and `configs/v4/benchmark_holdout.yaml` via TDD
   - [ ] Red: Write failing Group 1 (`.osu` v14 & v3–v9 lossless round-trip, `stats["repaired_degenerate_lns"]` preserving dataclass equality, resolved `normal_set`/`addition_set` `1..3`, earliest-TP inheritance, `compute_has_nontrivial_hitsounds`, `sanitize_notes_for_sunny`) and Group 3 (Stage A–D `<= 16` pre-clusters, empty `""` skip, `[0.50, 2.00]` rate regexes, Step-3 pinned-holdout collapse, post-Step-3 `cluster_id` & `zero_leak_pass`, `max_holdout_fraction` & zero-match guards) tests in `tests/v4/test_canonical_dataset.py`
   - [ ] Green: Implement `src/liquid_mania/v4/dataset/schema.py`, `osu_lossless.py`, `dedup.py` (100% pure stdlib, zero `torch`/`liquid_mania.{data,protocol}`), and seed `configs/v4/benchmark_holdout.yaml` (`fastest_crash` + schema)
   - [ ] Refactor & verify AST/runtime `torch`-free boundary, commit code + attach Git Note + record commit SHA

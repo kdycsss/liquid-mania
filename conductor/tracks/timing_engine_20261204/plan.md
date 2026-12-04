@@ -30,13 +30,13 @@
 
 ---
 
-## Phase 3: ArrowVortex Tracker, Drift Warning & Isolation (`arrowvortex.py`, `__init__.py`)
+## Phase 3: ArrowVortex Tracker, Drift Warning & Isolation (`arrowvortex.py`, `__init__.py`) [checkpoint: 278b488]
 
-- [ ] Task: Implement `ArrowVortexTimingEngine` and `v4/timing/__init__.py` exports via TDD
-  - [ ] Red: Write failing Groups 2–6 tests in `tests/v4/test_timing_engine.py` (click-train `< 0.5 ms` WLS offset, `105–300 BPM` synthetic precision, `120–140 BPM` `r=0.50` offbeat non-doubling, top-`K` downbeat lock & `N_beats < 6` guard, `20 s` breakdown + verse/chorus drift immunity, continuous/`150->180`/`100->200` drift detection, all 4 override modes incl. degenerate audio, DoS bounds & narrow `bpm_range < 2.0`, `< 1.0 s` 3-min CPU latency at `bpm_min=20.0`, `Fastest Crash` env-var skipif regression, and static AST import isolation check)
-  - [ ] Green: Implement `src/liquid_mania/v4/timing/arrowvortex.py` (`P_subdiv(c=0.60)`, `σ_hi=0.85`, `15 s` coarse sweep + `60 s` polish + 3-iter WLS + top-4 harmonic expansion, 5-iter circular mean-shift, all-top-`K` downbeat lock, `P_subdiv_w` + local `ref_w_w` drift check) and `src/liquid_mania/v4/timing/__init__.py`
-  - [ ] Refactor, run full `tests/v4/test_timing_engine.py` + real `Fastest Crash` check (if env vars provided), commit code + attach Git Note + record commit SHA
-- [ ] Task: Phase Verification & Checkpoint (Refer to workflow.md)
+- [x] Task: Implement `ArrowVortexTimingEngine` and `v4/timing/__init__.py` exports via TDD `278b488`
+  - [x] Red: Write failing Groups 2–6 tests in `tests/v4/test_timing_engine.py` (click-train `< 0.5 ms` WLS offset, `105–300 BPM` synthetic precision, `120–140 BPM` `r=0.50` offbeat non-doubling, top-`K` downbeat lock & `N_beats < 6` guard, `20 s` breakdown + verse/chorus drift immunity, continuous/`150->180`/`100->200` drift detection, all 4 override modes incl. degenerate audio, DoS bounds & narrow `bpm_range < 2.0`, `< 1.0 s` 3-min CPU latency at `bpm_min=20.0`, `Fastest Crash` env-var skipif regression, and static AST import isolation check)
+  - [x] Green: Implement `src/liquid_mania/v4/timing/arrowvortex.py` (`P_subdiv(c=0.60)`, `σ_hi=0.85`, proportional `tol=min(20.0, 0.08*bl)`, 3-third distributed `15 s` coarse sweep + full-track polish + 3-iter WLS + top-4 harmonic expansion, 5-iter circular mean-shift, all-top-`K` downbeat lock, `P_subdiv_w` + local `ref_w_w` drift check) and `src/liquid_mania/v4/timing/__init__.py`
+  - [x] Refactor, run full `tests/v4/test_timing_engine.py` + real `Fastest Crash` check (`TechMap Pack (yzuio).osz`), commit code + attach Git Note + record commit SHA
+- [x] Task: Phase Verification & Checkpoint (Refer to workflow.md)
 
 ---
 
