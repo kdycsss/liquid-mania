@@ -6,19 +6,19 @@
 
 ---
 
-## Phase 1: Schema, Lossless `.osu` v14 Codec, Leak-Proof Dedup & Holdout Manifest
+## Phase 1: Schema, Lossless `.osu` v14 Codec, Leak-Proof Dedup & Holdout Manifest [checkpoint: f3c9eae]
 
-- [~] Task: Verify Wave-1 `pyproject.toml` deps (`pyarrow>=15.0`, `scipy>=1.11`, no `C:` `addopts`) and implement `schema.py`, `osu_lossless.py`, `dedup.py`, and `configs/v4/benchmark_holdout.yaml` via TDD
-  - [ ] Red: Write failing Group 1 (`.osu` v14 & v3–v9 lossless round-trip, `stats["repaired_degenerate_lns"]` preserving dataclass equality, resolved `normal_set`/`addition_set` `1..3`, earliest-TP inheritance, `compute_has_nontrivial_hitsounds`, `sanitize_notes_for_sunny`) and Group 3 (Stage A–D `<= 16` pre-clusters, empty `""` skip, `[0.50, 2.00]` rate regexes, Step-3 pinned-holdout collapse, post-Step-3 `cluster_id` & `zero_leak_pass`, `max_holdout_fraction` & zero-match guards) tests in `tests/v4/test_canonical_dataset.py`
-  - [ ] Green: Implement `src/liquid_mania/v4/dataset/schema.py`, `osu_lossless.py`, `dedup.py` (100% pure stdlib, zero `torch`/`liquid_mania.{data,protocol}`), and seed `configs/v4/benchmark_holdout.yaml` (`fastest_crash` + schema)
-  - [ ] Refactor & verify AST/runtime `torch`-free boundary, commit code + attach Git Note + record commit SHA
-- [ ] Task: Phase Verification & Checkpoint (Refer to workflow.md)
+- [x] Task: Verify Wave-1 `pyproject.toml` deps (`pyarrow>=15.0`, `scipy>=1.11`, no `C:` `addopts`) and implement `schema.py`, `osu_lossless.py`, `dedup.py`, and `configs/v4/benchmark_holdout.yaml` via TDD `f3c9eae`
+  - [x] Red: Write failing Group 1 (`.osu` v14 & v3–v9 lossless round-trip, `stats["repaired_degenerate_lns"]` preserving dataclass equality, resolved `normal_set`/`addition_set` `1..3`, earliest-TP inheritance, `compute_has_nontrivial_hitsounds`, `sanitize_notes_for_sunny`) and Group 3 (Stage A–D `<= 16` pre-clusters, empty `""` skip, `[0.50, 2.00]` rate regexes, Step-3 pinned-holdout collapse, post-Step-3 `cluster_id` & `zero_leak_pass`, `max_holdout_fraction` & zero-match guards) tests in `tests/v4/test_canonical_dataset.py`
+  - [x] Green: Implement `src/liquid_mania/v4/dataset/schema.py`, `osu_lossless.py`, `dedup.py` (100% pure stdlib, zero `torch`/`liquid_mania.{data,protocol}`), and seed `configs/v4/benchmark_holdout.yaml` (`fastest_crash` + schema)
+  - [x] Refactor & verify AST/runtime `torch`-free boundary, commit code + attach Git Note + record commit SHA
+- [x] Task: Phase Verification & Checkpoint (Refer to workflow.md)
 
 ---
 
 ## Phase 2: Two-Pass Streaming Canonical Builder, `AudioLoader` & Local Corpus Materialization
 
-- [ ] Task: Implement `build_canonical.py`, `audio_loader.py`, and `dataset/__init__.py` via TDD
+- [~] Task: Implement `build_canonical.py`, `audio_loader.py`, and `dataset/__init__.py` via TDD
   - [ ] Red: Write failing Group 2 (AI quarantine, `.osz` Zip Slip + `200 MB`/`2 GB` caps, `bl >= 30.0 ms` redline filter, global `(chart_id, tp_order)` sort, `--dry-run` `--scratch-dir` zero persistent writes) and Group 5 `AudioLoader` tests (`48 kHz` mono & `44.1 kHz` stereo decode, `max_duration_sec` cap, `canonical_dir=None` webdataset mode, 4-stem `has_demucs()`, `separate_stereo_44k1_to_4stems_48k` `HF_HOME`/`HF_HUB_CACHE`/`TORCH_HOME` redirection, `model.sources.index(stem)` reordering, AST + runtime import isolation)
   - [ ] Green: Implement `src/liquid_mania/v4/dataset/build_canonical.py`, `audio_loader.py`, and `src/liquid_mania/v4/dataset/__init__.py`
   - [ ] Stage `LazerIndex.exe` & MMA deps into `E:\liquid_mania_v4\`, run `--dry-run` audit to verify/freeze all ~35 curated holdout entries in `configs/v4/benchmark_holdout.yaml`, execute real `E:\liquid_mania_v4\canonical\` build, and pass Group 6 (100 random real `.osu` round-trip)
