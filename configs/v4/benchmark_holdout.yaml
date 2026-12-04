@@ -1,0 +1,9 @@
+schema_version: 1
+max_holdout_fraction: 0.05
+selection_policy: "Phase 1 seeds fastest_crash + schema; Phase 2 verifies/freezes all ~35 curated songs (Fastest Crash + ~6 each across Gamma/Delta Tech, JS, HS, CJ, Stream) via --dry-run before first build"
+entries:
+  - id: "fastest_crash"
+    title_regex: "(?i)fastest\\s*crash"
+    version_regex: "(?i)fastest\\s*crash"
+    audio_sha256: null
+    chart_id: null
