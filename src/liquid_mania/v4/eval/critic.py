@@ -7,7 +7,7 @@ Hitsound & volume channels are strictly excluded from model inputs (zero Dan/Tec
 from __future__ import annotations
 
 import argparse
-from collections import Counter
+from collections import Counter, deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 import math
@@ -334,8 +334,8 @@ class _ConvNeXtBlock1D(nn.Module):
         out = h_masked + res
         if self.film is not None:
             gamma_raw, beta_raw = self.film(cond).chunk(2, dim=-1)
-            gamma = 0.35 * torch.tanh(gamma_raw)
-            beta = 0.35 * torch.tanh(beta_raw)
+            gamma = 0.5 * torch.tanh(gamma_raw)
+            beta = 0.5 * torch.tanh(beta_raw)
             out = out * (1.0 + gamma.unsqueeze(-1)) + beta.unsqueeze(-1)
         return out * mask_f
 
@@ -2586,6 +2586,8 @@ def train_craft_critic(
     rng = np.random.default_rng(seed + 1337)
     best_metric: tuple[float, float] = (-1.0, -1.0)
     best_state: dict[str, torch.Tensor] | None = None
+    q_pos_buf: deque[torch.Tensor] = deque(maxlen=8)
+    q_neg_buf: deque[torch.Tensor] = deque(maxlen=8)
     dev_suite = _prebuild_critic_dev_pairs(
         dev_entries, tag_frequencies=tag_frequencies, eval_seed=eval_seed
     )
@@ -2751,6 +2753,8 @@ def train_craft_critic(
             loss_val = 0.0
             bce_val = 0.0
             margin_val = 0.0
+            step_z_pos: list[torch.Tensor] = []
+            step_z_neg: list[torch.Tensor] = []
             for p0, p1 in pair_slices:
                 i0, i1 = 2 * p0, 2 * p1
                 weight = float(p1 - p0) / float(n_pairs)
@@ -2772,11 +2776,16 @@ def train_craft_critic(
                     )
                     p_pos = torch.sigmoid(z_pos)
                     p_neg = torch.sigmoid(z_neg)
-                    # Matched pairwise margin + all-pairs (N_pos x N_neg) differentiable cross-chart AUC surrogate!
-                    auc_mat = z_pos.unsqueeze(1) - z_neg.unsqueeze(0)
+                    # Matched pairwise margin + cross-bucket/cross-length 64-slot queue differentiable global AUROC surrogate!
+                    ref_neg = torch.cat([z_neg.detach(), *q_neg_buf], dim=0) if q_neg_buf else z_neg.detach()
+                    ref_pos = torch.cat([z_pos.detach(), *q_pos_buf], dim=0) if q_pos_buf else z_pos.detach()
+                    auc_loss = 0.5 * (
+                        F.softplus(1.5 - (z_pos.unsqueeze(1) - ref_neg.unsqueeze(0))).mean()
+                        + F.softplus(1.5 - (ref_pos.unsqueeze(1) - z_neg.unsqueeze(0))).mean()
+                    )
                     mb_margin = (
                         F.relu(prob_margin - (p_pos - p_neg)).mean()
-                        + 0.45 * F.softplus(1.5 - auc_mat).mean()
+                        + 0.35 * auc_loss
                     )
                     mb_loss = (bce_w * mb_bce + margin_w * mb_margin) * weight
 
@@ -2785,9 +2794,15 @@ def train_craft_critic(
                 else:
                     mb_loss.backward()
 
+                step_z_pos.append(z_pos.detach())
+                step_z_neg.append(z_neg.detach())
                 loss_val += float(mb_loss.item())
                 bce_val += float(mb_bce.item()) * weight
                 margin_val += float(mb_margin.item()) * weight
+
+            if step_z_pos:
+                q_pos_buf.append(torch.cat(step_z_pos, dim=0))
+                q_neg_buf.append(torch.cat(step_z_neg, dim=0))
 
             if use_scaler:
                 scaler.unscale_(optimizer)
