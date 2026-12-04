@@ -973,3 +973,192 @@ def test_static_ast_import_isolation() -> None:
                         assert mod != bad and not mod.startswith(f"{bad}."), (
                             f"Banned timing import {mod!r} in {py_file}"
                         )
+
+
+# ---------------------------------------------------------------------------
+# Phase 4: Offline 50-Song val Benchmark Harness (scripts/benchmark_timing_v4.py)
+# ---------------------------------------------------------------------------
+
+
+def test_benchmark_timing_v4_holdout_guard_filtering_active_beats_and_null_metrics(tmp_path) -> None:
+    import importlib.util
+    import json
+    from pathlib import Path
+    import wave
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from liquid_mania.v4.dataset.schema import (
+        charts_pa_schema,
+        songs_pa_schema,
+        timing_points_pa_schema,
+    )
+
+    script_path = Path(__file__).resolve().parents[2] / "scripts" / "benchmark_timing_v4.py"
+    assert script_path.is_file(), f"Missing {script_path}"
+    spec = importlib.util.spec_from_file_location("benchmark_timing_v4", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    # 1. Reject --split benchmark_holdout with ValueError
+    with pytest.raises(ValueError, match="benchmark_holdout"):
+        mod.run_timing_benchmark(
+            canonical_dir=tmp_path,
+            lazer_dir=None,
+            split="benchmark_holdout",
+            limit=50,
+            seed=42,
+            out_report=tmp_path / "r.json",
+        )
+
+    # 2. Build a mini canonical_dir with:
+    #    - 2 constant-BPM charts sharing same audio_sha256 (dedup must pick lexicographically smaller chart_id!)
+    #      AND audio has a 10 s silent breakdown where macro_rms_db <= -30 dB
+    #    - 1 variable-BPM chart (150 -> 180 BPM: excluded!)
+    #    - 1 phase-shifted redline chart (same 150 BPM, redline shifted by 40 ms > 5 ms: excluded!)
+    can_dir = tmp_path / "canonical"
+    can_dir.mkdir()
+
+    sr = 48000
+    wav_const, _ = _make_click_train(150.0, 200.0, duration_sec=35.0, sr=sr)
+    # Zero out [10s, 20s] as silent breakdown
+    wav_const[10 * sr : 20 * sr] = 0.0
+    sha_const = "1" * 64
+    rel_const = f"extra_blobs/1/11/{sha_const}"
+    p_const = can_dir / rel_const
+    p_const.parent.mkdir(parents=True, exist_ok=True)
+    pcm16 = np.clip(wav_const * 30000.0, -32767.0, 32767.0).astype("<i2")
+    with wave.open(str(p_const), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(pcm16.tobytes())
+
+    # Second song with wrong GT BPM (e.g. 240 BPM label on 150 BPM audio) to test 0 exact-BPM -> null metrics!
+    sha_mismatch = "2" * 64
+    rel_mis = f"extra_blobs/2/22/{sha_mismatch}"
+    p_mis = can_dir / rel_mis
+    p_mis.parent.mkdir(parents=True, exist_ok=True)
+    p_mis.write_bytes(p_const.read_bytes())
+
+    songs_rows = [
+        {"audio_sha256": sha_const, "source_root": "extra_blobs", "local_blob_relpath": rel_const, "duration_sec": 35.0},
+        {"audio_sha256": sha_mismatch, "source_root": "extra_blobs", "local_blob_relpath": rel_mis, "duration_sec": 35.0},
+    ]
+    pq.write_table(pa.Table.from_pylist(songs_rows, schema=songs_pa_schema()), can_dir / "songs.parquet")
+
+    def _chart_row(cid: str, sha: str, split: str = "val") -> dict:
+        return {
+            "chart_id": cid,
+            "audio_sha256": sha,
+            "cluster_id": cid,
+            "pattern_fp": "a" * 24,
+            "split": split,
+            "source_tier": "ranked",
+            "keycount": 4,
+            "duration_sec": 35.0,
+            "note_count": 200,
+            "grouped_rows_1ms": 150,
+            "ln_ratio": 0.0,
+            "overall_difficulty": 8.0,
+            "hp_drain_rate": 8.0,
+            "preview_time_ms": 0,
+            "audio_filename": "a.wav",
+            "general_sample_set": "Normal",
+            "has_nontrivial_hitsounds": False,
+            "title": cid,
+            "title_unicode": cid,
+            "artist": "Art",
+            "artist_unicode": "Art",
+            "creator": "C",
+            "version": "V",
+            "beatmap_id": None,
+            "beatmapset_id": None,
+            "source_origin": "exports_osz",
+        }
+
+    charts_rows = [
+        _chart_row("chart_b_dup", sha_const, "val"),
+        _chart_row("chart_a_keep", sha_const, "val"),
+        _chart_row("chart_var_bpm", sha_mismatch, "val"),
+        _chart_row("chart_phase_jump", sha_mismatch, "val"),
+        _chart_row("chart_mismatch_const", sha_mismatch, "train"),  # used for null-metrics check on split='train'
+    ]
+    pq.write_table(pa.Table.from_pylist(charts_rows, schema=charts_pa_schema()), can_dir / "charts.parquet")
+
+    def _tp(cid: str, order: int, t: float, bl: float, uninh: bool = True) -> dict:
+        return {
+            "chart_id": cid,
+            "tp_order": order,
+            "time_ms": t,
+            "beat_length_ms": bl,
+            "meter": 4,
+            "sample_set": 1,
+            "sample_index": 0,
+            "volume": 100,
+            "uninherited": uninh,
+            "effects": 0,
+        }
+
+    tp_rows = [
+        # chart_a_keep: constant 150 BPM @ 200 ms + second redline 10 bars later with <= 1 ms delta
+        _tp("chart_a_keep", 0, 200.0, 400.0),
+        _tp("chart_a_keep", 1, 16201.0, 400.0),
+        # chart_b_dup: same audio, lexicographically larger chart_id
+        _tp("chart_b_dup", 0, 200.0, 400.0),
+        # chart_var_bpm: 150 -> 180 BPM (filtered out!)
+        _tp("chart_var_bpm", 0, 200.0, 400.0),
+        _tp("chart_var_bpm", 1, 10200.0, 333.333),
+        # chart_phase_jump: same 150 BPM but phase shifted by 40 ms > 5 ms (filtered out!)
+        _tp("chart_phase_jump", 0, 200.0, 400.0),
+        _tp("chart_phase_jump", 1, 10240.0, 400.0),
+        # chart_mismatch_const: constant 240 BPM label on 150 BPM audio -> 0 exact BPM matches!
+        _tp("chart_mismatch_const", 0, 200.0, 250.0),
+    ]
+    pq.write_table(pa.Table.from_pylist(tp_rows, schema=timing_points_pa_schema()), can_dir / "timing_points.parquet")
+
+    out_val = tmp_path / "val_report.json"
+    rep = mod.run_timing_benchmark(
+        canonical_dir=can_dir,
+        lazer_dir=None,
+        split="val",
+        limit=50,
+        seed=42,
+        out_report=out_val,
+    )
+    assert out_val.is_file()
+    loaded = json.loads(out_val.read_text(encoding="utf-8"))
+    assert loaded == rep
+    # Only chart_a_keep survives (chart_b_dup deduped by sha256, var_bpm & phase_jump filtered!)
+    assert len(rep["per_song"]) == 1
+    assert rep["per_song"][0]["chart_id"] == "chart_a_keep"
+    assert rep["exact_bpm_acc"] == 1.0
+    assert rep["octave_bpm_acc"] == 1.0
+    assert rep["exact_bpm_median_phase_err_ms"] <= 2.0
+    assert rep["exact_bpm_p90_phase_err_ms"] <= 2.0
+    assert rep["exact_bpm_centered_median_phase_err_ms"] == 0.0
+    assert rep["exact_bpm_centered_p90_phase_err_ms"] == 0.0
+    assert rep["all_median_phase_err_ms"] <= 2.0
+    assert abs(rep["signed_median_offset_bias_ms"]) <= 2.0
+    assert abs(rep["per_song"][0]["signed_bias_ms"]) <= 2.0
+    assert rep["false_variable_bpm_rate"] == 0.0
+    assert rep["p95_latency_sec"] < 1.0
+
+    # Verify null metrics when 0 exact-BPM matches occur
+    out_mis = tmp_path / "mis_report.json"
+    rep_mis = mod.run_timing_benchmark(
+        canonical_dir=can_dir,
+        lazer_dir=None,
+        split="train",
+        limit=50,
+        seed=42,
+        out_report=out_mis,
+    )
+    assert rep_mis["exact_bpm_acc"] == 0.0
+    assert rep_mis["exact_bpm_median_phase_err_ms"] is None
+    assert rep_mis["exact_bpm_p90_phase_err_ms"] is None
+    assert rep_mis["exact_bpm_centered_median_phase_err_ms"] is None
+    assert rep_mis["exact_bpm_centered_p90_phase_err_ms"] is None
+    assert rep_mis["signed_median_offset_bias_ms"] is None
+    assert rep_mis["all_median_phase_err_ms"] is not None
+

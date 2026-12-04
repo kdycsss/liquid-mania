@@ -22,7 +22,9 @@ _HARMONIC_RATIOS: tuple[float, ...] = (
     1.5,
     2.0,
 )
-_HALFBEAT_CREDIT: float = 0.60
+_HALFBEAT_CREDIT: float = 0.50
+_QUARTERBEAT_CREDIT: float = 0.45
+_FBETA: float = 1.8
 _SIGMA_LO: float = 0.45
 _SIGMA_HI: float = 0.85
 
@@ -137,16 +139,20 @@ def _eval_f1_grid(
     bl = 60000.0 / bpm
     tol = min(20.0, 0.08 * bl) if tol_override is None else tol_override
     half_bl = 0.5 * bl
+    quarter_bl = 0.25 * bl
 
     d_beat = np.abs(np.mod(peak_t - phi + half_bl, bl) - half_bl)
     d_half = np.abs(np.mod(peak_t - (phi + half_bl) + half_bl, bl) - half_bl)
+    d_quarter = np.abs(np.mod(peak_t - (phi + quarter_bl) + quarter_bl, half_bl) - quarter_bl)
     on_beat = d_beat <= tol
     half_only = (~on_beat) & (d_half <= tol)
+    quarter_only = (~on_beat) & (~half_only) & (d_quarter <= tol)
 
     w_sum = float(np.sum(peak_w))
     p_subdiv = (
         float(np.sum(peak_w[on_beat]))
         + _HALFBEAT_CREDIT * float(np.sum(peak_w[half_only]))
+        + _QUARTERBEAT_CREDIT * float(np.sum(peak_w[quarter_only]))
     ) / max(w_sum, 1e-6)
 
     k_start = math.ceil((t_win_start - phi) / bl)
@@ -182,8 +188,9 @@ def _eval_f1_grid(
             w_near[i] = float(np.max(peak_w[lo[i] : hi[i]]))
 
     r_occ = float(np.mean(np.minimum(1.0, w_near / ref_w)))
-    f1 = (2.0 * p_subdiv * r_occ) / max(p_subdiv + r_occ, 1e-6)
-    return float(f1), float(p_subdiv), float(r_occ)
+    b2 = _FBETA * _FBETA
+    f_beta = ((1.0 + b2) * p_subdiv * r_occ) / max(b2 * p_subdiv + r_occ, 1e-6)
+    return float(f_beta), float(p_subdiv), float(r_occ)
 
 
 def _wls_refine(
@@ -452,13 +459,13 @@ def _check_variable_bpm(
         [float(np.mean(o_env[s:e])) for s, e, _, _ in win_bounds],
         dtype=np.float64,
     )
-    sal_thr = 0.35 * float(np.percentile(win_sal, 75))
-    active = (win_sal >= sal_thr) & (win_rms_db > -30.0)
+    sal_thr = 0.45 * float(np.percentile(win_sal, 75))
+    active = (win_sal >= sal_thr) & (win_rms_db > -25.0)
     if int(np.sum(active)) < 2:
         return False
 
     bl = 60000.0 / pred_bpm
-    tol_w = min(15.0, 0.12 * bl)
+    tol_w = min(20.0, 0.12 * bl)
     peak_t = feats.peak_times_ms
     peak_w = feats.peak_weights
 
@@ -466,6 +473,7 @@ def _check_variable_bpm(
     dphi = np.zeros(n_w, dtype=np.float64)
     p_subdiv = np.zeros(n_w, dtype=np.float64)
     r_occ = np.zeros(n_w, dtype=np.float64)
+    r_occ_local = np.zeros(n_w, dtype=np.float64)
 
     for w_idx, (_, _, t_s, t_e) in enumerate(win_bounds):
         if not active[w_idx]:
@@ -474,7 +482,8 @@ def _check_variable_bpm(
         p_hi = int(np.searchsorted(peak_t, t_e, side="right"))
         wt = peak_t[p_lo:p_hi]
         ww = peak_w[p_lo:p_hi]
-        if wt.size == 0:
+        if wt.size < 4:
+            active[w_idx] = False
             continue
         phi_w = _fast_phase(wt, ww, bl, sigma_ms=5.0)
         dphi[w_idx] = _circ_phase_dist_ms(phi_w, auto_phi, bl)
@@ -492,15 +501,37 @@ def _check_variable_bpm(
             t_e,
             tol_override=tol_w,
         )
+        _, _, ro_loc = _eval_f1_grid(
+            pred_bpm,
+            phi_w,
+            wt,
+            ww,
+            ref_w_w,
+            feats.macro_rms_db,
+            t0_ms,
+            dt_frame_ms,
+            t_s,
+            t_e,
+            tol_override=tol_w,
+        )
         p_subdiv[w_idx] = ps_w
         r_occ[w_idx] = ro_w
+        r_occ_local[w_idx] = ro_loc
 
-    ref_subdiv = max(float(np.percentile(p_subdiv[active], 90)), 0.5)
-    ref_occ = max(float(np.percentile(r_occ[active], 90)), 0.5)
+    if int(np.sum(active)) < 2:
+        return False
+
+    ref_subdiv = max(float(np.percentile(p_subdiv[active], 90)), 0.30)
+    ref_occ = max(float(np.percentile(r_occ[active], 90)), 0.30)
+    phase_shifted = (
+        (dphi > 20.0)
+        & (r_occ_local >= 0.45)
+        & (r_occ < 0.72 * np.maximum(r_occ_local, 1e-6))
+    )
     flagged = active & (
-        (dphi > 15.0)
-        | (p_subdiv < 0.65 * ref_subdiv)
-        | (r_occ < 0.65 * ref_occ)
+        phase_shifted
+        | (p_subdiv < 0.50 * ref_subdiv)
+        | (r_occ < 0.55 * ref_occ)
     )
     return bool(np.any(flagged[:-1] & flagged[1:]))
 
@@ -719,27 +750,52 @@ class ArrowVortexTimingEngine:
             max_k=6,
         )
 
-        # Step 3.2: Narrow +-0.40 BPM @ 0.05 BPM polish on full track (<= 102 evals, ~10 ms;
-        # prevents an offbeat intro inside a 60 s crop from tilting true BPM by 0.2 BPM!)
-        polished_seeds: list[float] = []
-        seen_narrow: dict[float, float] = {}
-        for _, b0, _ in top6_15s:
-            lo_b = max(bpm_min, b0 - 0.40)
-            hi_b = min(bpm_max, b0 + 0.40)
+        # Step 3.2: Wide-lobe 45 s polish (+-0.60 BPM @ 0.05 BPM) preserving top global AC
+        # centers + nearest half-integer WLS seeds so narrow full-track main lobes are never skipped.
+        s45, e45 = _highest_salience_window(feats.onset_env, feats.fps, 45.0)
+        t45_s, t45_e = float(feats.times_ms[s45]), float(feats.times_ms[e45 - 1])
+        p45_lo = int(np.searchsorted(peak_t, t45_s, side="left"))
+        p45_hi = int(np.searchsorted(peak_t, t45_e, side="right"))
+        pt45, pw45 = peak_t[p45_lo:p45_hi], peak_w[p45_lo:p45_hi]
+        if pt45.size < 4:
+            pt45, pw45, t45_s, t45_e = peak_t, peak_w, t0_ms, t_end_ms
+        ref_w45 = max(float(np.percentile(pw45, 90)), 1e-6)
+
+        polish_centers: list[float] = [b0 for _, b0, _ in top6_15s]
+        for _, bc, _ in top_ac_centers:
+            if len(polish_centers) >= 8:
+                break
+            if all(abs(bc - existing) >= 1.0 for existing in polish_centers):
+                polish_centers.append(bc)
+
+        raw_wls_seeds: list[float] = []
+        seen_45: dict[float, float] = {}
+        for b0 in polish_centers:
+            lo_b = max(bpm_min, b0 - 0.60)
+            hi_b = min(bpm_max, b0 + 0.60)
             n_pts = max(1, int(round((hi_b - lo_b) / 0.05)) + 1)
             best_b_local, best_sc_local = b0, -1.0
             for b_raw in np.linspace(lo_b, hi_b, n_pts):
                 b = round(float(b_raw), 3)
-                if b not in seen_narrow:
-                    phi = _fast_phase(peak_t, peak_w, 60000.0 / b, sigma_ms=5.0)
+                if b not in seen_45:
+                    phi = _fast_phase(pt45, pw45, 60000.0 / b, sigma_ms=6.0)
                     f1, _, _ = _eval_f1_grid(
-                        b, phi, peak_t, peak_w, ref_w_full, feats.macro_rms_db, t0_ms, dt_frame_ms, t0_ms, t_end_ms
+                        b, phi, pt45, pw45, ref_w45, feats.macro_rms_db, t0_ms, dt_frame_ms, t45_s, t45_e
                     )
-                    seen_narrow[b] = f1
-                if seen_narrow[b] > best_sc_local:
-                    best_sc_local = seen_narrow[b]
+                    seen_45[b] = f1
+                if seen_45[b] > best_sc_local:
+                    best_sc_local = seen_45[b]
                     best_b_local = b
-            polished_seeds.append(best_b_local)
+            raw_wls_seeds.append(best_b_local)
+            b_half = round(best_b_local * 2.0) / 2.0
+            if bpm_min <= b_half <= bpm_max and abs(b_half - best_b_local) > 0.02:
+                raw_wls_seeds.append(b_half)
+
+        raw_wls_seeds.sort()
+        polished_seeds: list[float] = []
+        for bs in raw_wls_seeds:
+            if not polished_seeds or (bs - polished_seeds[-1]) >= 0.05:
+                polished_seeds.append(bs)
 
         # Step 3.3: 3-iteration full-track WLS beat-line fit -> top-4
         wls_primary: list[tuple[float, float, float]] = []
