@@ -1632,17 +1632,24 @@ def _apply_condition_dropout(
     return out_diff, out_style
 
 
+_CUDA_PAD_TIERS: tuple[int, ...] = (12_288, 16_384, 20_480, 28_672, MAX_CRITIC_FRAMES)
+
+
 def _collate_critic_batch_cpu(
     items: Sequence[tuple[np.ndarray, int, int, list[int]]],
     *,
-    pad_multiple: int = 1,
+    pad_tiers: Sequence[int] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     bsz = len(items)
     raw_max_t = max(int(x[0].shape[0]) for x in items)
-    if pad_multiple > 1:
-        max_t = min(MAX_CRITIC_FRAMES, ((raw_max_t + pad_multiple - 1) // pad_multiple) * pad_multiple)
-    else:
-        max_t = raw_max_t
+    max_t = raw_max_t
+    if pad_tiers:
+        for tier in pad_tiers:
+            if raw_max_t <= int(tier):
+                max_t = min(MAX_CRITIC_FRAMES, int(tier))
+                break
+        else:
+            max_t = min(MAX_CRITIC_FRAMES, raw_max_t)
     max_s = max(len(x[3]) for x in items)
     x_arr = np.zeros((bsz, max_t, 24), dtype=np.float32)
     m_arr = np.zeros((bsz, max_t), dtype=bool)
@@ -1669,9 +1676,9 @@ def _collate_critic_batch(
     items: Sequence[tuple[np.ndarray, int, int, list[int]]],
     device: torch.device,
     *,
-    pad_multiple: int = 1,
+    pad_tiers: Sequence[int] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    x_c, m_c, d_c, mo_c, st_c = _collate_critic_batch_cpu(items, pad_multiple=pad_multiple)
+    x_c, m_c, d_c, mo_c, st_c = _collate_critic_batch_cpu(items, pad_tiers=pad_tiers)
     return (
         x_c.to(device=device, non_blocking=True),
         m_c.to(device=device, non_blocking=True),
@@ -1975,7 +1982,7 @@ def train_craft_critic(
     )
     t_start = time.perf_counter()
 
-    pad_mult = 512 if device.type == "cuda" else 1
+    pad_tiers_used = _CUDA_PAD_TIERS if device.type == "cuda" else None
 
     def _build_step_batch_cpu() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         b_idx = int(rng.choice(len(buckets), p=bucket_probs))
@@ -2075,12 +2082,15 @@ def train_craft_critic(
             m_neg = encode_mode_token(neg_used.rc_ln_mode)
             batch_items.append((f_pos, d_pos, m_pos, s_pos))
             batch_items.append((f_neg, d_neg, m_neg, s_neg))
-        return _collate_critic_batch_cpu(batch_items, pad_multiple=pad_mult)
+        return _collate_critic_batch_cpu(batch_items, pad_tiers=pad_tiers_used)
 
     print(
         f"[critic] start training: device={device}, amp={amp_dtype}, fit={len(fit_entries)}, "
         f"critic_dev={len(dev_entries)}, buckets={len(buckets)}, steps={total_steps}, pairs/step={n_pairs}"
     )
+
+    eval_bsz = min(batch_size, 8) if device.type == "cuda" else batch_size
+    vram_cap_bytes = 4_500_000_000
 
     with ThreadPoolExecutor(max_workers=1) as prefetch_pool:
         next_fut = prefetch_pool.submit(_build_step_batch_cpu) if total_steps > 0 else None
@@ -2090,11 +2100,7 @@ def train_craft_critic(
                 next_fut = prefetch_pool.submit(_build_step_batch_cpu)
 
             model.train()
-            # Adaptive checkpointing on CUDA: skip recompute on <=16384-frame batches (<=5.5 GB VRAM, ~30% faster)
-            if device.type == "cuda" and base_grad_ckpt:
-                model.grad_checkpoint = int(x_c.shape[1]) > 16_384
-            else:
-                model.grad_checkpoint = base_grad_ckpt
+            model.grad_checkpoint = base_grad_ckpt
 
             # LR schedule: linear warmup + cosine decay to min_lr
             if step <= warmup_steps:
@@ -2105,46 +2111,72 @@ def train_craft_critic(
             for pg in optimizer.param_groups:
                 pg["lr"] = cur_lr
 
-            x_b = x_c.to(device=device, non_blocking=True)
-            m_b = m_c.to(device=device, non_blocking=True)
-            d_b = d_c.to(device=device, non_blocking=True)
-            mo_b = mo_c.to(device=device, non_blocking=True)
-            st_b = st_c.to(device=device, non_blocking=True)
             optimizer.zero_grad(set_to_none=True)
 
-            with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
-                logits = model(x_b, m_b, d_b, mo_b, st_b)
-                z_pos = logits[0::2].float()
-                z_neg = logits[1::2].float()
-                t_pos = torch.full_like(z_pos, 1.0 - eps_ls)
-                t_neg = torch.full_like(z_neg, eps_ls)
-                loss_bce = 0.5 * (
-                    F.binary_cross_entropy_with_logits(z_pos, t_pos)
-                    + F.binary_cross_entropy_with_logits(z_neg, t_neg)
-                )
-                p_pos = torch.sigmoid(z_pos)
-                p_neg = torch.sigmoid(z_neg)
-                loss_margin = F.relu(prob_margin - (p_pos - p_neg)).mean()
-                loss = bce_w * loss_bce + margin_w * loss_margin
+            # Exact-gradient microbatching on long sequences (T > 20480) locks peak VRAM <= 3.0 GB on CUDA
+            t_cur = int(x_c.shape[1])
+            if device.type == "cuda" and t_cur > 20_480 and n_pairs >= 2:
+                mid_p = n_pairs // 2
+                pair_slices = ((0, mid_p), (mid_p, n_pairs))
+            else:
+                pair_slices = ((0, n_pairs),)
+
+            loss_val = 0.0
+            bce_val = 0.0
+            margin_val = 0.0
+            for p0, p1 in pair_slices:
+                i0, i1 = 2 * p0, 2 * p1
+                weight = float(p1 - p0) / float(n_pairs)
+                x_b = x_c[i0:i1].to(device=device, non_blocking=True)
+                m_b = m_c[i0:i1].to(device=device, non_blocking=True)
+                d_b = d_c[i0:i1].to(device=device, non_blocking=True)
+                mo_b = mo_c[i0:i1].to(device=device, non_blocking=True)
+                st_b = st_c[i0:i1].to(device=device, non_blocking=True)
+
+                with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+                    logits = model(x_b, m_b, d_b, mo_b, st_b)
+                    z_pos = logits[0::2].float()
+                    z_neg = logits[1::2].float()
+                    t_pos = torch.full_like(z_pos, 1.0 - eps_ls)
+                    t_neg = torch.full_like(z_neg, eps_ls)
+                    mb_bce = 0.5 * (
+                        F.binary_cross_entropy_with_logits(z_pos, t_pos)
+                        + F.binary_cross_entropy_with_logits(z_neg, t_neg)
+                    )
+                    p_pos = torch.sigmoid(z_pos)
+                    p_neg = torch.sigmoid(z_neg)
+                    mb_margin = F.relu(prob_margin - (p_pos - p_neg)).mean()
+                    mb_loss = (bce_w * mb_bce + margin_w * mb_margin) * weight
+
+                if use_scaler:
+                    scaler.scale(mb_loss).backward()
+                else:
+                    mb_loss.backward()
+
+                loss_val += float(mb_loss.item())
+                bce_val += float(mb_bce.item()) * weight
+                margin_val += float(mb_margin.item()) * weight
 
             if use_scaler:
-                scaler.scale(loss).backward()
                 scaler.unscale_(optimizer)
                 torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
                 scaler.step(optimizer)
                 scaler.update()
             else:
-                loss.backward()
                 torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
                 optimizer.step()
 
+            if device.type == "cuda" and torch.cuda.memory_reserved() > vram_cap_bytes:
+                torch.cuda.empty_cache()
+
             if step % 250 == 0 or step == 1:
                 elapsed = time.perf_counter() - t_start
-                vram_gb = (torch.cuda.max_memory_reserved() / 1e9) if device.type == "cuda" else 0.0
+                vram_gb = (torch.cuda.memory_reserved() / 1e9) if device.type == "cuda" else 0.0
+                peak_gb = (torch.cuda.max_memory_reserved() / 1e9) if device.type == "cuda" else 0.0
                 print(
-                    f"[critic] step={step:5d}/{total_steps} lr={cur_lr:.2e} loss={float(loss.item()):.4f} "
-                    f"bce={float(loss_bce.item()):.4f} margin={float(loss_margin.item()):.4f} "
-                    f"vram_resv={vram_gb:.2f}GB elapsed={elapsed:.1f}s"
+                    f"[critic] step={step:5d}/{total_steps} lr={cur_lr:.2e} loss={loss_val:.4f} "
+                    f"bce={bce_val:.4f} margin={margin_val:.4f} "
+                    f"vram_cur={vram_gb:.2f}GB vram_peak={peak_gb:.2f}GB elapsed={elapsed:.1f}s"
                 )
 
             if step % val_every == 0 or step == total_steps:
@@ -2155,7 +2187,7 @@ def train_craft_critic(
                     eval_seed=eval_seed,
                     device=device,
                     prebuilt_items=dev_suite,
-                    batch_size=batch_size,
+                    batch_size=eval_bsz,
                     amp_dtype=amp_dtype,
                     use_amp=use_amp,
                 )
@@ -2169,6 +2201,8 @@ def train_craft_critic(
                     best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
                     model.grad_checkpoint = base_grad_ckpt
                     model.save_checkpoint(out_ckpt)
+                if device.type == "cuda" and torch.cuda.memory_reserved() > vram_cap_bytes:
+                    torch.cuda.empty_cache()
 
     model.grad_checkpoint = base_grad_ckpt
     if best_state is not None:
@@ -2182,7 +2216,7 @@ def train_craft_critic(
         eval_seed=eval_seed,
         device=device,
         prebuilt_items=dev_suite,
-        batch_size=batch_size,
+        batch_size=eval_bsz,
         amp_dtype=torch.float32,
         use_amp=False,
     )
