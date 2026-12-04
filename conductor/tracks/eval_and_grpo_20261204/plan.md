@@ -16,20 +16,20 @@
 
 ---
 
-## Phase 2: Layer-A Diagnostics, Keysound WAV Renderer & Wave-2 Audio Sidecar Builder
+## Phase 2: Layer-A Diagnostics, Keysound WAV Renderer & Wave-2 Audio Sidecar Builder [checkpoint: 6c7b3ae]
 
-- [~] Task: Implement `eval/diagnostics.py`, `eval/keysound_render.py`, and `eval/build_audio_sidecar.py` via TDD
-  - [~] Red: Write failing Group 2b (`diagnostics.py`: all 14 Core + 5 Advisory metrics, bit-exact cold-vs-cached `pr_corr`, interior vs boundary active gaps, `±2 ms` jittered `mechanical_loop_bars >= 4`, disjoint contiguous `illegal_snap_flip_rate`, staircase/trill `anchor_excess_ratio == 0.0` vs jacks `> 0`, `minijack_spacing_ok`, `wrist_degen_ratio`, `285 ms` 210 BPM LN `stub_ln_count == 0`, `od=8.0` `sunny_sr` parity, `osu_mania_sr is None` when `osu_text is None`, edge cases, zero gradients), Group 2c (`build_audio_sidecar.py` end-to-end synthetic Parquet + `salience/` & `ssm/` cache warming), and Group 3 (`keysound_render.py` stdlib `wave` mono/stereo headers, `+500 ms` tail, zero truncation, `+24 dB` cap, peak `<= 0.99`, additive hitsounds, determinism, error validation) tests in `tests/v4/test_eval_and_grpo.py`
-  - [ ] Green: Implement `src/liquid_mania/v4/eval/diagnostics.py`, `src/liquid_mania/v4/eval/keysound_render.py`, and `src/liquid_mania/v4/eval/build_audio_sidecar.py`
-  - [ ] Refactor & verify CPU latency `< 2.0 s` on 3-min track and `> 80%` coverage; commit code + attach Git Note + record commit SHA
-- [ ] Task: Phase Verification & Checkpoint (Refer to workflow.md)
+- [x] Task: Implement `eval/diagnostics.py`, `eval/keysound_render.py`, and `eval/build_audio_sidecar.py` via TDD `6c7b3ae`
+  - [x] Red: Write failing Group 2b (`diagnostics.py`: all 14 Core + 5 Advisory metrics, bit-exact cold-vs-cached `pr_corr`, interior vs boundary active gaps, `±2 ms` jittered `mechanical_loop_bars >= 4`, disjoint contiguous `illegal_snap_flip_rate`, staircase/trill `anchor_excess_ratio == 0.0` vs jacks `> 0`, `minijack_spacing_ok`, `wrist_degen_ratio`, `285 ms` 210 BPM LN `stub_ln_count == 0`, `od=8.0` `sunny_sr` parity, `osu_mania_sr is None` when `osu_text is None`, edge cases, zero gradients), Group 2c (`build_audio_sidecar.py` end-to-end synthetic Parquet + `salience/` & `ssm/` cache warming), and Group 3 (`keysound_render.py` stdlib `wave` mono/stereo headers, `+500 ms` tail, zero truncation, `+24 dB` cap, peak `<= 0.99`, additive hitsounds, determinism, error validation) tests in `tests/v4/test_eval_and_grpo.py`
+  - [x] Green: Implement `src/liquid_mania/v4/eval/diagnostics.py`, `src/liquid_mania/v4/eval/keysound_render.py`, and `src/liquid_mania/v4/eval/build_audio_sidecar.py`
+  - [x] Refactor & verify CPU latency `< 2.0 s` on 3-min track and `> 80%` coverage; commit code + attach Git Note + record commit SHA
+- [x] Task: Phase Verification & Checkpoint (Refer to workflow.md)
 
 ---
 
 ## Phase 3: Self-Contained `CraftCriticV4`, 8-Family Corruptor & Training CLI
 
-- [ ] Task: Implement `configs/v4/critic_v4.yaml` and `src/liquid_mania/v4/eval/critic.py` via TDD
-  - [ ] Red: Write failing Group 5 tests (all 8 `CORRUPTION_FAMILIES` collision-free non-empty outputs including #1 50/50 joint shift `ssm_beat_grid=neg.beat_grid`, #2 `3–8` beat hole, #4 `is_pitch_relevant`-gated PR inversion, #7 matched-cardinality absent-tag swap with symmetric dropout disabled, #8 `cluster_id_B != cluster_id_A` bar-projected SSM & tiled bar-boundary fallback; `log2_pitch_norm` + `pitch_valid`; bit-identical logits under hitsound/volume edits; `T=0`/`T>36,100` `ValueError` & `T=36,001` pass; unified `sunny_sr` FiLM + `UNK` dropout; `from_checkpoint(..., weights_only=True)` round-trip; tiny synthetic train loop with internal `critic_dev` & `T_cal` fit) in `tests/v4/test_eval_and_grpo.py`
+- [~] Task: Implement `configs/v4/critic_v4.yaml` and `src/liquid_mania/v4/eval/critic.py` via TDD
+  - [~] Red: Write failing Group 5 tests (all 8 `CORRUPTION_FAMILIES` collision-free non-empty outputs including #1 50/50 joint shift `ssm_beat_grid=neg.beat_grid`, #2 `3–8` beat hole, #4 `is_pitch_relevant`-gated PR inversion, #7 matched-cardinality absent-tag swap with symmetric dropout disabled, #8 `cluster_id_B != cluster_id_A` bar-projected SSM & tiled bar-boundary fallback; `log2_pitch_norm` + `pitch_valid`; bit-identical logits under hitsound/volume edits; `T=0`/`T>36,100` `ValueError` & `T=36,001` pass; unified `sunny_sr` FiLM + `UNK` dropout; `from_checkpoint(..., weights_only=True)` round-trip; tiny synthetic train loop with internal `critic_dev` & `T_cal` fit) in `tests/v4/test_eval_and_grpo.py`
   - [ ] Green: Create `configs/v4/critic_v4.yaml` and implement `src/liquid_mania/v4/eval/critic.py` (`~2.9M` 6-block ConvNeXt-ResNet + Dual MIL + `T_cal` + training CLI)
   - [ ] Refactor & verify parameter count (`~2.9M`), pad-mask invariance, and `> 80%` coverage; commit code + attach Git Note + record commit SHA
 - [ ] Task: Phase Verification & Checkpoint (Refer to workflow.md)
