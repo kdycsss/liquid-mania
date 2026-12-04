@@ -423,3 +423,523 @@ class TestAudioSalienceAndCache:
         with open(sal_file, "wb") as fh:
             np.savez_compressed(fh, cache_version=np.asarray("v3.9"), band_flux=sal.band_flux)
         assert cache.load_salience(sha) is None
+
+
+# ---------------------------------------------------------------------------
+# EvalChart synthetic helper for Groups 2b, 2c, 3+
+# ---------------------------------------------------------------------------
+
+
+def make_eval_chart(
+    notes: list[tuple[float, float, int, bool, int, int]],
+    beat_grid: BeatGrid,
+    *,
+    rc_ln_mode: str = "deco_ln_only",
+    is_generated_v4_rc: bool = False,
+    dan_tier: str | None = None,
+    target_sunny_sr: float | None = None,
+    style_tags: tuple[str, ...] = (),
+    has_nontrivial_hitsounds: bool = False,
+):
+    from liquid_mania.v4.eval.schema import EvalChart
+
+    ordered = sorted(notes, key=lambda x: (x[0], x[2], x[1]))
+    if not ordered:
+        return EvalChart(
+            start_ms=np.zeros(0, dtype=np.float64),
+            end_ms=np.zeros(0, dtype=np.float64),
+            lane=np.zeros(0, dtype=np.uint8),
+            is_ln=np.zeros(0, dtype=bool),
+            hitsound=np.zeros(0, dtype=np.uint8),
+            volume=np.zeros(0, dtype=np.uint8),
+            beat_grid=beat_grid,
+            rc_ln_mode=rc_ln_mode,  # type: ignore[arg-type]
+            is_generated_v4_rc=is_generated_v4_rc,
+            dan_tier=dan_tier,
+            target_sunny_sr=target_sunny_sr,
+            style_tags=style_tags,
+            has_nontrivial_hitsounds=has_nontrivial_hitsounds,
+        )
+    return EvalChart(
+        start_ms=np.array([x[0] for x in ordered], dtype=np.float64),
+        end_ms=np.array([x[1] for x in ordered], dtype=np.float64),
+        lane=np.array([x[2] for x in ordered], dtype=np.uint8),
+        is_ln=np.array([x[3] for x in ordered], dtype=bool),
+        hitsound=np.array([x[4] for x in ordered], dtype=np.uint8),
+        volume=np.array([x[5] for x in ordered], dtype=np.uint8),
+        beat_grid=beat_grid,
+        rc_ln_mode=rc_ln_mode,  # type: ignore[arg-type]
+        is_generated_v4_rc=is_generated_v4_rc,
+        dan_tier=dan_tier,
+        target_sunny_sr=target_sunny_sr,
+        style_tags=style_tags,
+        has_nontrivial_hitsounds=has_nontrivial_hitsounds,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Group 2b: Layer-A Offline Diagnostics (diagnostics.py)
+# ---------------------------------------------------------------------------
+
+
+class TestLayerADiagnostics:
+    def test_cold_vs_cached_pr_corr_parity_and_silence_floor_exclusion(self) -> None:
+        from liquid_mania.v4.audio_ssm import compute_audio_ssm, extract_shared_100hz_features
+        from liquid_mania.v4.eval.audio_salience import compute_audio_salience
+        from liquid_mania.v4.eval.diagnostics import compute_offline_diagnostics
+
+        # Build ascending C4..C6 melody bursts (300 ms apart) interleaved with pure silence gaps
+        bpm = 150.0  # beat = 400 ms
+        grid = BeatGrid.from_red_lines([RedLine(time_ms=0.0, bpm=bpm, meter=4)])
+        n_steps = 20
+        dur_sec = 10.0
+        wav = np.zeros(int(dur_sec * SR), dtype=np.float32)
+        notes = []
+        midi_seq = [60, 65, 72, 79, 72, 65, 60, 65, 72, 79] * 2
+        lane_seq = [0, 1, 2, 3, 2, 1, 0, 1, 2, 3] * 2
+        for i in range(n_steps):
+            t_ms = 400.0 + i * 400.0
+            f = 440.0 * (2.0 ** ((midi_seq[i] - 69) / 12.0))
+            i0 = int(round(t_ms * SR / 1000.0))
+            seg_n = int(round(0.38 * SR))
+            t = np.arange(seg_n, dtype=np.float64) / float(SR)
+            wav[i0 : i0 + seg_n] += (0.5 * np.sin(2.0 * np.pi * f * t) * np.exp(-t / 0.25)).astype(np.float32)
+            notes.append((t_ms, t_ms, lane_seq[i], False, 0, 80))
+
+        # Add an extra note in a dead-silent tail (9500 ms -> 65.0 Hz floor, must be ignored by pr_corr!)
+        notes.append((9500.0, 9500.0, 0, False, 0, 80))
+        chart = make_eval_chart(notes, grid)
+
+        spec = extract_shared_100hz_features(wav, sample_rate=SR)
+        sal = compute_audio_salience(None, sample_rate=SR, spectral=spec)
+        ssm = compute_audio_ssm(None, grid, sample_rate=SR, spectral=spec)
+
+        d_cold = compute_offline_diagnostics(chart, wav, sample_rate=SR)
+        d_cached = compute_offline_diagnostics(chart, None, sample_rate=SR, audio_ssm=ssm, salience=sal)
+
+        assert d_cold.pr_corr == d_cached.pr_corr  # bit-exact parity!
+        assert d_cold.pr_corr > 0.50
+        assert d_cold.osu_mania_sr is None
+
+    def test_interior_vs_boundary_gaps_layer_consistency_and_loop_jitter(self) -> None:
+        from liquid_mania.v4.audio_ssm import compute_audio_ssm, extract_shared_100hz_features
+        from liquid_mania.v4.eval.audio_salience import compute_audio_salience
+        from liquid_mania.v4.eval.diagnostics import compute_offline_diagnostics
+
+        bpm = 150.0  # beat = 400 ms, bar = 1600 ms
+        grid = BeatGrid.from_red_lines([RedLine(time_ms=0.0, bpm=bpm, meter=4)])
+        # Build 12 distinct bars (low adjacent_bar_sim < 0.80) so identical pattern triggers mechanical_loop_bars
+        rng = np.random.default_rng(77)
+        bars = []
+        for b in range(12):
+            f_base = 110.0 + 35.0 * (b % 6)
+            chord = tuple(280.0 + 180.0 * ((b * 3 + k) % 7) for k in range(3))
+            bars.append(
+                synth_bar_pattern(
+                    1.6,
+                    sr=SR,
+                    base_freq=f_base,
+                    chord_freqs=chord,
+                    kick_beats=(0.0, 2.0) if (b % 2 == 0) else (0.5, 2.5),
+                    snare_beats=(1.0, 3.0) if (b % 3 == 0) else (1.5, 3.5),
+                    noise_seed=100 + b * 17,
+                    noise_gain=0.12 if (b % 2 == 0) else 0.03,
+                    amp=0.55,
+                )
+            )
+        wav = np.concatenate(bars).astype(np.float32)
+        spec = extract_shared_100hz_features(wav, sample_rate=SR)
+        sal = compute_audio_salience(None, sample_rate=SR, spectral=spec)
+        ssm = compute_audio_ssm(None, grid, sample_rate=SR, spectral=spec)
+        # Force clearly non-identical adjacent_bar_sim for bars 4..10 to test mechanical loop precisely
+        ssm_nonident = type(ssm)(
+            matched_prior_bar=ssm.matched_prior_bar,
+            matched_prior_sim=ssm.matched_prior_sim,
+            adjacent_bar_sim=np.full_like(ssm.adjacent_bar_sim, 0.30),
+            novelty=ssm.novelty,
+        )
+
+        # Leave bars 0..3 (16 beats = 6400 ms) unmapped as a loud intro!
+        # Map bars 4..9 with exact 1-bar repeating pattern + +/-2 ms jitter
+        notes = []
+        for b in range(4, 10):
+            bar_t0 = b * 1600.0
+            for k, lane in enumerate((0, 1, 2, 3, 2, 1, 0, 3)):
+                jitter = float(rng.uniform(-2.0, 2.0))
+                t = bar_t0 + k * 200.0 + jitter
+                notes.append((t, t, lane, False, 0, 80))
+        chart = make_eval_chart(notes, grid)
+        diag = compute_offline_diagnostics(chart, None, sample_rate=SR, audio_ssm=ssm_nonident, salience=sal)
+
+        # Interior max_active_gap_beats is tiny (<= 1.0 beat), while boundary_uncovered_beats captures the 16-beat intro!
+        assert diag.max_active_gap_beats <= 1.25
+        assert diag.boundary_uncovered_beats >= 12.0
+        # +/-2 ms jittered 6-bar loop across non-identical audio -> mechanical_loop_bars >= 4 (actually 6)
+        assert diag.mechanical_loop_bars >= 6
+        assert 0.0 <= diag.layer_consistency <= 1.0
+        assert 0.0 <= diag.section_consistency <= 1.0
+        assert 0.0 <= diag.section_contrast <= 1.0
+
+    def test_craft_metrics_anchors_snaps_minijacks_wrist_stub_ln_and_sunny_parity(self) -> None:
+        from liquid_mania.protocol.sunny_rebirth import analyze_sunny_rebirth
+        from liquid_mania.v4.audio_ssm import compute_audio_ssm, extract_shared_100hz_features
+        from liquid_mania.v4.eval.audio_salience import compute_audio_salience
+        from liquid_mania.v4.eval.diagnostics import compute_offline_diagnostics
+
+        wav = np.tile(synth_bar_pattern(1.0, sr=SR), 8)
+        spec = extract_shared_100hz_features(wav, sample_rate=SR)
+        sal = compute_audio_salience(None, sample_rate=SR, spectral=spec)
+
+        # 1) 240 BPM staircase & 180 BPM 2-lane trill -> anchor_excess_ratio == 0.0 & wrist_degen_ratio == 0.0
+        grid_240 = BeatGrid.from_red_lines([RedLine(time_ms=0.0, bpm=240.0, meter=4)])
+        ssm_240 = compute_audio_ssm(None, grid_240, sample_rate=SR, spectral=spec)
+        stair_notes = [(i * 62.5, i * 62.5, i % 4, False, 0, 80) for i in range(64)]
+        d_stair = compute_offline_diagnostics(make_eval_chart(stair_notes, grid_240), None, audio_ssm=ssm_240, salience=sal)
+        assert d_stair.anchor_excess_ratio == 0.0
+        assert d_stair.wrist_degen_ratio == 0.0
+
+        grid_180 = BeatGrid.from_red_lines([RedLine(time_ms=0.0, bpm=180.0, meter=4)])
+        ssm_180 = compute_audio_ssm(None, grid_180, sample_rate=SR, spectral=spec)
+        trill_notes = [(i * (60000.0 / 180.0 / 4.0), i * (60000.0 / 180.0 / 4.0), i % 2, False, 0, 80) for i in range(40)]
+        d_trill = compute_offline_diagnostics(make_eval_chart(trill_notes, grid_180), None, audio_ssm=ssm_180, salience=sal)
+        assert d_trill.anchor_excess_ratio == 0.0
+        assert d_trill.wrist_degen_ratio == 0.0
+
+        # 2) Single-stream 4-hit jack (> 2 threshold) -> anchor_excess_ratio > 0
+        jack_notes = [(i * 100.0, i * 100.0, 0 if 10 <= i <= 13 else (i % 4), False, 0, 80) for i in range(32)]
+        d_jack = compute_offline_diagnostics(make_eval_chart(jack_notes, grid_180), None, audio_ssm=ssm_180, salience=sal)
+        assert d_jack.anchor_excess_ratio > 0.0
+
+        # 3) Infinite 1/4 vibro on lane 0 at 180 BPM (83.3 ms spacing) -> minijack_spacing_ok < 0.1
+        vibro_notes = [(i * 83.333, i * 83.333, 0, False, 0, 80) for i in range(30)]
+        d_vibro = compute_offline_diagnostics(make_eval_chart(vibro_notes, grid_180), None, audio_ssm=ssm_180, salience=sal)
+        assert d_vibro.minijack_spacing_ok < 0.1
+
+        # 4) Exact 2-key same-hand chord burst ({0,1} x 6 at 90 ms) -> wrist_degen_ratio > 0
+        wrist_notes = []
+        for i in range(6):
+            t = 500.0 + i * 90.0
+            wrist_notes.append((t, t, 0, False, 0, 80))
+            wrist_notes.append((t, t, 1, False, 0, 80))
+        d_wrist = compute_offline_diagnostics(make_eval_chart(wrist_notes, grid_180), None, audio_ssm=ssm_180, salience=sal)
+        assert d_wrist.wrist_degen_ratio > 0.5
+
+        # 5) Illegal snap flip: contiguous 0.5-beat windows alternating 1/6 <-> 1/8 vs distant separated bars
+        grid_120 = BeatGrid.from_red_lines([RedLine(time_ms=0.0, bpm=120.0, meter=4)])  # beat = 500 ms
+        ssm_120 = compute_audio_ssm(None, grid_120, sample_rate=SR, spectral=spec)
+        # Contiguous windows w=0 (1/6), w=1 (1/8), w=2 (1/6), w=3 (1/8)
+        flip_notes = [
+            (grid_120.beat_to_ms(1.0 / 6.0), grid_120.beat_to_ms(1.0 / 6.0), 0, False, 0, 80),
+            (grid_120.beat_to_ms(0.5 + 1.0 / 8.0), grid_120.beat_to_ms(0.5 + 1.0 / 8.0), 1, False, 0, 80),
+            (grid_120.beat_to_ms(1.0 + 1.0 / 6.0), grid_120.beat_to_ms(1.0 + 1.0 / 6.0), 2, False, 0, 80),
+            (grid_120.beat_to_ms(1.5 + 1.0 / 8.0), grid_120.beat_to_ms(1.5 + 1.0 / 8.0), 3, False, 0, 80),
+        ]
+        d_flip = compute_offline_diagnostics(make_eval_chart(flip_notes, grid_120), None, audio_ssm=ssm_120, salience=sal)
+        assert d_flip.illegal_snap_flip_rate == 1.0
+
+        # Distant bars (bar 0 has 1/6, bar 3 has 1/8) must NOT bridge across gap -> 0.0
+        distant_notes = [
+            (grid_120.beat_to_ms(1.0 / 6.0), grid_120.beat_to_ms(1.0 / 6.0), 0, False, 0, 80),
+            (grid_120.beat_to_ms(12.0 + 1.0 / 8.0), grid_120.beat_to_ms(12.0 + 1.0 / 8.0), 1, False, 0, 80),
+        ]
+        d_dist = compute_offline_diagnostics(make_eval_chart(distant_notes, grid_120), None, audio_ssm=ssm_120, salience=sal)
+        assert d_dist.illegal_snap_flip_rate == 0.0
+
+        # 6) 285 ms 1-beat LN at 210 BPM (~0.9975 beat >= 0.95) gives stub_ln_count == 0; 200 ms gives 1
+        grid_210 = BeatGrid.from_red_lines([RedLine(time_ms=0.0, bpm=210.0, meter=4)])
+        ssm_210 = compute_audio_ssm(None, grid_210, sample_rate=SR, spectral=spec)
+        ln_notes = [
+            (1000.0, 1285.0, 0, True, 0, 80),
+            (1500.0, 1500.0, 1, False, 0, 80),
+            (1700.0, 1700.0, 2, False, 0, 80),
+        ]
+        ln_chart = make_eval_chart(ln_notes, grid_210)
+        d_ln = compute_offline_diagnostics(ln_chart, None, audio_ssm=ssm_210, salience=sal)
+        assert d_ln.ln_count == 1
+        assert d_ln.stub_ln_count == 0
+        # Sunny SR parity with analyze_sunny_rebirth(..., od=8.0)
+        ref_sr = analyze_sunny_rebirth(ln_chart.to_sunny_notes(), keycount=4, od=8.0, with_interlude=False).star_rating
+        assert abs(d_ln.sunny_sr - ref_sr) < 1e-6
+
+        stub_chart = make_eval_chart([(1000.0, 1200.0, 0, True, 0, 80)], grid_210)
+        assert compute_offline_diagnostics(stub_chart, None, audio_ssm=ssm_210, salience=sal).stub_ln_count == 1
+
+        # 7) Edge cases: empty, 1-note, negative start_ms -> zero NaN
+        for edge_notes in ([], [(500.0, 500.0, 0, False, 0, 80)], [(-50.0, -50.0, 0, False, 0, 80)]):
+            de = compute_offline_diagnostics(make_eval_chart(edge_notes, grid_180), None, audio_ssm=ssm_180, salience=sal)
+            for val in (
+                de.prec_no_air,
+                de.recall_skeleton,
+                de.max_active_gap_beats,
+                de.boundary_uncovered_beats,
+                de.accent_corr,
+                de.layer_consistency,
+                de.section_consistency,
+                de.section_contrast,
+                de.sunny_sr,
+                de.anchor_excess_ratio,
+                de.illegal_snap_flip_rate,
+                de.pr_corr,
+                de.minijack_spacing_ok,
+                de.wrist_degen_ratio,
+            ):
+                assert math.isfinite(val)
+
+
+# ---------------------------------------------------------------------------
+# Group 2c: Wave-2 Audio Sidecar Builder (build_audio_sidecar.py)
+# ---------------------------------------------------------------------------
+
+
+class TestBuildAudioSidecar:
+    def test_build_audio_sidecar_synthetic_end_to_end(self, tmp_path: Path) -> None:
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+        import wave as std_wave
+
+        from liquid_mania.v4.dataset.schema import (
+            charts_pa_schema,
+            events_pa_schema,
+            sidecar_pa_schema,
+            songs_pa_schema,
+            timing_points_pa_schema,
+        )
+        from liquid_mania.v4.eval.build_audio_sidecar import build_audio_sidecar
+
+        cdir = tmp_path / "canonical"
+        cdir.mkdir(parents=True)
+        cache_dir = tmp_path / "cache"
+        blobs_dir = cdir / "extra_blobs"
+        blobs_dir.mkdir(parents=True)
+
+        # Write a real 48 kHz WAV blob (audio_loader decodes via ffmpeg)
+        wav_data, grid, _, _ = synth_verse_drop_track(bpm=150.0, n_verse_bars=2, n_drop_bars=2, n_reprise_bars=2)
+        sha = "b" * 64
+        wav_path = blobs_dir / f"{sha}.wav"
+        pcm16 = np.clip(np.round(wav_data * 32767.0), -32767, 32767).astype(np.int16)
+        with std_wave.open(str(wav_path), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(SR)
+            wf.writeframes(pcm16.tobytes())
+
+        pq.write_table(
+            pa.table(
+                {
+                    "audio_sha256": [sha],
+                    "source_root": ["extra_blobs"],
+                    "local_blob_relpath": [f"extra_blobs/{sha}.wav"],
+                    "duration_sec": [float(wav_data.size) / float(SR)],
+                },
+                schema=songs_pa_schema(),
+            ),
+            cdir / "songs.parquet",
+        )
+        cid_rc = "chart_rc_01"
+        cid_hyb = "chart_hyb_01"
+        pq.write_table(
+            pa.table(
+                {
+                    "chart_id": [cid_rc, cid_hyb],
+                    "audio_sha256": [sha, sha],
+                    "cluster_id": ["cl_1", "cl_1"],
+                    "pattern_fp": ["fp1", "fp2"],
+                    "split": ["train", "train"],
+                    "source_tier": ["dan_single", "dan_single"],
+                    "keycount": [4, 4],
+                    "duration_sec": [9.6, 9.6],
+                    "note_count": [120, 120],
+                    "grouped_rows_1ms": [100, 100],
+                    "ln_ratio": [0.0, 0.5],
+                    "overall_difficulty": [8.0, 8.0],
+                    "hp_drain_rate": [8.0, 8.0],
+                    "preview_time_ms": [0, 0],
+                    "audio_filename": ["test.wav", "test.wav"],
+                    "general_sample_set": ["Normal", "Normal"],
+                    "has_nontrivial_hitsounds": [False, False],
+                    "title": ["T", "T"],
+                    "title_unicode": ["T", "T"],
+                    "artist": ["A", "A"],
+                    "artist_unicode": ["A", "A"],
+                    "creator": ["C", "C"],
+                    "version": ["RC", "HYB"],
+                    "beatmap_id": [1, 2],
+                    "beatmapset_id": [1, 1],
+                    "source_origin": ["lazer", "lazer"],
+                },
+                schema=charts_pa_schema(),
+            ),
+            cdir / "charts.parquet",
+        )
+        pq.write_table(
+            pa.table(
+                {
+                    "chart_id": [cid_rc, cid_hyb],
+                    "sunny_sr": [5.5, 5.5],
+                    "sunny_sr_rates": [[5.0, 5.2, 5.5, 5.8, 6.1, 6.4]] * 2,
+                    "dan_tier": ["7th", "7th"],
+                    "is_vibro_spam": [False, False],
+                    "ln_median_beats": [0.0, 1.5],
+                    "ln_stub_frac_095": [0.0, 0.0],
+                    "chart_mode_v4": ["PURE_RC", "HYBRID"],
+                    "tags": [["tech"], ["tech"]],
+                },
+                schema=sidecar_pa_schema(),
+            ),
+            cdir / "sidecar_v4.parquet",
+        )
+        pq.write_table(
+            pa.table(
+                {
+                    "chart_id": [cid_rc, cid_hyb],
+                    "tp_order": [0, 0],
+                    "time_ms": [0.0, 0.0],
+                    "beat_length_ms": [400.0, 400.0],
+                    "meter": [4, 4],
+                    "sample_set": [1, 1],
+                    "sample_index": [0, 0],
+                    "volume": [80, 80],
+                    "uninherited": [True, True],
+                    "effects": [0, 0],
+                },
+                schema=timing_points_pa_schema(),
+            ),
+            cdir / "timing_points.parquet",
+        )
+        n_ev = 120
+        ev_rows = {
+            "chart_id": [cid_rc] * n_ev + [cid_hyb] * n_ev,
+            "start_time_ms": [200.0 + i * 75.0 for i in range(n_ev)] * 2,
+            "end_time_ms": [200.0 + i * 75.0 for i in range(n_ev)] * 2,
+            "lane": [i % 4 for i in range(n_ev)] * 2,
+            "is_ln": [False] * (2 * n_ev),
+            "hitsound": [0] * (2 * n_ev),
+            "normal_set": [1] * (2 * n_ev),
+            "addition_set": [1] * (2 * n_ev),
+            "sample_index": [0] * (2 * n_ev),
+            "volume": [80] * (2 * n_ev),
+            "filename": [None] * (2 * n_ev),
+        }
+        pq.write_table(pa.table(ev_rows, schema=events_pa_schema()), cdir / "events_train.parquet")
+
+        out_path = build_audio_sidecar(
+            canonical_dir=cdir,
+            audio_mode="local_ref",
+            splits=("train",),
+            workers=1,
+            salience_cache_dir=cache_dir,
+            all_modes=False,
+        )
+        assert out_path == cdir / "audio_sidecar_v4.parquet"
+        assert out_path.is_file()
+        tbl = pq.read_table(out_path)
+        assert tbl.column_names == ["chart_id", "pr_corr", "is_pitch_relevant"]
+        assert tbl.schema.field("pr_corr").type == pa.float32()
+        assert tbl.schema.field("is_pitch_relevant").type == pa.bool_()
+        # Only PURE_RC processed when all_modes=False
+        assert tbl["chart_id"].to_pylist() == [cid_rc]
+        assert math.isfinite(float(tbl["pr_corr"][0].as_py()))
+        # Both salience/ and ssm/ caches must be warmed!
+        assert (cache_dir / "salience" / f"{sha}.npz").is_file()
+        assert (cache_dir / "ssm" / f"{sha}_{grid.base_beat_grid_hash()}.npz").is_file()
+
+        # Re-run via CLI main() on warm cache with --all-modes to cover CLI + multi-mode path
+        from liquid_mania.v4.eval.build_audio_sidecar import main as sidecar_main
+
+        rc = sidecar_main(
+            [
+                "--canonical-dir",
+                str(cdir),
+                "--audio-mode",
+                "local_ref",
+                "--splits",
+                "train",
+                "--workers",
+                "1",
+                "--salience-cache-dir",
+                str(cache_dir),
+                "--all-modes",
+            ]
+        )
+        assert rc == 0
+        tbl_all = pq.read_table(out_path)
+        assert sorted(tbl_all["chart_id"].to_pylist()) == sorted([cid_rc, cid_hyb])
+
+
+# ---------------------------------------------------------------------------
+# Group 3: Deterministic 48 kHz Keysound-Only & Stereo A/B WAV Renderer
+# ---------------------------------------------------------------------------
+
+
+class TestKeysoundRender:
+    def test_keysound_only_stereo_ab_headers_determinism_and_validation(self, tmp_path: Path) -> None:
+        import io
+        import wave as std_wave
+
+        from liquid_mania.v4.eval.keysound_render import render_keysound_to_file, render_keysound_wav
+
+        grid = BeatGrid.from_red_lines([RedLine(time_ms=0.0, bpm=150.0, meter=4)])
+        notes = [
+            (-50.0, -50.0, 0, False, 0, 80),  # negative -> dropped
+            (200.0, 200.0, 0, False, 0, 80),  # Normal
+            (400.0, 400.0, 1, False, 2, 90),  # Normal + Whistle
+            (600.0, 600.0, 2, False, 4, 100), # Normal + Finish
+            (800.0, 800.0, 3, False, 8, 85),  # Normal + Clap
+            (1000.0, 1000.0, 0, False, 14, 100),  # All additive hitsounds layered
+        ]
+        chart = make_eval_chart(notes, grid)
+
+        # 1) Mono keysound_only: deterministic, valid 48 kHz PCM16 WAV, duration = last_start + 500 ms, peak <= 0.99
+        wav_bytes_1 = render_keysound_wav(chart, sample_rate=SR, mix="keysound_only")
+        wav_bytes_2 = render_keysound_wav(chart, sample_rate=SR, mix="keysound_only")
+        assert wav_bytes_1 == wav_bytes_2
+
+        with std_wave.open(io.BytesIO(wav_bytes_1), "rb") as wf:
+            assert wf.getnchannels() == 1
+            assert wf.getsampwidth() == 2
+            assert wf.getframerate() == SR
+            n_frames = wf.getnframes()
+            assert abs(n_frames - int(round(1.500 * SR))) <= 2
+            pcm = np.frombuffer(wf.readframes(n_frames), dtype=np.int16).astype(np.float32) / 32767.0
+            assert float(np.max(np.abs(pcm))) > 0.05
+            assert float(np.max(np.abs(pcm))) <= 0.99
+
+        # Additive hitsound layering: Whistle+Finish+Clap produces strictly different/stronger burst than Normal alone
+        c_norm = make_eval_chart([(200.0, 200.0, 0, False, 0, 100)], grid)
+        c_add = make_eval_chart([(200.0, 200.0, 0, False, 2 | 4 | 8, 100)], grid)
+        b_norm = render_keysound_wav(c_norm, sample_rate=SR)
+        b_add = render_keysound_wav(c_add, sample_rate=SR)
+        assert b_norm != b_add
+
+        # 2) Empty chart -> 1.0 s silence
+        empty_bytes = render_keysound_wav(make_eval_chart([], grid), sample_rate=SR)
+        with std_wave.open(io.BytesIO(empty_bytes), "rb") as wf:
+            assert wf.getnframes() == SR
+            pcm_e = np.frombuffer(wf.readframes(wf.getnframes()), dtype=np.int16)
+            assert int(np.max(np.abs(pcm_e))) == 0
+
+        # 3) Stereo A/B zero-padded without truncating longer original AND +24 dB silence gain cap
+        orig_long = np.zeros(int(2.5 * SR), dtype=np.float32)
+        t = np.arange(orig_long.size, dtype=np.float64) / float(SR)
+        orig_long[:] = (0.0005 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)  # quiet -> tests +24 dB cap
+        stereo_bytes = render_keysound_wav(chart, original_waveform=orig_long, sample_rate=SR, mix="stereo_ab")
+        with std_wave.open(io.BytesIO(stereo_bytes), "rb") as wf:
+            assert wf.getnchannels() == 2
+            assert wf.getsampwidth() == 2
+            assert wf.getframerate() == SR
+            assert wf.getnframes() == orig_long.size  # zero truncation!
+            pcm_st = np.frombuffer(wf.readframes(wf.getnframes()), dtype=np.int16).reshape(-1, 2).astype(np.float32) / 32767.0
+            assert float(np.max(np.abs(pcm_st))) <= 0.99
+            # +24 dB cap (15.85x) on 0.0005 sine -> peak must stay <= 0.01 (not boosted to -14 dBFS!)
+            assert float(np.max(np.abs(pcm_st[:, 0]))) < 0.012
+
+        # 4) File export & error validation
+        out_wav = render_keysound_to_file(chart, tmp_path / "sub" / "audition.wav", sample_rate=SR)
+        assert out_wav.is_file()
+        assert out_wav.read_bytes() == wav_bytes_1
+
+        with pytest.raises(ValueError):
+            render_keysound_wav(chart, mix="invalid_mode")  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            render_keysound_wav(chart, original_waveform=None, mix="stereo_ab")
+
