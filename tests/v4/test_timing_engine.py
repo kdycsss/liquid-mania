@@ -382,3 +382,129 @@ def test_beatgrid_num_bars_bounds_hash_and_vectorized_speed() -> None:
     assert multi.bar_index(empty).shape == (0,)
     assert multi.beat_in_bar(empty).shape == (0,)
     assert multi.meter_at(empty).shape == (0,)
+
+
+# ---------------------------------------------------------------------------
+# Group 2A: Sample-Rate-Invariant 4-Band Parseval Flux (Phase 2)
+# ---------------------------------------------------------------------------
+
+
+def _make_click_train(
+    bpm: float,
+    offset_ms: float,
+    duration_sec: float,
+    sr: int = 48000,
+    *,
+    hann_click_ms: float = 0.0,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Generate a synthetic click train and return (waveform, true_beat_times_ms)."""
+    n_samples = int(round(duration_sec * sr))
+    wav = np.zeros(n_samples, dtype=np.float32)
+    bl_ms = 60000.0 / bpm
+    beats: list[float] = []
+    t_ms = offset_ms
+    click_len = max(1, int(round(hann_click_ms / 1000.0 * sr))) if hann_click_ms > 0.0 else 1
+    click_env = np.hanning(click_len).astype(np.float32) if click_len > 1 else np.array([1.0], dtype=np.float32)
+    if click_len > 1:
+        # Modulate Hann envelope with broadband burst so all 4 bands fire cleanly
+        rng = np.random.default_rng(12345)
+        click_kernel = click_env * rng.standard_normal(click_len).astype(np.float32)
+        click_kernel /= max(float(np.max(np.abs(click_kernel))), 1e-6)
+    else:
+        click_kernel = click_env
+
+    while t_ms < duration_sec * 1000.0 - 50.0:
+        if t_ms >= 0.0:
+            idx = int(round(t_ms / 1000.0 * sr))
+            end = min(n_samples, idx + click_kernel.size)
+            if idx < end:
+                wav[idx:end] += click_kernel[: end - idx]
+                beats.append(t_ms)
+        t_ms += bl_ms
+    return wav, np.asarray(beats, dtype=np.float64)
+
+
+def test_flux_parseval_invariance_across_sr_and_fft_size() -> None:
+    from liquid_mania.v4.timing.flux import (
+        FLUX_BANDS_HZ,
+        compute_4band_log_features_from_power,
+    )
+
+    assert FLUX_BANDS_HZ == (
+        (30.0, 160.0),
+        (160.0, 600.0),
+        (600.0, 2500.0),
+        (2500.0, 16000.0),
+    )
+
+    # Empty input T == 0 -> ((0, 4), (0, 4))
+    empty_e, empty_f = compute_4band_log_features_from_power(
+        np.zeros((0, 513), dtype=np.float32),
+        np.fft.rfftfreq(1024, d=1.0 / 48000.0),
+    )
+    assert empty_e.shape == (0, 4) and empty_e.dtype == np.float32
+    assert empty_f.shape == (0, 4) and empty_f.dtype == np.float32
+
+    # Steady 4-tone sum (1 tone centered in each band) must give nearly identical
+    # band_log_energy across sr in {48k, 44.1k, 22.05k} AND win=1024 vs n_fft=2048.
+    tones_hz = (90.0, 350.0, 1200.0, 5000.0)
+    energies: list[np.ndarray] = []
+    for sr, win in ((48000, 1024), (48000, 2048), (44100, 1024), (22050, 1024)):
+        t = np.arange(win, dtype=np.float64) / float(sr)
+        sig = sum(0.25 * np.sin(2.0 * np.pi * f * t) for f in tones_hz)
+        hann = np.hanning(win)
+        spec = np.fft.rfft(sig * hann)
+        power = ((spec.real ** 2 + spec.imag ** 2) / (np.sum(hann) ** 2))[None, :]
+        freqs = np.fft.rfftfreq(win, d=1.0 / float(sr))
+        log_e, flux = compute_4band_log_features_from_power(power, freqs)
+        assert log_e.shape == (1, 4)
+        assert np.all(flux == 0.0)
+        energies.append(log_e[0])
+
+    ref = energies[0]
+    for est in energies[1:]:
+        np.testing.assert_allclose(est, ref, rtol=0.05, atol=0.05)
+
+
+def test_flux_chunk_carry_matches_single_pass() -> None:
+    from liquid_mania.v4.timing.flux import compute_4band_log_features_from_power
+
+    rng = np.random.default_rng(7)
+    power = rng.uniform(0.0, 0.02, size=(40, 513)).astype(np.float32)
+    freqs = np.fft.rfftfreq(1024, d=1.0 / 48000.0)
+    full_e, full_f = compute_4band_log_features_from_power(power, freqs)
+
+    e1, f1 = compute_4band_log_features_from_power(power[:17], freqs)
+    e2, f2 = compute_4band_log_features_from_power(power[17:], freqs, prev_log_energy=e1[-1])
+    np.testing.assert_allclose(np.vstack([e1, e2]), full_e, atol=1e-6)
+    np.testing.assert_allclose(np.vstack([f1, f2]), full_f, atol=1e-6)
+
+
+def test_flux_click_train_alignment_macro_rms_and_pure_sine_rejection() -> None:
+    from liquid_mania.v4.timing.flux import extract_timing_features
+
+    # Multi-sub-hop click trains (1-sample impulses at varied sub-hop offsets)
+    errors_ms: list[float] = []
+    for offset_ms in (120.0, 121.25, 122.5, 123.75):
+        wav, true_beats = _make_click_train(bpm=150.0, offset_ms=offset_ms, duration_sec=12.0, sr=48000)
+        feats = extract_timing_features(wav, sample_rate=48000)
+        assert feats.times_ms.ndim == 1 and feats.times_ms.size > 0
+        assert feats.macro_rms_db.shape == feats.times_ms.shape
+        # Clean synthetic clicks must keep macro_rms_db > -30 dB between clicks
+        interior = (feats.times_ms >= 1000.0) & (feats.times_ms <= 11000.0)
+        assert np.all(feats.macro_rms_db[interior] > -30.0)
+
+        # Match each interior true beat to nearest detected onset peak
+        for tb in true_beats[2:-2]:
+            d = float(np.min(np.abs(feats.peak_times_ms - tb)))
+            errors_ms.append(d)
+
+    assert float(np.mean(errors_ms)) < 1.0
+    assert float(np.max(errors_ms)) < 1.5
+
+    # Pure 440 Hz steady sine drone must yield < 4 onset peaks (blocked by 0.05 floor)
+    sr = 48000
+    t = np.arange(sr * 10, dtype=np.float64) / sr
+    sine = (0.5 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+    sine_feats = extract_timing_features(sine, sample_rate=sr)
+    assert sine_feats.peak_times_ms.size < 4
