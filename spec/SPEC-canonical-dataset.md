@@ -48,7 +48,7 @@ Why this exists: v3 baked lossy `100Hz / hop=240 / n_fft=1024` STFT tensors dire
      | :--- | :--- | :--- |
      | `canonical/` (Parquet + optional `extra_blobs/` + `_tmp/`) | `~0.23 GB` measured (`< 2.0 GB` budget) | Persistent local reference store (`extra_blobs/` created only if surviving exports audio is absent from `lazer`; `mma_batch` `<= 1,000` charts/batch, cleaned in `try/finally`) |
      | `tmp/` (`uv-cache`, `pytest`, `studio <= 4 GB`) + `cache/` (`torch`, `critic_salience ~2 GB`) + `checkpoints/` + `v3_baselines/` | `~6.0 – 8.0 GB` | Shared workspace overhead across Waves 1–4 |
-     | `webdataset/` (deduplicated canonical-rate mix @ `112 kbps` stereo Opus) | `~13.0 – 17.5 GB` | Single upload to Drive powers BOTH `D0` training AND Colab stereo `D1` Demucs |
+     | `webdataset/` (deduplicated canonical-rate mix @ `112 kbps` stereo Opus) | `21.87 GB` measured (`44` shards, `9,478` songs) | Single upload to Drive powers BOTH `D0` training AND Colab stereo `D1` Demucs |
      | `webdataset_demucs_2k/` (`2,000 train + ~500 val` RC @ `64 kbps` mono 4-stem) | `0 GB` local (`~13–14 GB` on Colab/Drive) | Recommended on Colab GPU via `--audio-mode webdataset`; local optional only after pruning `webdataset/` |
      | **Peak Concurrent Local Footprint on `E:` (Colab Demucs workflow)** | **`~21 – 27.5 GB`** | Safely inside `39.3 GB` free (`>= 11.8 GB` headroom); zero local 5h Demucs burn; `FLAC` archival cut (YAGNI) |
 
@@ -411,7 +411,7 @@ C:\Users\DDyc\.gemini\antigravity\scratch\liquid-mania\.venv\Scripts\python.exe 
   --canonical-dir E:\liquid_mania_v4\canonical `
   --lazer-dir F:\osufile `
   --out-dir E:\liquid_mania_v4\webdataset `
-  --bitrate 112k --max-shard-mb 512
+  --bitrate 112k --max-shard-mb 512 --workers 16
 
 # 3b. Phase-1 Ablation-2 Demucs 4-stem shards (recommended on Colab GPU from stereo webdataset/ via --audio-mode webdataset;
 #     local Windows optional via --audio-mode local_ref --lazer-dir F:\osufile; add --allow-full-corpus only if D1 wins Ablation 2!)

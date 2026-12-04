@@ -6,7 +6,7 @@ No drift detected (all code/test defects remediated and empirically calibrated W
 
 ## SPEC-canonical-dataset.md
 
-- **[Operational Artifact Pending]** Phase-4 cloud WebDataset output `E:\liquid_mania_v4\webdataset\` has not yet been materialized on disk (`pack_webdataset.py` is implemented and unit-tested; full `~13–17.5 GB` `--mode mix` export deferred until ready to upload to Colab / Google Drive).
+No drift detected (all code/test defects remediated, calibrated changes synced into `spec/SPEC-canonical-dataset.md`, and real `E:\liquid_mania_v4\webdataset\` materialized: `44` shards, `9,478` songs, `21.87 GB`, `0.000 ms` lag).
 
 ## SPEC-eval-and-grpo.md
 
