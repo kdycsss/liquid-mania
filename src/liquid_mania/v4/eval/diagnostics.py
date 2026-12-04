@@ -91,7 +91,8 @@ def _extract_valid_notes(
         )
 
     s = s[keep]
-    e = np.maximum(e[keep], s)
+    e_k = e[keep]
+    e = np.where(np.isfinite(e_k), np.maximum(e_k, s), s)
     l = l[keep]
     is_ln = is_ln[keep]
     hs = hs[keep]

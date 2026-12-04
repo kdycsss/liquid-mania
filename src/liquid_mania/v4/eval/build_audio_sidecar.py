@@ -56,13 +56,15 @@ def audio_sidecar_pa_schema() -> pa.Schema:
 def _init_worker(
     audio_mode: Literal["local_ref", "webdataset"],
     canonical_dir_str: str | None,
+    temp_root_str: str | None,
     lazer_dir_str: str | None,
     webdataset_dir_str: str | None,
     cache_dir_str: str | None,
 ) -> None:
     global _WORKER_LOADER, _WORKER_CACHE
     cdir = Path(canonical_dir_str) if canonical_dir_str else None
-    configure_off_c_temp(cdir)
+    troot = Path(temp_root_str) if temp_root_str else cdir
+    configure_off_c_temp(troot)
     _WORKER_LOADER = AudioLoader(
         mode=audio_mode,
         canonical_dir=cdir,
@@ -167,6 +169,7 @@ def build_audio_sidecar(
             initargs=(
                 audio_mode,
                 str(cdir) if audio_mode == "local_ref" else None,
+                str(cdir),
                 str(lazer_dir) if lazer_dir is not None else None,
                 str(webdataset_dir) if webdataset_dir is not None else None,
                 str(salience_cache_dir) if salience_cache_dir is not None else None,

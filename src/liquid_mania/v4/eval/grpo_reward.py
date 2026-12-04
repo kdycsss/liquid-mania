@@ -115,7 +115,10 @@ def compute_grpo_reward(
     else:
         r_diff = float(math.exp(-abs(float(diag.sunny_sr) - target_sr) / 0.65))
 
-    r_craft_c = float(np.clip(float(r_craft), 0.0, 1.0))
+    r_craft_f = float(r_craft)
+    if not math.isfinite(r_craft_f):
+        raise ValueError(f"compute_grpo_reward received non-finite r_craft={r_craft!r}")
+    r_craft_c = float(np.clip(r_craft_f, 0.0, 1.0))
     veto_flags = compute_hard_vetoes(diag, chart, calibration, has_active_audio=has_active_audio)
     p_floor = float(sum(veto_flags.values()))
     r_env = float(min_soft(r_craft_c, r_diff) - p_floor)

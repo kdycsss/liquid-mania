@@ -408,6 +408,11 @@ def load_corpus_metadata(
         ):
             continue
         pr_info = audio_sc_map.get(cid_s)
+        if require_audio_sidecar and pr_info is None:
+            raise RuntimeError(
+                f"Chart {cid_s!r} (split={sp_s!r}) is missing from {audio_sidecar_path}. "
+                "Re-run `python -m liquid_mania.v4.eval.build_audio_sidecar` covering all required splits."
+            )
         rows.append(
             CorpusChartMetaRow(
                 chart_id=cid_s,

@@ -246,8 +246,10 @@ def extract_shared_100hz_features(
 
     fb_24 = _build_semitone_filterbank_cached(sr, _NFFT_SPEC, 24)
     mel_fb = _build_slaney_mel_filterbank_cached(sr, _NFFT_SPEC, 64, 30.0, 18000.0)
-    hi_weights = fb_24[:, 12:24].sum(axis=1, dtype=np.float64)
-    hi_weighted_freqs = hi_weights * freqs_spec
+    hi_weights_full = fb_24[:, 12:24].sum(axis=1, dtype=np.float32)
+    hi_nz = np.flatnonzero(hi_weights_full > 0.0)
+    hi_weights = hi_weights_full[hi_nz].astype(np.float32, copy=True)
+    hi_weighted_freqs = (hi_weights.astype(np.float64) * freqs_spec[hi_nz]).astype(np.float32)
 
     mel_64 = np.empty((n_frames, 64), dtype=np.float32)
     chroma_24 = np.empty((n_frames, 24), dtype=np.float32)
@@ -324,9 +326,11 @@ def extract_shared_100hz_features(
         chroma_norm = np.maximum(np.linalg.norm(chroma_log, axis=1, keepdims=True), 1e-6)
         chroma_24[start_f:end_f] = (chroma_log / chroma_norm).astype(np.float32)
 
-        # FFT-bin power-weighted C4-B6 centroid (65.0 Hz floor when high-register power < 1e-8)
-        den = power_hi @ hi_weights
-        num = power_hi @ hi_weighted_freqs
+        # FFT-bin power-weighted C4-B6 centroid over non-zero support (~340 bins in float32, zero full-matrix upcast!)
+        p_hi_nz = power_hi[:, hi_nz]
+        den = p_hi_nz @ hi_weights
+        num = p_hi_nz @ hi_weighted_freqs
+        del power_hi
         pitch = np.where(den < 1e-8, 65.0, num / np.maximum(den, 1e-12))
         melody_pitch_hz[start_f:end_f] = pitch.astype(np.float32)
 

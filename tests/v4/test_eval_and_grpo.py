@@ -1054,14 +1054,69 @@ class TestCraftCriticAndCorruptions:
             diff_bar = np.diff(bar_ids) != 0
             assert np.all(diff_bar[diff_ssm]), f"SSM transition off barline for family={fam}"
 
-        # Verify #1 time_shift covers both note-only and joint (chart + beat_grid) shift
+            if fam == "wrong_song":
+                # Critical #2 regression: frame 0 flux/salience & bar 0..3 SSM boundary invariants must match real songs!
+                assert np.all(out.salience.band_flux[0, :] == 0.0)
+                assert float(out.salience.salience[0]) == 0.0
+                assert float(out.audio_ssm.adjacent_bar_sim[0]) == 0.0
+                assert float(out.audio_ssm.novelty[0]) == 0.0
+                assert np.all(out.audio_ssm.matched_prior_sim[: min(4, out.audio_ssm.matched_prior_sim.size)] == 0.0)
+
+        # Verify #1 time_shift covers both note-only and joint (chart + beat_grid) shift without t_bar0 +/-1 bar wrap!
         seen_joint = set()
         for seed in range(20):
             o = corrupt_chart("time_shift", chart_a, sal_a, ssm_a, rng=np.random.default_rng(seed))
             seen_joint.add(bool(o.meta.get("joint_shift")))
             if o.meta.get("joint_shift"):
-                assert o.ssm_beat_grid == o.chart.beat_grid
+                assert o.ssm_beat_grid == chart_a.beat_grid
+                assert abs(o.ssm_crop_offset_ms - (-float(o.meta["delta_ms"]))) < 1e-9
         assert seen_joint == {True, False}
+
+        # Critical #1 regression: shifting t_0=0.0 by +20 ms and t_0=15.0 by -20 ms keeps exact bar index k (no +/-1 wrap!)
+        for t0_base, delta_ms in ((0.0, 20.0), (15.0, -20.0)):
+            g_base = BeatGrid.from_red_lines([RedLine(time_ms=t0_base, bpm=150.0, meter=4)])
+            g_shift = g_base.shift_offset(delta_ms)
+            c_shift = make_eval_chart([(500.0, 500.0, 0, False, 0, 80)], g_shift)
+            f_base = build_critic_frame_features(make_eval_chart([(500.0, 500.0, 0, False, 0, 80)], g_base), sal_a, ssm_a)
+            f_shift = build_critic_frame_features(
+                c_shift, sal_a, ssm_a, ssm_beat_grid=g_base, ssm_crop_offset_ms=-delta_ms
+            )
+            # Mid-bar frame at 800 ms (bar 0) must stay in bar 0, NOT jump to bar 1!
+            assert np.allclose(f_shift[80, 8:11], f_base[80, 8:11], atol=1e-6)
+            # Mid-bar frame at 2400 ms (bar 1) must stay in bar 1!
+            assert np.allclose(f_shift[240, 8:11], f_base[240, 8:11], atol=1e-6)
+            # Transitions still align strictly with shifted beat_grid barlines!
+            b_ids_shift = g_shift.bar_index(sal_a.times_ms)
+            d_ssm = np.any(np.abs(np.diff(f_shift[:, 8:11], axis=0)) > 1e-6, axis=1)
+            assert np.all((np.diff(b_ids_shift) != 0)[d_ssm])
+
+        # Critical #3 regression: wrist_degen replaces fast rows with exact 2-key chords (increases wrist_degen_ratio)
+        from liquid_mania.v4.eval.diagnostics import compute_offline_diagnostics
+
+        wrist_hits = 0
+        for seed in range(30):
+            o = corrupt_chart("broken_flow", chart_a, sal_a, ssm_a, rng=np.random.default_rng(seed), is_pitch_relevant=False)
+            if o.meta.get("sub_mode") == "wrist_degen":
+                wrist_hits += 1
+                diag_w = compute_offline_diagnostics(o.chart, None, audio_ssm=ssm_a, salience=sal_a)
+                assert diag_w.wrist_degen_ratio > 0.0
+                # All notes stay on original 100 ms grid (zero hardcoded 90 ms off-grid timestamps!)
+                assert np.all(np.abs(np.round(o.chart.start_ms / 100.0) * 100.0 - o.chart.start_ms) < 1e-6)
+        assert wrist_hits >= 1
+
+        # Required #1 regression: chorus_hole on chart with empty midpoint break never returns neg == pos
+        sparse_notes = [(400.0 + k * 200.0, 400.0 + k * 200.0, k % 4, False, 0, 80) for k in range(10)] + [
+            (15000.0 + k * 200.0, 15000.0 + k * 200.0, k % 4, False, 0, 80) for k in range(10)
+        ]
+        c_sparse = make_eval_chart(sparse_notes, grid_a)
+        o_hole = corrupt_chart("chorus_hole", c_sparse, sal_a, ssm_a, rng=np.random.default_rng(5))
+        assert not np.array_equal(o_hole.chart.start_ms, c_sparse.start_ms)
+
+        # Required #2 regression: NaN r_craft raises ValueError in compute_grpo_reward
+        from liquid_mania.v4.eval.grpo_reward import compute_grpo_reward
+
+        with pytest.raises(ValueError):
+            compute_grpo_reward(chart_a, _make_diag(), float("nan"), _sample_calibration())
 
         # Verify #7 condition_mismatch disables dropout slot symmetrically & respects matched cardinality
         seen_slots = set()

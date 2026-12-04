@@ -349,6 +349,11 @@ def run_real_chart_validation_gate(
 
     # Sample up to 80 positives deterministically under --seed for Gates #2 & #3
     valid_val_dedup = [m for m in val_dedup if m.chart_id in val_feats]
+    if len(valid_val_dedup) < int(min_val_positives):
+        raise RuntimeError(
+            f"Only {len(valid_val_dedup)} valid deduplicated val RC charts after BeatGrid/event load "
+            f"(required >= {min_val_positives})"
+        )
     n_sample = min(len(valid_val_dedup), max(80, int(min_val_positives)) if len(valid_val_dedup) >= 80 else len(valid_val_dedup))
     if len(valid_val_dedup) > n_sample:
         sample_idx = rng.choice(len(valid_val_dedup), size=n_sample, replace=False)
@@ -417,6 +422,11 @@ def run_real_chart_validation_gate(
         manifest_dir = Path(v3_manifest).resolve().parent
         for entry in v3_entries_raw:
             p_cid = str(entry["paired_human_chart_id"])
+            if p_cid not in val_charts:
+                raise ValueError(
+                    f"v3_manifest entry {entry.get('id')!r} references paired_human_chart_id={p_cid!r} "
+                    "which has no valid BeatGrid/events in split=='val'!"
+                )
             h_meta = val_meta_by_id[p_cid]
             h_base = val_charts[p_cid]
             sal_h, ssm_h = val_feats.get(p_cid) or cache.get_or_compute(h_meta.audio_sha256, h_base.beat_grid, loader)
@@ -528,13 +538,16 @@ def run_real_chart_validation_gate(
             style_tags=chart.style_tags,
             has_nontrivial_hitsounds=chart.has_nontrivial_hitsounds,
         )
+        # Reuse cached audio_ssm on chart.beat_grid shifted by -delta so bar transitions
+        # align strictly with neg_chart.beat_grid without BeatGrid t_bar0 +/-1 bar-index wrap!
         r_neg = _score_critic_with_dan_mapping(
             critic,
             neg_chart,
             sal,
             ssm,
             calibration,
-            ssm_beat_grid=neg_chart.beat_grid,  # Strictly aligned with shifted beat_grid!
+            ssm_beat_grid=chart.beat_grid,
+            ssm_crop_offset_ms=-delta,
         )
         win = 1 if r_pos > r_neg else 0
         ood_wins.append(win)
