@@ -1,16 +1,16 @@
 # CraftCriticV4 training & architecture configuration (Wave 2: eval-and-grpo)
 seed: 42
 internal_val_frac: 0.05
-val_every: 1000
+val_every: 500
 val_max_charts: 200
 eval_seed: 42
 
-# Architecture (~2.89M params, lean 23-ch + 16-dim global align, 50Hz backbone RF = 7.6 s)
+# Architecture (~2.89M params, lean 23-ch + 28-dim global align, 50Hz backbone RF = 7.6 s)
 d_model: 256
 d_ff: 768
 cond_dim: 128
 dilations: [1, 2, 4, 8, 16, 32]
-dropout: 0.05
+dropout: 0.08
 grad_checkpoint: true
 
 # Optimization (8 matched pos/neg pairs per step = 16 sequences, < 3.5 GB VRAM)
@@ -19,9 +19,9 @@ amp_dtype: "bf16"
 length_bucket: true
 lr: 3.0e-4
 min_lr: 1.0e-5
-weight_decay: 0.015
+weight_decay: 0.02
 warmup_steps: 500
-total_steps: 15000
+total_steps: 12000
 grad_clip: 1.0
 
 # Label-smoothed BCE + pairwise probability margin loss

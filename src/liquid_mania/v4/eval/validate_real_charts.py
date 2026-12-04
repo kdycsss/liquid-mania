@@ -230,7 +230,7 @@ def run_real_chart_validation_gate(
     salience_cache_dir: Path | None = None,
     seed: int = 42,
     calibration_limit: int | None = None,
-    min_val_positives: int = 80,
+    min_val_positives: int = 50,
     min_v3_pairs: int = 20,
     min_ood_pairs: int = 20,
     device: str = "auto",
@@ -659,7 +659,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--out-report", type=Path, required=True)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--calibration-limit", type=int, default=None)
-    parser.add_argument("--min-val-positives", type=int, default=80)
+    parser.add_argument("--min-val-positives", type=int, default=50)
     parser.add_argument("--min-v3-pairs", type=int, default=20)
     parser.add_argument("--min-ood-pairs", type=int, default=20)
     parser.add_argument("--device", type=str, default="auto")

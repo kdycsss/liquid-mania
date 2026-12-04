@@ -32,8 +32,8 @@ from liquid_mania.v4.timing.interface import BeatGrid
 
 CACHE_VERSION: str = "v4.0"
 
-# Corpus-verified Wave-2 shared RC eligibility predicate (excludes unsubmitted WIPs; includes
-# curated community graveyard packs alongside dan_single/tech_pack/tournament/ranked/loved/approved/qualified).
+# Strict Spec-aligned Wave-2 shared RC eligibility predicate (excludes uncurated graveyard & WIPs;
+# strictly curated dan_single / tech_pack / tournament / ranked / loved / approved / qualified).
 ELIGIBLE_RC_TIERS: frozenset[str] = frozenset(
     {
         "dan_single",
@@ -43,7 +43,6 @@ ELIGIBLE_RC_TIERS: frozenset[str] = frozenset(
         "loved",
         "approved",
         "qualified",
-        "graveyard",
     }
 )
 ELIGIBLE_RC_MODES: frozenset[str] = frozenset({"PURE_RC", "DECO_LN"})
