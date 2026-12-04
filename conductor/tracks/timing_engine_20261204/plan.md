@@ -6,7 +6,7 @@
 
 ---
 
-## Phase 1: Wave-1 Packaging & Pure `BeatGrid` Data Contracts (`interface.py`)
+## Phase 1: Wave-1 Packaging & Pure `BeatGrid` Data Contracts (`interface.py`) [checkpoint: afe767f]
 
 - [x] Task: Update Wave-1 packaging (`pyproject.toml`) and initialize `src/liquid_mania/v4/` namespace `4c8c712`
   - [x] Edit `pyproject.toml` to add `scipy>=1.11` and `pyarrow>=15.0` and remove `addopts = "--basetemp=.pytest_tmp"`
@@ -16,7 +16,7 @@
   - [x] Red: Write failing Group-1 `BeatGrid` & dataclass contract tests in `tests/v4/test_timing_engine.py` (bijection `atol=1e-9 ms`, `-1e-17` IEEE-754 edge, positive `t_0 > bar_len`, single/multi negative redlines, pure `shift_offset` & `NaN`/`Inf` validation, `scale_tempo` ULP invariance, `1143 ms @ 210 BPM` overhang `nextafter` clamp & `bar_bounds_ms(0)[1] == 1143.0`, `from_timing_points` `tp_order` + dataclass + `bl >= 30.0` filter, `num_bars` non-finite guard, uniform `meter_at`, odd meters, `L=42,000` `< 1 ms` parity, `base_beat_grid_hash`, `TimingResult.__post_init__`)
   - [x] Green: Implement `src/liquid_mania/v4/timing/interface.py` so all Group-1 tests pass
   - [x] Refactor & check coverage (`>80%`), commit code + attach Git Note + record commit SHA
-- [~] Task: Phase Verification & Checkpoint (Refer to workflow.md)
+- [x] Task: Phase Verification & Checkpoint (Refer to workflow.md)
 
 ---
 
