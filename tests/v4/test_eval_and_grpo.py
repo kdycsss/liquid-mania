@@ -943,3 +943,407 @@ class TestKeysoundRender:
         with pytest.raises(ValueError):
             render_keysound_wav(chart, original_waveform=None, mix="stereo_ab")
 
+
+# ---------------------------------------------------------------------------
+# Group 5: 8 Corruption Families & Self-Contained CraftCriticV4 (critic.py)
+# ---------------------------------------------------------------------------
+
+
+def _assert_collision_free_chart(chart) -> None:
+    assert chart.start_ms.size > 0
+    assert np.all(chart.start_ms >= 0.0)
+    assert np.all(chart.end_ms >= chart.start_ms)
+    last_end_by_lane: dict[int, float] = {}
+    last_start_by_lane: dict[int, float] = {}
+    for s, e, ln, is_ln in zip(chart.start_ms, chart.end_ms, chart.lane, chart.is_ln):
+        li = int(ln)
+        if li in last_start_by_lane:
+            assert float(s) - last_start_by_lane[li] > 2.0 - 1e-6
+            assert float(s) >= last_end_by_lane[li]
+        last_start_by_lane[li] = float(s)
+        last_end_by_lane[li] = float(e) if bool(is_ln) else float(s)
+
+
+class TestCraftCriticAndCorruptions:
+    def test_all_8_corruption_families_invariants_and_ssm_alignment(self) -> None:
+        from liquid_mania.v4.audio_ssm import compute_audio_ssm, extract_shared_100hz_features
+        from liquid_mania.v4.eval.audio_salience import compute_audio_salience
+        from liquid_mania.v4.eval.critic import (
+            CORRUPTION_FAMILIES,
+            build_critic_frame_features,
+            corrupt_chart,
+        )
+
+        # Build Song A (12 bars @ 150 BPM = 19.2 s) & shorter Song B (5 bars @ 135 BPM = 8.9 s) to test tiling!
+        wav_a, grid_a, _, _ = synth_verse_drop_track(bpm=150.0, n_verse_bars=4, n_drop_bars=4, n_reprise_bars=4)
+        spec_a = extract_shared_100hz_features(wav_a, sample_rate=SR)
+        sal_a = compute_audio_salience(None, sample_rate=SR, spectral=spec_a)
+        ssm_a = compute_audio_ssm(None, grid_a, sample_rate=SR, spectral=spec_a)
+
+        wav_b = np.concatenate(
+            [synth_bar_pattern(4.0 * 60.0 / 135.0, sr=SR, base_freq=170.0 + 25.0 * i, noise_seed=50 + i) for i in range(5)]
+        ).astype(np.float32)
+        grid_b = BeatGrid.from_red_lines([RedLine(time_ms=0.0, bpm=135.0, meter=4)])
+        spec_b = extract_shared_100hz_features(wav_b, sample_rate=SR)
+        sal_b = compute_audio_salience(None, sample_rate=SR, spectral=spec_b)
+        ssm_b = compute_audio_ssm(None, grid_b, sample_rate=SR, spectral=spec_b)
+
+        # Populate a rich collision-free 4K chart across Song A (16th notes on bars 0..11)
+        notes_a = []
+        for b in range(12):
+            for k in range(16):
+                t = b * 1600.0 + k * 100.0
+                lane_k = (b + k) % 4
+                if b == 2 and k == 0:
+                    notes_a.append((t, t + 350.0, lane_k, True, 0, 80))
+                else:
+                    # Keep LN on bar 2 lane 2 (3200..3550 ms) collision-free
+                    if b == 2 and lane_k == 2 and t <= 3550.0:
+                        continue
+                    notes_a.append((t, t, lane_k, False, 0, 80))
+        chart_a = make_eval_chart(
+            notes_a,
+            grid_a,
+            rc_ln_mode="deco_ln_only",
+            target_sunny_sr=6.5,
+            style_tags=("tech", "jumpstream"),
+        )
+        tag_freqs = {"tech": 100, "stream": 80, "jumpstream": 90, "chordjack": 40, "stamina": 60, "minijack": 30, "broken": 20, "polystream": 25, "pitch_relevant": 15}
+        wrong_pool = [
+            {
+                "cluster_id": "cluster_B",
+                "salience": sal_b,
+                "audio_ssm": ssm_b,
+                "beat_grid": grid_b,
+            }
+        ]
+
+        assert len(CORRUPTION_FAMILIES) == 8
+        for fam in CORRUPTION_FAMILIES:
+            rng = np.random.default_rng(100 + CORRUPTION_FAMILIES.index(fam))
+            out = corrupt_chart(
+                fam,
+                chart_a,
+                sal_a,
+                ssm_a,
+                rng=rng,
+                cluster_id="cluster_A",
+                is_pitch_relevant=False,
+                pr_corr=0.02,
+                source_tier="ranked",
+                tag_frequencies=tag_freqs,
+                wrong_song_pool=wrong_pool,
+            )
+            _assert_collision_free_chart(out.chart)
+            assert out.salience.times_ms.size == sal_a.times_ms.size
+
+            # Verify bar_broadcast_ssm transitions align strictly with neg chart.beat_grid!
+            feat_neg = build_critic_frame_features(
+                out.chart,
+                out.salience,
+                out.audio_ssm,
+                ssm_beat_grid=out.ssm_beat_grid,
+                ssm_crop_offset_ms=out.ssm_crop_offset_ms,
+            )
+            assert feat_neg.shape == (sal_a.times_ms.size, 24)
+            assert np.all(np.isfinite(feat_neg))
+            ssm_ch = feat_neg[:, 8:11]
+            # Check transitions only occur at out.chart.beat_grid bar boundaries
+            bar_ids = out.chart.beat_grid.bar_index(out.salience.times_ms)
+            diff_ssm = np.any(np.abs(np.diff(ssm_ch, axis=0)) > 1e-6, axis=1)
+            diff_bar = np.diff(bar_ids) != 0
+            assert np.all(diff_bar[diff_ssm]), f"SSM transition off barline for family={fam}"
+
+        # Verify #1 time_shift covers both note-only and joint (chart + beat_grid) shift
+        seen_joint = set()
+        for seed in range(20):
+            o = corrupt_chart("time_shift", chart_a, sal_a, ssm_a, rng=np.random.default_rng(seed))
+            seen_joint.add(bool(o.meta.get("joint_shift")))
+            if o.meta.get("joint_shift"):
+                assert o.ssm_beat_grid == o.chart.beat_grid
+        assert seen_joint == {True, False}
+
+        # Verify #7 condition_mismatch disables dropout slot symmetrically & respects matched cardinality
+        seen_slots = set()
+        for seed in range(30):
+            o = corrupt_chart(
+                "condition_mismatch",
+                chart_a,
+                sal_a,
+                ssm_a,
+                rng=np.random.default_rng(seed),
+                pr_corr=0.02,
+                source_tier="ranked",
+                tag_frequencies=tag_freqs,
+            )
+            seen_slots.add(o.disable_dropout_slot)
+            if o.disable_dropout_slot == "diff":
+                assert abs((o.chart.target_sunny_sr or 0.0) - 6.5) >= 2.0 - 1e-6
+            elif o.disable_dropout_slot == "style":
+                assert len(o.chart.style_tags) == len(chart_a.style_tags)
+                assert set(o.chart.style_tags).isdisjoint(set(chart_a.style_tags))
+        assert seen_slots == {"diff", "style"}
+
+        # Verify #4 broken_flow PR inversion is NEVER chosen when is_pitch_relevant=False
+        for seed in range(25):
+            o = corrupt_chart(
+                "broken_flow",
+                chart_a,
+                sal_a,
+                ssm_a,
+                rng=np.random.default_rng(seed),
+                is_pitch_relevant=False,
+            )
+            assert o.meta.get("sub_mode") != "pr_inversion"
+
+    def test_critic_model_features_hitsound_invariance_bounds_and_checkpoint_roundtrip(self, tmp_path: Path) -> None:
+        import torch
+        import yaml
+
+        from liquid_mania.v4.audio_ssm import compute_audio_ssm, extract_shared_100hz_features
+        from liquid_mania.v4.eval.audio_salience import compute_audio_salience
+        from liquid_mania.v4.eval.critic import (
+            CraftCriticV4,
+            MAX_CRITIC_FRAMES,
+            build_critic_frame_features,
+        )
+
+        # Config YAML exists and has required keys
+        cfg_path = Path("configs/v4/critic_v4.yaml")
+        assert cfg_path.is_file()
+        cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+        assert cfg["batch_size"] == 16
+        assert cfg["salience_cache_dir"] is None
+        assert cfg["label_smoothing"] == 0.05
+        assert cfg["internal_val_frac"] == 0.05
+
+        wav, grid, _, _ = synth_verse_drop_track(bpm=150.0, n_verse_bars=3, n_drop_bars=3, n_reprise_bars=3)
+        spec = extract_shared_100hz_features(wav, sample_rate=SR)
+        sal = compute_audio_salience(None, sample_rate=SR, spectral=spec)
+        ssm = compute_audio_ssm(None, grid, sample_rate=SR, spectral=spec)
+
+        notes_1 = [(b * 1600.0 + k * 200.0, b * 1600.0 + k * 200.0, k % 4, False, 0, 80) for b in range(9) for k in range(8)]
+        # Identical chart with completely different hitsounds & volumes -> MUST yield bit-identical logits!
+        notes_2 = [(b * 1600.0 + k * 200.0, b * 1600.0 + k * 200.0, k % 4, False, 14, 15) for b in range(9) for k in range(8)]
+        c1 = make_eval_chart(notes_1, grid, target_sunny_sr=6.5, style_tags=("tech",))
+        c2 = make_eval_chart(notes_2, grid, target_sunny_sr=6.5, style_tags=("tech",), has_nontrivial_hitsounds=True)
+
+        # Verify pitch_valid & log2_pitch_norm behavior across silence floor
+        f1 = build_critic_frame_features(c1, sal, ssm)
+        assert f1.shape == (sal.times_ms.size, 24)
+        sil_frames = sal.melody_pitch_hz <= 65.5
+        if np.any(sil_frames):
+            assert np.all(f1[sil_frames, 6] == 0.0)
+            assert np.all(f1[sil_frames, 7] == 0.0)
+
+        model = CraftCriticV4(grad_checkpoint=False)
+        model.eval()
+        n_params = sum(p.numel() for p in model.parameters())
+        assert 2_500_000 <= n_params <= 3_300_000, f"Unexpected param count {n_params}"
+
+        s1 = model.score(c1, sal, ssm)
+        s2 = model.score(c2, sal, ssm)
+        assert 0.0 <= s1 <= 1.0
+        assert s1 == s2  # Bit-identical! Zero hitsound/volume leak!
+
+        # Verify T=0 and T>36,100 raise ValueError, while T=36,001 passes
+        with pytest.raises(ValueError):
+            model.forward(
+                torch.zeros((1, 0, 24), dtype=torch.float32),
+                torch.zeros((1, 0), dtype=torch.bool),
+                torch.zeros(1, dtype=torch.long),
+                torch.zeros(1, dtype=torch.long),
+                torch.zeros((1, 1), dtype=torch.long),
+            )
+        with pytest.raises(ValueError):
+            model.forward(
+                torch.zeros((1, MAX_CRITIC_FRAMES + 1, 24), dtype=torch.float32),
+                torch.ones((1, MAX_CRITIC_FRAMES + 1), dtype=torch.bool),
+                torch.zeros(1, dtype=torch.long),
+                torch.zeros(1, dtype=torch.long),
+                torch.zeros((1, 1), dtype=torch.long),
+            )
+        # Validate T=36,001 passes shape validation (run on lightweight mock / small d_model for fast CPU test)
+        tiny = CraftCriticV4(d_model=16, d_ff=32, cond_dim=16, grad_checkpoint=False)
+        tiny.eval()
+        with torch.no_grad():
+            z_36k = tiny.forward(
+                torch.zeros((1, 36001, 24), dtype=torch.float32),
+                torch.ones((1, 36001), dtype=torch.bool),
+                torch.zeros(1, dtype=torch.long),
+                torch.zeros(1, dtype=torch.long),
+                torch.zeros((1, 1), dtype=torch.long),
+            )
+        assert z_36k.shape == (1,)
+        assert torch.isfinite(z_36k).all()
+
+        # Verify unified sunny_sr FiLM + UNK dropout & checkpoint round-trip (weights_only=True!)
+        c_unk = make_eval_chart(notes_1, grid, target_sunny_sr=None, style_tags=())
+        s_unk = model.score(c_unk, sal, ssm)
+        assert 0.0 <= s_unk <= 1.0
+
+        ckpt_path = tmp_path / "craft_critic_v4.pt"
+        model.temperature = 1.37
+        model.save_checkpoint(ckpt_path)
+        loaded = CraftCriticV4.from_checkpoint(ckpt_path, device="cpu", weights_only=True)
+        assert abs(loaded.temperature - 1.37) < 1e-6
+        assert loaded.score(c1, sal, ssm) == model.score(c1, sal, ssm)
+
+        # Verify pad-mask invariance: padding extra tail zeros yields identical logit
+        x1 = torch.from_numpy(f1).unsqueeze(0)
+        m1 = torch.ones((1, f1.shape[0]), dtype=torch.bool)
+        x_pad = torch.cat([x1, torch.full((1, 50, 24), 9.9, dtype=torch.float32)], dim=1)
+        m_pad = torch.cat([m1, torch.zeros((1, 50), dtype=torch.bool)], dim=1)
+        d_id = torch.tensor([19], dtype=torch.long)
+        mo_id = torch.tensor([0], dtype=torch.long)
+        st_id = torch.tensor([[1]], dtype=torch.long)
+        with torch.no_grad():
+            z_a = model.forward(x1, m1, d_id, mo_id, st_id).item()
+            z_b = model.forward(x_pad, m_pad, d_id, mo_id, st_id).item()
+        assert abs(z_a - z_b) < 1e-5
+
+    def test_train_craft_critic_synthetic_smoke_and_missing_audio_sidecar_failfast(self, tmp_path: Path) -> None:
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+        import wave as std_wave
+        import yaml
+
+        from liquid_mania.v4.dataset.schema import (
+            charts_pa_schema,
+            events_pa_schema,
+            sidecar_pa_schema,
+            songs_pa_schema,
+            timing_points_pa_schema,
+        )
+        from liquid_mania.v4.eval.build_audio_sidecar import build_audio_sidecar
+        from liquid_mania.v4.eval.critic import CraftCriticV4, train_craft_critic
+
+        cdir = tmp_path / "canonical"
+        cdir.mkdir(parents=True)
+        blobs = cdir / "extra_blobs"
+        blobs.mkdir(parents=True)
+        cache_dir = tmp_path / "cache"
+
+        # Create 6 synthetic train songs/charts (6 distinct clusters) for internal critic_dev split
+        song_rows = []
+        chart_rows = []
+        sidecar_rows = []
+        tp_rows = []
+        ev_rows = []
+        for idx in range(6):
+            sha = f"{idx:064x}"
+            bpm = 140.0 + idx * 5.0
+            wav_data, _, _, _ = synth_verse_drop_track(bpm=bpm, n_verse_bars=2, n_drop_bars=2, n_reprise_bars=2)
+            wav_path = blobs / f"{sha}.wav"
+            pcm16 = np.clip(np.round(wav_data * 32767.0), -32767, 32767).astype(np.int16)
+            with std_wave.open(str(wav_path), "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(SR)
+                wf.writeframes(pcm16.tobytes())
+            dur = float(wav_data.size) / float(SR)
+            song_rows.append((sha, "extra_blobs", f"extra_blobs/{sha}.wav", dur))
+
+            cid = f"train_chart_{idx:02d}"
+            chart_rows.append(
+                (
+                    cid, sha, f"cl_{idx}", f"fp_{idx}", "train", "dan_single", 4, dur, 110, 90, 0.0,
+                    8.0, 8.0, 0, f"s{idx}.wav", "Normal", False, f"T{idx}", f"T{idx}", "A", "A", "C", "V",
+                    idx + 1, idx + 1, "lazer",
+                )
+            )
+            sidecar_rows.append(
+                (cid, 5.0 + 0.5 * idx, [5.0] * 6, "7th", False, 0.0, 0.0, "PURE_RC", ["tech", "jumpstream"])
+            )
+            tp_rows.append((cid, 0, 0.0, 60000.0 / bpm, 4, 1, 0, 80, True, 0))
+            for k in range(110):
+                t_ms = 200.0 + k * 75.0
+                ev_rows.append((cid, t_ms, t_ms, k % 4, False, 0, 1, 1, 0, 80, None))
+
+        pq.write_table(
+            pa.table(dict(zip(songs_pa_schema().names, zip(*song_rows))), schema=songs_pa_schema()),
+            cdir / "songs.parquet",
+        )
+        pq.write_table(
+            pa.table(dict(zip(charts_pa_schema().names, zip(*chart_rows))), schema=charts_pa_schema()),
+            cdir / "charts.parquet",
+        )
+        pq.write_table(
+            pa.table(dict(zip(sidecar_pa_schema().names, zip(*sidecar_rows))), schema=sidecar_pa_schema()),
+            cdir / "sidecar_v4.parquet",
+        )
+        pq.write_table(
+            pa.table(dict(zip(timing_points_pa_schema().names, zip(*tp_rows))), schema=timing_points_pa_schema()),
+            cdir / "timing_points.parquet",
+        )
+        pq.write_table(
+            pa.table(dict(zip(events_pa_schema().names, zip(*ev_rows))), schema=events_pa_schema()),
+            cdir / "events_train.parquet",
+        )
+
+        tiny_cfg = tmp_path / "tiny_critic.yaml"
+        tiny_cfg.write_text(
+            yaml.safe_dump(
+                {
+                    "seed": 42,
+                    "internal_val_frac": 0.20,
+                    "val_every": 2,
+                    "val_max_charts": 4,
+                    "eval_seed": 42,
+                    "d_model": 16,
+                    "d_ff": 32,
+                    "cond_dim": 16,
+                    "dilations": [1, 2, 4],
+                    "grad_checkpoint": False,
+                    "batch_size": 4,
+                    "amp_dtype": "bf16",
+                    "length_bucket": False,
+                    "lr": 1e-3,
+                    "min_lr": 1e-4,
+                    "weight_decay": 0.01,
+                    "warmup_steps": 1,
+                    "total_steps": 4,
+                    "grad_clip": 1.0,
+                    "label_smoothing": 0.05,
+                    "bce_weight": 0.7,
+                    "margin_weight": 0.3,
+                    "prob_margin": 0.35,
+                    "salience_cache_dir": None,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        # Fail fast if audio_sidecar_v4.parquet is missing!
+        with pytest.raises(FileNotFoundError):
+            train_craft_critic(
+                config_path=tiny_cfg,
+                canonical_dir=cdir,
+                out_ckpt=tmp_path / "fail.pt",
+                audio_mode="local_ref",
+                salience_cache_dir=cache_dir,
+                device_str="cpu",
+            )
+
+        # Build audio_sidecar_v4.parquet then run 4-step train_craft_critic
+        build_audio_sidecar(
+            canonical_dir=cdir,
+            audio_mode="local_ref",
+            splits=("train",),
+            workers=1,
+            salience_cache_dir=cache_dir,
+        )
+        ckpt_out = train_craft_critic(
+            config_path=tiny_cfg,
+            canonical_dir=cdir,
+            out_ckpt=tmp_path / "tiny_critic.pt",
+            audio_mode="local_ref",
+            salience_cache_dir=cache_dir,
+            device_str="cpu",
+            max_steps_override=4,
+        )
+        assert ckpt_out.is_file()
+        loaded = CraftCriticV4.from_checkpoint(ckpt_out, device="cpu", weights_only=True)
+        assert 0.05 <= loaded.temperature <= 15.0
+
+

@@ -1,0 +1,33 @@
+# CraftCriticV4 training & architecture configuration (Wave 2: eval-and-grpo)
+seed: 42
+internal_val_frac: 0.05
+val_every: 1000
+val_max_charts: 200
+eval_seed: 42
+
+# Architecture (~2.88M params, chart RF = 7.6 s + song-wide audio SSM context)
+d_model: 256
+d_ff: 768
+cond_dim: 128
+dilations: [1, 2, 4, 8, 16, 32]
+grad_checkpoint: true
+
+# Optimization (8 matched pos/neg pairs per step = 16 sequences, < 3.5 GB VRAM)
+batch_size: 16
+amp_dtype: "bf16"
+length_bucket: true
+lr: 3.0e-4
+min_lr: 1.0e-5
+weight_decay: 0.01
+warmup_steps: 500
+total_steps: 15000
+grad_clip: 1.0
+
+# Label-smoothed BCE + pairwise probability margin loss
+label_smoothing: 0.05
+bce_weight: 0.7
+margin_weight: 0.3
+prob_margin: 0.35
+
+# Cross-OS portable cache path (pass --salience-cache-dir on CLI)
+salience_cache_dir: null

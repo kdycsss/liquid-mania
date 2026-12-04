@@ -1,0 +1,1968 @@
+"""Self-contained Wave-2 CraftCriticV4 (~2.9M ConvNeXt-ResNet + Dual MIL), 8-family corruptor & train CLI.
+
+Zero Wave-3 (v4.model), ncps, or beat_this imports.
+Hitsound & volume channels are strictly excluded from model inputs (zero Dan/Tech vs Ranked leak).
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections import Counter
+from dataclasses import dataclass, field
+import math
+import os
+from pathlib import Path
+import threading
+import time
+from typing import Any, Literal, Mapping, Sequence
+
+import numpy as np
+from scipy.optimize import minimize_scalar
+from scipy.stats import rankdata
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint as grad_ckpt
+import yaml
+
+from liquid_mania.v4.audio_ssm import AudioSSMResult
+from liquid_mania.v4.dataset.audio_loader import AudioLoader
+from liquid_mania.v4.dataset.schema import STYLE_TAGS
+from liquid_mania.v4.eval._corpus_io import (
+    CorpusChartMetaRow,
+    FeatureCache,
+    configure_off_c_temp,
+    load_beat_grids_for_charts,
+    load_corpus_metadata,
+    load_eval_charts,
+)
+from liquid_mania.v4.eval.diagnostics import compute_pr_corr_from_chart_and_salience
+from liquid_mania.v4.eval.schema import AudioSalience, EvalChart
+from liquid_mania.v4.timing.interface import BeatGrid
+
+CORRUPTION_FAMILIES: tuple[str, ...] = (
+    "time_shift",
+    "chorus_hole",
+    "air_stuffing",
+    "broken_flow",
+    "mechanical_loop",
+    "layer_flip",
+    "condition_mismatch",
+    "wrong_song",
+)
+
+MAX_CRITIC_FRAMES: int = 36_100
+_DIFF_MIN_SR: float = 2.0
+_DIFF_MAX_SR: float = 12.0
+_DIFF_STEP_SR: float = 0.25
+_NUM_DIFF_BINS: int = int(round((_DIFF_MAX_SR - _DIFF_MIN_SR) / _DIFF_STEP_SR)) + 1  # 41
+NUM_DIFF_TOKENS: int = _NUM_DIFF_BINS + 1  # 0 = diff:unk, 1..41 = sunny:<0.25-bin>
+NUM_MODE_TOKENS: int = 2                   # 0 = deco_ln_only, 1 = pure_rice
+STYLE_TO_IDX: dict[str, int] = {tag: idx + 1 for idx, tag in enumerate(STYLE_TAGS)}  # 0 = style:unk
+NUM_STYLE_TOKENS: int = len(STYLE_TAGS) + 1
+
+# Close sibling tags excluded from strongly-absent fallback candidates when raw MMA dicts are absent
+_STYLE_SIBLINGS: dict[str, frozenset[str]] = {
+    "stream": frozenset({"jumpstream", "speed", "stamina"}),
+    "jumpstream": frozenset({"stream", "handstream"}),
+    "handstream": frozenset({"jumpstream", "chordjack"}),
+    "chordjack": frozenset({"handstream", "minijack"}),
+    "speed": frozenset({"stream", "stamina"}),
+    "stamina": frozenset({"stream", "speed"}),
+    "minijack": frozenset({"chordjack", "tech"}),
+    "broken": frozenset({"tech"}),
+    "polystream": frozenset({"tech", "stream"}),
+    "tech": frozenset({"broken", "minijack"}),
+}
+
+_LOG2_C4: float = math.log2(261.63)
+
+
+def compute_roc_auc(y_true: Sequence[int] | np.ndarray, y_score: Sequence[float] | np.ndarray) -> float:
+    """Exact tie-aware Mann-Whitney U ROC-AUC in pure NumPy/SciPy (zero scikit-learn)."""
+    yt = np.asarray(y_true, dtype=np.int64)
+    ys = np.asarray(y_score, dtype=np.float64)
+    pos_mask = yt == 1
+    n_pos = int(np.sum(pos_mask))
+    n_neg = int(yt.size - n_pos)
+    if n_pos == 0 or n_neg == 0:
+        return 0.5
+    ranks = rankdata(ys)
+    u_stat = float(np.sum(ranks[pos_mask])) - 0.5 * float(n_pos * (n_pos + 1))
+    return float(np.clip(u_stat / float(n_pos * n_neg), 0.0, 1.0))
+
+
+def encode_sunny_diff_token(target_sunny_sr: float | None) -> int:
+    """Map target_sunny_sr to unified sunny:<0.25-bin> token id (0 = diff:unk, 1..41 = [2.00..12.00])."""
+    if target_sunny_sr is None or not math.isfinite(float(target_sunny_sr)):
+        return 0
+    clamped = float(np.clip(float(target_sunny_sr), _DIFF_MIN_SR, _DIFF_MAX_SR))
+    q_bin = int(round((clamped - _DIFF_MIN_SR) / _DIFF_STEP_SR))
+    q_bin = max(0, min(_NUM_DIFF_BINS - 1, q_bin))
+    return 1 + q_bin
+
+
+def encode_mode_token(rc_ln_mode: str) -> int:
+    return 1 if rc_ln_mode == "pure_rice" else 0
+
+
+def encode_style_tokens(style_tags: Sequence[str]) -> list[int]:
+    ids = [STYLE_TO_IDX[t] for t in style_tags if t in STYLE_TO_IDX]
+    return ids if ids else [0]
+
+
+def build_critic_frame_features(
+    chart: EvalChart,
+    salience: AudioSalience,
+    audio_ssm: AudioSSMResult,
+    *,
+    ssm_beat_grid: BeatGrid | None = None,
+    ssm_crop_offset_ms: float = 0.0,
+) -> np.ndarray:
+    """Build 100 Hz aligned (T, 24) float32 Critic input [salience_feat(11), chart_feat(13)].
+
+    Hitsound and volume fields are strictly excluded.
+    """
+    times_ms = np.asarray(salience.times_ms, dtype=np.float64)
+    t_len = int(times_ms.size)
+    if t_len == 0 or t_len > MAX_CRITIC_FRAMES:
+        raise ValueError(f"CraftCriticV4 requires 1 <= T <= {MAX_CRITIC_FRAMES}, got T={t_len}")
+
+    out = np.zeros((t_len, 24), dtype=np.float32)
+
+    # --- salience_feat (0..10) ---
+    out[:, 0:4] = np.asarray(salience.band_flux, dtype=np.float32)
+    out[:, 4] = np.asarray(salience.salience, dtype=np.float32)
+    out[:, 5] = np.asarray(salience.active_mask, dtype=np.float32)
+
+    hz = np.asarray(salience.melody_pitch_hz, dtype=np.float64)
+    valid_p = hz > 65.5
+    safe_hz = np.where(valid_p, hz, 261.63)
+    log2_p = np.clip((np.log2(safe_hz) - _LOG2_C4) / 3.0, 0.0, 1.0)
+    out[:, 6] = np.where(valid_p, log2_p, 0.0).astype(np.float32)
+    out[:, 7] = valid_p.astype(np.float32)
+
+    n_bars = int(audio_ssm.adjacent_bar_sim.size)
+    if n_bars > 0:
+        grid_ssm = ssm_beat_grid if ssm_beat_grid is not None else chart.beat_grid
+        bar_idx = np.clip(grid_ssm.bar_index(times_ms + float(ssm_crop_offset_ms)), 0, n_bars - 1)
+        out[:, 8] = np.asarray(audio_ssm.adjacent_bar_sim, dtype=np.float32)[bar_idx]
+        out[:, 9] = np.asarray(audio_ssm.matched_prior_sim, dtype=np.float32)[bar_idx]
+        out[:, 10] = np.asarray(audio_ssm.novelty, dtype=np.float32)[bar_idx]
+
+    # --- chart_feat (11..23): strictly hitsound/volume free! ---
+    starts = np.asarray(chart.start_ms, dtype=np.float64)
+    ends = np.asarray(chart.end_ms, dtype=np.float64)
+    lanes = np.asarray(chart.lane, dtype=np.int64)
+    is_ln = np.asarray(chart.is_ln, dtype=bool)
+    dt_ms = float(times_ms[1] - times_ms[0]) if t_len > 1 else 10.0
+    inv_dt = 1.0 / max(dt_ms, 1e-6)
+    t0_ms = float(times_ms[0])
+
+    valid_notes = np.isfinite(starts) & (starts >= 0.0)
+    if np.any(valid_notes):
+        s_v = starts[valid_notes]
+        e_v = np.maximum(ends[valid_notes], s_v)
+        l_v = lanes[valid_notes] & 0x3
+        ln_v = is_ln[valid_notes]
+
+        # Linear sub-frame splatting for lane_onset_4 (channels 11..14)
+        f_pos = (s_v - t0_ms) * inv_dt
+        i0 = np.floor(f_pos).astype(np.int64)
+        frac = (f_pos - i0).astype(np.float32)
+        in0 = (i0 >= 0) & (i0 < t_len)
+        if np.any(in0):
+            np.add.at(out[:, 11:15], (i0[in0], l_v[in0]), 1.0 - frac[in0])
+        i1 = i0 + 1
+        in1 = (i1 >= 0) & (i1 < t_len)
+        if np.any(in1):
+            np.add.at(out[:, 11:15], (i1[in1], l_v[in1]), frac[in1])
+        np.clip(out[:, 11:15], 0.0, 1.0, out=out[:, 11:15])
+
+        # lane_hold_4 (channels 15..18) via fast difference array per lane
+        if np.any(ln_v):
+            ln_s = s_v[ln_v]
+            ln_e = e_v[ln_v]
+            ln_l = l_v[ln_v]
+            h_diff = np.zeros((t_len + 1, 4), dtype=np.int32)
+            a_idx = np.clip(np.ceil((ln_s - t0_ms) * inv_dt).astype(np.int64), 0, t_len)
+            b_idx = np.clip(np.floor((ln_e - t0_ms) * inv_dt).astype(np.int64) + 1, 0, t_len)
+            valid_span = b_idx > a_idx
+            if np.any(valid_span):
+                np.add.at(h_diff, (a_idx[valid_span], ln_l[valid_span]), 1)
+                np.add.at(h_diff, (b_idx[valid_span], ln_l[valid_span]), -1)
+                out[:, 15:19] = (np.cumsum(h_diff[:-1], axis=0) > 0).astype(np.float32)
+
+    # row_chord_size / 4 (channel 19)
+    out[:, 19] = out[:, 11:15].sum(axis=-1) * 0.25
+
+    # beat_phase_sin_cos over periods P in {0.5, 1.0} beats (channels 20..23)
+    beats = chart.beat_grid.ms_to_beat(times_ms)
+    ang_half = (2.0 * math.pi / 0.5) * beats
+    ang_full = (2.0 * math.pi / 1.0) * beats
+    out[:, 20] = np.sin(ang_half).astype(np.float32)
+    out[:, 21] = np.cos(ang_half).astype(np.float32)
+    out[:, 22] = np.sin(ang_full).astype(np.float32)
+    out[:, 23] = np.cos(ang_full).astype(np.float32)
+
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Self-Contained CraftCriticV4 Neural Architecture (~2.88M params)
+# ---------------------------------------------------------------------------
+
+
+class _ConvNeXtBlock1D(nn.Module):
+    """Multi-scale dilated 1D ConvNeXt-ResNet block with zero-init FiLM & explicit pad zeroing."""
+
+    def __init__(self, d_model: int, d_ff: int, cond_dim: int, dilation: int) -> None:
+        super().__init__()
+        self.dw_conv = nn.Conv1d(
+            d_model,
+            d_model,
+            kernel_size=7,
+            padding=3 * dilation,
+            dilation=dilation,
+            groups=d_model,
+        )
+        self.norm = nn.LayerNorm(d_model)
+        self.pw1 = nn.Linear(d_model, d_ff)
+        self.pw2 = nn.Linear(d_ff, d_model)
+        self.film = nn.Linear(cond_dim, 2 * d_model)
+        # Zero-init FiLM so condition modulation starts as exact identity (1 + 0, + 0)
+        nn.init.zeros_(self.film.weight)
+        nn.init.zeros_(self.film.bias)
+
+    def forward(self, h: torch.Tensor, mask_f: torch.Tensor, cond: torch.Tensor) -> torch.Tensor:
+        # Explicitly zero padded timesteps BEFORE depthwise convolution!
+        h_masked = h * mask_f
+        res = self.dw_conv(h_masked)
+        res = self.norm(res.transpose(1, 2))
+        res = self.pw2(F.gelu(self.pw1(res))).transpose(1, 2)
+        out = h_masked + res
+        gamma, beta = self.film(cond).chunk(2, dim=-1)
+        out = out * (1.0 + gamma.unsqueeze(-1)) + beta.unsqueeze(-1)
+        return out * mask_f
+
+
+class CraftCriticV4(nn.Module):
+    """~2.88M 6-block multi-scale ConvNeXt-ResNet + Dual Masked MIL Craft Critic."""
+
+    def __init__(
+        self,
+        *,
+        d_model: int = 256,
+        d_ff: int = 768,
+        cond_dim: int = 128,
+        dilations: Sequence[int] = (1, 2, 4, 8, 16, 32),
+        grad_checkpoint: bool = True,
+        temperature: float = 1.0,
+    ) -> None:
+        super().__init__()
+        self.d_model = int(d_model)
+        self.d_ff = int(d_ff)
+        self.cond_dim = int(cond_dim)
+        self.dilations = tuple(int(d) for d in dilations)
+        self.grad_checkpoint = bool(grad_checkpoint)
+        self.temperature = float(temperature)
+
+        self.diff_emb = nn.Embedding(NUM_DIFF_TOKENS, self.cond_dim)
+        self.mode_emb = nn.Embedding(NUM_MODE_TOKENS, self.cond_dim)
+        self.style_emb = nn.Embedding(NUM_STYLE_TOKENS, self.cond_dim)
+
+        self.stem = nn.Conv1d(24, self.d_model, kernel_size=5, stride=2, padding=2)
+        self.blocks = nn.ModuleList(
+            [_ConvNeXtBlock1D(self.d_model, self.d_ff, self.cond_dim, d) for d in self.dilations]
+        )
+
+        self.attn_scorer = nn.Linear(self.d_model, 1)
+        self.head = nn.Sequential(
+            nn.Linear(2 * self.d_model, 128),
+            nn.SiLU(),
+            nn.Linear(128, 1),
+        )
+
+    def config_dict(self) -> dict[str, Any]:
+        """Plain JSON-primitive config dict safe for torch.load(..., weights_only=True)."""
+        return {
+            "d_model": self.d_model,
+            "d_ff": self.d_ff,
+            "cond_dim": self.cond_dim,
+            "dilations": list(self.dilations),
+            "grad_checkpoint": self.grad_checkpoint,
+        }
+
+    def forward(
+        self,
+        x_feat: torch.Tensor,
+        valid_mask: torch.Tensor,
+        diff_ids: torch.Tensor,
+        mode_ids: torch.Tensor,
+        style_ids: torch.Tensor,
+    ) -> torch.Tensor:
+        """Forward pass returning uncalibrated scalar logits of shape (B,)."""
+        if x_feat.ndim != 3 or x_feat.shape[2] != 24:
+            raise ValueError(f"Expected x_feat shape (B, T, 24), got {tuple(x_feat.shape)}")
+        t_len = int(x_feat.shape[1])
+        if t_len == 0 or t_len > MAX_CRITIC_FRAMES:
+            raise ValueError(f"CraftCriticV4 requires 1 <= T <= {MAX_CRITIC_FRAMES}, got T={t_len}")
+
+        mask_bool = valid_mask.to(dtype=torch.bool)
+        if mask_bool.shape != (x_feat.shape[0], t_len):
+            raise ValueError(f"valid_mask shape {tuple(mask_bool.shape)} != {(x_feat.shape[0], t_len)}")
+
+        # Condition embedding: diff + mode + mean_pool(style)
+        s_valid = (style_ids >= 0).to(dtype=x_feat.dtype)
+        s_safe = style_ids.clamp(min=0)
+        s_emb = self.style_emb(s_safe) * s_valid.unsqueeze(-1)
+        s_pool = s_emb.sum(dim=1) / s_valid.sum(dim=1, keepdim=True).clamp(min=1.0)
+        cond = self.diff_emb(diff_ids) + self.mode_emb(mode_ids) + s_pool
+
+        # Zero padded input timesteps BEFORE stem Conv1d (guarantees exact pad invariance!)
+        x_clean = x_feat * mask_bool.unsqueeze(-1).to(dtype=x_feat.dtype)
+        h = self.stem(x_clean.transpose(1, 2))  # (B, d_model, L_50)
+
+        # Exact stride-2 valid mask at 50 Hz
+        valid_lens_100 = mask_bool.long().sum(dim=1)
+        valid_lens_50 = (valid_lens_100 + 1) // 2
+        l_50 = int(h.shape[2])
+        pos_50 = torch.arange(l_50, device=h.device).unsqueeze(0)
+        mask_50 = pos_50 < valid_lens_50.unsqueeze(1)
+        # Guard against an all-False degenerate mask
+        mask_50 = mask_50 | (pos_50 == 0)
+        mask_f = mask_50.unsqueeze(1).to(dtype=h.dtype)
+        h = h * mask_f
+
+        for block in self.blocks:
+            if self.training and self.grad_checkpoint:
+                h = grad_ckpt(block, h, mask_f, cond, use_reentrant=False)
+            else:
+                h = block(h, mask_f, cond)
+
+        # Dual Masked-Attention-Mean + Masked-Max MIL Pooling in float32 (AMP-overflow-safe)
+        h_f32 = h.float()
+        attn_logits = self.attn_scorer(h.transpose(1, 2)).squeeze(-1).float()
+        attn_logits = attn_logits.masked_fill(~mask_50, -1e9)
+        attn_w = torch.softmax(attn_logits, dim=-1)
+        attn_mean = torch.sum(h_f32 * attn_w.unsqueeze(1), dim=-1)
+
+        h_max_in = h_f32.masked_fill(~mask_50.unsqueeze(1), -1e9)
+        masked_max = h_max_in.max(dim=-1).values
+
+        pooled = torch.cat([attn_mean, masked_max], dim=-1).to(dtype=self.head[0].weight.dtype)
+        return self.head(pooled).squeeze(-1)
+
+    @torch.no_grad()
+    def score_logit(
+        self,
+        chart: EvalChart,
+        salience: AudioSalience,
+        audio_ssm: AudioSSMResult,
+        *,
+        ssm_beat_grid: BeatGrid | None = None,
+        ssm_crop_offset_ms: float = 0.0,
+    ) -> float:
+        """Compute uncalibrated scalar logit for a single EvalChart."""
+        device = next(self.parameters()).device
+        feat = build_critic_frame_features(
+            chart,
+            salience,
+            audio_ssm,
+            ssm_beat_grid=ssm_beat_grid,
+            ssm_crop_offset_ms=ssm_crop_offset_ms,
+        )
+        x = torch.from_numpy(feat).unsqueeze(0).to(device=device)
+        m = torch.ones((1, feat.shape[0]), dtype=torch.bool, device=device)
+        d_id = torch.tensor([encode_sunny_diff_token(chart.target_sunny_sr)], dtype=torch.long, device=device)
+        mo_id = torch.tensor([encode_mode_token(chart.rc_ln_mode)], dtype=torch.long, device=device)
+        st_ids = torch.tensor([encode_style_tokens(chart.style_tags)], dtype=torch.long, device=device)
+        was_training = self.training
+        self.eval()
+        try:
+            logit = self.forward(x, m, d_id, mo_id, st_ids)
+        finally:
+            if was_training:
+                self.train()
+        return float(logit.item())
+
+    @torch.no_grad()
+    def score(
+        self,
+        chart: EvalChart,
+        salience: AudioSalience,
+        audio_ssm: AudioSSMResult,
+        *,
+        ssm_beat_grid: BeatGrid | None = None,
+        ssm_crop_offset_ms: float = 0.0,
+    ) -> float:
+        """Return calibrated R_craft probability sigmoid(logit / T_cal) in [0, 1]."""
+        logit = self.score_logit(
+            chart,
+            salience,
+            audio_ssm,
+            ssm_beat_grid=ssm_beat_grid,
+            ssm_crop_offset_ms=ssm_crop_offset_ms,
+        )
+        temp = max(float(self.temperature), 1e-4)
+        scaled = max(-40.0, min(40.0, logit / temp))
+        return float(1.0 / (1.0 + math.exp(-scaled)))
+
+    def save_checkpoint(self, path: Path) -> Path:
+        """Atomically save weights_only-compatible checkpoint with plain-dict config & T_cal."""
+        out_path = Path(path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "schema_version": "v4.0",
+            "config": self.config_dict(),
+            "temperature": float(self.temperature),
+            "weights": {k: v.detach().cpu() for k, v in self.state_dict().items()},
+        }
+        tmp_path = out_path.parent / f".{out_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+        try:
+            torch.save(payload, tmp_path)
+            os.replace(tmp_path, out_path)
+        except Exception:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+            raise
+        return out_path
+
+    @classmethod
+    def from_checkpoint(
+        cls,
+        path: Path,
+        *,
+        device: str | torch.device = "cpu",
+        weights_only: bool = True,
+    ) -> CraftCriticV4:
+        """Load CraftCriticV4 checkpoint safely with weights_only=True by default."""
+        ckpt = torch.load(Path(path), map_location="cpu", weights_only=weights_only)
+        if not isinstance(ckpt, dict) or ckpt.get("schema_version") != "v4.0":
+            raise ValueError(f"Invalid CraftCriticV4 checkpoint schema_version={ckpt.get('schema_version')!r}")
+        cfg = ckpt["config"]
+        model = cls(
+            d_model=int(cfg["d_model"]),
+            d_ff=int(cfg["d_ff"]),
+            cond_dim=int(cfg["cond_dim"]),
+            dilations=tuple(int(d) for d in cfg["dilations"]),
+            grad_checkpoint=bool(cfg.get("grad_checkpoint", False)),
+            temperature=float(ckpt.get("temperature", 1.0)),
+        )
+        model.load_state_dict(ckpt["weights"], strict=True)
+        model.to(device)
+        model.eval()
+        return model
+
+
+# ---------------------------------------------------------------------------
+# 8 Deterministic Corruption Families + Post-Edit Cleanup + Symmetric Jitter
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class CorruptedSample:
+    chart: EvalChart
+    salience: AudioSalience
+    audio_ssm: AudioSSMResult
+    ssm_beat_grid: BeatGrid
+    ssm_crop_offset_ms: float = 0.0
+    disable_dropout_slot: Literal["diff", "style"] | None = None
+    meta: dict[str, Any] = field(default_factory=dict)
+
+
+def _cleanup_notes_arrays(
+    start_ms: np.ndarray,
+    end_ms: np.ndarray,
+    lane: np.ndarray,
+    is_ln: np.ndarray,
+    hitsound: np.ndarray,
+    volume: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Post-edit LN-overlap & same-lane <= 2 ms collision cleanup (drops start_ms < 0)."""
+    s = np.asarray(start_ms, dtype=np.float64)
+    e = np.asarray(end_ms, dtype=np.float64)
+    l = np.asarray(lane, dtype=np.uint8) & np.uint8(3)
+    ln = np.asarray(is_ln, dtype=bool)
+    hs = np.asarray(hitsound, dtype=np.uint8)
+    vol = np.asarray(volume, dtype=np.uint8)
+
+    keep = np.isfinite(s) & (s >= 0.0)
+    if not np.any(keep):
+        return (
+            np.zeros(0, dtype=np.float64),
+            np.zeros(0, dtype=np.float64),
+            np.zeros(0, dtype=np.uint8),
+            np.zeros(0, dtype=bool),
+            np.zeros(0, dtype=np.uint8),
+            np.zeros(0, dtype=np.uint8),
+        )
+
+    s = s[keep]
+    e = np.where(ln[keep], np.maximum(e[keep], s), s)
+    l = l[keep]
+    ln = ln[keep]
+    hs = hs[keep]
+    vol = vol[keep]
+
+    order = np.lexsort((e, l, s))
+    s = s[order]
+    e = e[order]
+    l = l[order]
+    ln = ln[order]
+    hs = hs[order]
+    vol = vol[order]
+
+    out_rows: list[list[Any]] = []
+    last_idx_by_lane: dict[int, int] = {}
+
+    for i in range(s.size):
+        cur_s = float(s[i])
+        cur_ln = bool(ln[i])
+        cur_e = float(e[i]) if cur_ln else cur_s
+        if cur_ln and cur_e <= cur_s + 1.0:
+            cur_ln = False
+            cur_e = cur_s
+        li = int(l[i])
+        prev_idx = last_idx_by_lane.get(li)
+        if prev_idx is not None:
+            prev = out_rows[prev_idx]
+            # Drop same-lane collision within <= 2.0 ms
+            if (cur_s - float(prev[0])) <= 2.0:
+                continue
+            # Trim overlapping LN cleanly to cur_s - 1.0 ms
+            if bool(prev[3]) and float(prev[1]) >= cur_s:
+                new_e = cur_s - 1.0
+                if new_e <= float(prev[0]) + 1.0:
+                    prev[1] = float(prev[0])
+                    prev[3] = False
+                else:
+                    prev[1] = new_e
+        last_idx_by_lane[li] = len(out_rows)
+        out_rows.append([cur_s, cur_e, li, cur_ln, int(hs[i]), int(vol[i])])
+
+    return (
+        np.array([r[0] for r in out_rows], dtype=np.float64),
+        np.array([r[1] for r in out_rows], dtype=np.float64),
+        np.array([r[2] for r in out_rows], dtype=np.uint8),
+        np.array([r[3] for r in out_rows], dtype=bool),
+        np.array([r[4] for r in out_rows], dtype=np.uint8),
+        np.array([r[5] for r in out_rows], dtype=np.uint8),
+    )
+
+
+def _rebuild_chart(
+    base: EvalChart,
+    s: np.ndarray,
+    e: np.ndarray,
+    l: np.ndarray,
+    ln: np.ndarray,
+    hs: np.ndarray,
+    vol: np.ndarray,
+    *,
+    beat_grid: BeatGrid | None = None,
+    target_sunny_sr: float | None = None,
+    keep_target_sr: bool = True,
+    style_tags: tuple[str, ...] | None = None,
+) -> EvalChart:
+    cs, ce, cl, cln, chs, cvol = _cleanup_notes_arrays(s, e, l, ln, hs, vol)
+    return EvalChart(
+        start_ms=cs,
+        end_ms=ce,
+        lane=cl,
+        is_ln=cln,
+        hitsound=chs,
+        volume=cvol,
+        beat_grid=beat_grid if beat_grid is not None else base.beat_grid,
+        rc_ln_mode=base.rc_ln_mode,
+        is_generated_v4_rc=base.is_generated_v4_rc,
+        dan_tier=base.dan_tier,
+        target_sunny_sr=base.target_sunny_sr if keep_target_sr else target_sunny_sr,
+        style_tags=base.style_tags if style_tags is None else style_tags,
+        has_nontrivial_hitsounds=base.has_nontrivial_hitsounds,
+    )
+
+
+def apply_symmetric_beatgrid_jitter(
+    pos: EvalChart,
+    neg: EvalChart,
+    *,
+    rng: np.random.Generator,
+    p: float = 0.5,
+    max_jitter_ms: float = 5.0,
+) -> tuple[EvalChart, EvalChart]:
+    """Training-only identical +/-5 ms BeatGrid-only jitter applied symmetrically to pos & neg."""
+    if float(rng.random()) >= p:
+        return pos, neg
+    delta = float(rng.uniform(-max_jitter_ms, max_jitter_ms))
+    pos_j = EvalChart(
+        start_ms=pos.start_ms,
+        end_ms=pos.end_ms,
+        lane=pos.lane,
+        is_ln=pos.is_ln,
+        hitsound=pos.hitsound,
+        volume=pos.volume,
+        beat_grid=pos.beat_grid.shift_offset(delta),
+        rc_ln_mode=pos.rc_ln_mode,
+        is_generated_v4_rc=pos.is_generated_v4_rc,
+        dan_tier=pos.dan_tier,
+        target_sunny_sr=pos.target_sunny_sr,
+        style_tags=pos.style_tags,
+        has_nontrivial_hitsounds=pos.has_nontrivial_hitsounds,
+    )
+    neg_j = EvalChart(
+        start_ms=neg.start_ms,
+        end_ms=neg.end_ms,
+        lane=neg.lane,
+        is_ln=neg.is_ln,
+        hitsound=neg.hitsound,
+        volume=neg.volume,
+        beat_grid=neg.beat_grid.shift_offset(delta),
+        rc_ln_mode=neg.rc_ln_mode,
+        is_generated_v4_rc=neg.is_generated_v4_rc,
+        dan_tier=neg.dan_tier,
+        target_sunny_sr=neg.target_sunny_sr,
+        style_tags=neg.style_tags,
+        has_nontrivial_hitsounds=neg.has_nontrivial_hitsounds,
+    )
+    return pos_j, neg_j
+
+
+def _group_row_indices_2ms(start_ms: np.ndarray) -> list[list[int]]:
+    if start_ms.size == 0:
+        return []
+    groups: list[list[int]] = [[0]]
+    anchor = float(start_ms[0])
+    for i in range(1, start_ms.size):
+        t = float(start_ms[i])
+        if (t - anchor) <= 2.0:
+            groups[-1].append(i)
+        else:
+            groups.append([i])
+            anchor = t
+    return groups
+
+
+def _corrupt_time_shift(
+    chart: EvalChart,
+    salience: AudioSalience,
+    audio_ssm: AudioSSMResult,
+    rng: np.random.Generator,
+) -> CorruptedSample:
+    sign = -1.0 if float(rng.random()) < 0.5 else 1.0
+    delta = sign * float(rng.uniform(25.0, 65.0))
+    joint_shift = bool(float(rng.random()) < 0.5)
+    dur_ms = float(salience.times_ms[-1]) if salience.times_ms.size > 0 else float(np.max(chart.end_ms) + 100.0)
+
+    s = chart.start_ms.astype(np.float64).copy()
+    e = chart.end_ms.astype(np.float64).copy()
+    if joint_shift:
+        s = s + delta
+        e = e + delta
+        # Ensure we don't drop all notes if delta < 0 near t=0
+        if np.all(s < 0.0):
+            s = chart.start_ms.astype(np.float64) + abs(delta)
+            e = chart.end_ms.astype(np.float64) + abs(delta)
+            delta = abs(delta)
+        new_grid = chart.beat_grid.shift_offset(delta)
+        neg = _rebuild_chart(chart, s, e, chart.lane, chart.is_ln, chart.hitsound, chart.volume, beat_grid=new_grid)
+        return CorruptedSample(
+            chart=neg,
+            salience=salience,
+            audio_ssm=audio_ssm,
+            ssm_beat_grid=neg.beat_grid,  # Aligned with neg.beat_grid (zero barline shortcut!)
+            meta={"joint_shift": True, "delta_ms": delta},
+        )
+
+    # Note-only off-grid shift (30% adds per-note jitter +/-8 ms)
+    if float(rng.random()) < 0.30:
+        jitter = rng.uniform(-8.0, 8.0, size=s.size)
+        s = np.clip(s + delta + jitter, 0.0, max(dur_ms, 1.0))
+        e = np.where(chart.is_ln, np.maximum(s + (chart.end_ms - chart.start_ms), s + 5.0), s)
+    else:
+        s = s + delta
+        e = e + delta
+        if np.all(s < 0.0):
+            s = chart.start_ms.astype(np.float64) + abs(delta)
+            e = chart.end_ms.astype(np.float64) + abs(delta)
+            delta = abs(delta)
+    neg = _rebuild_chart(chart, s, e, chart.lane, chart.is_ln, chart.hitsound, chart.volume)
+    return CorruptedSample(
+        chart=neg,
+        salience=salience,
+        audio_ssm=audio_ssm,
+        ssm_beat_grid=chart.beat_grid,
+        meta={"joint_shift": False, "delta_ms": delta},
+    )
+
+
+def _corrupt_chorus_hole(
+    chart: EvalChart,
+    salience: AudioSalience,
+    audio_ssm: AudioSSMResult,
+    rng: np.random.Generator,
+) -> CorruptedSample:
+    grid = chart.beat_grid
+    s = chart.start_ms.astype(np.float64)
+    e = chart.end_ms.astype(np.float64)
+    if s.size <= 4:
+        return _corrupt_time_shift(chart, salience, audio_ssm, rng)
+
+    first_b = float(grid.ms_to_beat(float(s[0])))
+    last_b = float(grid.ms_to_beat(float(s[-1])))
+    note_beats = grid.ms_to_beat(s)
+    skel_beats = grid.ms_to_beat(salience.skeleton_times_ms) if salience.skeleton_times_ms.size > 0 else np.zeros(0)
+
+    chosen_window: tuple[float, float] | None = None
+    widths = [float(rng.uniform(3.0, 8.0)), 6.0, 8.0, 10.0]
+    for w_beats in widths:
+        if last_b - first_b <= w_beats + 1.0:
+            continue
+        # Candidate interior start beats on 1-beat steps
+        cand_starts = np.arange(first_b + 0.5, last_b - w_beats - 0.5, 1.0)
+        if cand_starts.size == 0:
+            continue
+        good: list[tuple[float, float]] = []
+        for b0 in cand_starts:
+            b1 = float(b0 + w_beats)
+            t0 = float(grid.beat_to_ms(float(b0)))
+            t1 = float(grid.beat_to_ms(b1))
+            # Check active_mask inside window
+            if salience.times_ms.size > 0:
+                f0 = int(np.searchsorted(salience.times_ms, t0, side="left"))
+                f1 = int(np.searchsorted(salience.times_ms, t1, side="right"))
+                if f1 <= f0 or float(np.mean(salience.active_mask[f0:f1])) < 0.70:
+                    continue
+            n_in = int(np.sum((note_beats >= b0) & (note_beats <= b1)))
+            if n_in < 12 or n_in >= s.size - 2:
+                continue
+            n_skel = int(np.sum((skel_beats >= b0) & (skel_beats <= b1))) if skel_beats.size > 0 else int(w_beats)
+            if skel_beats.size > 0 and n_skel < int(math.floor(w_beats)):
+                continue
+            good.append((t0, t1))
+        if good:
+            chosen_window = good[int(rng.integers(0, len(good)))]
+            break
+
+    if chosen_window is None:
+        # Fallback: densest interior 4-beat window keeping >= 2 notes outside
+        w_b = min(4.0, max(1.5, 0.35 * (last_b - first_b)))
+        mid_b = 0.5 * (first_b + last_b)
+        b0 = max(first_b + 0.25, mid_b - 0.5 * w_b)
+        b1 = min(last_b - 0.25, b0 + w_b)
+        chosen_window = (float(grid.beat_to_ms(b0)), float(grid.beat_to_ms(b1)))
+
+    h0, h1 = chosen_window
+    keep_idx: list[int] = []
+    new_s: list[float] = []
+    new_e: list[float] = []
+    new_l: list[int] = []
+    new_ln: list[bool] = []
+    new_hs: list[int] = []
+    new_v: list[int] = []
+
+    for i in range(s.size):
+        si = float(s[i])
+        ei = float(e[i])
+        lni = bool(chart.is_ln[i])
+        if h0 <= si <= h1:
+            continue
+        if lni and si < h0 < ei:
+            ei = h0 - 1.0
+            if ei <= si + 1.0:
+                lni = False
+                ei = si
+        keep_idx.append(i)
+        new_s.append(si)
+        new_e.append(ei)
+        new_l.append(int(chart.lane[i]))
+        new_ln.append(lni)
+        new_hs.append(int(chart.hitsound[i]))
+        new_v.append(int(chart.volume[i]))
+
+    if not new_s:
+        return _corrupt_time_shift(chart, salience, audio_ssm, rng)
+
+    neg = _rebuild_chart(
+        chart,
+        np.array(new_s, dtype=np.float64),
+        np.array(new_e, dtype=np.float64),
+        np.array(new_l, dtype=np.uint8),
+        np.array(new_ln, dtype=bool),
+        np.array(new_hs, dtype=np.uint8),
+        np.array(new_v, dtype=np.uint8),
+    )
+    return CorruptedSample(
+        chart=neg,
+        salience=salience,
+        audio_ssm=audio_ssm,
+        ssm_beat_grid=chart.beat_grid,
+        meta={"hole_ms": chosen_window},
+    )
+
+
+def _corrupt_air_stuffing(
+    chart: EvalChart,
+    salience: AudioSalience,
+    audio_ssm: AudioSSMResult,
+    rng: np.random.Generator,
+) -> CorruptedSample:
+    grid = chart.beat_grid
+    s = chart.start_ms.astype(np.float64)
+    rows = _group_row_indices_2ms(s)
+    r_times = np.array([float(s[g[0]]) for g in rows], dtype=np.float64) if rows else np.zeros(0)
+
+    add_s: list[float] = []
+    add_l: list[int] = []
+
+    # 1) Quiet spans (active_mask == False)
+    dur_ms = float(salience.times_ms[-1]) if salience.times_ms.size > 0 else float(s[-1])
+    if salience.times_ms.size > 0 and np.any(~salience.active_mask):
+        inact = ~salience.active_mask
+        padded = np.concatenate(([False], inact, [False]))
+        diff = np.diff(padded.astype(np.int8))
+        st = np.flatnonzero(diff == 1)
+        en = np.flatnonzero(diff == -1) - 1
+        for a, b in zip(st, en):
+            t0 = float(salience.times_ms[int(a)])
+            t1 = float(salience.times_ms[int(b)])
+            if t1 - t0 >= 250.0:
+                b0 = float(grid.ms_to_beat(t0))
+                b1 = float(grid.ms_to_beat(t1))
+                cur = math.ceil(b0 * 4.0) / 4.0
+                while cur < b1 and len(add_s) < 600:
+                    tm = float(grid.beat_to_ms(cur))
+                    if 0.0 <= tm <= dur_ms:
+                        k_ch = int(rng.integers(2, 4))
+                        for ln_i in rng.choice(4, size=k_ch, replace=False):
+                            add_s.append(tm)
+                            add_l.append(int(ln_i))
+                    cur += 0.25
+
+    # 2) Inter-row gaps > 0.5 beats
+    if len(add_s) < 16 and r_times.size >= 2:
+        r_beats = grid.ms_to_beat(r_times)
+        for i in range(r_beats.size - 1):
+            if r_beats[i + 1] - r_beats[i] > 0.55:
+                cur = float(r_beats[i]) + 0.25
+                while cur < float(r_beats[i + 1]) - 0.10 and len(add_s) < 600:
+                    tm = float(grid.beat_to_ms(cur))
+                    if 0.0 <= tm <= dur_ms:
+                        k_ch = int(rng.integers(2, 4))
+                        for ln_i in rng.choice(4, size=k_ch, replace=False):
+                            add_s.append(tm)
+                            add_l.append(int(ln_i))
+                    cur += 0.25
+
+    # 3) Fallback on wall-to-wall streams: insert 1/8-beat off-grid chords across 20% of active bars
+    if len(add_s) < 16:
+        n_bars = max(1, grid.num_bars(dur_ms))
+        n_pick = max(1, int(round(0.20 * n_bars)))
+        chosen_bars = rng.choice(n_bars, size=min(n_bars, n_pick), replace=False)
+        for b in chosen_bars:
+            t0, t1 = grid.bar_bounds_ms(int(b))
+            b0 = float(grid.ms_to_beat(max(0.0, t0)))
+            b1 = float(grid.ms_to_beat(min(dur_ms, t1)))
+            cur = b0 + 0.125
+            while cur < b1:
+                tm = float(grid.beat_to_ms(cur))
+                if 0.0 <= tm <= dur_ms:
+                    k_ch = int(rng.integers(2, 4))
+                    for ln_i in rng.choice(4, size=k_ch, replace=False):
+                        add_s.append(tm)
+                        add_l.append(int(ln_i))
+                cur += 0.25
+
+    add_s_arr = np.array(add_s, dtype=np.float64)
+    add_l_arr = np.array(add_l, dtype=np.uint8)
+    neg = _rebuild_chart(
+        chart,
+        np.concatenate([chart.start_ms, add_s_arr]),
+        np.concatenate([chart.end_ms, add_s_arr]),
+        np.concatenate([chart.lane, add_l_arr]),
+        np.concatenate([chart.is_ln, np.zeros(add_s_arr.size, dtype=bool)]),
+        np.concatenate([chart.hitsound, np.zeros(add_s_arr.size, dtype=np.uint8)]),
+        np.concatenate([chart.volume, np.full(add_s_arr.size, 80, dtype=np.uint8)]),
+    )
+    return CorruptedSample(chart=neg, salience=salience, audio_ssm=audio_ssm, ssm_beat_grid=chart.beat_grid)
+
+
+def _corrupt_broken_flow(
+    chart: EvalChart,
+    salience: AudioSalience,
+    audio_ssm: AudioSSMResult,
+    rng: np.random.Generator,
+    *,
+    is_pitch_relevant: bool = False,
+) -> CorruptedSample:
+    grid = chart.beat_grid
+    s = chart.start_ms.astype(np.float64).copy()
+    e = chart.end_ms.astype(np.float64).copy()
+    l = chart.lane.astype(np.uint8).copy()
+    ln = chart.is_ln.astype(bool).copy()
+    hs = chart.hitsound.astype(np.uint8).copy()
+    vol = chart.volume.astype(np.uint8).copy()
+
+    rows = _group_row_indices_2ms(s)
+    if len(rows) < 8:
+        return _corrupt_time_shift(chart, salience, audio_ssm, rng)
+
+    modes = ["anchors", "wrist_degen", "snap_thrash"]
+    pr_window_rows: tuple[int, int] | None = None
+    if is_pitch_relevant and len(rows) >= 16:
+        # Gate (d) strictly to windows where |local_pr_corr| >= 0.45
+        win_r = max(12, int(round(0.30 * len(rows))))
+        for _ in range(4):
+            r0 = int(rng.integers(0, max(1, len(rows) - win_r + 1)))
+            r1 = min(len(rows), r0 + win_r)
+            idx_flat = [idx for grp in rows[r0:r1] for idx in grp]
+            sub_chart = EvalChart(
+                start_ms=s[idx_flat],
+                end_ms=e[idx_flat],
+                lane=l[idx_flat],
+                is_ln=ln[idx_flat],
+                hitsound=hs[idx_flat],
+                volume=vol[idx_flat],
+                beat_grid=grid,
+            )
+            if abs(compute_pr_corr_from_chart_and_salience(sub_chart, salience)) >= 0.45:
+                pr_window_rows = (r0, r1)
+                modes.append("pr_inversion")
+                break
+
+    sub_mode = str(modes[int(rng.integers(0, len(modes)))])
+
+    if sub_mode == "pr_inversion" and pr_window_rows is not None:
+        r0, r1 = pr_window_rows
+        for grp in rows[r0:r1]:
+            for idx in grp:
+                l[idx] = np.uint8(3 - int(l[idx]))
+        neg = _rebuild_chart(chart, s, e, l, ln, hs, vol)
+        return CorruptedSample(
+            chart=neg, salience=salience, audio_ssm=audio_ssm, ssm_beat_grid=grid, meta={"sub_mode": sub_mode}
+        )
+
+    # Pick ~25% of rows in 1-3 bursts
+    n_bursts = max(1, min(3, len(rows) // 16))
+    if sub_mode == "anchors":
+        for _ in range(n_bursts):
+            run_len = int(rng.integers(7, 11))
+            r0 = int(rng.integers(0, max(1, len(rows) - run_len + 1)))
+            target_lane = np.uint8(int(rng.integers(0, 4)))
+            for grp in rows[r0 : min(len(rows), r0 + run_len)]:
+                l[grp[0]] = target_lane
+                if ln[grp[0]]:
+                    ln[grp[0]] = False
+                    e[grp[0]] = s[grp[0]]
+    elif sub_mode == "wrist_degen":
+        extra_s: list[float] = []
+        extra_l: list[int] = []
+        for _ in range(n_bursts):
+            run_len = int(rng.integers(5, 9))
+            r0 = int(rng.integers(0, max(1, len(rows) - run_len + 1)))
+            pair = (0, 1) if float(rng.random()) < 0.5 else (2, 3)
+            t_start = float(s[rows[r0][0]])
+            for k in range(run_len):
+                tk = t_start + k * 90.0
+                for p_lane in pair:
+                    extra_s.append(tk)
+                    extra_l.append(p_lane)
+        es = np.array(extra_s, dtype=np.float64)
+        el = np.array(extra_l, dtype=np.uint8)
+        s = np.concatenate([s, es])
+        e = np.concatenate([e, es])
+        l = np.concatenate([l, el])
+        ln = np.concatenate([ln, np.zeros(es.size, dtype=bool)])
+        hs = np.concatenate([hs, np.zeros(es.size, dtype=np.uint8)])
+        vol = np.concatenate([vol, np.full(es.size, 80, dtype=np.uint8)])
+    else:
+        # snap_thrash: alternate 1/6 and 1/8 beat quantization across contiguous 0.5-beat windows
+        n_rows_edit = max(8, int(round(0.25 * len(rows))))
+        r0 = int(rng.integers(0, max(1, len(rows) - n_rows_edit + 1)))
+        for grp in rows[r0 : min(len(rows), r0 + n_rows_edit)]:
+            t0 = float(s[grp[0]])
+            b_val = float(grid.ms_to_beat(t0))
+            w = int(math.floor(b_val * 2.0))
+            sub_grid = (1.0 / 6.0) if (w % 2 == 0) else (1.0 / 8.0)
+            q_b = round(b_val / sub_grid) * sub_grid
+            # Avoid landing on shared 0.0 / 0.5 beats
+            if abs((q_b * 2.0) - round(q_b * 2.0)) < 1e-4:
+                q_b += sub_grid
+            new_t = max(0.0, float(grid.beat_to_ms(q_b)))
+            for idx in grp:
+                dur = max(0.0, float(e[idx] - s[idx]))
+                s[idx] = new_t
+                e[idx] = new_t + dur if ln[idx] else new_t
+
+    neg = _rebuild_chart(chart, s, e, l, ln, hs, vol)
+    return CorruptedSample(
+        chart=neg, salience=salience, audio_ssm=audio_ssm, ssm_beat_grid=grid, meta={"sub_mode": sub_mode}
+    )
+
+
+def _corrupt_mechanical_loop(
+    chart: EvalChart,
+    salience: AudioSalience,
+    audio_ssm: AudioSSMResult,
+    rng: np.random.Generator,
+) -> CorruptedSample:
+    grid = chart.beat_grid
+    n_bars = int(audio_ssm.adjacent_bar_sim.size)
+    if n_bars < 4 or chart.start_ms.size < 4:
+        return _corrupt_time_shift(chart, salience, audio_ssm, rng)
+
+    s = chart.start_ms.astype(np.float64)
+    e = chart.end_ms.astype(np.float64)
+    bar_ids = grid.bar_index(s)
+    bar_counts = np.bincount(np.clip(bar_ids, 0, n_bars - 1), minlength=n_bars)
+    src_cands = np.flatnonzero(bar_counts >= 4)
+    if src_cands.size == 0:
+        src_cands = np.flatnonzero(bar_counts >= 1)
+    if src_cands.size == 0:
+        return _corrupt_time_shift(chart, salience, audio_ssm, rng)
+
+    src_bar = int(src_cands[int(rng.integers(0, src_cands.size))])
+    src_t0, src_t1 = grid.bar_bounds_ms(src_bar)
+    src_dur = max(src_t1 - src_t0, 1.0)
+    src_mask = bar_ids == src_bar
+    src_rel_s = (s[src_mask] - src_t0) / src_dur
+    src_rel_e = np.minimum(1.0, (e[src_mask] - src_t0) / src_dur)
+    src_l = chart.lane[src_mask]
+    src_ln = chart.is_ln[src_mask]
+    src_hs = chart.hitsound[src_mask]
+    src_v = chart.volume[src_mask]
+
+    loop_len = min(n_bars, int(rng.integers(4, min(13, max(5, n_bars + 1)))))
+    adj = audio_ssm.adjacent_bar_sim
+    # Find contiguous runs of length >= loop_len where adjacent_bar_sim < 0.80
+    valid_starts: list[int] = []
+    for b0 in range(0, n_bars - loop_len + 1):
+        if np.all(adj[b0 + 1 : b0 + loop_len] < 0.80):
+            valid_starts.append(b0)
+
+    if valid_starts:
+        dst_b0 = valid_starts[int(rng.integers(0, len(valid_starts)))]
+    else:
+        # Fallback: lowest-adjacent_bar_sim 4-bar run
+        loop_len = min(4, n_bars)
+        best_b0 = 0
+        best_score = float("inf")
+        for b0 in range(0, n_bars - loop_len + 1):
+            sc = float(np.mean(adj[b0 + 1 : b0 + loop_len])) if loop_len > 1 else 0.0
+            if sc < best_score:
+                best_score = sc
+                best_b0 = b0
+        dst_b0 = best_b0
+    dst_b1 = dst_b0 + loop_len  # exclusive
+
+    keep_mask = (bar_ids < dst_b0) | (bar_ids >= dst_b1)
+    out_s = [s[keep_mask]]
+    out_e = [e[keep_mask]]
+    out_l = [chart.lane[keep_mask]]
+    out_ln = [chart.is_ln[keep_mask]]
+    out_hs = [chart.hitsound[keep_mask]]
+    out_v = [chart.volume[keep_mask]]
+
+    for b in range(dst_b0, dst_b1):
+        bt0, bt1 = grid.bar_bounds_ms(b)
+        bdur = max(bt1 - bt0, 1.0)
+        ns = np.maximum(0.0, bt0 + src_rel_s * bdur)
+        ne = np.where(src_ln, np.minimum(bt1 - 1.0, bt0 + src_rel_e * bdur), ns)
+        nln = src_ln & (ne > ns + 1.0)
+        ne = np.where(nln, ne, ns)
+        out_s.append(ns)
+        out_e.append(ne)
+        out_l.append(src_l.copy())
+        out_ln.append(nln)
+        out_hs.append(src_hs.copy())
+        out_v.append(src_v.copy())
+
+    neg = _rebuild_chart(
+        chart,
+        np.concatenate(out_s),
+        np.concatenate(out_e),
+        np.concatenate(out_l),
+        np.concatenate(out_ln),
+        np.concatenate(out_hs),
+        np.concatenate(out_v),
+    )
+    return CorruptedSample(
+        chart=neg, salience=salience, audio_ssm=audio_ssm, ssm_beat_grid=grid, meta={"loop_bars": loop_len}
+    )
+
+
+def _corrupt_layer_flip(
+    chart: EvalChart,
+    salience: AudioSalience,
+    audio_ssm: AudioSSMResult,
+    rng: np.random.Generator,
+) -> CorruptedSample:
+    grid = chart.beat_grid
+    s = chart.start_ms.astype(np.float64).copy()
+    e = chart.end_ms.astype(np.float64).copy()
+    rows = _group_row_indices_2ms(s)
+    if len(rows) < 4 or salience.times_ms.size == 0:
+        return _corrupt_time_shift(chart, salience, audio_ssm, rng)
+
+    t_frames = salience.times_ms
+    dur_ms = float(t_frames[-1])
+    # Occupied 1/8-beat slots across chart
+    occ_slots: set[int] = {int(round(float(grid.ms_to_beat(float(s[g[0]]))) * 8.0)) for g in rows}
+
+    # Group rows by 4-bar phrase and find dominant band per phrase
+    phrase_rows: dict[int, list[int]] = {}
+    row_dom_band: list[int] = [-1] * len(rows)
+    for r_i, grp in enumerate(rows):
+        rt = float(s[grp[0]])
+        f0 = int(np.searchsorted(t_frames, rt - 18.0, side="left"))
+        f1 = int(np.searchsorted(t_frames, rt + 18.0, side="right"))
+        if f1 > f0:
+            bf_max = np.max(salience.band_flux[f0:f1], axis=0)
+            if float(np.max(bf_max)) >= 0.05:
+                row_dom_band[r_i] = int(np.argmax(bf_max))
+                p_idx = int(grid.bar_index(rt)) // 4
+                phrase_rows.setdefault(p_idx, []).append(r_i)
+
+    shifted_any = False
+    for p_idx, r_indices in phrase_rows.items():
+        if len(r_indices) < 2:
+            continue
+        dom_b = Counter(row_dom_band[i] for i in r_indices).most_common(1)[0][0]
+        alt_bands = [b for b in range(4) if b != dom_b]
+        n_flip = max(1, int(round(0.40 * len(r_indices))))
+        chosen = rng.choice(r_indices, size=min(len(r_indices), n_flip), replace=False)
+
+        for r_i in chosen:
+            grp = rows[int(r_i)]
+            rt = float(s[grp[0]])
+            cur_slot = int(round(float(grid.ms_to_beat(rt)) * 8.0))
+            # Search local +-250 ms for strongest non-dominant-band frame
+            f0 = int(np.searchsorted(t_frames, max(0.0, rt - 250.0), side="left"))
+            f1 = int(np.searchsorted(t_frames, min(dur_ms, rt + 250.0), side="right"))
+            target_slot: int | None = None
+            if f1 > f0:
+                alt_energy = np.max(salience.band_flux[f0:f1, alt_bands], axis=1)
+                best_t = float(t_frames[f0 + int(np.argmax(alt_energy))])
+                cand_slot = int(round(float(grid.ms_to_beat(best_t)) * 8.0))
+                if cand_slot != cur_slot and cand_slot not in occ_slots:
+                    target_slot = cand_slot
+            if target_slot is None:
+                # Fallback: nearest unoccupied +/- 1/8-beat slot (+/- 0.125 beat)
+                for off in (1, -1, 2, -2, 3, -3):
+                    cs = cur_slot + off
+                    if cs >= 0 and cs not in occ_slots:
+                        target_slot = cs
+                        break
+            if target_slot is not None:
+                new_t = float(grid.beat_to_ms(float(target_slot) / 8.0))
+                if 0.0 <= new_t <= dur_ms:
+                    occ_slots.discard(cur_slot)
+                    occ_slots.add(target_slot)
+                    for idx in grp:
+                        dur = max(0.0, float(e[idx] - s[idx]))
+                        s[idx] = new_t
+                        e[idx] = new_t + dur if chart.is_ln[idx] else new_t
+                    shifted_any = True
+
+    if not shifted_any:
+        return _corrupt_time_shift(chart, salience, audio_ssm, rng)
+
+    neg = _rebuild_chart(chart, s, e, chart.lane, chart.is_ln, chart.hitsound, chart.volume)
+    return CorruptedSample(chart=neg, salience=salience, audio_ssm=audio_ssm, ssm_beat_grid=grid)
+
+
+def _strongly_absent_style_candidates(
+    chart: EvalChart,
+    *,
+    pr_corr: float | None = None,
+    source_tier: str | None = None,
+    raw_mma: Mapping[str, Any] | None = None,
+) -> list[str]:
+    present = set(chart.style_tags)
+    excluded = set(present)
+    if source_tier == "tech_pack":
+        excluded.add("tech")
+    if raw_mma is None:
+        for t in present:
+            excluded.update(_STYLE_SIBLINGS.get(t, ()))
+    cands: list[str] = []
+    core_6d = (raw_mma.get("core_6d") or {}) if raw_mma else {}
+    sub_20d = (raw_mma.get("subtype_20d") or {}) if raw_mma else {}
+    ett_8d = (raw_mma.get("etterna_8d") or {}) if raw_mma else {}
+
+    for tag in STYLE_TAGS:
+        if tag in excluded:
+            continue
+        if tag == "pitch_relevant":
+            if pr_corr is None or abs(float(pr_corr)) >= 0.15:
+                continue
+        elif raw_mma is not None:
+            if tag == "tech" and float(ett_8d.get("Technical", 0.0) or 0.0) >= 12.0:
+                continue
+            if tag == "stream" and float(core_6d.get("Stream", 0.0) or 0.0) >= 0.05:
+                continue
+            if tag == "jumpstream" and float(sub_20d.get("Jumpstream", 0.0) or 0.0) >= 0.05:
+                continue
+            if tag == "handstream" and float(sub_20d.get("Handstream", 0.0) or 0.0) >= 0.05:
+                continue
+            if tag == "chordjack" and float(sub_20d.get("Chordjacks", 0.0) or 0.0) >= 0.05:
+                continue
+            if tag == "broken" and float(core_6d.get("Coordination", 0.0) or 0.0) >= 0.05:
+                continue
+            if tag == "minijack" and float(sub_20d.get("Minijacks", 0.0) or 0.0) >= 0.05:
+                continue
+            if tag == "polystream" and float(core_6d.get("Chordstream", 0.0) or 0.0) >= 0.05:
+                continue
+        cands.append(tag)
+    return cands
+
+
+def _corrupt_condition_mismatch(
+    chart: EvalChart,
+    salience: AudioSalience,
+    audio_ssm: AudioSSMResult,
+    rng: np.random.Generator,
+    *,
+    pr_corr: float | None = None,
+    source_tier: str | None = None,
+    raw_mma: Mapping[str, Any] | None = None,
+    tag_frequencies: Mapping[str, float] | None = None,
+) -> CorruptedSample:
+    cands = _strongly_absent_style_candidates(
+        chart, pr_corr=pr_corr, source_tier=source_tier, raw_mma=raw_mma
+    )
+    can_style = len(chart.style_tags) > 0 and len(cands) > 0
+    corrupt_diff = (not can_style) or (float(rng.random()) < 0.5)
+
+    if corrupt_diff:
+        base_sr = float(chart.target_sunny_sr) if chart.target_sunny_sr is not None else 6.0
+        base_sr = float(np.clip(base_sr, _DIFF_MIN_SR, _DIFF_MAX_SR))
+        up_room = _DIFF_MAX_SR - base_sr
+        down_room = base_sr - _DIFF_MIN_SR
+        dirs: list[int] = []
+        if up_room >= 2.0:
+            dirs.append(1)
+        if down_room >= 2.0:
+            dirs.append(-1)
+        d_sign = dirs[int(rng.integers(0, len(dirs)))] if dirs else (1 if up_room >= down_room else -1)
+        max_shift = up_room if d_sign > 0 else down_room
+        shift = float(rng.uniform(2.0, max(2.0, min(4.5, max_shift))))
+        new_sr = float(np.clip(base_sr + d_sign * shift, _DIFF_MIN_SR, _DIFF_MAX_SR))
+        neg = _rebuild_chart(
+            chart,
+            chart.start_ms,
+            chart.end_ms,
+            chart.lane,
+            chart.is_ln,
+            chart.hitsound,
+            chart.volume,
+            target_sunny_sr=new_sr,
+            keep_target_sr=False,
+        )
+        return CorruptedSample(
+            chart=neg,
+            salience=salience,
+            audio_ssm=audio_ssm,
+            ssm_beat_grid=chart.beat_grid,
+            disable_dropout_slot="diff",
+            meta={"corrupted_slot": "diff", "old_sr": base_sr, "new_sr": new_sr},
+        )
+
+    k = min(len(chart.style_tags), len(cands))
+    weights = np.array([max(1.0, float((tag_frequencies or {}).get(t, 1.0))) for t in cands], dtype=np.float64)
+    probs = weights / float(np.sum(weights))
+    picked_idx = rng.choice(len(cands), size=k, replace=False, p=probs)
+    picked = tuple(cands[int(i)] for i in sorted(picked_idx))
+    neg = _rebuild_chart(
+        chart,
+        chart.start_ms,
+        chart.end_ms,
+        chart.lane,
+        chart.is_ln,
+        chart.hitsound,
+        chart.volume,
+        style_tags=picked,
+    )
+    return CorruptedSample(
+        chart=neg,
+        salience=salience,
+        audio_ssm=audio_ssm,
+        ssm_beat_grid=chart.beat_grid,
+        disable_dropout_slot="style",
+        meta={"corrupted_slot": "style", "new_tags": picked},
+    )
+
+
+def _corrupt_wrong_song(
+    chart: EvalChart,
+    salience: AudioSalience,
+    audio_ssm: AudioSSMResult,
+    rng: np.random.Generator,
+    *,
+    cluster_id: str | None = None,
+    wrong_song_pool: Sequence[Mapping[str, Any]] | None = None,
+) -> CorruptedSample:
+    cands = [
+        item
+        for item in (wrong_song_pool or ())
+        if cluster_id is None or str(item.get("cluster_id")) != str(cluster_id)
+    ]
+    if not cands:
+        return _corrupt_time_shift(chart, salience, audio_ssm, rng)
+
+    other = cands[int(rng.integers(0, len(cands)))]
+    sal_b: AudioSalience = other["salience"]
+    ssm_b: AudioSSMResult = other["audio_ssm"]
+    grid_b: BeatGrid = other["beat_grid"]
+
+    t_a = int(salience.times_ms.size)
+    t_b = int(sal_b.times_ms.size)
+    n_bars_b = int(ssm_b.adjacent_bar_sim.size)
+
+    if t_b == 0:
+        return _corrupt_time_shift(chart, salience, audio_ssm, rng)
+
+    # Tile Song B frames AND SSM bars over whole bar boundaries when T_B < T_A
+    if t_b < t_a:
+        dur_b_ms = float(sal_b.times_ms[-1]) if t_b > 0 else 0.0
+        if n_bars_b > 0:
+            t_b0_raw, _ = grid_b.bar_bounds_ms(0)
+            t_b0 = max(0.0, float(t_b0_raw))
+            k_bars = 1
+            t_loop_end = dur_b_ms
+            for bk in range(n_bars_b, 0, -1):
+                _, te = grid_b.bar_bounds_ms(bk - 1)
+                if float(te) <= dur_b_ms + 10.0:
+                    k_bars = bk
+                    t_loop_end = float(te)
+                    break
+            f0 = max(0, min(t_b - 1, int(round(t_b0 / 10.0))))
+            f1 = max(f0 + 1, min(t_b, int(round(t_loop_end / 10.0))))
+        else:
+            t_b0 = 0.0
+            k_bars = 0
+            f0 = 0
+            f1 = t_b
+
+        seg_len = f1 - f0
+        reps = int(math.ceil(float(t_a) / float(seg_len))) + 1
+        bf_tiled = np.tile(sal_b.band_flux[f0:f1], (reps, 1))
+        sal_tiled = np.tile(sal_b.salience[f0:f1], reps)
+        rms_tiled = np.tile(sal_b.frame_rms_db[f0:f1], reps)
+        act_tiled = np.tile(sal_b.active_mask[f0:f1], reps)
+        pit_tiled = np.tile(sal_b.melody_pitch_hz[f0:f1], reps)
+        cycle_ms = float(seg_len) * 10.0
+
+        if k_bars > 0:
+            adj_tiled = np.tile(ssm_b.adjacent_bar_sim[:k_bars], reps)
+            mp_sim_tiled = np.tile(ssm_b.matched_prior_sim[:k_bars], reps)
+            nov_tiled = np.tile(ssm_b.novelty[:k_bars], reps)
+        else:
+            adj_tiled = np.zeros(0, dtype=np.float32)
+            mp_sim_tiled = np.zeros(0, dtype=np.float32)
+            nov_tiled = np.zeros(0, dtype=np.float32)
+
+        def _tiled_bar_index(t_ms: float) -> int:
+            if k_bars == 0:
+                return 0
+            cyc = max(0, int(math.floor(t_ms / max(cycle_ms, 1e-6))))
+            rem = t_ms - float(cyc) * cycle_ms
+            b_local = min(k_bars - 1, max(0, int(grid_b.bar_index(t_b0 + rem))))
+            return min(adj_tiled.size - 1, cyc * k_bars + b_local)
+    else:
+        bf_tiled = sal_b.band_flux
+        sal_tiled = sal_b.salience
+        rms_tiled = sal_b.frame_rms_db
+        act_tiled = sal_b.active_mask
+        pit_tiled = sal_b.melody_pitch_hz
+        adj_tiled = ssm_b.adjacent_bar_sim
+        mp_sim_tiled = ssm_b.matched_prior_sim
+        nov_tiled = ssm_b.novelty
+
+        def _tiled_bar_index(t_ms: float) -> int:
+            if adj_tiled.size == 0:
+                return 0
+            return min(adj_tiled.size - 1, max(0, int(grid_b.bar_index(t_ms))))
+
+    max_crop = max(0, int(bf_tiled.shape[0]) - t_a)
+    crop_f = int(rng.integers(0, max_crop + 1)) if max_crop > 0 else 0
+    crop_ms = float(crop_f) * 10.0
+
+    neg_sal = AudioSalience(
+        times_ms=np.arange(t_a, dtype=np.float64) * 10.0,
+        band_flux=bf_tiled[crop_f : crop_f + t_a].copy(),
+        salience=sal_tiled[crop_f : crop_f + t_a].copy(),
+        frame_rms_db=rms_tiled[crop_f : crop_f + t_a].copy(),
+        active_mask=act_tiled[crop_f : crop_f + t_a].copy(),
+        peak_times_ms=np.zeros(0, dtype=np.float64),
+        skeleton_times_ms=np.zeros(0, dtype=np.float64),
+        melody_pitch_hz=pit_tiled[crop_f : crop_f + t_a].copy(),
+    )
+
+    # Project Song B's AudioSSMResult onto BeatGrid_A's bar grid (zero barline-mismatch shortcut!)
+    n_bars_a = int(audio_ssm.adjacent_bar_sim.size)
+    if n_bars_a > 0 and adj_tiled.size > 0:
+        proj_adj = np.zeros(n_bars_a, dtype=np.float32)
+        proj_mp_sim = np.zeros(n_bars_a, dtype=np.float32)
+        proj_nov = np.zeros(n_bars_a, dtype=np.float32)
+        for b_a in range(n_bars_a):
+            ta0, ta1 = chart.beat_grid.bar_bounds_ms(b_a)
+            t_mid_a = 0.5 * float(ta0 + ta1)
+            b_b = _tiled_bar_index(max(0.0, t_mid_a) + crop_ms)
+            proj_adj[b_a] = adj_tiled[b_b]
+            proj_mp_sim[b_a] = mp_sim_tiled[b_b]
+            proj_nov[b_a] = nov_tiled[b_b]
+        proj_ssm = AudioSSMResult(
+            matched_prior_bar=np.full(n_bars_a, -1, dtype=np.int32),
+            matched_prior_sim=proj_mp_sim,
+            adjacent_bar_sim=proj_adj,
+            novelty=proj_nov,
+        )
+    else:
+        proj_ssm = AudioSSMResult(
+            matched_prior_bar=np.full(n_bars_a, -1, dtype=np.int32),
+            matched_prior_sim=np.zeros(n_bars_a, dtype=np.float32),
+            adjacent_bar_sim=np.zeros(n_bars_a, dtype=np.float32),
+            novelty=np.zeros(n_bars_a, dtype=np.float32),
+        )
+
+    return CorruptedSample(
+        chart=chart,
+        salience=neg_sal,
+        audio_ssm=proj_ssm,
+        ssm_beat_grid=chart.beat_grid,
+        ssm_crop_offset_ms=0.0,
+        meta={"wrong_cluster_id": str(other.get("cluster_id")), "crop_ms": crop_ms},
+    )
+
+
+def corrupt_chart(
+    family: str,
+    chart: EvalChart,
+    salience: AudioSalience,
+    audio_ssm: AudioSSMResult,
+    *,
+    rng: np.random.Generator,
+    cluster_id: str | None = None,
+    is_pitch_relevant: bool = False,
+    pr_corr: float | None = None,
+    source_tier: str | None = None,
+    raw_mma: Mapping[str, Any] | None = None,
+    tag_frequencies: Mapping[str, float] | None = None,
+    wrong_song_pool: Sequence[Mapping[str, Any]] | None = None,
+) -> CorruptedSample:
+    """Apply one of the 8 deterministic Wave-2 corruption families with collision cleanup."""
+    if family == "time_shift":
+        return _corrupt_time_shift(chart, salience, audio_ssm, rng)
+    if family == "chorus_hole":
+        return _corrupt_chorus_hole(chart, salience, audio_ssm, rng)
+    if family == "air_stuffing":
+        return _corrupt_air_stuffing(chart, salience, audio_ssm, rng)
+    if family == "broken_flow":
+        return _corrupt_broken_flow(chart, salience, audio_ssm, rng, is_pitch_relevant=is_pitch_relevant)
+    if family == "mechanical_loop":
+        return _corrupt_mechanical_loop(chart, salience, audio_ssm, rng)
+    if family == "layer_flip":
+        return _corrupt_layer_flip(chart, salience, audio_ssm, rng)
+    if family == "condition_mismatch":
+        return _corrupt_condition_mismatch(
+            chart,
+            salience,
+            audio_ssm,
+            rng,
+            pr_corr=pr_corr,
+            source_tier=source_tier,
+            raw_mma=raw_mma,
+            tag_frequencies=tag_frequencies,
+        )
+    if family == "wrong_song":
+        return _corrupt_wrong_song(
+            chart,
+            salience,
+            audio_ssm,
+            rng,
+            cluster_id=cluster_id,
+            wrong_song_pool=wrong_song_pool,
+        )
+    raise ValueError(f"Unknown corruption family {family!r}; expected one of {CORRUPTION_FAMILIES}")
+
+
+# ---------------------------------------------------------------------------
+# Training Loop, Internal critic_dev Selection & Post-Training T_cal Fit
+# ---------------------------------------------------------------------------
+
+
+def _apply_condition_dropout(
+    diff_id: int,
+    style_ids: list[int],
+    rng: np.random.Generator,
+    *,
+    disable_slot: Literal["diff", "style"] | None = None,
+) -> tuple[int, list[int]]:
+    out_diff = diff_id
+    out_style = list(style_ids)
+    if disable_slot != "diff" and float(rng.random()) < 0.15:
+        out_diff = 0
+    if disable_slot != "style":
+        if float(rng.random()) < 0.20:
+            out_style = [0]
+        elif out_style != [0]:
+            kept = [t for t in out_style if float(rng.random()) >= 0.25]
+            out_style = kept if kept else [0]
+    return out_diff, out_style
+
+
+def _collate_critic_batch(
+    items: Sequence[tuple[np.ndarray, int, int, list[int]]],
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    bsz = len(items)
+    max_t = max(int(x[0].shape[0]) for x in items)
+    max_s = max(len(x[3]) for x in items)
+    x_arr = np.zeros((bsz, max_t, 24), dtype=np.float32)
+    m_arr = np.zeros((bsz, max_t), dtype=bool)
+    d_arr = np.zeros(bsz, dtype=np.int64)
+    mo_arr = np.zeros(bsz, dtype=np.int64)
+    st_arr = np.full((bsz, max_s), -1, dtype=np.int64)
+    for i, (feat, d_id, mo_id, s_ids) in enumerate(items):
+        t = int(feat.shape[0])
+        x_arr[i, :t, :] = feat
+        m_arr[i, :t] = True
+        d_arr[i] = d_id
+        mo_arr[i] = mo_id
+        st_arr[i, : len(s_ids)] = s_ids
+    return (
+        torch.from_numpy(x_arr).to(device=device, non_blocking=True),
+        torch.from_numpy(m_arr).to(device=device, non_blocking=True),
+        torch.from_numpy(d_arr).to(device=device, non_blocking=True),
+        torch.from_numpy(mo_arr).to(device=device, non_blocking=True),
+        torch.from_numpy(st_arr).to(device=device, non_blocking=True),
+    )
+
+
+def fit_temperature_nll(pos_logits: np.ndarray, neg_logits: np.ndarray) -> float:
+    """Fit scalar temperature T_cal > 0 minimizing binary cross-entropy NLL on critic_dev."""
+    z = np.concatenate([pos_logits.astype(np.float64), neg_logits.astype(np.float64)])
+    y = np.concatenate([np.ones(pos_logits.size, dtype=np.float64), np.zeros(neg_logits.size, dtype=np.float64)])
+    if z.size == 0:
+        return 1.0
+
+    def _nll(log_t: float) -> float:
+        t_val = math.exp(log_t)
+        s = np.clip(z / t_val, -40.0, 40.0)
+        # Numerically stable softplus BCE: log(1 + exp(s)) - y * s
+        loss = np.logaddexp(0.0, s) - y * s
+        return float(np.mean(loss))
+
+    res = minimize_scalar(_nll, bounds=(-2.5, 2.5), method="bounded")
+    t_opt = math.exp(float(res.x)) if res.success and math.isfinite(float(res.x)) else 1.0
+    return float(np.clip(t_opt, 0.08, 12.0))
+
+
+@dataclass
+class _LoadedEntry:
+    meta: CorpusChartMetaRow
+    chart: EvalChart
+    salience: AudioSalience
+    audio_ssm: AudioSSMResult
+    n_frames: int
+
+
+def _evaluate_critic_dev(
+    model: CraftCriticV4,
+    dev_entries: Sequence[_LoadedEntry],
+    *,
+    tag_frequencies: Mapping[str, float],
+    eval_seed: int,
+    device: torch.device,
+) -> tuple[float, float, dict[str, float], np.ndarray, np.ndarray]:
+    """Evaluate CraftCriticV4 on cluster-disjoint critic_dev (1 fixed corruption per family x 8; jitter/dropout OFF)."""
+    model.eval()
+    wrong_pool = [
+        {"cluster_id": e.meta.cluster_id, "salience": e.salience, "audio_ssm": e.audio_ssm, "beat_grid": e.chart.beat_grid}
+        for e in dev_entries
+    ]
+    pos_logits: list[float] = []
+    neg_logits: list[float] = []
+    fam_wins: dict[str, list[int]] = {f: [] for f in CORRUPTION_FAMILIES}
+
+    with torch.no_grad():
+        for idx_e, entry in enumerate(dev_entries):
+            z_pos = model.score_logit(entry.chart, entry.salience, entry.audio_ssm)
+            pos_logits.append(z_pos)
+            for idx_f, fam in enumerate(CORRUPTION_FAMILIES):
+                rng = np.random.default_rng(eval_seed * 100_003 + idx_e * 31 + idx_f)
+                cor = corrupt_chart(
+                    fam,
+                    entry.chart,
+                    entry.salience,
+                    entry.audio_ssm,
+                    rng=rng,
+                    cluster_id=entry.meta.cluster_id,
+                    is_pitch_relevant=entry.meta.is_pitch_relevant,
+                    pr_corr=entry.meta.pr_corr,
+                    source_tier=entry.meta.source_tier,
+                    tag_frequencies=tag_frequencies,
+                    wrong_song_pool=wrong_pool,
+                )
+                z_neg = model.score_logit(
+                    cor.chart,
+                    cor.salience,
+                    cor.audio_ssm,
+                    ssm_beat_grid=cor.ssm_beat_grid,
+                    ssm_crop_offset_ms=cor.ssm_crop_offset_ms,
+                )
+                neg_logits.append(z_neg)
+                fam_wins[fam].append(1 if z_pos > z_neg else 0)
+
+    win_rates = {f: (float(np.mean(v)) if v else 0.0) for f, v in fam_wins.items()}
+    min_wr = min(win_rates.values()) if win_rates else 0.0
+    p_arr = np.array(pos_logits, dtype=np.float64)
+    n_arr = np.array(neg_logits, dtype=np.float64)
+    y_true = np.concatenate([np.ones(p_arr.size, dtype=np.int64), np.zeros(n_arr.size, dtype=np.int64)])
+    y_score = np.concatenate([p_arr, n_arr])
+    auc = compute_roc_auc(y_true, y_score)
+    return min_wr, auc, win_rates, p_arr, n_arr
+
+
+def train_craft_critic(
+    *,
+    config_path: Path,
+    canonical_dir: Path,
+    out_ckpt: Path,
+    audio_mode: Literal["local_ref", "webdataset"] = "local_ref",
+    lazer_dir: Path | None = None,
+    webdataset_dir: Path | None = None,
+    salience_cache_dir: Path | None = None,
+    device_str: str = "auto",
+    max_steps_override: int | None = None,
+) -> Path:
+    """Train CraftCriticV4 strictly on split=='train' with cluster-disjoint internal critic_dev."""
+    cdir = Path(canonical_dir)
+    configure_off_c_temp(cdir)
+
+    cfg = yaml.safe_load(Path(config_path).read_text(encoding="utf-8"))
+    seed = int(cfg.get("seed", 42))
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+    # Strict: fail fast if audio_sidecar_v4.parquet is missing; read ONLY split=="train"!
+    train_meta = load_corpus_metadata(cdir, splits=("train",), require_audio_sidecar=True, rc_only=True)
+    if len(train_meta) < 4:
+        raise RuntimeError(f"Insufficient eligible train RC charts ({len(train_meta)}) in {cdir}")
+
+    cache_root = salience_cache_dir if salience_cache_dir is not None else (
+        Path(cfg["salience_cache_dir"]) if cfg.get("salience_cache_dir") else None
+    )
+    cache = FeatureCache(cache_root)
+    loader = AudioLoader(
+        mode=audio_mode,
+        canonical_dir=cdir if audio_mode == "local_ref" else None,
+        lazer_dir=lazer_dir,
+        webdataset_dir=webdataset_dir,
+    )
+
+    grids = load_beat_grids_for_charts(cdir, {r.chart_id for r in train_meta})
+    charts_map = load_eval_charts(cdir, train_meta, grids=grids)
+
+    # Preload (salience, ssm) per unique song/grid from cache (populate-on-miss)
+    sal_mem: dict[str, AudioSalience] = {}
+    ssm_mem: dict[tuple[str, str], AudioSSMResult] = {}
+    entries: list[_LoadedEntry] = []
+    for meta in sorted(train_meta, key=lambda r: r.chart_id):
+        chart = charts_map.get(meta.chart_id)
+        if chart is None or chart.start_ms.size == 0:
+            continue
+        sha = meta.audio_sha256
+        gh = chart.beat_grid.base_beat_grid_hash()
+        sal = sal_mem.get(sha)
+        ssm = ssm_mem.get((sha, gh))
+        if sal is None or ssm is None:
+            sal, ssm = cache.get_or_compute(sha, chart.beat_grid, loader)
+            sal_mem[sha] = sal
+            ssm_mem[(sha, gh)] = ssm
+        t_len = int(sal.times_ms.size)
+        if 1 <= t_len <= MAX_CRITIC_FRAMES:
+            entries.append(_LoadedEntry(meta=meta, chart=chart, salience=sal, audio_ssm=ssm, n_frames=t_len))
+
+    # Deterministic cluster-disjoint internal critic_dev split (val remains 100% untouched!)
+    all_clusters = sorted({e.meta.cluster_id for e in entries})
+    rng_split = np.random.default_rng(seed)
+    perm_cl = list(all_clusters)
+    rng_split.shuffle(perm_cl)
+    n_dev_cl = max(1, int(round(float(cfg.get("internal_val_frac", 0.05)) * len(perm_cl))))
+    dev_clusters = set(perm_cl[:n_dev_cl])
+
+    dev_pool = [e for e in entries if e.meta.cluster_id in dev_clusters]
+    dev_pool.sort(key=lambda e: e.meta.chart_id)
+    val_max_charts = int(cfg.get("val_max_charts", 200))
+    dev_entries = dev_pool[:val_max_charts]
+    fit_entries = [e for e in entries if e.meta.cluster_id not in dev_clusters]
+    if not fit_entries:
+        fit_entries = entries
+        dev_entries = entries[: min(len(entries), 4)]
+
+    # Train tag frequencies for #7 condition_mismatch weighted sampling
+    tag_counts: Counter[str] = Counter()
+    for e in fit_entries:
+        for t in e.meta.merged_style_tags:
+            tag_counts[t] += 1
+    tag_frequencies = {t: float(max(1, tag_counts.get(t, 1))) for t in STYLE_TAGS}
+
+    # Length bucketing (4 quartiles) to minimize padding waste & keep VRAM < 3.5 GB
+    use_buckets = bool(cfg.get("length_bucket", True))
+    fit_sorted = sorted(fit_entries, key=lambda e: e.n_frames)
+    n_buckets = 4 if (use_buckets and len(fit_sorted) >= 32) else 1
+    buckets: list[list[_LoadedEntry]] = [list(b) for b in np.array_split(fit_sorted, n_buckets) if len(b) > 0]
+    bucket_probs = np.array([len(b) for b in buckets], dtype=np.float64)
+    bucket_probs /= float(np.sum(bucket_probs))
+
+    fit_wrong_pool = [
+        {"cluster_id": e.meta.cluster_id, "salience": e.salience, "audio_ssm": e.audio_ssm, "beat_grid": e.chart.beat_grid}
+        for e in fit_entries
+    ]
+
+    if device_str == "auto":
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    else:
+        device = torch.device(device_str)
+
+    # AMP dtype: bf16 on Ampere+, fp16 fallback on older CUDA, fp32 on CPU
+    use_amp = device.type == "cuda"
+    amp_dtype = torch.float32
+    use_scaler = False
+    if use_amp:
+        req_amp = str(cfg.get("amp_dtype", "bf16")).lower()
+        if req_amp == "bf16" and torch.cuda.is_bf16_supported():
+            amp_dtype = torch.bfloat16
+        else:
+            amp_dtype = torch.float16
+            use_scaler = True
+
+    model = CraftCriticV4(
+        d_model=int(cfg.get("d_model", 256)),
+        d_ff=int(cfg.get("d_ff", 768)),
+        cond_dim=int(cfg.get("cond_dim", 128)),
+        dilations=tuple(int(d) for d in cfg.get("dilations", [1, 2, 4, 8, 16, 32])),
+        grad_checkpoint=bool(cfg.get("grad_checkpoint", True)),
+        temperature=1.0,
+    ).to(device)
+
+    total_steps = int(max_steps_override) if max_steps_override is not None else int(cfg.get("total_steps", 15000))
+    warmup_steps = min(int(cfg.get("warmup_steps", 500)), max(1, total_steps // 10))
+    val_every = int(cfg.get("val_every", 1000))
+    eval_seed = int(cfg.get("eval_seed", 42))
+    batch_size = int(cfg.get("batch_size", 16))
+    n_pairs = max(1, batch_size // 2)
+    lr = float(cfg.get("lr", 3e-4))
+    min_lr = float(cfg.get("min_lr", 1e-5))
+    weight_decay = float(cfg.get("weight_decay", 0.01))
+    grad_clip = float(cfg.get("grad_clip", 1.0))
+    eps_ls = float(cfg.get("label_smoothing", 0.05))
+    bce_w = float(cfg.get("bce_weight", 0.7))
+    margin_w = float(cfg.get("margin_weight", 0.3))
+    prob_margin = float(cfg.get("prob_margin", 0.35))
+
+    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
+    scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
+
+    rng = np.random.default_rng(seed + 1337)
+    best_metric: tuple[float, float] = (-1.0, -1.0)
+    best_state: dict[str, torch.Tensor] | None = None
+    t_start = time.perf_counter()
+
+    print(
+        f"[critic] start training: device={device}, amp={amp_dtype}, fit={len(fit_entries)}, "
+        f"critic_dev={len(dev_entries)}, steps={total_steps}, pairs/step={n_pairs}"
+    )
+
+    for step in range(1, total_steps + 1):
+        model.train()
+        # LR schedule: linear warmup + cosine decay to min_lr
+        if step <= warmup_steps:
+            cur_lr = lr * float(step) / float(max(1, warmup_steps))
+        else:
+            prog = float(step - warmup_steps) / float(max(1, total_steps - warmup_steps))
+            cur_lr = min_lr + 0.5 * (lr - min_lr) * (1.0 + math.cos(math.pi * min(1.0, prog)))
+        for pg in optimizer.param_groups:
+            pg["lr"] = cur_lr
+
+        b_idx = int(rng.choice(len(buckets), p=bucket_probs))
+        bucket = buckets[b_idx]
+        # Uniform 1/8 family assignment across 8 pairs (shuffled each step)
+        fam_order = list(CORRUPTION_FAMILIES)
+        rng.shuffle(fam_order)
+
+        batch_items: list[tuple[np.ndarray, int, int, list[int]]] = []
+        for p_i in range(n_pairs):
+            entry = bucket[int(rng.integers(0, len(bucket)))]
+            fam = fam_order[p_i % len(fam_order)]
+
+            pos_c = entry.chart
+            # For #1 time_shift, apply symmetric jitter BEFORE note-only shift; for others AFTER grid-snapped corruption
+            if fam == "time_shift":
+                pos_j, _ = apply_symmetric_beatgrid_jitter(pos_c, pos_c, rng=rng, p=0.5, max_jitter_ms=5.0)
+                cor = corrupt_chart(
+                    fam,
+                    pos_j,
+                    entry.salience,
+                    entry.audio_ssm,
+                    rng=rng,
+                    cluster_id=entry.meta.cluster_id,
+                    is_pitch_relevant=entry.meta.is_pitch_relevant,
+                    pr_corr=entry.meta.pr_corr,
+                    source_tier=entry.meta.source_tier,
+                    tag_frequencies=tag_frequencies,
+                    wrong_song_pool=fit_wrong_pool,
+                )
+                pos_used = pos_j
+                neg_used = cor.chart
+                neg_ssm_grid = cor.ssm_beat_grid
+            else:
+                cor = corrupt_chart(
+                    fam,
+                    pos_c,
+                    entry.salience,
+                    entry.audio_ssm,
+                    rng=rng,
+                    cluster_id=entry.meta.cluster_id,
+                    is_pitch_relevant=entry.meta.is_pitch_relevant,
+                    pr_corr=entry.meta.pr_corr,
+                    source_tier=entry.meta.source_tier,
+                    tag_frequencies=tag_frequencies,
+                    wrong_song_pool=fit_wrong_pool,
+                )
+                pos_used, neg_used = apply_symmetric_beatgrid_jitter(pos_c, cor.chart, rng=rng, p=0.5, max_jitter_ms=5.0)
+                neg_ssm_grid = neg_used.beat_grid
+
+            f_pos = build_critic_frame_features(pos_used, entry.salience, entry.audio_ssm, ssm_beat_grid=pos_used.beat_grid)
+            f_neg = build_critic_frame_features(
+                neg_used,
+                cor.salience,
+                cor.audio_ssm,
+                ssm_beat_grid=neg_ssm_grid,
+                ssm_crop_offset_ms=cor.ssm_crop_offset_ms,
+            )
+
+            # Symmetric condition dropout (disabled on corrupted slot for BOTH pos & neg!)
+            d_pos, s_pos = _apply_condition_dropout(
+                encode_sunny_diff_token(pos_used.target_sunny_sr),
+                encode_style_tokens(pos_used.style_tags),
+                rng,
+                disable_slot=cor.disable_dropout_slot,
+            )
+            d_neg, s_neg = _apply_condition_dropout(
+                encode_sunny_diff_token(neg_used.target_sunny_sr),
+                encode_style_tokens(neg_used.style_tags),
+                rng,
+                disable_slot=cor.disable_dropout_slot,
+            )
+            m_pos = encode_mode_token(pos_used.rc_ln_mode)
+            m_neg = encode_mode_token(neg_used.rc_ln_mode)
+            batch_items.append((f_pos, d_pos, m_pos, s_pos))
+            batch_items.append((f_neg, d_neg, m_neg, s_neg))
+
+        x_b, m_b, d_b, mo_b, st_b = _collate_critic_batch(batch_items, device)
+        optimizer.zero_grad(set_to_none=True)
+
+        with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
+            logits = model(x_b, m_b, d_b, mo_b, st_b)
+            z_pos = logits[0::2].float()
+            z_neg = logits[1::2].float()
+            t_pos = torch.full_like(z_pos, 1.0 - eps_ls)
+            t_neg = torch.full_like(z_neg, eps_ls)
+            loss_bce = 0.5 * (
+                F.binary_cross_entropy_with_logits(z_pos, t_pos)
+                + F.binary_cross_entropy_with_logits(z_neg, t_neg)
+            )
+            p_pos = torch.sigmoid(z_pos)
+            p_neg = torch.sigmoid(z_neg)
+            loss_margin = F.relu(prob_margin - (p_pos - p_neg)).mean()
+            loss = bce_w * loss_bce + margin_w * loss_margin
+
+        if use_scaler:
+            scaler.scale(loss).backward()
+            scaler.unscale_(optimizer)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
+            scaler.step(optimizer)
+            scaler.update()
+        else:
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
+            optimizer.step()
+
+        if step % 250 == 0 or step == 1:
+            elapsed = time.perf_counter() - t_start
+            print(
+                f"[critic] step={step:5d}/{total_steps} lr={cur_lr:.2e} loss={float(loss.item()):.4f} "
+                f"bce={float(loss_bce.item()):.4f} margin={float(loss_margin.item()):.4f} elapsed={elapsed:.1f}s"
+            )
+
+        if step % val_every == 0 or step == total_steps:
+            min_wr, auc, fam_wr, p_arr, n_arr = _evaluate_critic_dev(
+                model,
+                dev_entries,
+                tag_frequencies=tag_frequencies,
+                eval_seed=eval_seed,
+                device=device,
+            )
+            metric = (min_wr, auc)
+            print(
+                f"[critic_dev] step={step:5d} min_fam_wr={min_wr:.4f} roc_auc={auc:.4f} "
+                f"per_fam={ {k: round(v, 3) for k, v in fam_wr.items()} }"
+            )
+            if metric > best_metric:
+                best_metric = metric
+                best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+
+    if best_state is not None:
+        model.load_state_dict(best_state, strict=True)
+
+    # Post-training scalar temperature calibration on critic_dev logits
+    _, _, _, p_arr_final, n_arr_final = _evaluate_critic_dev(
+        model,
+        dev_entries,
+        tag_frequencies=tag_frequencies,
+        eval_seed=eval_seed,
+        device=device,
+    )
+    model.temperature = fit_temperature_nll(p_arr_final, n_arr_final)
+    print(f"[critic] best critic_dev={best_metric}, fitted T_cal={model.temperature:.4f}")
+    return model.save_checkpoint(out_ckpt)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Train self-contained Wave-2 CraftCriticV4 strictly on train split.")
+    parser.add_argument("--config", type=Path, default=Path("configs/v4/critic_v4.yaml"))
+    parser.add_argument("--canonical-dir", type=Path, required=True)
+    parser.add_argument("--audio-mode", choices=("local_ref", "webdataset"), default="local_ref")
+    parser.add_argument("--lazer-dir", type=Path, default=None)
+    parser.add_argument("--webdataset-dir", type=Path, default=None)
+    parser.add_argument("--salience-cache-dir", type=Path, default=None)
+    parser.add_argument("--out-ckpt", type=Path, required=True)
+    parser.add_argument("--device", type=str, default="auto")
+    parser.add_argument("--max-steps", type=int, default=None)
+    args = parser.parse_args(list(argv) if argv is not None else None)
+
+    out = train_craft_critic(
+        config_path=args.config,
+        canonical_dir=args.canonical_dir,
+        out_ckpt=args.out_ckpt,
+        audio_mode=args.audio_mode,
+        lazer_dir=args.lazer_dir,
+        webdataset_dir=args.webdataset_dir,
+        salience_cache_dir=args.salience_cache_dir,
+        device_str=args.device,
+        max_steps_override=args.max_steps,
+    )
+    print(f"[critic] saved checkpoint -> {out}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
