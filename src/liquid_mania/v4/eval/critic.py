@@ -1785,9 +1785,11 @@ def _corrupt_layer_flip(
                         )
 
         if sub_roll < 0.60:
-            # Pure accent-destroying chord_bloat: stuff extra simultaneous taps onto unaccented (<= p65 salience) rows!
+            # Pure accent-destroying chord_bloat: stuff extra simultaneous taps onto unaccented (<= p65 band-flux) rows!
             r_fidx_cb = np.clip(np.searchsorted(t_frames, r_times, side="left"), 0, n_t - 1)
-            sal_cb = np.asarray(salience.onset_salience, dtype=np.float32)
+            sal_cb = np.asarray(salience.band_flux, dtype=np.float32).sum(axis=1)
+            if n_t >= 5:
+                sal_cb = maximum_filter1d(sal_cb, size=5, mode="nearest")
             r_sal = sal_cb[r_fidx_cb]
             sal_thr = float(np.percentile(r_sal, 65))
             cand_cb = [
