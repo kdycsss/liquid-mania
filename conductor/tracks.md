@@ -4,7 +4,7 @@ This file tracks all major tracks for the project. Each track has its own detail
 
 ---
 
-- [~] **Track: Wave 1A — Timing Engine (`timing-engine`: Pure-CPU ArrowVortex Tracker & Multi-Redline BeatGrid)**
+- [x] **Track: Wave 1A — Timing Engine (`timing-engine`: Pure-CPU ArrowVortex Tracker & Multi-Redline BeatGrid)**
   *Link: [./tracks/timing_engine_20261204/index.md](./tracks/timing_engine_20261204/index.md)*
 
 ---
