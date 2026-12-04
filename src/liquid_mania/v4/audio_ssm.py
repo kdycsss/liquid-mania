@@ -246,6 +246,7 @@ def extract_shared_100hz_features(
 
     fb_24 = _build_semitone_filterbank_cached(sr, _NFFT_SPEC, 24)
     mel_fb = _build_slaney_mel_filterbank_cached(sr, _NFFT_SPEC, 64, 30.0, 18000.0)
+    fb_joint = np.ascontiguousarray(np.concatenate([mel_fb, fb_24], axis=1), dtype=np.float32)  # (4097, 88)
     hi_weights_full = fb_24[:, 12:24].sum(axis=1, dtype=np.float32)
     hi_nz = np.flatnonzero(hi_weights_full > 0.0)
     hi_weights = hi_weights_full[hi_nz].astype(np.float32, copy=True)
@@ -260,6 +261,9 @@ def extract_shared_100hz_features(
     pad_flux = _WIN_FLUX // 2
     pad_spec = _WIN_SPEC // 2
     carry_log_e: np.ndarray | None = None
+    # Reusable chunk work buffers (zero per-chunk large alloc/GC thrash, still < 40 MB peak RAM)
+    flux_work = np.empty((_CHUNK_FRAMES, _WIN_FLUX), dtype=np.float32)
+    spec_work = np.zeros((_CHUNK_FRAMES, _NFFT_SPEC), dtype=np.float32)
 
     for start_f in range(0, n_frames, _CHUNK_FRAMES):
         end_f = min(n_frames, start_f + _CHUNK_FRAMES)
@@ -274,7 +278,8 @@ def extract_shared_100hz_features(
         cs_sq = np.empty(sub_flux.size + 1, dtype=np.float64)
         cs_sq[0] = 0.0
         sub64 = sub_flux.astype(np.float64)
-        np.cumsum(sub64 * sub64, out=cs_sq[1:])
+        np.square(sub64, out=sub64)
+        np.cumsum(sub64, out=cs_sq[1:])
         rel_starts = np.arange(n_c, dtype=np.int64) * hop
         raw_sq = np.maximum(0.0, (cs_sq[rel_starts + _WIN_FLUX] - cs_sq[rel_starts]) / float(_WIN_FLUX))
         raw_rms = np.sqrt(raw_sq)
@@ -286,9 +291,11 @@ def extract_shared_100hz_features(
             shape=(n_c, _WIN_FLUX),
             strides=(hop * stride_f, stride_f),
         )
-        spec_flux = scipy_rfft(frames_flux * hann_flux_scaled[None, :], n=_WIN_FLUX, axis=1)
-        power_flux = np.square(spec_flux.real)
-        power_flux += np.square(spec_flux.imag)
+        fw_slice = flux_work[:n_c]
+        np.multiply(frames_flux, hann_flux_scaled[None, :], out=fw_slice)
+        spec_flux = scipy_rfft(fw_slice, n=_WIN_FLUX, axis=1, overwrite_x=True)
+        power_flux = spec_flux.real * spec_flux.real
+        power_flux += spec_flux.imag * spec_flux.imag
         del spec_flux
         power_flux *= inv_hann_flux_sum_sq
         log_e_chunk, flux_chunk = compute_4band_log_features_from_power(
@@ -310,21 +317,25 @@ def extract_shared_100hz_features(
             shape=(n_c, _WIN_SPEC),
             strides=(hop * stride_s, stride_s),
         )
-        spec_hi = scipy_rfft(frames_spec * hann_spec_scaled[None, :], n=_NFFT_SPEC, axis=1)
-        power_hi = np.square(spec_hi.real)
-        power_hi += np.square(spec_hi.imag)
+        sw_slice = spec_work[:n_c]
+        np.multiply(frames_spec, hann_spec_scaled[None, :], out=sw_slice[:, :_WIN_SPEC])
+        sw_slice[:, _WIN_SPEC:] = 0.0
+        spec_hi = scipy_rfft(sw_slice, n=_NFFT_SPEC, axis=1, overwrite_x=True)
+        power_hi = spec_hi.real * spec_hi.real
+        power_hi += spec_hi.imag * spec_hi.imag
         del spec_hi
         power_hi *= inv_hann_spec_sum_sq
 
-        # 64-band Slaney log-mel
-        mel_pow = power_hi @ mel_fb
-        mel_64[start_f:end_f] = np.log1p(np.maximum(mel_pow, 0.0) / 1e-5).astype(np.float32)
+        # Single combined GEMM for 64-band Slaney log-mel + 24-band L2-normalized semitone chroma
+        joint_pow = power_hi @ fb_joint
+        np.maximum(joint_pow, 0.0, out=joint_pow)
+        joint_pow *= np.float32(1e5)
+        np.log1p(joint_pow, out=joint_pow)
+        mel_64[start_f:end_f] = joint_pow[:, :64]
 
-        # 24-band L2-normalized semitone chroma
-        chroma_pow = power_hi @ fb_24
-        chroma_log = np.log1p(np.maximum(chroma_pow, 0.0) / 1e-5).astype(np.float32)
-        chroma_norm = np.maximum(np.linalg.norm(chroma_log, axis=1, keepdims=True), 1e-6)
-        chroma_24[start_f:end_f] = (chroma_log / chroma_norm).astype(np.float32)
+        chroma_log = joint_pow[:, 64:]
+        chroma_norm = np.maximum(np.linalg.norm(chroma_log, axis=1, keepdims=True), np.float32(1e-6))
+        np.divide(chroma_log, chroma_norm, out=chroma_24[start_f:end_f])
 
         # FFT-bin power-weighted C4-B6 centroid over non-zero support (~340 bins in float32, zero full-matrix upcast!)
         p_hi_nz = power_hi[:, hi_nz]

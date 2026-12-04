@@ -5,12 +5,12 @@ val_every: 1000
 val_max_charts: 200
 eval_seed: 42
 
-# Architecture (~2.97M params, 100Hz pre-stem + chart RF = 7.6 s + Audio/Chart SSM context)
+# Architecture (~2.89M params, lean 23-ch + 16-dim global align, 50Hz backbone RF = 7.6 s)
 d_model: 256
 d_ff: 768
 cond_dim: 128
 dilations: [1, 2, 4, 8, 16, 32]
-dropout: 0.10
+dropout: 0.05
 grad_checkpoint: true
 
 # Optimization (8 matched pos/neg pairs per step = 16 sequences, < 3.5 GB VRAM)
@@ -19,7 +19,7 @@ amp_dtype: "bf16"
 length_bucket: true
 lr: 3.0e-4
 min_lr: 1.0e-5
-weight_decay: 0.03
+weight_decay: 0.015
 warmup_steps: 500
 total_steps: 15000
 grad_clip: 1.0

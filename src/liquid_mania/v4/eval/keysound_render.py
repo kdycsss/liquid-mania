@@ -87,7 +87,10 @@ def _build_keysound_kernels(sample_rate: int) -> tuple[np.ndarray, np.ndarray, n
 
 def _soft_limit_minus1_dbfs(x: np.ndarray) -> np.ndarray:
     """Apply smooth -1 dBFS tanh soft limiter (strictly bounded < 0.892 <= 0.99)."""
-    return (_LIMIT_MINUS1_DBFS * np.tanh(x.astype(np.float64) / _LIMIT_MINUS1_DBFS)).astype(np.float32)
+    out = np.asarray(x, dtype=np.float32) * np.float32(1.0 / _LIMIT_MINUS1_DBFS)
+    np.tanh(out, out=out)
+    out *= np.float32(_LIMIT_MINUS1_DBFS)
+    return out
 
 
 def _encode_pcm16_wav(samples: np.ndarray, sample_rate: int, n_channels: int) -> bytes:
@@ -131,7 +134,7 @@ def render_keysound_wav(
     else:
         last_start_ms = float(np.max(starts))
         n_samples = max(1, int(round((last_start_ms + 500.0) * sr / 1000.0)))
-        acc = np.zeros(n_samples, dtype=np.float64)
+        acc = np.zeros(n_samples, dtype=np.float32)
         sample_indices = np.rint(starts * (sr / 1000.0)).astype(np.int64)
 
         for idx_s, hs, vol in zip(sample_indices, hs_arr, vol_arr):
@@ -140,7 +143,7 @@ def render_keysound_wav(
                 continue
             # osu! volume==0 inherits active timing-point volume (100% default here)
             v_int = int(vol)
-            v_scale = 1.0 if v_int <= 0 else min(1.0, float(v_int) / 100.0)
+            v_scale = np.float32(1.0 if v_int <= 0 else min(1.0, float(v_int) / 100.0))
             hs_int = int(hs)
 
             # Additive hitsound layering: Normal always sounds + active Whistle/Finish/Clap additions
@@ -168,7 +171,7 @@ def render_keysound_wav(
         orig_scaled = np.zeros_like(orig, dtype=np.float32)
     else:
         gain = min(_TARGET_RMS_LIN / orig_rms, _MAX_GAIN_LIN)
-        orig_scaled = _soft_limit_minus1_dbfs(orig.astype(np.float64) * gain)
+        orig_scaled = _soft_limit_minus1_dbfs(orig * np.float32(gain))
 
     n_out = max(int(orig_scaled.size), int(ks_buf.size))
     stereo = np.zeros((n_out, 2), dtype=np.float32)
