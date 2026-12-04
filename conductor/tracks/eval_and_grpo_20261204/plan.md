@@ -6,20 +6,20 @@
 
 ---
 
-## Phase 1: Packaging, Shared Audio-SSM, Eval Schemas, Pure-DSP Salience & FeatureCache
+## Phase 1: Packaging, Shared Audio-SSM, Eval Schemas, Pure-DSP Salience & FeatureCache [checkpoint: ed77766]
 
-- [ ] Task: Add optional `[eval]` extra in `pyproject.toml` and implement `audio_ssm.py`, `eval/schema.py`, `eval/audio_salience.py`, and `eval/_corpus_io.py` via TDD
-  - [ ] Red: Write failing Group 1 (`audio_ssm.py`: semitone filterbank shape/equal-gain, loudness invariance, `adjacent_bar_sim === 1.0` vs `< 0.35`, even `8×8` novelty `argmax == b_drop >= 1.5`, `waveform=None` cached call, `band_flux_4` exact `(T, 4)` alignment, `< 80 ms` redline & negative-`t_0`, `n_bars == 1`/`< 5`/silent, monotonic `C4→C6` `melody_pitch_hz`) and Group 2a (`audio_salience.py` brickwall `active_mask`, dead-band P95 floor, `< 2.0 ms` click-train peaks, `FeatureCache` wb-handle atomic `savez_compressed`, `float32` `band_flux`, `cache_version` invalidation) tests in `tests/v4/test_eval_and_grpo.py`
-  - [ ] Green: Update `pyproject.toml` (`eval = ["rosu-pp-py>=3.0.0"]`) and implement `src/liquid_mania/v4/audio_ssm.py`, `src/liquid_mania/v4/eval/schema.py`, `src/liquid_mania/v4/eval/audio_salience.py`, and `src/liquid_mania/v4/eval/_corpus_io.py`
-  - [ ] Refactor & verify `< 80 MB` peak RAM, pure-DSP boundary of `audio_salience.py`, and `> 80%` coverage; commit code + attach Git Note + record commit SHA
-- [ ] Task: Phase Verification & Checkpoint (Refer to workflow.md)
+- [x] Task: Add optional `[eval]` extra in `pyproject.toml` and implement `audio_ssm.py`, `eval/schema.py`, `eval/audio_salience.py`, and `eval/_corpus_io.py` via TDD `ed77766`
+  - [x] Red: Write failing Group 1 (`audio_ssm.py`: semitone filterbank shape/equal-gain, loudness invariance, `adjacent_bar_sim === 1.0` vs `< 0.35`, even `8×8` novelty `argmax == b_drop >= 1.5`, `waveform=None` cached call, `band_flux_4` exact `(T, 4)` alignment, `< 80 ms` redline & negative-`t_0`, `n_bars == 1`/`< 5`/silent, monotonic `C4→C6` `melody_pitch_hz`) and Group 2a (`audio_salience.py` brickwall `active_mask`, dead-band P95 floor, `< 2.0 ms` click-train peaks, `FeatureCache` wb-handle atomic `savez_compressed`, `float32` `band_flux`, `cache_version` invalidation) tests in `tests/v4/test_eval_and_grpo.py`
+  - [x] Green: Update `pyproject.toml` (`eval = ["rosu-pp-py>=3.0.0"]`) and implement `src/liquid_mania/v4/audio_ssm.py`, `src/liquid_mania/v4/eval/schema.py`, `src/liquid_mania/v4/eval/audio_salience.py`, and `src/liquid_mania/v4/eval/_corpus_io.py`
+  - [x] Refactor & verify `< 80 MB` peak RAM, pure-DSP boundary of `audio_salience.py`, and `> 80%` coverage; commit code + attach Git Note + record commit SHA
+- [x] Task: Phase Verification & Checkpoint (Refer to workflow.md)
 
 ---
 
 ## Phase 2: Layer-A Diagnostics, Keysound WAV Renderer & Wave-2 Audio Sidecar Builder
 
-- [ ] Task: Implement `eval/diagnostics.py`, `eval/keysound_render.py`, and `eval/build_audio_sidecar.py` via TDD
-  - [ ] Red: Write failing Group 2b (`diagnostics.py`: all 14 Core + 5 Advisory metrics, bit-exact cold-vs-cached `pr_corr`, interior vs boundary active gaps, `±2 ms` jittered `mechanical_loop_bars >= 4`, disjoint contiguous `illegal_snap_flip_rate`, staircase/trill `anchor_excess_ratio == 0.0` vs jacks `> 0`, `minijack_spacing_ok`, `wrist_degen_ratio`, `285 ms` 210 BPM LN `stub_ln_count == 0`, `od=8.0` `sunny_sr` parity, `osu_mania_sr is None` when `osu_text is None`, edge cases, zero gradients), Group 2c (`build_audio_sidecar.py` end-to-end synthetic Parquet + `salience/` & `ssm/` cache warming), and Group 3 (`keysound_render.py` stdlib `wave` mono/stereo headers, `+500 ms` tail, zero truncation, `+24 dB` cap, peak `<= 0.99`, additive hitsounds, determinism, error validation) tests in `tests/v4/test_eval_and_grpo.py`
+- [~] Task: Implement `eval/diagnostics.py`, `eval/keysound_render.py`, and `eval/build_audio_sidecar.py` via TDD
+  - [~] Red: Write failing Group 2b (`diagnostics.py`: all 14 Core + 5 Advisory metrics, bit-exact cold-vs-cached `pr_corr`, interior vs boundary active gaps, `±2 ms` jittered `mechanical_loop_bars >= 4`, disjoint contiguous `illegal_snap_flip_rate`, staircase/trill `anchor_excess_ratio == 0.0` vs jacks `> 0`, `minijack_spacing_ok`, `wrist_degen_ratio`, `285 ms` 210 BPM LN `stub_ln_count == 0`, `od=8.0` `sunny_sr` parity, `osu_mania_sr is None` when `osu_text is None`, edge cases, zero gradients), Group 2c (`build_audio_sidecar.py` end-to-end synthetic Parquet + `salience/` & `ssm/` cache warming), and Group 3 (`keysound_render.py` stdlib `wave` mono/stereo headers, `+500 ms` tail, zero truncation, `+24 dB` cap, peak `<= 0.99`, additive hitsounds, determinism, error validation) tests in `tests/v4/test_eval_and_grpo.py`
   - [ ] Green: Implement `src/liquid_mania/v4/eval/diagnostics.py`, `src/liquid_mania/v4/eval/keysound_render.py`, and `src/liquid_mania/v4/eval/build_audio_sidecar.py`
   - [ ] Refactor & verify CPU latency `< 2.0 s` on 3-min track and `> 80%` coverage; commit code + attach Git Note + record commit SHA
 - [ ] Task: Phase Verification & Checkpoint (Refer to workflow.md)
