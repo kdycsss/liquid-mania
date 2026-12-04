@@ -56,7 +56,7 @@ CORRUPTION_FAMILIES: tuple[str, ...] = (
 
 MAX_CRITIC_FRAMES: int = 36_100
 CRITIC_IN_CHANNELS: int = 23
-_GLOBAL_ALIGN_DIM: int = 31
+_GLOBAL_ALIGN_DIM: int = 29
 _DIFF_MIN_SR: float = 2.0
 _DIFF_MAX_SR: float = 12.0
 _DIFF_STEP_SR: float = 0.25
@@ -328,7 +328,7 @@ class _ConvNeXtBlock1D(nn.Module):
 
 
 def _compute_global_align_features(x_feat: torch.Tensor, mask_bool: torch.Tensor) -> torch.Tensor:
-    """Zero-channel, exact pad-invariant 31-dim global audio<->chart alignment & flow summary (float32).
+    """Zero-channel, exact pad-invariant 29-dim global audio<->chart alignment & flow summary (float32).
 
     Computes purely from x_feat (B, T, 23) + valid_mask (B, T):
       - [0..10]:  standardized 11-lag unweighted onset-vs-salience cross-correlation (-50..+50 ms)
@@ -341,9 +341,7 @@ def _compute_global_align_features(x_feat: torch.Tensor, mask_bool: torch.Tensor
                   (localized multi-bar mechanical loop detector without extra frame channels!)
       - [26]:     masked correlation(onset_chord_size, local_50ms_salience) over onset frames (accent_corr)
       - [27]:     masked std(chart_bar_density_z) (chart dynamic range)
-      - [28]:     onset-to-salience precision ratio (tanh(mean(sal_loc | onset) / (2 * sal_mean)))
-      - [29]:     high-salience audio transient recall within +/-20 ms (sal_hi weighted onset coverage)
-      - [30]:     BPM-invariant alternating-row anchor excess ratio (row_gap==2, dt<=250ms, >=6 hits, 2-lane trill excluded)
+      - [28]:     BPM-invariant alternating-row anchor excess ratio (row_gap==2, dt<=250ms, >=6 hits, 2-lane trill excluded)
     """
     bsz, t_len, _ = x_feat.shape
     mask_f = mask_bool.to(dtype=torch.float32)
@@ -419,23 +417,11 @@ def _compute_global_align_features(x_feat: torch.Tensor, mask_bool: torch.Tensor
     loop_win_avg = ((cs_loop - cs_prev) / float(win_k)) * mask_f
     g_loop_peak = loop_win_avg.max(dim=1).values.clamp(0.0, 1.0)
 
-    # 5) Accent correlation + onset-to-salience precision & high-salience transient recall (exact pad-invariant!)
+    # 5) Accent correlation (zero-padded max_pool1d preserves exact pad invariance; zero lag-biased precision/recall!)
     sal_pad = F.pad(sal.unsqueeze(1), (2, 2), mode="constant", value=0.0)
     sal_loc = F.max_pool1d(sal_pad, kernel_size=5, stride=1, padding=0).squeeze(1) * mask_f
     w_on = (onset > 0.05).to(dtype=torch.float32) * mask_f
     w_on_sum = w_on.sum(dim=1).clamp(min=1.0)
-    g_onset_sal = torch.tanh(
-        ((sal_loc * w_on).sum(dim=1) / w_on_sum) / (sal_mean * 2.0 + 1e-4)
-    ).clamp(0.0, 1.0)
-    on_pad = F.pad(w_on.unsqueeze(1), (2, 2), mode="constant", value=0.0)
-    on_cov = F.max_pool1d(on_pad, kernel_size=5, stride=1, padding=0).squeeze(1) * mask_f
-    sal_hi = F.relu(sal - 1.5 * sal_mean.unsqueeze(1)) * mask_f
-    sal_hi_sum = sal_hi.sum(dim=1)
-    g_sal_recall = torch.where(
-        sal_hi_sum > 1e-4,
-        (sal_hi * on_cov).sum(dim=1) / sal_hi_sum.clamp(min=1e-4),
-        torch.full((bsz,), 0.5, device=x_feat.device, dtype=torch.float32),
-    ).clamp(0.0, 1.0)
     m_o = (onset * w_on).sum(dim=1) / w_on_sum
     m_s = (sal_loc * w_on).sum(dim=1) / w_on_sum
     do = (onset - m_o.unsqueeze(1)) * w_on
@@ -508,13 +494,11 @@ def _compute_global_align_features(x_feat: torch.Tensor, mask_bool: torch.Tensor
             g_loop_peak,
             g_accent,
             g_dens_std,
-            g_onset_sal,
-            g_sal_recall,
             g_alt_anchor,
         ],
         dim=-1,
     )
-    return torch.cat([c_norm, c_db_norm, g_struct], dim=-1)  # (B, 31)
+    return torch.cat([c_norm, c_db_norm, g_struct], dim=-1)  # (B, 29)
 
 
 class CraftCriticV4(nn.Module):
@@ -545,6 +529,7 @@ class CraftCriticV4(nn.Module):
         self.diff_emb = nn.Embedding(NUM_DIFF_TOKENS, self.cond_dim)
         self.mode_emb = nn.Embedding(NUM_MODE_TOKENS, self.cond_dim)
         self.style_emb = nn.Embedding(NUM_STYLE_TOKENS, self.cond_dim)
+        self.cond_norm = nn.LayerNorm(self.cond_dim)
 
         # Single stride-2 stem directly to 50 Hz (zero 100 Hz pre-stem bloat!)
         self.stem = nn.Conv1d(self.in_channels, self.d_model, kernel_size=5, stride=2, padding=2)
@@ -556,7 +541,7 @@ class CraftCriticV4(nn.Module):
         # Regularized bottleneck prevents any single g_align scalar from hijacking the ConvNeXt backbone!
         self.g_align_proj = nn.Sequential(
             nn.LayerNorm(_GLOBAL_ALIGN_DIM),
-            nn.Dropout(0.25),
+            nn.Dropout(0.15),
             nn.Linear(_GLOBAL_ALIGN_DIM, 32),
             nn.SiLU(),
         )
@@ -603,9 +588,9 @@ class CraftCriticV4(nn.Module):
         s_safe = style_ids.clamp(min=0)
         s_emb = self.style_emb(s_safe) * s_valid.unsqueeze(-1)
         s_pool = s_emb.sum(dim=1) / s_valid.sum(dim=1, keepdim=True).clamp(min=1.0)
-        cond = self.diff_emb(diff_ids) + self.mode_emb(mode_ids) + s_pool
+        cond = self.cond_norm(self.diff_emb(diff_ids) + self.mode_emb(mode_ids) + s_pool)
 
-        # Zero-channel differentiable 31-dim global alignment & structural/flow coherence summary
+        # Zero-channel differentiable 29-dim global alignment & structural/flow coherence summary
         g_align = _compute_global_align_features(x_feat, mask_bool)
 
         # Zero padded input timesteps BEFORE stride-2 stem (exact pad invariance!)
@@ -1239,7 +1224,7 @@ def _corrupt_broken_flow(
     if len(rows) < 8:
         return _corrupt_time_shift(chart, salience, audio_ssm, rng)
 
-    modes = ["anchors", "wrist_degen", "snap_thrash", "stub_ln"]
+    modes = ["anchors", "anchors", "wrist_degen", "snap_thrash", "stub_ln"]
     pr_window_rows: tuple[int, int] | None = None
     if is_pitch_relevant and len(rows) >= 16:
         # Gate (d) strictly to windows where |local_pr_corr| >= 0.45
@@ -1347,22 +1332,29 @@ def _corrupt_broken_flow(
 
         drop_note_idx: set[int] = set()
         edited = 0
-        # 65/35 split: chord-preserving alternating-row anchor spam (row_gap==2, >=6 hits) vs pure single-lane jack streaks
-        use_alt_anchor = bool(float(rng.random()) < 0.65)
+        # 75/25 split: chord-preserving random-other alternating-row anchor spam (20-45% rows) vs pure single-lane streaks
+        use_alt_anchor = bool(float(rng.random()) < 0.75)
+        alt_target_rows = max(12, int(round(float(rng.uniform(0.20, 0.45)) * len(rows)))) if use_alt_anchor else target_edit_rows
         for w0, w1 in cand_wins:
             target_lane = np.uint8(int(rng.integers(0, 4)))
             other_lanes = [k for k in range(4) if k != int(target_lane)]
             if use_alt_anchor and (w1 - w0) >= 12:
-                # Chord-preserving alternating anchor: even rows contain target_lane + (k-1) others;
-                # odd rows strictly exclude target_lane and rotate across other_lanes (never a fixed 2-lane trill!)
+                # Chord-preserving alternating anchor with randomized non-anchor lanes (zero deterministic cycle shortcut!)
+                prev_odd_single: int | None = None
                 for k_off, grp in enumerate(rows[w0:w1]):
                     k_sz = len(grp)
-                    rot = (k_off // 2) % 3
-                    rot_others = [other_lanes[(rot + j) % 3] for j in range(3)]
                     if k_off % 2 == 0:
-                        chosen_l = [int(target_lane)] + rot_others[: max(0, min(k_sz - 1, 3))]
+                        extra_k = max(0, min(k_sz - 1, 3))
+                        extras = [int(x) for x in rng.choice(other_lanes, size=extra_k, replace=False)] if extra_k > 0 else []
+                        chosen_l = [int(target_lane)] + extras
                     else:
-                        chosen_l = rot_others[: max(1, min(k_sz, 3))]
+                        pick_k = max(1, min(k_sz, 3))
+                        if pick_k == 1 and prev_odd_single is not None:
+                            cands_o = [x for x in other_lanes if x != prev_odd_single]
+                            chosen_l = [int(cands_o[int(rng.integers(0, len(cands_o)))])]
+                        else:
+                            chosen_l = [int(x) for x in rng.choice(other_lanes, size=pick_k, replace=False)]
+                        prev_odd_single = chosen_l[0] if len(chosen_l) == 1 else None
                     for idx_pos, ni in enumerate(grp):
                         if idx_pos < len(chosen_l):
                             l[ni] = np.uint8(chosen_l[idx_pos])
@@ -1381,7 +1373,7 @@ def _corrupt_broken_flow(
                     for extra_i in grp[1:]:
                         drop_note_idx.add(extra_i)
             edited += w1 - w0
-            if edited >= target_edit_rows:
+            if edited >= alt_target_rows:
                 break
 
         if drop_note_idx:
@@ -2705,7 +2697,7 @@ def train_craft_critic(
                     )
                     p_pos = torch.sigmoid(z_pos)
                     p_neg = torch.sigmoid(z_neg)
-                    mb_margin = F.relu(prob_margin - (p_pos - p_neg)).mean()
+                    mb_margin = F.relu(prob_margin - (p_pos - p_neg)).mean() + 0.15 * F.softplus(1.5 - (z_pos - z_neg)).mean()
                     mb_loss = (bce_w * mb_bce + margin_w * mb_margin) * weight
 
                 if use_scaler:
