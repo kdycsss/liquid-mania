@@ -38,12 +38,12 @@
 
 ## Phase 4: Hard Vetoes, Startup-Verified `GrpoRewardEngine`, Real-Chart Gate CLI & Corpus Execution
 
-- [~] Task: Implement `eval/grpo_reward.py`, `eval/validate_real_charts.py`, and `eval/__init__.py` via TDD
-  - [~] Red: Write failing Group 4 (`compute_hard_vetoes`: exact `0.0` at `== P99`, early-`<EOS>` boundary veto, `adjacent_bar_sim < 0.80` loop gating, `PURE_RICE`/`is_generated_v4_rc` stub LN veto), Group 6 (`CalibrationConfig` JSON round-trip, `GrpoRewardEngine.from_verified_gate` raw-file SHA-256 tamper & `gate_passed=False` rejection, `min_soft`, `GrpoRewardOutput.diagnostics`, zero NPS, `validate_real_charts.py` synthetic end-to-end gate enforcing `split=="val"` on `v3_manifest` & unconditional `|median_offset| <= 5.0 ms` on Gate #5), and Group 7 (CPU latency `< 2.0 s`, cached `score_rollout < 0.4 s`, static AST isolation asserting zero `ncps`/`beat_this`/`v4.model` imports) tests in `tests/v4/test_eval_and_grpo.py`
-  - [ ] Green: Implement `src/liquid_mania/v4/eval/grpo_reward.py`, `src/liquid_mania/v4/eval/validate_real_charts.py`, and `src/liquid_mania/v4/eval/__init__.py`
-  - [ ] Run full Wave-1 + Wave-2 regression & coverage check (`> 80%`), commit code + attach Git Note + record commit SHA
-- [ ] Task: Materialize `audio_sidecar_v4.parquet` + warm `salience/` & `ssm/` caches on `E:\liquid_mania_v4\`, set up `E:\liquid_mania_v4\_venv_cuda`, train `CraftCriticV4` on local RTX 4080, and prepare Real-Chart Validation Gate
-  - [ ] Run `python -m liquid_mania.v4.eval.build_audio_sidecar` on `E:\liquid_mania_v4\canonical` (`--splits train,val --salience-cache-dir E:\liquid_mania_v4\cache\critic_salience`) and verify `audio_sidecar_v4.parquet`
+- [x] Task: Implement `eval/grpo_reward.py`, `eval/validate_real_charts.py`, and `eval/__init__.py` via TDD `e606561`
+  - [x] Red: Write failing Group 4 (`compute_hard_vetoes`: exact `0.0` at `== P99`, early-`<EOS>` boundary veto, `adjacent_bar_sim < 0.80` loop gating, `PURE_RICE`/`is_generated_v4_rc` stub LN veto), Group 6 (`CalibrationConfig` JSON round-trip, `GrpoRewardEngine.from_verified_gate` raw-file SHA-256 tamper & `gate_passed=False` rejection, `min_soft`, `GrpoRewardOutput.diagnostics`, zero NPS, `validate_real_charts.py` synthetic end-to-end gate enforcing `split=="val"` on `v3_manifest` & unconditional `|median_offset| <= 5.0 ms` on Gate #5), and Group 7 (CPU latency `< 2.0 s`, cached `score_rollout < 0.4 s`, static AST isolation asserting zero `ncps`/`beat_this`/`v4.model` imports) tests in `tests/v4/test_eval_and_grpo.py`
+  - [x] Green: Implement `src/liquid_mania/v4/eval/grpo_reward.py`, `src/liquid_mania/v4/eval/validate_real_charts.py`, and `src/liquid_mania/v4/eval/__init__.py`
+  - [x] Run full Wave-1 + Wave-2 regression & coverage check (`> 80%`), commit code + attach Git Note + record commit SHA
+- [~] Task: Materialize `audio_sidecar_v4.parquet` + warm `salience/` & `ssm/` caches on `E:\liquid_mania_v4\`, set up `E:\liquid_mania_v4\_venv_cuda`, train `CraftCriticV4` on local RTX 4080, and prepare Real-Chart Validation Gate
+  - [~] Run `python -m liquid_mania.v4.eval.build_audio_sidecar` on `E:\liquid_mania_v4\canonical` (`--splits train,val --salience-cache-dir E:\liquid_mania_v4\cache\critic_salience`) and verify `audio_sidecar_v4.parquet`
   - [ ] Provision `E:\liquid_mania_v4\_venv_cuda` (zero `C:` footprint) and train `CraftCriticV4` (`--out-ckpt E:\liquid_mania_v4\checkpoints\craft_critic_v4.pt`) on RTX 4080
   - [ ] Coordinate `E:\liquid_mania_v4\v3_baselines\manifest.json` provisioning with user and execute `validate_real_charts.py` to verify `eval_real_chart_gate.json["gate_passed"] == True`
 - [ ] Task: Phase Verification & Checkpoint (Refer to workflow.md)
