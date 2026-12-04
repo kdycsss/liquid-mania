@@ -5,7 +5,7 @@ val_every: 500
 val_max_charts: 200
 eval_seed: 42
 
-# Architecture (~2.69M params, lean 23-ch + 29->32 global align + bounded macro FiLM, pure 50Hz backbone RF = 7.6 s)
+# Architecture (~2.89M params, lean 23-ch + 29->32 global align + bounded all-block FiLM, pure 50Hz backbone RF = 7.6 s)
 d_model: 256
 d_ff: 768
 cond_dim: 128
@@ -21,7 +21,7 @@ lr: 3.0e-4
 min_lr: 1.0e-5
 weight_decay: 0.025
 warmup_steps: 500
-total_steps: 12000
+total_steps: 10000
 grad_clip: 1.0
 
 # Label-smoothed BCE + pairwise probability margin loss

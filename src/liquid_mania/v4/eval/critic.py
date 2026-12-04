@@ -562,9 +562,9 @@ class CraftCriticV4(nn.Module):
         self.cond_norm = nn.LayerNorm(self.cond_dim)
 
         # Single stride-2 stem directly to 50 Hz (zero 100 Hz pre-stem bloat!)
-        # Bounded FiLM applied strictly to macro blocks (idx >= half) so local onset/flow blocks stay tag-invariant!
+        # Bounded 0.5*tanh FiLM across all 6 blocks lets local flow detectors respect chordjack/minijack style
+        # while LayerNorm(cond) + tanh bound prevent FiLM explosion on rare multi-tag combinations!
         self.stem = nn.Conv1d(self.in_channels, self.d_model, kernel_size=5, stride=2, padding=2)
-        film_start = len(self.dilations) // 2
         self.blocks = nn.ModuleList(
             [
                 _ConvNeXtBlock1D(
@@ -573,9 +573,9 @@ class CraftCriticV4(nn.Module):
                     self.cond_dim,
                     d,
                     dropout=self.dropout,
-                    use_film=(i >= film_start),
+                    use_film=True,
                 )
-                for i, d in enumerate(self.dilations)
+                for d in self.dilations
             ]
         )
 
@@ -1355,27 +1355,31 @@ def _corrupt_broken_flow(
         if len(rows) - run_s >= 8:
             seg_spans.append((run_s, len(rows)))
 
-        # Break long fast spans into candidate non-overlapping 10..15-row windows
+        # Break long fast spans into candidate non-overlapping windows
+        is_jack_style = bool(set(chart.style_tags) & {"chordjack", "minijack"})
+        # Never corrupt chordjack/minijack charts with consecutive row_gap==1 jacks (would penalize valid chordjacks!);
+        # on non-jack styles use 80% chord-preserving alternating anchors + 20% unmistakable 14-20-hit single-lane streaks
+        use_alt_anchor = True if is_jack_style else bool(float(rng.random()) < 0.80)
+        min_w = 12 if use_alt_anchor else 14
+        max_w = 16 if use_alt_anchor else 21
         cand_wins: list[tuple[int, int]] = []
         if seg_spans:
             for a, b in seg_spans:
                 pos = a
-                while pos + 8 <= b:
-                    w = min(b - pos, int(rng.integers(10, 15)))
+                while pos + min_w <= b:
+                    w = min(b - pos, int(rng.integers(min_w, max_w)))
                     cand_wins.append((pos, pos + w))
                     pos += w + 2
         if not cand_wins:
             pos = 0
             while pos + 8 <= len(rows):
-                w = min(len(rows) - pos, int(rng.integers(10, 15)))
+                w = min(len(rows) - pos, int(rng.integers(min(len(rows) - pos, min_w), max(min_w + 1, max_w))))
                 cand_wins.append((pos, pos + w))
                 pos += w + 2
         rng.shuffle(cand_wins)
 
         drop_note_idx: set[int] = set()
         edited = 0
-        # 75/25 split: chord-preserving random-other alternating-row anchor spam (20-45% rows) vs pure single-lane streaks
-        use_alt_anchor = bool(float(rng.random()) < 0.75)
         alt_target_rows = max(12, int(round(float(rng.uniform(0.20, 0.45)) * len(rows)))) if use_alt_anchor else target_edit_rows
         for w0, w1 in cand_wins:
             target_lane = np.uint8(int(rng.integers(0, 4)))
@@ -1438,8 +1442,8 @@ def _corrupt_broken_flow(
         cand_wins_w: list[tuple[int, int]] = []
         for a, b in fast_spans:
             pos = a
-            while pos + 5 <= b:
-                w = min(b - pos, int(rng.integers(6, 10)))
+            while pos + 8 <= b:
+                w = min(b - pos, int(rng.integers(8, 13)))
                 cand_wins_w.append((pos, pos + w))
                 pos += w + 2
 
