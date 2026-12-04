@@ -2584,8 +2584,9 @@ def train_craft_critic(
     scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
 
     rng = np.random.default_rng(seed + 1337)
-    best_metric: tuple[float, float] = (-1.0, -1.0)
+    best_metric: tuple[int, float, float] = (-1, -1.0, -1.0)
     best_state: dict[str, torch.Tensor] | None = None
+    top_states: list[tuple[tuple[int, float, float], dict[str, torch.Tensor]]] = []
     q_pos_buf: deque[torch.Tensor] = deque(maxlen=8)
     q_neg_buf: deque[torch.Tensor] = deque(maxlen=8)
     dev_suite = _prebuild_critic_dev_pairs(
@@ -2838,20 +2839,63 @@ def train_craft_critic(
                     amp_dtype=amp_dtype,
                     use_amp=use_amp,
                 )
-                metric = (min_wr, auc)
+                # Once all 8 families clear >= 0.96 on critic_dev, prioritize pooled ROC-AUC over 1-chart min_wr noise!
+                metric = (1, auc, min_wr) if min_wr >= 0.96 else (0, min_wr, auc)
                 print(
                     f"[critic_dev] step={step:5d} min_fam_wr={min_wr:.4f} roc_auc={auc:.4f} "
                     f"per_fam={ {k: round(v, 3) for k, v in fam_wr.items()} }"
                 )
+                cpu_state: dict[str, torch.Tensor] | None = None
                 if metric > best_metric:
                     best_metric = metric
-                    best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+                    cpu_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+                    best_state = cpu_state
                     model.grad_checkpoint = base_grad_ckpt
                     model.save_checkpoint(out_ckpt)
+                if min_wr >= 0.96:
+                    if cpu_state is None:
+                        cpu_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+                    top_states.append((metric, cpu_state))
+                    top_states.sort(key=lambda item: item[0], reverse=True)
+                    if len(top_states) > 3:
+                        del top_states[3:]
                 if device.type == "cuda" and torch.cuda.memory_reserved() > vram_cap_bytes:
                     torch.cuda.empty_cache()
 
     model.grad_checkpoint = base_grad_ckpt
+    # Optional Top-3 Model Soup evaluated strictly on critic_dev (zero val leakage, zero inference cost!)
+    if len(top_states) >= 2:
+        soup_state: dict[str, torch.Tensor] = {}
+        k_soup = float(len(top_states))
+        for k_w, ref_v in top_states[0][1].items():
+            if ref_v.is_floating_point():
+                acc = torch.zeros_like(ref_v, dtype=torch.float32)
+                for _, st_i in top_states:
+                    acc.add_(st_i[k_w].float())
+                soup_state[k_w] = (acc / k_soup).to(dtype=ref_v.dtype)
+            else:
+                soup_state[k_w] = ref_v.clone()
+        model.load_state_dict(soup_state, strict=True)
+        s_min_wr, s_auc, s_fam_wr, _, _ = _evaluate_critic_dev(
+            model,
+            dev_entries,
+            tag_frequencies=tag_frequencies,
+            eval_seed=eval_seed,
+            device=device,
+            prebuilt_items=dev_suite,
+            batch_size=eval_bsz,
+            amp_dtype=amp_dtype,
+            use_amp=use_amp,
+        )
+        soup_metric = (1, s_auc, s_min_wr) if s_min_wr >= 0.96 else (0, s_min_wr, s_auc)
+        print(
+            f"[critic_dev:soup] k={len(top_states)} min_fam_wr={s_min_wr:.4f} roc_auc={s_auc:.4f} "
+            f"per_fam={ {k: round(v, 3) for k, v in s_fam_wr.items()} }"
+        )
+        if soup_metric >= best_metric:
+            best_metric = soup_metric
+            best_state = soup_state
+            print("[critic_dev:soup] ADOPTED Top-k Model Soup checkpoint!")
     if best_state is not None:
         model.load_state_dict(best_state, strict=True)
 
