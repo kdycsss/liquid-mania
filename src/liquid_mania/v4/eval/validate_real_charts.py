@@ -223,12 +223,12 @@ def run_real_chart_validation_gate(
     # Dan median SR aggregated over ALL eligible train Dan charts (never subsampled!)
     dan_median_sr = _compute_dan_median_sunny_sr(train_meta)
 
-    # Train tag frequencies for #7 condition_mismatch on val
+    # Train tag frequencies for #7 condition_mismatch on val (0.0 excludes zero-support tags!)
     tag_counts: Counter[str] = Counter()
     for r in train_meta:
         for t in r.merged_style_tags:
             tag_counts[t] += 1
-    tag_frequencies = {t: float(max(1, tag_counts.get(t, 1))) for t in STYLE_TAGS}
+    tag_frequencies = {t: float(tag_counts.get(t, 0)) for t in STYLE_TAGS}
 
     train_sorted = sorted(train_meta, key=lambda r: r.chart_id)
     if calibration_limit is not None and int(calibration_limit) > 0 and len(train_sorted) > int(calibration_limit):

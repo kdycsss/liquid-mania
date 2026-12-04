@@ -1139,6 +1139,24 @@ class TestCraftCriticAndCorruptions:
                 assert set(o.chart.style_tags).isdisjoint(set(chart_a.style_tags))
         assert seen_slots == {"diff", "style"}
 
+        # Zero-support tags (freq == 0.0) must never be sampled into #7 condition_mismatch!
+        zero_freq = dict(tag_freqs)
+        zero_freq["pitch_relevant"] = 0.0
+        zero_freq["broken"] = 0.0
+        for seed in range(25):
+            o_z = corrupt_chart(
+                "condition_mismatch",
+                chart_a,
+                sal_a,
+                ssm_a,
+                rng=np.random.default_rng(seed),
+                pr_corr=0.02,
+                source_tier="ranked",
+                tag_frequencies=zero_freq,
+            )
+            assert "pitch_relevant" not in o_z.chart.style_tags
+            assert "broken" not in o_z.chart.style_tags
+
         # Verify #4 broken_flow PR inversion is NEVER chosen when is_pitch_relevant=False
         for seed in range(25):
             o = corrupt_chart(

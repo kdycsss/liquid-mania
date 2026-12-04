@@ -1306,6 +1306,9 @@ def _corrupt_condition_mismatch(
     cands = _strongly_absent_style_candidates(
         chart, pr_corr=pr_corr, source_tier=source_tier, raw_mma=raw_mma
     )
+    if tag_frequencies is not None:
+        # Exclude tags with zero positive support in train (prevents trivial zero-support tag shortcut!)
+        cands = [t for t in cands if float(tag_frequencies.get(t, 0.0)) > 0.0]
     can_style = len(chart.style_tags) > 0 and len(cands) > 0
     corrupt_diff = (not can_style) or (float(rng.random()) < 0.5)
 
@@ -1791,12 +1794,12 @@ def train_craft_critic(
         fit_entries = entries
         dev_entries = entries[: min(len(entries), 4)]
 
-    # Train tag frequencies for #7 condition_mismatch weighted sampling
+    # Train tag frequencies for #7 condition_mismatch weighted sampling (0.0 excludes zero-support tags!)
     tag_counts: Counter[str] = Counter()
     for e in fit_entries:
         for t in e.meta.merged_style_tags:
             tag_counts[t] += 1
-    tag_frequencies = {t: float(max(1, tag_counts.get(t, 1))) for t in STYLE_TAGS}
+    tag_frequencies = {t: float(tag_counts.get(t, 0)) for t in STYLE_TAGS}
 
     # Length bucketing (4 quartiles) to minimize padding waste & keep VRAM < 3.5 GB
     use_buckets = bool(cfg.get("length_bucket", True))
