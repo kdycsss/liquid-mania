@@ -1409,4 +1409,314 @@ def test_sidecar_dan_override_grid_tags_ablation_and_mma_fallbacks(tmp_path: Pat
     assert len(set(ab_tbl["audio_sha256"].to_pylist())) == ab_tbl.num_rows
 
 
+# ---------------------------------------------------------------------------
+# Group 5B: Cloud Portable WebDataset & Conditional Demucs Packager
+# ---------------------------------------------------------------------------
+
+
+def _write_stereo_impulse_wav(
+    path: Path,
+    *,
+    duration_sec: float = 1.5,
+    sr: int = 48000,
+    impulse_ms: float = 500.0,
+    base_freq_hz: float = 330.0,
+) -> None:
+    """Write a genuine-stereo 16-bit WAV with a crisp impulse at impulse_ms (L/R distinct)."""
+    import struct
+    import wave
+    import numpy as np
+
+    n = int(round(duration_sec * sr))
+    t = np.arange(n, dtype=np.float64) / float(sr)
+    left = 0.05 * np.sin(2.0 * np.pi * base_freq_hz * t)
+    right = 0.05 * np.cos(2.0 * np.pi * (base_freq_hz * 1.5) * t)
+    imp_idx = int(round(impulse_ms * sr / 1000.0))
+    # 1 ms crisp positive burst (symmetric around imp_idx) so Opus preserves impulse centroid cleanly
+    left[imp_idx - 2 : imp_idx + 3] += np.array([0.3, 0.7, 0.85, 0.7, 0.3])
+    right[imp_idx - 2 : imp_idx + 3] -= np.array([0.2, 0.5, 0.65, 0.5, 0.2])
+    pcm_l = np.clip(np.round(left * 32767.0), -32768, 32767).astype(np.int16)
+    pcm_r = np.clip(np.round(right * 32767.0), -32768, 32767).astype(np.int16)
+    interleaved = np.empty(2 * n, dtype=np.int16)
+    interleaved[0::2] = pcm_l
+    interleaved[1::2] = pcm_r
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(interleaved.tobytes())
+
+
+def test_pack_webdataset_mix_opus_alignment_resume_and_demucs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import ast
+    import numpy as np
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from liquid_mania.v4.dataset import pack_webdataset as pw
+    from liquid_mania.v4.dataset.audio_loader import AudioLoader
+    from liquid_mania.v4.dataset.schema import (
+        STEM_ORDER,
+        charts_pa_schema,
+        sidecar_pa_schema,
+        songs_pa_schema,
+    )
+
+    # 0. AST import boundary on build_sidecar.py and pack_webdataset.py
+    ds_root = Path(__file__).resolve().parents[2] / "src" / "liquid_mania" / "v4" / "dataset"
+    for fname in ("build_sidecar.py", "pack_webdataset.py"):
+        tree = ast.parse((ds_root / fname).read_text(encoding="utf-8"), filename=fname)
+        for node in ast.walk(tree):
+            mods = (
+                [a.name for a in node.names]
+                if isinstance(node, ast.Import)
+                else ([node.module] if isinstance(node, ast.ImportFrom) and node.module else [])
+            )
+            for mod in mods:
+                assert mod.split(".")[0] not in {"ncps", "beat_this", "torch", "torchaudio", "demucs", "huggingface_hub"}, (
+                    f"Banned import {mod!r} in {fname}"
+                )
+
+    can_dir = tmp_path / "canonical"
+    can_dir.mkdir()
+
+    sha_train = "1" * 64
+    sha_val_rc = "2" * 64
+    sha_val_hyb = "3" * 64
+    sha_vibro = "4" * 64
+
+    songs_rows = []
+    for sha, freq in (
+        (sha_train, 330.0),
+        (sha_val_rc, 440.0),
+        (sha_val_hyb, 550.0),
+        (sha_vibro, 660.0),
+    ):
+        rel = f"extra_blobs/{sha[0]}/{sha[:2]}/{sha}.wav"
+        _write_stereo_impulse_wav(can_dir / rel, duration_sec=1.5, sr=48000, impulse_ms=500.0, base_freq_hz=freq)
+        songs_rows.append(
+            {
+                "audio_sha256": sha,
+                "source_root": "extra_blobs",
+                "local_blob_relpath": rel,
+                "duration_sec": 1.5,
+            }
+        )
+    pq.write_table(pa.Table.from_pylist(songs_rows, schema=songs_pa_schema()), can_dir / "songs.parquet")
+
+    def _chart(cid: str, sha: str, split: str, grows: int = 200) -> dict:
+        return {
+            "chart_id": cid, "audio_sha256": sha, "cluster_id": f"cl_{cid}", "pattern_fp": "a" * 24,
+            "split": split, "source_tier": "ranked", "keycount": 4, "duration_sec": 1.5,
+            "note_count": 80, "grouped_rows_1ms": grows, "ln_ratio": 0.0,
+            "overall_difficulty": 8.0, "hp_drain_rate": 8.0, "preview_time_ms": 0,
+            "audio_filename": "a.wav", "general_sample_set": "Normal", "has_nontrivial_hitsounds": False,
+            "title": cid, "title_unicode": cid, "artist": "Art", "artist_unicode": "Art",
+            "creator": "C", "version": "4K", "beatmap_id": None, "beatmapset_id": None,
+            "source_origin": "exports",
+        }
+
+    charts_rows = [
+        _chart("ch_train", sha_train, "train", grows=200),
+        _chart("ch_val_rc", sha_val_rc, "val", grows=250),
+        _chart("ch_val_hyb", sha_val_hyb, "val", grows=250),
+        _chart("ch_vibro", sha_vibro, "train", grows=200),
+    ]
+    pq.write_table(pa.Table.from_pylist(charts_rows, schema=charts_pa_schema()), can_dir / "charts.parquet")
+
+    mix_dir = tmp_path / "wds_mix"
+    # 1. Fail-fast when sidecar_v4.parquet is missing
+    with pytest.raises(FileNotFoundError, match="sidecar_v4.parquet"):
+        pw.pack_mix_webdataset(canonical_dir=can_dir, lazer_dir=None, out_dir=mix_dir)
+
+    def _sidecar(cid: str, mode_v4: str, vibro: bool = False) -> dict:
+        return {
+            "chart_id": cid,
+            "sunny_sr": 5.0,
+            "sunny_sr_rates": [4.0, 4.5, 5.0, 5.5, 6.0, 6.5],
+            "dan_tier": "5th",
+            "is_vibro_spam": vibro,
+            "ln_median_beats": 0.0,
+            "ln_stub_frac_095": 0.0,
+            "chart_mode_v4": mode_v4,
+            "tags": ["stream"],
+        }
+
+    # Fail-fast when sidecar_v4.parquet is missing a chart_id
+    pq.write_table(
+        pa.Table.from_pylist([_sidecar("ch_train", "PURE_RC")], schema=sidecar_pa_schema()),
+        can_dir / "sidecar_v4.parquet",
+    )
+    with pytest.raises(ValueError, match="missing 3 chart_id"):
+        pw.pack_mix_webdataset(canonical_dir=can_dir, lazer_dir=None, out_dir=mix_dir)
+
+    # Full 1:1 sidecar
+    sidecar_rows = [
+        _sidecar("ch_train", "PURE_RC", vibro=False),
+        _sidecar("ch_val_rc", "DECO_LN", vibro=False),
+        _sidecar("ch_val_hyb", "HYBRID", vibro=False),
+        _sidecar("ch_vibro", "PURE_RC", vibro=True),
+    ]
+    pq.write_table(pa.Table.from_pylist(sidecar_rows, schema=sidecar_pa_schema()), can_dir / "sidecar_v4.parquet")
+
+    # 2. Pack stereo 112k Opus mix shards via CLI main() (tiny max_shard_mb forces 1 song per shard!)
+    rc = pw.main(
+        [
+            "--mode", "mix",
+            "--canonical-dir", str(can_dir),
+            "--out-dir", str(mix_dir),
+            "--bitrate", "112k",
+            "--max-shard-mb", "0.001",
+            "--temp-dir", str(tmp_path / "pw_tmp"),
+        ]
+    )
+    assert rc == 0
+    idx_tbl = pq.read_table(mix_dir / "audio_index.parquet")
+    packed_shas = set(idx_tbl["audio_sha256"].to_pylist())
+    # Vibro-only song MUST be excluded; all 3 non-vibro songs MUST be packed
+    assert packed_shas == {sha_train, sha_val_rc, sha_val_hyb}
+    assert set(idx_tbl["codec"].to_pylist()) == {"opus_112k_stereo_48k"}
+    assert len(set(idx_tbl["shard_name"].to_pylist())) == 3
+
+    # 3. Verify PAX TarInfo.offset_data round-trip via AudioLoader(canonical_dir=None)
+    #    AND stereo 112k Opus impulse alignment < 0.5 ms + genuine stereo preservation!
+    with AudioLoader(mode="webdataset", canonical_dir=None, webdataset_dir=mix_dir) as wloader:
+        assert wloader.has_audio(sha_train) is True
+        assert wloader.has_audio(sha_vibro) is False
+        stereo_dec = wloader.load_stereo_44k1(sha_train)
+        assert stereo_dec.ndim == 2 and stereo_dec.shape[0] == 2
+        # Left vs right channels must remain genuinely distinct (not collapsed mono)
+        assert float(np.mean(np.abs(stereo_dec[0] - stereo_dec[1]))) > 0.02
+        # Check impulse peak alignment on left channel (44.1 kHz) & mono (48 kHz) < 0.5 ms!
+        peak_l_ms = float(np.argmax(np.abs(stereo_dec[0]))) / 44100.0 * 1000.0
+        assert abs(peak_l_ms - 500.0) < 0.5, f"Opus stereo impulse error {peak_l_ms - 500.0:+.3f} ms >= 0.5 ms"
+        mono_dec = wloader.load_mono_48k(sha_train)
+        assert mono_dec.ndim == 1 and mono_dec.dtype == np.float32
+
+    # 4. Per-shard atomic resume on --mode mix: leave orphan .tmp + delete shard_0001.tar
+    orphan_tmp = mix_dir / "shard_0099.tar.tmp"
+    orphan_tmp.write_bytes(b"partial-crash")
+    (mix_dir / "shard_0001.tar").unlink()
+    rep_resume = pw.pack_mix_webdataset(
+        canonical_dir=can_dir,
+        lazer_dir=None,
+        out_dir=mix_dir,
+        bitrate="112k",
+        max_shard_mb=0.001,
+    )
+    assert not orphan_tmp.exists()
+    assert rep_resume["already_packed"] == 2
+    assert rep_resume["newly_packed"] == 1
+    assert rep_resume["total_index_rows"] == 3
+
+    # 5. --mode demucs guardrails: mutually exclusive --subset / --allow-full-corpus
+    dem_dir = tmp_path / "wds_demucs"
+    subset_path = can_dir / "ablation_subset_2k.parquet"
+    pq.write_table(pa.table({"audio_sha256": pa.array([sha_train], type=pa.string())}), subset_path)
+
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        pw.pack_demucs_webdataset(
+            canonical_dir=can_dir,
+            subset_path=subset_path,
+            allow_full_corpus=True,
+            out_dir=dem_dir,
+        )
+    with pytest.raises(ValueError, match="Must provide --subset"):
+        pw.pack_demucs_webdataset(
+            canonical_dir=can_dir,
+            subset_path=None,
+            allow_full_corpus=False,
+            out_dir=dem_dir,
+        )
+
+    # 6. --mode demucs --audio-mode webdataset --subset --include-val-rc with mocked separation
+    sep_calls: list[tuple[int, bool]] = []
+    offload_calls: list[Path | None] = []
+
+    def _fake_sep(stereo_44k1, *, target_len_48k=None, device="auto", torch_home=None, offload_to_cpu=True):
+        sep_calls.append((stereo_44k1.shape[0], bool(offload_to_cpu)))
+        t_len = int(target_len_48k) if target_len_48k is not None else int(round(stereo_44k1.shape[1] * 48000 / 44100))
+        t = np.arange(t_len, dtype=np.float32) / 48000.0
+        return np.stack(
+            [
+                0.2 * np.sin(2.0 * np.pi * 110.0 * t),
+                0.2 * np.sin(2.0 * np.pi * 220.0 * t),
+                0.2 * np.sin(2.0 * np.pi * 440.0 * t),
+                0.2 * np.sin(2.0 * np.pi * 880.0 * t),
+            ],
+            axis=0,
+        ).astype(np.float32)
+
+    monkeypatch.setattr(pw, "separate_stereo_44k1_to_4stems_48k", _fake_sep)
+    monkeypatch.setattr(pw, "offload_htdemucs_cache", lambda th=None: offload_calls.append(th))
+
+    rc_dem = pw.main(
+        [
+            "--mode", "demucs",
+            "--audio-mode", "webdataset",
+            "--canonical-dir", str(can_dir),
+            "--webdataset-dir", str(mix_dir),
+            "--subset", str(subset_path),
+            "--include-val-rc",
+            "--out-dir", str(dem_dir),
+            "--torch-home", str(tmp_path / "torch_home"),
+            "--max-shard-mb", "0.001",
+        ]
+    )
+    assert rc_dem == 0
+    # Must include sha_train (subset) + sha_val_rc (val DECO_LN) ONLY (excludes sha_val_hyb & sha_vibro!)
+    assert len(sep_calls) == 2
+    assert all(ch == 2 and off_flag is False for ch, off_flag in sep_calls)
+    assert len(offload_calls) == 1
+
+    dem_tbl = pq.read_table(dem_dir / "demucs_index.parquet")
+    assert dem_tbl.num_rows == 8  # 2 songs x 4 stems
+    assert set(dem_tbl["audio_sha256"].to_pylist()) == {sha_train, sha_val_rc}
+    # All 4 stems of each song MUST live in the exact same shard
+    for sha_check in (sha_train, sha_val_rc):
+        rows_s = [r for r in dem_tbl.to_pylist() if r["audio_sha256"] == sha_check]
+        assert {r["stem_name"] for r in rows_s} == set(STEM_ORDER[1:])
+        assert len({r["shard_name"] for r in rows_s}) == 1
+
+    # End-to-end 5-channel load from packed WebDataset + Demucs with canonical_dir=None!
+    with AudioLoader(mode="webdataset", canonical_dir=None, webdataset_dir=mix_dir, demucs_dir=dem_dir) as loader5:
+        assert loader5.has_demucs(sha_train) is True
+        assert loader5.has_demucs(sha_val_rc) is True
+        assert loader5.has_demucs(sha_val_hyb) is False
+        ch5 = loader5.load_5ch_48k(sha_train)
+        assert ch5.shape[0] == 5 and ch5.dtype == np.float32
+
+    # 7. Partial < 4-stem resume pruning + orphan .tmp cleanup on --mode demucs
+    # Remove 'other' stem for sha_val_rc from demucs_index.parquet & drop orphan .tmp
+    pruned_rows = [
+        r for r in dem_tbl.to_pylist() if not (r["audio_sha256"] == sha_val_rc and r["stem_name"] == "other")
+    ]
+    pq.write_table(pa.Table.from_pylist(pruned_rows, schema=dem_tbl.schema), dem_dir / "demucs_index.parquet")
+    dem_orphan = dem_dir / "demucs_shard_0099.tar.tmp"
+    dem_orphan.write_bytes(b"orphan")
+
+    sep_calls.clear()
+    offload_calls.clear()
+    rep_dem_res = pw.pack_demucs_webdataset(
+        canonical_dir=can_dir,
+        audio_mode="webdataset",
+        webdataset_dir=mix_dir,
+        subset_path=subset_path,
+        include_val_rc=True,
+        out_dir=dem_dir,
+        torch_home=tmp_path / "torch_home",
+        max_shard_mb=0.001,
+    )
+    assert not dem_orphan.exists()
+    assert rep_dem_res["already_packed_complete"] == 1  # sha_train intact
+    assert rep_dem_res["pruned_partial_songs"] == 1     # sha_val_rc pruned & re-separated
+    assert rep_dem_res["newly_packed"] == 1
+    assert rep_dem_res["total_index_rows"] == 8
+    assert len(sep_calls) == 1 and len(offload_calls) == 1
+
+
+
 
