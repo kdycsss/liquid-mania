@@ -289,11 +289,20 @@ def build_critic_frame_features(
 
 
 class _ConvNeXtBlock1D(nn.Module):
-    """Multi-scale dilated 1D ConvNeXt-ResNet block with zero-init FiLM & explicit pad zeroing."""
+    """Multi-scale dilated 1D ConvNeXt-ResNet block with optional bounded zero-init FiLM & explicit pad zeroing."""
 
-    def __init__(self, d_model: int, d_ff: int, cond_dim: int, dilation: int, dropout: float = 0.0) -> None:
+    def __init__(
+        self,
+        d_model: int,
+        d_ff: int,
+        cond_dim: int,
+        dilation: int,
+        dropout: float = 0.0,
+        use_film: bool = True,
+    ) -> None:
         super().__init__()
         self.dropout = float(dropout)
+        self.use_film = bool(use_film)
         self.dw_conv = nn.Conv1d(
             d_model,
             d_model,
@@ -305,10 +314,11 @@ class _ConvNeXtBlock1D(nn.Module):
         self.norm = nn.LayerNorm(d_model)
         self.pw1 = nn.Linear(d_model, d_ff)
         self.pw2 = nn.Linear(d_ff, d_model)
-        self.film = nn.Linear(cond_dim, 2 * d_model)
-        # Zero-init FiLM so condition modulation starts as exact identity (1 + 0, + 0)
-        nn.init.zeros_(self.film.weight)
-        nn.init.zeros_(self.film.bias)
+        self.film: nn.Linear | None = nn.Linear(cond_dim, 2 * d_model) if self.use_film else None
+        if self.film is not None:
+            # Zero-init FiLM so condition modulation starts as exact identity (1 + 0, + 0)
+            nn.init.zeros_(self.film.weight)
+            nn.init.zeros_(self.film.bias)
 
     def forward(self, h: torch.Tensor, mask_f: torch.Tensor, cond: torch.Tensor) -> torch.Tensor:
         # Explicitly zero padded timesteps BEFORE depthwise convolution!
@@ -322,8 +332,11 @@ class _ConvNeXtBlock1D(nn.Module):
         if self.dropout > 0.0:
             res = F.dropout(res, p=self.dropout, training=self.training)
         out = h_masked + res
-        gamma, beta = self.film(cond).chunk(2, dim=-1)
-        out = out * (1.0 + gamma.unsqueeze(-1)) + beta.unsqueeze(-1)
+        if self.film is not None:
+            gamma_raw, beta_raw = self.film(cond).chunk(2, dim=-1)
+            gamma = 0.5 * torch.tanh(gamma_raw)
+            beta = 0.5 * torch.tanh(beta_raw)
+            out = out * (1.0 + gamma.unsqueeze(-1)) + beta.unsqueeze(-1)
         return out * mask_f
 
 
@@ -337,8 +350,8 @@ def _compute_global_align_features(x_feat: torch.Tensor, mask_bool: torch.Tensor
       - [22]:     masked correlation(audio_bar_rms_z, chart_bar_density_z)  (section_contrast)
       - [23]:     masked mean(chart_matched_prior_sim | audio_matched_prior_sim > 0.70) (section_consistency)
       - [24]:     masked mean(chart_adj_bar_sim | audio_adj_bar_sim < 0.80) (mechanical_loop mean)
-      - [25]:     masked 5.0s sliding-window peak of ((chart_adj_bar_sim > 0.98) & (audio_adj_bar_sim < 0.80))
-                  (localized multi-bar mechanical loop detector without extra frame channels!)
+      - [25]:     BPM-invariant 16-beat (5-bar) sliding-window peak of ((chart_adj_bar_sim > 0.98) & (audio_adj_bar_sim < 0.80))
+                  (0.00/0.25/0.50/0.75/1.00 for 1/2/3/4/5+ bar mechanical loops across any BPM!)
       - [26]:     masked correlation(onset_chord_size, local_50ms_salience) over onset frames (accent_corr)
       - [27]:     masked std(chart_bar_density_z) (chart dynamic range)
       - [28]:     BPM-invariant alternating-row anchor excess ratio (row_gap==2, dt<=250ms, >=6 hits, 2-lane trill excluded)
@@ -404,18 +417,35 @@ def _compute_global_align_features(x_feat: torch.Tensor, mask_bool: torch.Tensor
         torch.full((bsz,), 0.5, device=x_feat.device, dtype=torch.float32),
     ).clamp(0.0, 1.0)
 
-    # 4) Non-musical repetition mean + localized 4.0s (400-frame, catches up to 240 BPM 4-bar loops; exact pad-invariant!)
+    # 4) Non-musical repetition mean + BPM-invariant 16-beat (5-bar) sliding-window peak (exact pad-invariant!)
     w_nonrep = (x32[:, :, 8] < 0.80).to(dtype=torch.float32) * mask_f
     g_mech_loop = ((x32[:, :, 20] * w_nonrep).sum(dim=1) / w_nonrep.sum(dim=1).clamp(min=1.0)).clamp(0.0, 1.0)
-    is_loop_f = ((x32[:, :, 20] > 0.98) & (x32[:, :, 8] < 0.80)).to(dtype=torch.float32) * mask_f
-    win_k = 400
-    cs_loop = torch.cumsum(is_loop_f, dim=1)
-    if t_len > win_k:
-        cs_prev = F.pad(cs_loop[:, :-win_k], (win_k, 0), mode="constant", value=0.0)
-    else:
-        cs_prev = torch.zeros_like(cs_loop)
-    loop_win_avg = ((cs_loop - cs_prev) / float(win_k)) * mask_f
-    g_loop_peak = loop_win_avg.max(dim=1).values.clamp(0.0, 1.0)
+    with torch.no_grad():
+        if t_len >= 2:
+            # Exact 1 tick per beat from cos(2*pi*beat) upward zero-crossing (ch 19); strictly False on pad!
+            is_beat = (x32[:, 1:, 19] > 0.0) & (x32[:, :-1, 19] <= 0.0) & mask_bool[:, 1:] & mask_bool[:, :-1]
+            loop_at_t = ((x32[:, 1:, 20] > 0.98) & (x32[:, 1:, 8] < 0.80)) & mask_bool[:, 1:]
+            n_beats = is_beat.long().sum(dim=1)
+            b_max = int(n_beats.max().item()) if bsz > 0 else 0
+            if b_max >= 1:
+                beat_pos = (is_beat.long().cumsum(dim=1) - 1).clamp(min=0, max=b_max - 1)
+                beat_loop = torch.zeros((bsz, b_max), device=x_feat.device, dtype=torch.float32)
+                bb_nz, tt_nz = torch.nonzero(is_beat, as_tuple=True)
+                beat_loop[bb_nz, beat_pos[bb_nz, tt_nz]] = loop_at_t[bb_nz, tt_nz].to(dtype=torch.float32)
+                win_b = 16  # 16 beats = 4 consecutive identical adjacent-bar transitions = 5-bar loop
+                cs_b = torch.cumsum(beat_loop, dim=1)
+                if b_max > win_b:
+                    cs_b_prev = F.pad(cs_b[:, :-win_b], (win_b, 0), mode="constant", value=0.0)
+                else:
+                    cs_b_prev = torch.zeros_like(cs_b)
+                b_valid = (torch.arange(b_max, device=x_feat.device).unsqueeze(0) < n_beats.unsqueeze(1)).to(
+                    dtype=torch.float32
+                )
+                g_loop_peak = (((cs_b - cs_b_prev) / float(win_b)) * b_valid).max(dim=1).values.clamp(0.0, 1.0)
+            else:
+                g_loop_peak = torch.zeros(bsz, device=x_feat.device, dtype=torch.float32)
+        else:
+            g_loop_peak = torch.zeros(bsz, device=x_feat.device, dtype=torch.float32)
 
     # 5) Accent correlation (zero-padded max_pool1d preserves exact pad invariance; zero lag-biased precision/recall!)
     sal_pad = F.pad(sal.unsqueeze(1), (2, 2), mode="constant", value=0.0)
@@ -532,9 +562,21 @@ class CraftCriticV4(nn.Module):
         self.cond_norm = nn.LayerNorm(self.cond_dim)
 
         # Single stride-2 stem directly to 50 Hz (zero 100 Hz pre-stem bloat!)
+        # Bounded FiLM applied strictly to macro blocks (idx >= half) so local onset/flow blocks stay tag-invariant!
         self.stem = nn.Conv1d(self.in_channels, self.d_model, kernel_size=5, stride=2, padding=2)
+        film_start = len(self.dilations) // 2
         self.blocks = nn.ModuleList(
-            [_ConvNeXtBlock1D(self.d_model, self.d_ff, self.cond_dim, d, dropout=self.dropout) for d in self.dilations]
+            [
+                _ConvNeXtBlock1D(
+                    self.d_model,
+                    self.d_ff,
+                    self.cond_dim,
+                    d,
+                    dropout=self.dropout,
+                    use_film=(i >= film_start),
+                )
+                for i, d in enumerate(self.dilations)
+            ]
         )
 
         self.attn_scorer = nn.Linear(self.d_model, 1)
@@ -2598,7 +2640,7 @@ def train_craft_critic(
 
             # Symmetric condition dropout (share random draw on uncorrupted slots; disabled on corrupted slot!)
             drop_diff = cor.disable_dropout_slot != "diff" and float(rng.random()) < 0.15
-            drop_all_style = cor.disable_dropout_slot != "style" and float(rng.random()) < 0.20
+            drop_all_style = cor.disable_dropout_slot != "style" and float(rng.random()) < 0.25
             d_pos = 0 if drop_diff else encode_sunny_diff_token(pos_used.target_sunny_sr)
             d_neg = 0 if drop_diff else encode_sunny_diff_token(neg_used.target_sunny_sr)
             # Symmetric +/-0.25* (+/-1 bin) SR smoothing strictly on non-condition_mismatch pairs (smooths rare SR bins!)
@@ -2618,7 +2660,7 @@ def train_craft_critic(
                 raw_s_pos = encode_style_tokens(pos_used.style_tags)
                 raw_s_neg = encode_style_tokens(neg_used.style_tags)
                 if raw_s_pos == raw_s_neg and raw_s_pos != [0]:
-                    kept = [t for t in raw_s_pos if float(rng.random()) >= 0.25]
+                    kept = [t for t in raw_s_pos if float(rng.random()) >= 0.35]
                     s_pos = kept if kept else [0]
                     s_neg = list(s_pos)
                 else:
