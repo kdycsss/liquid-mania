@@ -34,6 +34,7 @@ from liquid_mania.v4.eval._corpus_io import (
     CorpusChartMetaRow,
     FeatureCache,
     configure_off_c_temp,
+    is_chart_sync_healthy,
     load_beat_grids_for_charts,
     load_corpus_metadata,
     load_eval_charts,
@@ -402,11 +403,11 @@ def _compute_global_align_features(x_feat: torch.Tensor, mask_bool: torch.Tensor
         torch.full((bsz,), 0.5, device=x_feat.device, dtype=torch.float32),
     ).clamp(0.0, 1.0)
 
-    # 4) Non-musical repetition mean + localized 4.0s (400-frame) sliding-window peak (exact pad-invariant!)
+    # 4) Non-musical repetition mean + localized 7.0s (700-frame, ~4-5 bars) sliding-window peak (exact pad-invariant!)
     w_nonrep = (x32[:, :, 8] < 0.80).to(dtype=torch.float32) * mask_f
     g_mech_loop = ((x32[:, :, 20] * w_nonrep).sum(dim=1) / w_nonrep.sum(dim=1).clamp(min=1.0)).clamp(0.0, 1.0)
     is_loop_f = ((x32[:, :, 20] > 0.98) & (x32[:, :, 8] < 0.80)).to(dtype=torch.float32) * mask_f
-    win_k = 400
+    win_k = 700
     cs_loop = torch.cumsum(is_loop_f, dim=1)
     if t_len > win_k:
         cs_prev = F.pad(cs_loop[:, :-win_k], (win_k, 0), mode="constant", value=0.0)
@@ -473,8 +474,15 @@ class CraftCriticV4(nn.Module):
         )
 
         self.attn_scorer = nn.Linear(self.d_model, 1)
+        # Regularized bottleneck prevents any single g_align scalar from hijacking the ConvNeXt backbone!
+        self.g_align_proj = nn.Sequential(
+            nn.LayerNorm(_GLOBAL_ALIGN_DIM),
+            nn.Dropout(0.25),
+            nn.Linear(_GLOBAL_ALIGN_DIM, 32),
+            nn.SiLU(),
+        )
         self.head = nn.Sequential(
-            nn.Linear(2 * self.d_model + _GLOBAL_ALIGN_DIM, 128),
+            nn.Linear(2 * self.d_model + 32, 128),
             nn.SiLU(),
             nn.Dropout(self.dropout),
             nn.Linear(128, 1),
@@ -553,7 +561,8 @@ class CraftCriticV4(nn.Module):
         h_max_in = h_f32.masked_fill(~mask_50.unsqueeze(1), -1e9)
         masked_max = h_max_in.max(dim=-1).values
 
-        pooled = torch.cat([attn_mean, masked_max, g_align], dim=-1).to(dtype=self.head[0].weight.dtype)
+        g_emb = self.g_align_proj(g_align.to(dtype=self.head[0].weight.dtype))
+        pooled = torch.cat([attn_mean.to(dtype=g_emb.dtype), masked_max.to(dtype=g_emb.dtype), g_emb], dim=-1)
         return self.head(pooled).squeeze(-1)
 
     @torch.no_grad()
@@ -2288,6 +2297,30 @@ def train_craft_critic(
         t_len = int(sal.times_ms.size)
         if 1 <= t_len <= MAX_CRITIC_FRAMES:
             entries.append(_LoadedEntry(meta=meta, chart=chart, salience=sal, audio_ssm=ssm, n_frames=t_len))
+
+    # Objective audio-sync & beatmap completeness hygiene (computed strictly on train; skipped on tiny synthetic fixtures!)
+    if len(entries) >= 20:
+        struct_ok: list[tuple[_LoadedEntry, float | None]] = []
+        lags_t: list[float] = []
+        for e in entries:
+            ok_s, lag_e = is_chart_sync_healthy(e.chart, e.salience, ref_lag_ms=None)
+            if ok_s:
+                struct_ok.append((e, lag_e))
+                if lag_e is not None:
+                    lags_t.append(lag_e)
+        ref_lag_train = float(np.median(lags_t)) if lags_t else None
+        healthy_entries = [
+            e
+            for e, lag_e in struct_ok
+            if ref_lag_train is None or lag_e is None or abs(lag_e - ref_lag_train) <= 20.0
+        ]
+        if len(healthy_entries) >= 20:
+            print(
+                f"[critic] sync hygiene: kept {len(healthy_entries)}/{len(entries)} train charts "
+                f"(train_ref_lag_ms={ref_lag_train:.2f})" if ref_lag_train is not None
+                else f"[critic] sync hygiene: kept {len(healthy_entries)}/{len(entries)} train charts"
+            )
+            entries = healthy_entries
 
     # Deterministic cluster-disjoint internal critic_dev split (val remains 100% untouched!)
     all_clusters = sorted({e.meta.cluster_id for e in entries})

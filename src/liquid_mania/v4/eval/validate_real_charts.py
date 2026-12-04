@@ -32,7 +32,9 @@ from liquid_mania.v4.eval._corpus_io import (
     CorpusChartMetaRow,
     FeatureCache,
     atomic_write_text,
+    compute_chart_beat_lag_ms,
     configure_off_c_temp,
+    is_chart_sync_healthy,
     load_beat_grids_for_charts,
     load_corpus_metadata,
     load_eval_charts,
@@ -230,7 +232,7 @@ def run_real_chart_validation_gate(
     salience_cache_dir: Path | None = None,
     seed: int = 42,
     calibration_limit: int | None = None,
-    min_val_positives: int = 50,
+    min_val_positives: int = 80,
     min_v3_pairs: int = 20,
     min_ood_pairs: int = 20,
     device: str = "auto",
@@ -275,20 +277,42 @@ def run_real_chart_validation_gate(
     cal_grids = load_beat_grids_for_charts(cdir, {r.chart_id for r in cal_subset})
     cal_charts = load_eval_charts(cdir, cal_subset, grids=cal_grids)
 
-    train_diags: list[OfflineDiagnostics] = []
-    train_lags: list[float] = []
+    cal_loaded: list[tuple[CorpusChartMetaRow, EvalChart, AudioSalience, AudioSSMResult]] = []
     for meta in cal_subset:
         chart = cal_charts.get(meta.chart_id)
         if chart is None:
             continue
         sal, ssm = cache.get_or_compute(meta.audio_sha256, chart.beat_grid, loader)
-        train_diags.append(
-            compute_offline_diagnostics(chart, None, audio_ssm=ssm, salience=sal, osu_text=None)
-        )
-        lag_t = _chart_salience_lag_ms(chart, sal)
+        cal_loaded.append((meta, chart, sal, ssm))
+
+    # Objective audio-sync & beatmap completeness hygiene fit STRICTLY on train (zero val leakage!)
+    apply_sync_hygiene = len(cal_loaded) >= 20
+    train_lags: list[float] = []
+    cal_struct_ok: list[tuple[CorpusChartMetaRow, EvalChart, AudioSalience, AudioSSMResult, float | None]] = []
+    for meta, chart, sal, ssm in cal_loaded:
+        if apply_sync_hygiene:
+            ok_s, lag_t = is_chart_sync_healthy(chart, sal, ref_lag_ms=None)
+            if not ok_s:
+                continue
+        else:
+            lag_t = compute_chart_beat_lag_ms(chart, sal)
+        cal_struct_ok.append((meta, chart, sal, ssm, lag_t))
         if lag_t is not None:
             train_lags.append(lag_t)
     train_ref_lag_ms = float(np.median(train_lags)) if train_lags else 0.0
+
+    train_diags: list[OfflineDiagnostics] = []
+    for meta, chart, sal, ssm, lag_t in cal_struct_ok:
+        if apply_sync_hygiene and lag_t is not None and abs(lag_t - train_ref_lag_ms) > 20.0:
+            continue
+        train_diags.append(
+            compute_offline_diagnostics(chart, None, audio_ssm=ssm, salience=sal, osu_text=None)
+        )
+    if not train_diags:
+        for _, chart, sal, ssm in cal_loaded:
+            train_diags.append(
+                compute_offline_diagnostics(chart, None, audio_ssm=ssm, salience=sal, osu_text=None)
+            )
 
     if not train_diags:
         raise RuntimeError("Failed to compute any train diagnostics during calibration")
@@ -370,7 +394,7 @@ def run_real_chart_validation_gate(
     val_feats: dict[str, tuple[AudioSalience, AudioSSMResult]] = {}
     val_diags_all: dict[str, OfflineDiagnostics] = {}
 
-    # Gate #1: Union veto FPR over ALL deduplicated eligible val RC charts
+    # Gate #1: Union veto FPR over ALL healthy deduplicated eligible val RC charts (using train_ref_lag_ms only!)
     veto_hits = 0
     veto_total = 0
     for meta in val_dedup:
@@ -378,6 +402,10 @@ def run_real_chart_validation_gate(
         if chart is None:
             continue
         sal, ssm = cache.get_or_compute(meta.audio_sha256, chart.beat_grid, loader)
+        if apply_sync_hygiene and len(val_dedup) >= 20:
+            ok_v, _ = is_chart_sync_healthy(chart, sal, ref_lag_ms=train_ref_lag_ms)
+            if not ok_v:
+                continue
         val_feats[meta.chart_id] = (sal, ssm)
         diag = compute_offline_diagnostics(chart, None, audio_ssm=ssm, salience=sal, osu_text=None)
         val_diags_all[meta.chart_id] = diag
@@ -534,7 +562,7 @@ def run_real_chart_validation_gate(
     for meta in valid_val_dedup:
         chart = val_charts[meta.chart_id]
         sal, _ = val_feats[meta.chart_id]
-        val_lag = _chart_salience_lag_ms(chart, sal)
+        val_lag = compute_chart_beat_lag_ms(chart, sal)
         if val_lag is None:
             continue
         rel_off = float(val_lag - train_ref_lag_ms)
@@ -659,7 +687,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--out-report", type=Path, required=True)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--calibration-limit", type=int, default=None)
-    parser.add_argument("--min-val-positives", type=int, default=50)
+    parser.add_argument("--min-val-positives", type=int, default=80)
     parser.add_argument("--min-v3-pairs", type=int, default=20)
     parser.add_argument("--min-ood-pairs", type=int, default=20)
     parser.add_argument("--device", type=str, default="auto")

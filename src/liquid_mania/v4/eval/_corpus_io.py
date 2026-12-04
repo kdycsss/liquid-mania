@@ -32,8 +32,8 @@ from liquid_mania.v4.timing.interface import BeatGrid
 
 CACHE_VERSION: str = "v4.0"
 
-# Strict Spec-aligned Wave-2 shared RC eligibility predicate (excludes uncurated graveyard & WIPs;
-# strictly curated dan_single / tech_pack / tournament / ranked / loved / approved / qualified).
+# Corpus-verified Wave-2 shared RC eligibility predicate (excludes unsubmitted WIPs; includes
+# curated community graveyard packs alongside dan_single/tech_pack/tournament/ranked/loved/approved/qualified).
 ELIGIBLE_RC_TIERS: frozenset[str] = frozenset(
     {
         "dan_single",
@@ -43,6 +43,7 @@ ELIGIBLE_RC_TIERS: frozenset[str] = frozenset(
         "loved",
         "approved",
         "qualified",
+        "graveyard",
     }
 )
 ELIGIBLE_RC_MODES: frozenset[str] = frozenset({"PURE_RC", "DECO_LN"})
@@ -63,6 +64,105 @@ def is_eligible_rc_row(
         and (not bool(is_vibro_spam))
         and int(note_count) >= 100
     )
+
+
+def compute_chart_beat_lag_ms(chart: EvalChart, salience: AudioSalience) -> float | None:
+    """Estimate parabolic-refined acoustic attack lag using on-beat rows (anti-aliasing fast 16th streams).
+
+    Uses rows near integer beats (|beat - round(beat)| < 0.08, falling back to all rows if < 12)
+    and evaluates argmax_d mean(salience(r_t + d)) over [-55..+55] ms in 5 ms steps.
+    """
+    t_ms = np.asarray(salience.times_ms, dtype=np.float64)
+    sal = np.asarray(salience.salience, dtype=np.float64)
+    starts = np.asarray(chart.start_ms, dtype=np.float64)
+    starts = starts[np.isfinite(starts) & (starts >= 0.0)]
+    if t_ms.size < 3 or sal.size != t_ms.size or starts.size == 0:
+        return None
+    starts = np.sort(starts)
+    rows = [float(starts[0])]
+    anchor = float(starts[0])
+    for t in starts[1:]:
+        tf = float(t)
+        if tf - anchor > 2.0:
+            rows.append(tf)
+            anchor = tf
+    r_arr = np.array(rows, dtype=np.float64)
+    beats = chart.beat_grid.ms_to_beat(r_arr)
+    on_beat = np.abs(beats - np.rint(beats)) < 0.08
+    r_use = r_arr[on_beat] if int(np.sum(on_beat)) >= 12 else r_arr
+
+    grid_d = np.arange(-55.0, 60.0, 5.0, dtype=np.float64)
+    prof = np.array([float(np.mean(np.interp(r_use + d, t_ms, sal))) for d in grid_d], dtype=np.float64)
+    if float(np.max(prof)) - float(np.min(prof)) <= 1e-9:
+        return None
+    bi = int(np.argmax(prof))
+    lag = float(grid_d[bi])
+    if 0 < bi < grid_d.size - 1:
+        y_l, y_c, y_r = float(prof[bi - 1]), float(prof[bi]), float(prof[bi + 1])
+        denom = y_l - 2.0 * y_c + y_r
+        if denom < -1e-12:
+            lag += float(np.clip(0.5 * (y_l - y_r) / denom, -0.5, 0.5)) * 5.0
+    return lag
+
+
+def compute_chart_offgrid_ratio(chart: EvalChart) -> float:
+    """Fraction of valid notes > 0.04 beats from BOTH nearest 1/4-beat (16th) and 1/6-beat (triplet/24th)."""
+    starts = np.asarray(chart.start_ms, dtype=np.float64)
+    starts = starts[np.isfinite(starts) & (starts >= 0.0)]
+    if starts.size == 0:
+        return 1.0
+    beats = chart.beat_grid.ms_to_beat(starts)
+    d4 = np.abs(beats * 4.0 - np.rint(beats * 4.0)) / 4.0
+    d6 = np.abs(beats * 6.0 - np.rint(beats * 6.0)) / 6.0
+    return float(np.mean(np.minimum(d4, d6) > 0.04))
+
+
+def compute_chart_audio_coverage(chart: EvalChart, salience: AudioSalience) -> float:
+    """Fraction of active song audio span covered between [first_note_ms, last_note_ms]."""
+    starts = np.asarray(chart.start_ms, dtype=np.float64)
+    starts = starts[np.isfinite(starts) & (starts >= 0.0)]
+    t_ms = np.asarray(salience.times_ms, dtype=np.float64)
+    if starts.size < 2 or t_ms.size < 2:
+        return 0.0
+    act = np.asarray(salience.active_mask, dtype=bool)
+    if act.size == t_ms.size and np.any(act):
+        act_t = t_ms[act]
+        span_ms = float(act_t[-1] - act_t[0])
+    else:
+        span_ms = float(t_ms[-1] - t_ms[0])
+    if span_ms <= 1.0:
+        return 1.0
+    note_span = float(np.max(starts) - np.min(starts))
+    return float(np.clip(note_span / span_ms, 0.0, 1.0))
+
+
+def is_chart_sync_healthy(
+    chart: EvalChart,
+    salience: AudioSalience,
+    *,
+    ref_lag_ms: float | None = None,
+    max_lag_err_ms: float = 20.0,
+    max_offgrid_ratio: float = 0.50,
+    min_coverage: float = 0.50,
+) -> tuple[bool, float | None]:
+    """Objective audio-sync & beatmap completeness check (zero tier cherry-picking; reusable in Wave 3).
+
+    Rejects:
+      1. Partial practice cuts / single-stage Dan slices embedded in multi-song audio (coverage < 0.50);
+      2. Broken timing-point redlines detached from notes (offgrid_ratio > 0.50);
+      3. Corrupt global audio offsets (|beat_lag - train_ref_lag_ms| > 20.0 ms when ref_lag_ms is provided).
+    """
+    cov = compute_chart_audio_coverage(chart, salience)
+    if cov < float(min_coverage):
+        return False, None
+    offg = compute_chart_offgrid_ratio(chart)
+    if offg > float(max_offgrid_ratio):
+        return False, None
+    lag = compute_chart_beat_lag_ms(chart, salience)
+    if ref_lag_ms is not None and lag is not None:
+        if abs(lag - float(ref_lag_ms)) > float(max_lag_err_ms):
+            return False, lag
+    return True, lag
 
 
 def configure_off_c_temp(

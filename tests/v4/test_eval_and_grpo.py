@@ -1289,6 +1289,22 @@ class TestCraftCriticAndCorruptions:
             z_b = model.forward(x_pad, m_pad, d_id, mo_id, st_id).item()
         assert abs(z_a - z_b) < 1e-5
 
+        # Verify shared sync-hygiene helper accepts clean charts & rejects partial cuts, off-grid redlines, and >20ms drift
+        from liquid_mania.v4.eval._corpus_io import is_chart_sync_healthy
+
+        ok_clean, lag_clean = is_chart_sync_healthy(c1, sal, ref_lag_ms=None)
+        assert ok_clean is True and lag_clean is not None
+        ok_ref, _ = is_chart_sync_healthy(c1, sal, ref_lag_ms=lag_clean)
+        assert ok_ref is True
+        ok_drift, _ = is_chart_sync_healthy(c1, sal, ref_lag_ms=lag_clean + 35.0)
+        assert ok_drift is False
+        # Partial cut (< 50% coverage)
+        c_partial = make_eval_chart(notes_1[:10], grid)
+        assert is_chart_sync_healthy(c_partial, sal, ref_lag_ms=lag_clean)[0] is False
+        # Broken timing redline (> 50% off-grid by +60 ms)
+        c_offgrid = make_eval_chart([(t + 60.0, t + 60.0, l, False, 0, 80) for t, _, l, *_ in notes_1], grid)
+        assert is_chart_sync_healthy(c_offgrid, sal, ref_lag_ms=lag_clean)[0] is False
+
     def test_train_craft_critic_synthetic_smoke_and_missing_audio_sidecar_failfast(self, tmp_path: Path) -> None:
         import pyarrow as pa
         import pyarrow.parquet as pq
