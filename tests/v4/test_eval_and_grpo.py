@@ -1347,3 +1347,408 @@ class TestCraftCriticAndCorruptions:
         assert 0.05 <= loaded.temperature <= 15.0
 
 
+# ---------------------------------------------------------------------------
+# Group 4, 6 & 7: Hard Vetoes, GrpoRewardEngine, Validate Gate, Latency & Isolation
+# ---------------------------------------------------------------------------
+
+
+def _sample_calibration() -> "CalibrationConfig":
+    from liquid_mania.v4.dataset.schema import DAN_TIERS
+    from liquid_mania.v4.eval.schema import CalibrationConfig, LAYER_A_QUANTILE_KEYS
+
+    return CalibrationConfig(
+        calibration_split="train",
+        active_hole_p99_beats=6.0,
+        boundary_uncovered_p99_beats=12.0,
+        mechanical_loop_p99_bars=4,
+        dan_median_sunny_sr={t: 3.0 + 0.4 * idx for idx, t in enumerate(DAN_TIERS)},
+        layer_a_quantiles={k: {"p10": 0.1, "p50": 0.5, "p90": 0.9, "p99": 0.99} for k in LAYER_A_QUANTILE_KEYS},
+    )
+
+
+def _make_diag(**overrides):
+    from liquid_mania.v4.eval.schema import OfflineDiagnostics
+
+    base = dict(
+        prec_no_air=0.9,
+        recall_skeleton=0.9,
+        max_active_gap_beats=2.0,
+        boundary_uncovered_beats=4.0,
+        accent_corr=0.6,
+        layer_consistency=0.8,
+        section_consistency=0.8,
+        section_contrast=0.7,
+        sunny_sr=6.5,
+        osu_mania_sr=None,
+        note_count=500,
+        ln_count=0,
+        stub_ln_count=0,
+        mechanical_loop_bars=2,
+        anchor_excess_ratio=0.0,
+        illegal_snap_flip_rate=0.0,
+        pr_corr=0.2,
+        minijack_spacing_ok=1.0,
+        wrist_degen_ratio=0.0,
+    )
+    base.update(overrides)
+    return OfflineDiagnostics(**base)
+
+
+class TestHardVetoesAndGrpoReward:
+    def test_hard_vetoes_exact_boundaries_early_eos_and_stub_ln(self) -> None:
+        from liquid_mania.v4.eval.grpo_reward import compute_grpo_reward, compute_hard_vetoes, min_soft
+
+        cal = _sample_calibration()
+        grid = BeatGrid.from_red_lines([RedLine(0.0, 180.0, 4)])
+        chart_human_deco = make_eval_chart(
+            [(1000.0, 1100.0, 0, True, 0, 80)], grid, rc_ln_mode="deco_ln_only", is_generated_v4_rc=False
+        )
+        chart_gen_deco = make_eval_chart(
+            [(1000.0, 1100.0, 0, True, 0, 80)], grid, rc_ln_mode="deco_ln_only", is_generated_v4_rc=True
+        )
+        chart_pure_rice = make_eval_chart(
+            [(1000.0, 1400.0, 0, True, 0, 80)], grid, rc_ln_mode="pure_rice", is_generated_v4_rc=False
+        )
+
+        # Exact == P99 must give exact 0.0 for interior hole, boundary gap, and mechanical loop!
+        d_at_p99 = _make_diag(
+            max_active_gap_beats=cal.active_hole_p99_beats,
+            boundary_uncovered_beats=cal.boundary_uncovered_p99_beats,
+            mechanical_loop_bars=cal.mechanical_loop_p99_bars,
+            ln_count=1,
+            stub_ln_count=1,
+        )
+        v_human = compute_hard_vetoes(d_at_p99, chart_human_deco, cal)
+        assert v_human == {"active_hole": 0.0, "stub_ln": 0.0, "mechanical_loop": 0.0}
+
+        # Early-<EOS> truncated chart fires veto_active_hole > 0 via boundary_uncovered_p99_beats
+        d_eos = _make_diag(max_active_gap_beats=1.0, boundary_uncovered_beats=cal.boundary_uncovered_p99_beats + 4.0)
+        v_eos = compute_hard_vetoes(d_eos, chart_gen_deco, cal)
+        assert v_eos["active_hole"] == 1.0
+
+        # Empty chart on active audio fires veto_active_hole == 1.0; on silent audio == 0.0
+        d_empty = _make_diag(note_count=0, max_active_gap_beats=0.0, boundary_uncovered_beats=0.0)
+        assert compute_hard_vetoes(d_empty, chart_gen_deco, cal, has_active_audio=True)["active_hole"] == 1.0
+        assert compute_hard_vetoes(d_empty, chart_gen_deco, cal, has_active_audio=False)["active_hole"] == 0.0
+
+        # stub_ln fires on PURE_RICE ln_count > 0 and is_generated_v4_rc=True stub_ln_count > 0 (not human DECO_LN)
+        assert compute_hard_vetoes(_make_diag(ln_count=1, stub_ln_count=0), chart_pure_rice, cal)["stub_ln"] == 1.0
+        assert compute_hard_vetoes(_make_diag(ln_count=1, stub_ln_count=1), chart_gen_deco, cal)["stub_ln"] == 1.0
+        assert compute_hard_vetoes(_make_diag(ln_count=1, stub_ln_count=1), chart_human_deco, cal)["stub_ln"] == 0.0
+
+        # mechanical_loop scales linearly above P99 up to 1.0
+        v_loop = compute_hard_vetoes(_make_diag(mechanical_loop_bars=cal.mechanical_loop_p99_bars + 3), chart_human_deco, cal)
+        assert abs(v_loop["mechanical_loop"] - 1.0) < 1e-6
+
+        # min_soft stays in [0, 1] and smooths min(a, b)
+        assert 0.0 <= min_soft(0.0, 0.0) <= 1.0
+        assert 0.0 <= min_soft(1.0, 1.0) <= 1.0
+        assert min_soft(0.9, 0.2) < 0.21
+
+        # compute_grpo_reward validates dan_tier & enforces precedence (target_sunny_sr -> dan_tier -> 1.0)
+        bad_dan = make_eval_chart([(1000.0, 1000.0, 0, False, 0, 80)], grid, dan_tier="nonexistent_dan")
+        with pytest.raises(ValueError):
+            compute_grpo_reward(bad_dan, _make_diag(), 0.8, cal)
+
+        c_dan = make_eval_chart([(1000.0, 1000.0, 0, False, 0, 80)], grid, dan_tier="7th")
+        out = compute_grpo_reward(c_dan, _make_diag(sunny_sr=cal.dan_median_sunny_sr["7th"]), 0.9, cal)
+        assert abs(out.r_diff - 1.0) < 1e-6
+        assert out.diagnostics.note_count == 500
+        assert out.r_env == pytest.approx(min_soft(0.9, 1.0) - out.p_floor, abs=1e-6)
+
+    def test_grpo_engine_provenance_tamper_rejection_and_validate_gate_e2e(self, tmp_path: Path) -> None:
+        import json
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+        import time
+        import wave as std_wave
+
+        from liquid_mania.v4.audio_ssm import compute_audio_ssm, extract_shared_100hz_features
+        from liquid_mania.v4.dataset.osu_lossless import (
+            LosslessNote,
+            LosslessOsuChart,
+            LosslessTimingPoint,
+            serialize_osu_lossless,
+        )
+        from liquid_mania.v4.dataset.schema import (
+            charts_pa_schema,
+            events_pa_schema,
+            sidecar_pa_schema,
+            songs_pa_schema,
+            timing_points_pa_schema,
+        )
+        from liquid_mania.v4.eval._corpus_io import sha256_file
+        from liquid_mania.v4.eval.audio_salience import compute_audio_salience
+        from liquid_mania.v4.eval.build_audio_sidecar import build_audio_sidecar
+        from liquid_mania.v4.eval.critic import CraftCriticV4
+        from liquid_mania.v4.eval.grpo_reward import GrpoRewardEngine
+        from liquid_mania.v4.eval.schema import CalibrationConfig, LAYER_A_QUANTILE_KEYS
+        from liquid_mania.v4.eval.validate_real_charts import run_real_chart_validation_gate
+
+        # 1) CalibrationConfig JSON round-trip (18 keys excluding osu_mania_sr)
+        cal = _sample_calibration()
+        cal_path = tmp_path / "calibration_v4.json"
+        cal.to_json(cal_path)
+        cal_rt = CalibrationConfig.from_json(cal_path)
+        assert cal_rt == cal
+        assert len(cal_rt.layer_a_quantiles) == 18
+        assert "osu_mania_sr" not in cal_rt.layer_a_quantiles
+
+        # 2) Startup provenance SHA-256 verification & tamper rejection (no bypass flag!)
+        critic = CraftCriticV4(d_model=16, d_ff=32, cond_dim=16, dilations=(1, 2), grad_checkpoint=False)
+        ckpt_path = tmp_path / "critic.pt"
+        critic.save_checkpoint(ckpt_path)
+
+        good_gate = {
+            "schema_version": "v4.0",
+            "gate_passed": True,
+            "critic_ckpt_sha256": sha256_file(ckpt_path),
+            "calibration_config_sha256": sha256_file(cal_path),
+        }
+        gate_path = tmp_path / "gate.json"
+        gate_path.write_text(json.dumps(good_gate), encoding="utf-8")
+
+        engine = GrpoRewardEngine.from_verified_gate(gate_path, ckpt_path, cal_path, device="cpu")
+        assert engine.calibration == cal
+
+        # Verify score_rollout requires is_generated_v4_rc=True and runs < 0.4 s cached!
+        wav, grid, _, _ = synth_verse_drop_track(bpm=150.0, n_verse_bars=3, n_drop_bars=3, n_reprise_bars=3)
+        spec = extract_shared_100hz_features(wav, sample_rate=SR)
+        sal = compute_audio_salience(None, sample_rate=SR, spectral=spec)
+        ssm = compute_audio_ssm(None, grid, sample_rate=SR, spectral=spec)
+        notes = [(b * 1600.0 + k * 200.0, b * 1600.0 + k * 200.0, k % 4, False, 0, 80) for b in range(9) for k in range(8)]
+        c_human = make_eval_chart(notes, grid, is_generated_v4_rc=False, dan_tier="7th")
+        c_rollout = make_eval_chart(notes, grid, is_generated_v4_rc=True, dan_tier="7th")
+        with pytest.raises(ValueError):
+            engine.score_rollout(c_human, audio_ssm=ssm, salience=sal)
+        t0 = time.perf_counter()
+        rew = engine.score_rollout(c_rollout, audio_ssm=ssm, salience=sal)
+        dt_roll = time.perf_counter() - t0
+        assert dt_roll < 0.4, f"Cached score_rollout took {dt_roll:.3f}s >= 0.4s"
+        assert rew.diagnostics.osu_mania_sr is None
+        assert math.isfinite(rew.r_env)
+
+        # Tampered gate_passed=False, wrong schema_version, tampered ckpt, tampered calibration -> RuntimeError
+        for bad_patch in (
+            {"gate_passed": False},
+            {"schema_version": "v3.9"},
+            {"critic_ckpt_sha256": "0" * 64},
+            {"calibration_config_sha256": "f" * 64},
+        ):
+            bad_p = tmp_path / f"bad_gate_{next(iter(bad_patch))}.json"
+            bad_d = dict(good_gate)
+            bad_d.update(bad_patch)
+            bad_p.write_text(json.dumps(bad_d), encoding="utf-8")
+            with pytest.raises(RuntimeError):
+                GrpoRewardEngine.from_verified_gate(bad_p, ckpt_path, cal_path, device="cpu")
+
+        # 3) Synthetic end-to-end validate_real_charts.py (train calibration + val gate + v3 split guard!)
+        cdir = tmp_path / "canonical"
+        cdir.mkdir(parents=True)
+        blobs = cdir / "extra_blobs"
+        blobs.mkdir(parents=True)
+        cache_dir = tmp_path / "cache"
+        v3_dir = tmp_path / "v3_baselines"
+        v3_dir.mkdir(parents=True)
+
+        song_rows, chart_rows, sidecar_rows, tp_rows = [], [], [], []
+        ev_by_split: dict[str, list] = {"train": [], "val": []}
+        val_cids: list[str] = []
+
+        for idx in range(8):
+            split = "train" if idx < 4 else "val"
+            sha = f"{idx + 10:064x}"
+            bpm = 150.0
+            # Build crisp click-aligned beats every 400 ms so |median_offset| <= 5 ms for Gate #5!
+            clicks = [400.0 + k * 400.0 for k in range(28)]
+            wav_c = synth_click_train(clicks, duration_sec=12.8, sr=SR, amp=0.8)
+            # Add continuous low-level pad so active_mask is True across [0.4s .. 11.6s]
+            t_all = np.arange(wav_c.size, dtype=np.float64) / float(SR)
+            pad_env = np.where((t_all >= 0.3) & (t_all <= 11.8), 0.12, 0.0)
+            wav_c = np.clip(wav_c + (pad_env * np.sin(2.0 * np.pi * (220.0 + 30.0 * idx) * t_all)).astype(np.float32), -0.99, 0.99)
+            wav_path = blobs / f"{sha}.wav"
+            pcm16 = np.clip(np.round(wav_c * 32767.0), -32767, 32767).astype(np.int16)
+            with std_wave.open(str(wav_path), "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(SR)
+                wf.writeframes(pcm16.tobytes())
+            dur = float(wav_c.size) / float(SR)
+            song_rows.append((sha, "extra_blobs", f"extra_blobs/{sha}.wav", dur))
+
+            cid = f"{split}_c_{idx:02d}"
+            if split == "val":
+                val_cids.append(cid)
+            afn = f"song_{idx}.mp3" if (idx % 2 == 0) else f"song_{idx}.ogg"
+            chart_rows.append(
+                (
+                    cid, sha, f"cl_{idx}", f"fp_{idx}", split, "dan_single", 4, dur, 112, 28, 0.0,
+                    8.0, 8.0, 0, afn, "Normal", False, f"T{idx}", f"T{idx}", "A", "A", "C", "V",
+                    idx + 1, idx + 1, "lazer",
+                )
+            )
+            dan_t = "7th" if (idx % 2 == 0) else "alpha"
+            sidecar_rows.append((cid, 5.5 if dan_t == "7th" else 7.0, [5.5] * 6, dan_t, False, 0.0, 0.0, "PURE_RC", ["tech"]))
+            tp_rows.append((cid, 0, 0.0, 400.0, 4, 1, 0, 80, True, 0))
+            for k_i, t_ms in enumerate(clicks):
+                for ln_i in range(4):
+                    ev_by_split[split].append((cid, t_ms, t_ms, ln_i, False, 0, 1, 1, 0, 80, None))
+
+        pq.write_table(pa.table(dict(zip(songs_pa_schema().names, zip(*song_rows))), schema=songs_pa_schema()), cdir / "songs.parquet")
+        pq.write_table(pa.table(dict(zip(charts_pa_schema().names, zip(*chart_rows))), schema=charts_pa_schema()), cdir / "charts.parquet")
+        pq.write_table(pa.table(dict(zip(sidecar_pa_schema().names, zip(*sidecar_rows))), schema=sidecar_pa_schema()), cdir / "sidecar_v4.parquet")
+        pq.write_table(pa.table(dict(zip(timing_points_pa_schema().names, zip(*tp_rows))), schema=timing_points_pa_schema()), cdir / "timing_points.parquet")
+        for sp, rows_sp in ev_by_split.items():
+            pq.write_table(pa.table(dict(zip(events_pa_schema().names, zip(*rows_sp))), schema=events_pa_schema()), cdir / f"events_{sp}.parquet")
+
+        build_audio_sidecar(
+            canonical_dir=cdir,
+            audio_mode="local_ref",
+            splits=("train", "val"),
+            workers=1,
+            salience_cache_dir=cache_dir,
+        )
+
+        # Write 2 synthetic v3 .osu failure files paired with val charts
+        manifest_entries = []
+        for j, v_cid in enumerate(val_cids[:2]):
+            v3_chart = LosslessOsuChart(
+                title="v3", title_unicode="v3", artist="A", artist_unicode="A", creator="v3", version="bad",
+                tags="", beatmap_id=None, beatmapset_id=None, audio_filename="a.wav", preview_time_ms=0,
+                general_sample_set="Normal", overall_difficulty=8.0, hp_drain_rate=8.0, keycount=4,
+                timing_points=(LosslessTimingPoint(0, 0.0, 400.0, 4, 1, 0, 80, True, 0),),
+                notes=tuple(LosslessNote(500.0 + k * 450.0, 620.0 + k * 450.0, 0, True, 0, 1, 1, 0, 80, None) for k in range(6)),
+            )
+            osu_file = v3_dir / f"v3_{j}.osu"
+            osu_file.write_text(serialize_osu_lossless(v3_chart), encoding="utf-8")
+            manifest_entries.append(
+                {
+                    "id": f"v3_fail_{j}",
+                    "v3_osu_path": f"v3_{j}.osu",
+                    "paired_human_chart_id": v_cid,
+                    "target_dan_tier": "7th",
+                    "target_sunny_sr": None,
+                    "rc_ln_mode": "pure_rice",
+                    "style_tags": ["tech"],
+                }
+            )
+        v3_manifest_path = v3_dir / "manifest.json"
+        v3_manifest_path.write_text(json.dumps({"schema_version": 1, "entries": manifest_entries}), encoding="utf-8")
+
+        out_cal_p = tmp_path / "out_cal.json"
+        out_rep_p = tmp_path / "out_gate.json"
+        report = run_real_chart_validation_gate(
+            canonical_dir=cdir,
+            critic_ckpt=ckpt_path,
+            v3_manifest=v3_manifest_path,
+            out_calibration=out_cal_p,
+            out_report=out_rep_p,
+            audio_mode="local_ref",
+            salience_cache_dir=cache_dir,
+            seed=42,
+            min_val_positives=2,
+            min_v3_pairs=2,
+            min_ood_pairs=2,
+            device="cpu",
+        )
+        assert report["schema_version"] == "v4.0"
+        assert report["calibration_split"] == "train"
+        assert report["eval_split"] == "val"
+        assert report["critic_ckpt_sha256"] == sha256_file(ckpt_path)
+        assert report["calibration_config_sha256"] == sha256_file(out_cal_p)
+        assert set(report["per_corruption_win_rates"].keys()) == set(
+            (
+                "time_shift",
+                "chorus_hole",
+                "air_stuffing",
+                "broken_flow",
+                "mechanical_loop",
+                "layer_flip",
+                "condition_mismatch",
+                "wrong_song",
+            )
+        )
+        assert report["v3_failure_subgate"]["n_pairs"] == 2
+        assert report["ood_drift_subgate"]["n_pairs"] >= 2
+        assert "mp3_signed_median_offset_bias_ms" in report["ood_drift_subgate"]
+        assert "non_mp3_signed_median_offset_bias_ms" in report["ood_drift_subgate"]
+
+        # Reject v3_manifest referencing a train chart_id!
+        bad_manifest = v3_dir / "bad_manifest.json"
+        bad_entry = dict(manifest_entries[0])
+        bad_entry["paired_human_chart_id"] = "train_c_00"
+        bad_manifest.write_text(json.dumps({"schema_version": 1, "entries": [bad_entry]}), encoding="utf-8")
+        with pytest.raises(ValueError):
+            run_real_chart_validation_gate(
+                canonical_dir=cdir,
+                critic_ckpt=ckpt_path,
+                v3_manifest=bad_manifest,
+                out_calibration=out_cal_p,
+                out_report=out_rep_p,
+                audio_mode="local_ref",
+                salience_cache_dir=cache_dir,
+                seed=42,
+                min_val_positives=2,
+                min_v3_pairs=1,
+                min_ood_pairs=2,
+                device="cpu",
+            )
+
+
+# ---------------------------------------------------------------------------
+# Group 7: Latency SLA (< 2.0 s @ 3-min CPU) & Static AST Import Isolation
+# ---------------------------------------------------------------------------
+
+
+class TestWave2LatencyAndIsolation:
+    def test_shared_spectral_cpu_latency_under_2s_on_3min_track(self) -> None:
+        import time
+
+        from liquid_mania.v4.audio_ssm import compute_audio_ssm, extract_shared_100hz_features
+        from liquid_mania.v4.eval.audio_salience import compute_audio_salience
+        from liquid_mania.v4.eval.diagnostics import compute_offline_diagnostics
+        from liquid_mania.v4.eval.keysound_render import render_keysound_wav
+
+        wav = (0.25 * np.random.default_rng(7).standard_normal(180 * SR)).astype(np.float32)
+        grid = BeatGrid.from_red_lines([RedLine(0.0, 180.0, 4)])
+        n = 1800
+        ts = np.linspace(500.0, 178000.0, n, dtype=np.float64)
+        chart = make_eval_chart([(float(t), float(t), i % 4, False, 0, 80) for i, t in enumerate(ts)], grid)
+
+        t0 = time.perf_counter()
+        spec = extract_shared_100hz_features(wav, sample_rate=SR)
+        ssm = compute_audio_ssm(None, grid, sample_rate=SR, spectral=spec)
+        sal = compute_audio_salience(None, sample_rate=SR, spectral=spec)
+        diag = compute_offline_diagnostics(chart, None, sample_rate=SR, audio_ssm=ssm, salience=sal)
+        _ = render_keysound_wav(chart, sample_rate=SR)
+        elapsed = time.perf_counter() - t0
+
+        assert diag.note_count == n
+        assert elapsed < 2.0, f"3-min shared-spectral pipeline took {elapsed:.3f}s >= 2.0s"
+
+    def test_static_ast_isolation_zero_ncps_beat_this_v4_model_and_legacy_eval(self) -> None:
+        files = [Path("src/liquid_mania/v4/audio_ssm.py")] + sorted(Path("src/liquid_mania/v4/eval").glob("*.py"))
+        assert len(files) >= 9
+        for fpath in files:
+            tree = ast.parse(fpath.read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        name = alias.name
+                        assert not name.startswith("ncps"), f"{fpath} imports {name}"
+                        assert not name.startswith("beat_this"), f"{fpath} imports {name}"
+                        assert "v4.model" not in name, f"{fpath} imports {name}"
+                        assert "grpo_v3" not in name, f"{fpath} imports {name}"
+                elif isinstance(node, ast.ImportFrom):
+                    mod = node.module or ""
+                    assert not mod.startswith("ncps"), f"{fpath} imports from {mod}"
+                    assert not mod.startswith("beat_this"), f"{fpath} imports from {mod}"
+                    assert "v4.model" not in mod, f"{fpath} imports from {mod}"
+                    assert "grpo_v3" not in mod, f"{fpath} imports from {mod}"
+                    for alias in node.names:
+                        assert alias.name not in ("ncps", "beat_this", "model", "grpo_v3"), (
+                            f"{fpath} imports {alias.name} from {mod}"
+                        )
+
+
+
