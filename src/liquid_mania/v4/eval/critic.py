@@ -56,7 +56,7 @@ CORRUPTION_FAMILIES: tuple[str, ...] = (
 
 MAX_CRITIC_FRAMES: int = 36_100
 CRITIC_IN_CHANNELS: int = 23
-_GLOBAL_ALIGN_DIM: int = 29
+_GLOBAL_ALIGN_DIM: int = 30
 _DIFF_MIN_SR: float = 2.0
 _DIFF_MAX_SR: float = 12.0
 _DIFF_STEP_SR: float = 0.25
@@ -328,7 +328,7 @@ class _ConvNeXtBlock1D(nn.Module):
 
 
 def _compute_global_align_features(x_feat: torch.Tensor, mask_bool: torch.Tensor) -> torch.Tensor:
-    """Zero-channel, exact pad-invariant 28-dim global audio<->chart alignment summary (float32).
+    """Zero-channel, exact pad-invariant 30-dim global audio<->chart alignment summary (float32).
 
     Computes purely from x_feat (B, T, 23) + valid_mask (B, T):
       - [0..10]:  standardized 11-lag unweighted onset-vs-salience cross-correlation (-50..+50 ms)
@@ -337,10 +337,12 @@ def _compute_global_align_features(x_feat: torch.Tensor, mask_bool: torch.Tensor
       - [22]:     masked correlation(audio_bar_rms_z, chart_bar_density_z)  (section_contrast)
       - [23]:     masked mean(chart_matched_prior_sim | audio_matched_prior_sim > 0.70) (section_consistency)
       - [24]:     masked mean(chart_adj_bar_sim | audio_adj_bar_sim < 0.80) (mechanical_loop mean)
-      - [25]:     masked 4.0s sliding-window peak of ((chart_adj_bar_sim > 0.98) & (audio_adj_bar_sim < 0.80))
+      - [25]:     masked 5.0s sliding-window peak of ((chart_adj_bar_sim > 0.98) & (audio_adj_bar_sim < 0.80))
                   (localized multi-bar mechanical loop detector without extra frame channels!)
       - [26]:     masked correlation(onset_chord_size, local_50ms_salience) over onset frames (accent_corr)
       - [27]:     masked std(chart_bar_density_z) (chart dynamic range)
+      - [28]:     onset-to-salience precision ratio (tanh(mean(sal_loc | onset) / (2 * sal_mean)))
+      - [29]:     high-salience audio transient recall within +/-20 ms (sal_hi weighted onset coverage)
     """
     bsz, t_len, _ = x_feat.shape
     mask_f = mask_bool.to(dtype=torch.float32)
@@ -403,11 +405,11 @@ def _compute_global_align_features(x_feat: torch.Tensor, mask_bool: torch.Tensor
         torch.full((bsz,), 0.5, device=x_feat.device, dtype=torch.float32),
     ).clamp(0.0, 1.0)
 
-    # 4) Non-musical repetition mean + localized 7.0s (700-frame, ~4-5 bars) sliding-window peak (exact pad-invariant!)
+    # 4) Non-musical repetition mean + localized 5.0s (500-frame, catches fast-BPM 4-bar loops; exact pad-invariant!)
     w_nonrep = (x32[:, :, 8] < 0.80).to(dtype=torch.float32) * mask_f
     g_mech_loop = ((x32[:, :, 20] * w_nonrep).sum(dim=1) / w_nonrep.sum(dim=1).clamp(min=1.0)).clamp(0.0, 1.0)
     is_loop_f = ((x32[:, :, 20] > 0.98) & (x32[:, :, 8] < 0.80)).to(dtype=torch.float32) * mask_f
-    win_k = 700
+    win_k = 500
     cs_loop = torch.cumsum(is_loop_f, dim=1)
     if t_len > win_k:
         cs_prev = F.pad(cs_loop[:, :-win_k], (win_k, 0), mode="constant", value=0.0)
@@ -416,13 +418,22 @@ def _compute_global_align_features(x_feat: torch.Tensor, mask_bool: torch.Tensor
     loop_win_avg = ((cs_loop - cs_prev) / float(win_k)) * mask_f
     g_loop_peak = loop_win_avg.max(dim=1).values.clamp(0.0, 1.0)
 
-    # 5) Accent correlation + onset-to-salience alignment ratio (zero-padded max_pool1d preserves exact pad invariance!)
+    # 5) Accent correlation + onset-to-salience precision & high-salience transient recall (exact pad-invariant!)
     sal_pad = F.pad(sal.unsqueeze(1), (2, 2), mode="constant", value=0.0)
     sal_loc = F.max_pool1d(sal_pad, kernel_size=5, stride=1, padding=0).squeeze(1) * mask_f
     w_on = (onset > 0.05).to(dtype=torch.float32) * mask_f
     w_on_sum = w_on.sum(dim=1).clamp(min=1.0)
     g_onset_sal = torch.tanh(
         ((sal_loc * w_on).sum(dim=1) / w_on_sum) / (sal_mean * 2.0 + 1e-4)
+    ).clamp(0.0, 1.0)
+    on_pad = F.pad(w_on.unsqueeze(1), (2, 2), mode="constant", value=0.0)
+    on_cov = F.max_pool1d(on_pad, kernel_size=5, stride=1, padding=0).squeeze(1) * mask_f
+    sal_hi = F.relu(sal - 1.5 * sal_mean.unsqueeze(1)) * mask_f
+    sal_hi_sum = sal_hi.sum(dim=1)
+    g_sal_recall = torch.where(
+        sal_hi_sum > 1e-4,
+        (sal_hi * on_cov).sum(dim=1) / sal_hi_sum.clamp(min=1e-4),
+        torch.full((bsz,), 0.5, device=x_feat.device, dtype=torch.float32),
     ).clamp(0.0, 1.0)
     m_o = (onset * w_on).sum(dim=1) / w_on_sum
     m_s = (sal_loc * w_on).sum(dim=1) / w_on_sum
@@ -438,10 +449,10 @@ def _compute_global_align_features(x_feat: torch.Tensor, mask_bool: torch.Tensor
     ).clamp(-1.0, 1.0)
 
     g_struct = torch.stack(
-        [g_sec_contrast, g_sec_consist, g_mech_loop, g_loop_peak, g_accent, g_dens_std, g_onset_sal],
+        [g_sec_contrast, g_sec_consist, g_mech_loop, g_loop_peak, g_accent, g_dens_std, g_onset_sal, g_sal_recall],
         dim=-1,
     )
-    return torch.cat([c_norm, c_db_norm, g_struct], dim=-1)  # (B, 29)
+    return torch.cat([c_norm, c_db_norm, g_struct], dim=-1)  # (B, 30)
 
 
 class CraftCriticV4(nn.Module):
@@ -472,7 +483,6 @@ class CraftCriticV4(nn.Module):
         self.diff_emb = nn.Embedding(NUM_DIFF_TOKENS, self.cond_dim)
         self.mode_emb = nn.Embedding(NUM_MODE_TOKENS, self.cond_dim)
         self.style_emb = nn.Embedding(NUM_STYLE_TOKENS, self.cond_dim)
-        self.cond_drop = nn.Dropout(0.15)
 
         # Single stride-2 stem directly to 50 Hz (zero 100 Hz pre-stem bloat!)
         self.stem = nn.Conv1d(self.in_channels, self.d_model, kernel_size=5, stride=2, padding=2)
@@ -531,9 +541,9 @@ class CraftCriticV4(nn.Module):
         s_safe = style_ids.clamp(min=0)
         s_emb = self.style_emb(s_safe) * s_valid.unsqueeze(-1)
         s_pool = s_emb.sum(dim=1) / s_valid.sum(dim=1, keepdim=True).clamp(min=1.0)
-        cond = self.cond_drop(self.diff_emb(diff_ids) + self.mode_emb(mode_ids) + s_pool)
+        cond = self.diff_emb(diff_ids) + self.mode_emb(mode_ids) + s_pool
 
-        # Zero-channel differentiable 16-dim global alignment & structural coherence summary
+        # Zero-channel differentiable 30-dim global alignment & structural coherence summary
         g_align = _compute_global_align_features(x_feat, mask_bool)
 
         # Zero padded input timesteps BEFORE stride-2 stem (exact pad invariance!)
@@ -2531,6 +2541,12 @@ def train_craft_critic(
             drop_all_style = cor.disable_dropout_slot != "style" and float(rng.random()) < 0.20
             d_pos = 0 if drop_diff else encode_sunny_diff_token(pos_used.target_sunny_sr)
             d_neg = 0 if drop_diff else encode_sunny_diff_token(neg_used.target_sunny_sr)
+            # Symmetric +/-0.25* (+/-1 bin) SR smoothing strictly on non-condition_mismatch pairs (smooths rare SR bins!)
+            if fam != "condition_mismatch" and d_pos > 0 and d_pos == d_neg and float(rng.random()) < 0.40:
+                d_shift = -1 if float(rng.random()) < 0.50 else 1
+                d_smooth = max(1, min(_NUM_DIFF_BINS, d_pos + d_shift))
+                d_pos = d_smooth
+                d_neg = d_smooth
             if drop_all_style:
                 s_pos = [0]
                 s_neg = [0]

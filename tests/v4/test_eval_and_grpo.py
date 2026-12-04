@@ -1276,7 +1276,9 @@ class TestCraftCriticAndCorruptions:
         assert abs(loaded.temperature - 1.37) < 1e-6
         assert loaded.score(c1, sal, ssm) == model.score(c1, sal, ssm)
 
-        # Verify pad-mask invariance: padding extra tail zeros yields identical logit
+        # Verify pad-mask invariance: padding extra tail zeros yields identical logit & 30-dim g_align
+        from liquid_mania.v4.eval.critic import _compute_global_align_features
+
         x1 = torch.from_numpy(f1).unsqueeze(0)
         m1 = torch.ones((1, f1.shape[0]), dtype=torch.bool)
         x_pad = torch.cat([x1, torch.full((1, 50, 23), 9.9, dtype=torch.float32)], dim=1)
@@ -1285,6 +1287,15 @@ class TestCraftCriticAndCorruptions:
         mo_id = torch.tensor([0], dtype=torch.long)
         st_id = torch.tensor([[1]], dtype=torch.long)
         with torch.no_grad():
+            g1 = _compute_global_align_features(x1, m1)
+            g_pad = _compute_global_align_features(x_pad, m_pad)
+            assert g1.shape == (1, 30)
+            assert torch.allclose(g1, g_pad, atol=1e-6)
+            # Empty-chart zero onset must drop g_sal_recall (dim 29) strictly below mapped chart
+            x_empty = x1.clone()
+            x_empty[:, :, 10:14] = 0.0
+            g_empty = _compute_global_align_features(x_empty, m1)
+            assert float(g1[0, 29]) > float(g_empty[0, 29])
             z_a = model.forward(x1, m1, d_id, mo_id, st_id).item()
             z_b = model.forward(x_pad, m_pad, d_id, mo_id, st_id).item()
         assert abs(z_a - z_b) < 1e-5
