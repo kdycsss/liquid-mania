@@ -1,0 +1,590 @@
+"""Internal offline FeatureCache, Parquet-to-EvalChart, shared RC eligibility & temp-redirect helpers.
+
+Owned strictly by Wave 2 offline CLIs (build_audio_sidecar, critic, validate_real_charts)
+so audio_salience.py stays 100% pure in-memory DSP.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import hashlib
+import os
+from pathlib import Path
+import sys
+import tempfile
+import threading
+from typing import Any, Literal, Mapping, Sequence
+
+import numpy as np
+import pyarrow.parquet as pq
+
+from liquid_mania.v4.audio_ssm import (
+    AudioSSMResult,
+    SharedSpectralFeatures,
+    compute_audio_ssm,
+    extract_shared_100hz_features,
+)
+from liquid_mania.v4.dataset.audio_loader import AudioLoader
+from liquid_mania.v4.dataset.schema import SOURCE_TIER_PRIORITY
+from liquid_mania.v4.eval.audio_salience import SALIENCE_BAND_WEIGHTS, compute_audio_salience
+from liquid_mania.v4.eval.schema import AudioSalience, EvalChart
+from liquid_mania.v4.timing.interface import BeatGrid
+
+CACHE_VERSION: str = "v4.0"
+
+# Corpus-verified Wave-2 shared RC eligibility predicate (excludes unsubmitted WIPs; includes
+# curated community graveyard packs alongside dan_single/tech_pack/tournament/ranked/loved/approved/qualified).
+ELIGIBLE_RC_TIERS: frozenset[str] = frozenset(
+    {
+        "dan_single",
+        "tech_pack",
+        "tournament",
+        "ranked",
+        "loved",
+        "approved",
+        "qualified",
+        "graveyard",
+    }
+)
+ELIGIBLE_RC_MODES: frozenset[str] = frozenset({"PURE_RC", "DECO_LN"})
+TIER_RANK: dict[str, int] = {t: idx for idx, t in enumerate(SOURCE_TIER_PRIORITY)}
+
+
+def is_eligible_rc_row(
+    *,
+    source_tier: str,
+    chart_mode_v4: str,
+    is_vibro_spam: bool,
+    note_count: int,
+) -> bool:
+    """Shared RC eligibility predicate used identically across critic, train calibration, and val Gate."""
+    return (
+        str(source_tier) in ELIGIBLE_RC_TIERS
+        and str(chart_mode_v4) in ELIGIBLE_RC_MODES
+        and (not bool(is_vibro_spam))
+        and int(note_count) >= 100
+    )
+
+
+def configure_off_c_temp(
+    canonical_dir: Path | None = None,
+    temp_dir: Path | None = None,
+) -> Path | None:
+    """Redirect TMP/TEMP/TMPDIR/tempfile.tempdir off C: on Windows or when explicitly requested."""
+    target: Path | None = None
+    if temp_dir is not None:
+        target = Path(temp_dir)
+    elif sys.platform.startswith("win") and canonical_dir is not None:
+        target = Path(canonical_dir) / "_tmp"
+    if target is None:
+        return None
+    target.mkdir(parents=True, exist_ok=True)
+    target_str = str(target)
+    os.environ["TMP"] = target_str
+    os.environ["TEMP"] = target_str
+    os.environ["TMPDIR"] = target_str
+    tempfile.tempdir = target_str
+    return target
+
+
+def sha256_file(path: Path) -> str:
+    """Compute hex SHA-256 over raw file bytes in 1 MB streaming chunks."""
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def atomic_write_bytes(path: Path, data: bytes) -> Path:
+    """Atomically write bytes via same-dir PID/TID temp file + os.replace."""
+    out_path = Path(path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = out_path.parent / f".{out_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        with open(tmp_path, "wb") as fh:
+            fh.write(data)
+        os.replace(tmp_path, out_path)
+    except Exception:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        raise
+    return out_path
+
+
+def atomic_write_text(path: Path, text: str) -> Path:
+    """Atomically write UTF-8 text via same-dir PID/TID temp file + os.replace."""
+    return atomic_write_bytes(path, text.encode("utf-8"))
+
+
+def _atomic_savez_compressed(dest: Path, **arrays: Any) -> None:
+    """Write compressed .npz via open(tmp, 'wb') handle so NumPy never appends '.npz' to tmp."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = dest.parent / f".{dest.stem}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        with open(tmp_path, "wb") as fh:
+            np.savez_compressed(fh, **arrays)
+        try:
+            os.replace(tmp_path, dest)
+        except OSError:
+            # Cleanly ignore benign concurrent writer race when destination already materialized
+            if not dest.is_file():
+                raise
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
+class FeatureCache:
+    """Shared read-through disk cache for AudioSalience and AudioSSMResult (.npz, versioned v4.0)."""
+
+    def __init__(self, cache_dir: Path | None) -> None:
+        self.cache_dir = Path(cache_dir) if cache_dir is not None else None
+        if self.cache_dir is not None:
+            (self.cache_dir / "salience").mkdir(parents=True, exist_ok=True)
+            (self.cache_dir / "ssm").mkdir(parents=True, exist_ok=True)
+
+    def _salience_path(self, audio_sha256: str) -> Path:
+        assert self.cache_dir is not None
+        return self.cache_dir / "salience" / f"{audio_sha256.lower()}.npz"
+
+    def _ssm_path(self, audio_sha256: str, beat_grid_hash: str) -> Path:
+        assert self.cache_dir is not None
+        return self.cache_dir / "ssm" / f"{audio_sha256.lower()}_{beat_grid_hash}.npz"
+
+    def load_salience(self, audio_sha256: str) -> AudioSalience | None:
+        if self.cache_dir is None:
+            return None
+        path = self._salience_path(audio_sha256)
+        if not path.is_file():
+            return None
+        try:
+            with np.load(path, allow_pickle=False) as data:
+                if "cache_version" not in data or str(data["cache_version"].item()) != CACHE_VERSION:
+                    return None
+                band_flux = np.asarray(data["band_flux"], dtype=np.float32)
+                frame_rms_db = np.asarray(data["frame_rms_db"], dtype=np.float32)
+                melody_pitch_hz = np.asarray(data["melody_pitch_hz"], dtype=np.float32)
+                active_mask = np.asarray(data["active_mask"], dtype=bool)
+                peak_times_ms = np.asarray(data["peak_times_ms"], dtype=np.float64)
+                skeleton_times_ms = np.asarray(data["skeleton_times_ms"], dtype=np.float64)
+                t_len = int(band_flux.shape[0])
+                times_ms = np.arange(t_len, dtype=np.float64) * 10.0
+                salience = (band_flux @ SALIENCE_BAND_WEIGHTS).astype(np.float32)
+                return AudioSalience(
+                    times_ms=times_ms,
+                    band_flux=band_flux,
+                    salience=salience,
+                    frame_rms_db=frame_rms_db,
+                    active_mask=active_mask,
+                    peak_times_ms=peak_times_ms,
+                    skeleton_times_ms=skeleton_times_ms,
+                    melody_pitch_hz=melody_pitch_hz,
+                )
+        except Exception:
+            return None
+
+    def save_salience(self, audio_sha256: str, sal: AudioSalience) -> None:
+        if self.cache_dir is None:
+            return
+        _atomic_savez_compressed(
+            self._salience_path(audio_sha256),
+            cache_version=np.asarray(CACHE_VERSION),
+            band_flux=np.asarray(sal.band_flux, dtype=np.float32),
+            frame_rms_db=np.asarray(sal.frame_rms_db, dtype=np.float16),
+            melody_pitch_hz=np.asarray(sal.melody_pitch_hz, dtype=np.float16),
+            active_mask=np.asarray(sal.active_mask, dtype=bool),
+            peak_times_ms=np.asarray(sal.peak_times_ms, dtype=np.float64),
+            skeleton_times_ms=np.asarray(sal.skeleton_times_ms, dtype=np.float64),
+        )
+
+    def load_ssm(self, audio_sha256: str, beat_grid_hash: str) -> AudioSSMResult | None:
+        if self.cache_dir is None:
+            return None
+        path = self._ssm_path(audio_sha256, beat_grid_hash)
+        if not path.is_file():
+            return None
+        try:
+            with np.load(path, allow_pickle=False) as data:
+                if "cache_version" not in data or str(data["cache_version"].item()) != CACHE_VERSION:
+                    return None
+                return AudioSSMResult(
+                    matched_prior_bar=np.asarray(data["matched_prior_bar"], dtype=np.int32),
+                    matched_prior_sim=np.asarray(data["matched_prior_sim"], dtype=np.float32),
+                    adjacent_bar_sim=np.asarray(data["adjacent_bar_sim"], dtype=np.float32),
+                    novelty=np.asarray(data["novelty"], dtype=np.float32),
+                )
+        except Exception:
+            return None
+
+    def save_ssm(self, audio_sha256: str, beat_grid_hash: str, ssm: AudioSSMResult) -> None:
+        if self.cache_dir is None:
+            return
+        _atomic_savez_compressed(
+            self._ssm_path(audio_sha256, beat_grid_hash),
+            cache_version=np.asarray(CACHE_VERSION),
+            matched_prior_bar=np.asarray(ssm.matched_prior_bar, dtype=np.int32),
+            matched_prior_sim=np.asarray(ssm.matched_prior_sim, dtype=np.float16),
+            adjacent_bar_sim=np.asarray(ssm.adjacent_bar_sim, dtype=np.float16),
+            novelty=np.asarray(ssm.novelty, dtype=np.float16),
+        )
+
+    def get_or_compute(
+        self,
+        audio_sha256: str,
+        beat_grid: BeatGrid,
+        audio_loader: AudioLoader | None,
+        *,
+        sample_rate: int = 48000,
+        waveform: np.ndarray | None = None,
+        spectral: SharedSpectralFeatures | None = None,
+    ) -> tuple[AudioSalience, AudioSSMResult]:
+        """Load cached AudioSalience & AudioSSMResult, computing SharedSpectralFeatures at most once on miss."""
+        sha = audio_sha256.lower()
+        grid_hash = beat_grid.base_beat_grid_hash()
+        sal = self.load_salience(sha)
+        ssm = self.load_ssm(sha, grid_hash)
+        if sal is not None and ssm is not None:
+            return sal, ssm
+
+        spec = spectral
+        wav = waveform
+        if spec is None:
+            if wav is None:
+                if audio_loader is None:
+                    raise RuntimeError(f"Cache miss for {sha}/{grid_hash} and no audio_loader provided")
+                wav = audio_loader.load_mono_48k(sha)
+            spec = extract_shared_100hz_features(wav, sample_rate=sample_rate)
+
+        if sal is None:
+            sal = compute_audio_salience(None, sample_rate=sample_rate, spectral=spec)
+            self.save_salience(sha, sal)
+        if ssm is None:
+            ssm = compute_audio_ssm(wav, beat_grid, sample_rate=sample_rate, spectral=spec)
+            self.save_ssm(sha, grid_hash, ssm)
+        return sal, ssm
+
+
+@dataclass(frozen=True)
+class CorpusChartMetaRow:
+    """Merged charts + sidecar (+ optional audio_sidecar) metadata row for Wave-2 offline CLIs."""
+
+    chart_id: str
+    audio_sha256: str
+    cluster_id: str
+    split: str
+    source_tier: str
+    note_count: int
+    duration_sec: float
+    audio_filename: str
+    has_nontrivial_hitsounds: bool
+    chart_mode_v4: str
+    is_vibro_spam: bool
+    sunny_sr: float
+    dan_tier: str | None
+    tags: tuple[str, ...]
+    pr_corr: float | None = None
+    is_pitch_relevant: bool = False
+
+    @property
+    def rc_ln_mode(self) -> Literal["deco_ln_only", "pure_rice"]:
+        return "pure_rice" if self.chart_mode_v4 == "PURE_RC" else "deco_ln_only"
+
+    @property
+    def merged_style_tags(self) -> tuple[str, ...]:
+        if self.is_pitch_relevant and "pitch_relevant" not in self.tags:
+            return tuple((*self.tags, "pitch_relevant"))
+        return self.tags
+
+
+def load_corpus_metadata(
+    canonical_dir: Path,
+    *,
+    splits: Sequence[str] | None = None,
+    require_audio_sidecar: bool = False,
+    rc_only: bool = True,
+) -> list[CorpusChartMetaRow]:
+    """Load merged charts.parquet + sidecar_v4.parquet (+ optional audio_sidecar_v4.parquet)."""
+    cdir = Path(canonical_dir)
+    charts_path = cdir / "charts.parquet"
+    sidecar_path = cdir / "sidecar_v4.parquet"
+    audio_sidecar_path = cdir / "audio_sidecar_v4.parquet"
+
+    if not charts_path.is_file():
+        raise FileNotFoundError(f"Missing charts.parquet: {charts_path}")
+    if not sidecar_path.is_file():
+        raise FileNotFoundError(f"Missing sidecar_v4.parquet: {sidecar_path}")
+    if require_audio_sidecar and not audio_sidecar_path.is_file():
+        raise FileNotFoundError(
+            f"Missing audio_sidecar_v4.parquet: {audio_sidecar_path}. "
+            "Run `python -m liquid_mania.v4.eval.build_audio_sidecar` first."
+        )
+
+    split_set = set(splits) if splits is not None else None
+    sc_tbl = pq.read_table(
+        sidecar_path,
+        columns=["chart_id", "sunny_sr", "dan_tier", "is_vibro_spam", "chart_mode_v4", "tags"],
+    )
+    sc_map: dict[str, tuple[float, str | None, bool, str, tuple[str, ...]]] = {}
+    for cid, sr, dan, vibro, mode, tags in zip(
+        sc_tbl["chart_id"].to_pylist(),
+        sc_tbl["sunny_sr"].to_pylist(),
+        sc_tbl["dan_tier"].to_pylist(),
+        sc_tbl["is_vibro_spam"].to_pylist(),
+        sc_tbl["chart_mode_v4"].to_pylist(),
+        sc_tbl["tags"].to_pylist(),
+    ):
+        sc_map[str(cid)] = (
+            float(sr),
+            str(dan) if dan is not None else None,
+            bool(vibro),
+            str(mode),
+            tuple(str(t) for t in (tags or ())),
+        )
+
+    audio_sc_map: dict[str, tuple[float, bool]] = {}
+    if audio_sidecar_path.is_file():
+        asc_tbl = pq.read_table(
+            audio_sidecar_path,
+            columns=["chart_id", "pr_corr", "is_pitch_relevant"],
+        )
+        for cid, pr_c, is_pr in zip(
+            asc_tbl["chart_id"].to_pylist(),
+            asc_tbl["pr_corr"].to_pylist(),
+            asc_tbl["is_pitch_relevant"].to_pylist(),
+        ):
+            audio_sc_map[str(cid)] = (float(pr_c), bool(is_pr))
+
+    ch_tbl = pq.read_table(
+        charts_path,
+        columns=[
+            "chart_id",
+            "audio_sha256",
+            "cluster_id",
+            "split",
+            "source_tier",
+            "note_count",
+            "duration_sec",
+            "audio_filename",
+            "has_nontrivial_hitsounds",
+        ],
+    )
+    rows: list[CorpusChartMetaRow] = []
+    for cid, sha, cl, sp, tier, nc, dur, afn, hs in zip(
+        ch_tbl["chart_id"].to_pylist(),
+        ch_tbl["audio_sha256"].to_pylist(),
+        ch_tbl["cluster_id"].to_pylist(),
+        ch_tbl["split"].to_pylist(),
+        ch_tbl["source_tier"].to_pylist(),
+        ch_tbl["note_count"].to_pylist(),
+        ch_tbl["duration_sec"].to_pylist(),
+        ch_tbl["audio_filename"].to_pylist(),
+        ch_tbl["has_nontrivial_hitsounds"].to_pylist(),
+    ):
+        sp_s = str(sp)
+        if split_set is not None and sp_s not in split_set:
+            continue
+        cid_s = str(cid)
+        sc_entry = sc_map.get(cid_s)
+        if sc_entry is None:
+            continue
+        sr, dan, vibro, mode, tags = sc_entry
+        tier_s = str(tier)
+        nc_i = int(nc)
+        if rc_only and not is_eligible_rc_row(
+            source_tier=tier_s,
+            chart_mode_v4=mode,
+            is_vibro_spam=vibro,
+            note_count=nc_i,
+        ):
+            continue
+        pr_info = audio_sc_map.get(cid_s)
+        rows.append(
+            CorpusChartMetaRow(
+                chart_id=cid_s,
+                audio_sha256=str(sha).lower(),
+                cluster_id=str(cl),
+                split=sp_s,
+                source_tier=tier_s,
+                note_count=nc_i,
+                duration_sec=float(dur),
+                audio_filename=str(afn),
+                has_nontrivial_hitsounds=bool(hs),
+                chart_mode_v4=mode,
+                is_vibro_spam=vibro,
+                sunny_sr=sr,
+                dan_tier=dan,
+                tags=tags,
+                pr_corr=pr_info[0] if pr_info is not None else None,
+                is_pitch_relevant=pr_info[1] if pr_info is not None else False,
+            )
+        )
+    return rows
+
+
+def load_beat_grids_for_charts(
+    canonical_dir: Path,
+    chart_ids: set[str],
+) -> dict[str, BeatGrid]:
+    """Load BeatGrid per chart_id via predicate-pushdown query on timing_points.parquet."""
+    if not chart_ids:
+        return {}
+    tp_path = Path(canonical_dir) / "timing_points.parquet"
+    if not tp_path.is_file():
+        raise FileNotFoundError(f"Missing timing_points.parquet: {tp_path}")
+
+    id_list = sorted(chart_ids)
+    by_chart: dict[str, list[dict[str, Any]]] = {}
+    batch_sz = 1000
+    for i in range(0, len(id_list), batch_sz):
+        sub = id_list[i : i + batch_sz]
+        tbl = pq.read_table(
+            tp_path,
+            columns=["chart_id", "tp_order", "time_ms", "beat_length_ms", "meter", "uninherited"],
+            filters=[("chart_id", "in", sub), ("uninherited", "=", True)],
+        )
+        for cid, order, t_ms, bl_ms, meter, uninh in zip(
+            tbl["chart_id"].to_pylist(),
+            tbl["tp_order"].to_pylist(),
+            tbl["time_ms"].to_pylist(),
+            tbl["beat_length_ms"].to_pylist(),
+            tbl["meter"].to_pylist(),
+            tbl["uninherited"].to_pylist(),
+        ):
+            by_chart.setdefault(str(cid), []).append(
+                {
+                    "tp_order": int(order),
+                    "time_ms": float(t_ms),
+                    "beat_length_ms": float(bl_ms),
+                    "meter": int(meter),
+                    "uninherited": bool(uninh),
+                }
+            )
+
+    grids: dict[str, BeatGrid] = {}
+    for cid, tp_rows in by_chart.items():
+        try:
+            grids[cid] = BeatGrid.from_timing_points(tp_rows)
+        except ValueError:
+            continue
+    return grids
+
+
+def load_eval_charts(
+    canonical_dir: Path,
+    meta_rows: Sequence[CorpusChartMetaRow],
+    *,
+    grids: Mapping[str, BeatGrid] | None = None,
+) -> dict[str, EvalChart]:
+    """Load EvalChart instances for the requested metadata rows from events_{split}.parquet."""
+    if not meta_rows:
+        return {}
+    cdir = Path(canonical_dir)
+    needed_ids = {r.chart_id for r in meta_rows}
+    grid_map = dict(grids) if grids is not None else load_beat_grids_for_charts(cdir, needed_ids)
+
+    by_split: dict[str, list[CorpusChartMetaRow]] = {}
+    for r in meta_rows:
+        if r.chart_id in grid_map:
+            by_split.setdefault(r.split, []).append(r)
+
+    charts_out: dict[str, EvalChart] = {}
+    cols = ["chart_id", "start_time_ms", "end_time_ms", "lane", "is_ln", "hitsound", "volume"]
+    for split, s_rows in by_split.items():
+        ev_path = cdir / f"events_{split}.parquet"
+        if not ev_path.is_file():
+            raise FileNotFoundError(f"Missing {ev_path}")
+        meta_by_id = {r.chart_id: r for r in s_rows}
+        id_list = sorted(meta_by_id.keys())
+        ev_acc: dict[str, list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]]] = {}
+        for i in range(0, len(id_list), 500):
+            sub = id_list[i : i + 500]
+            tbl = pq.read_table(ev_path, columns=cols, filters=[("chart_id", "in", sub)])
+            if tbl.num_rows == 0:
+                continue
+            cids = tbl["chart_id"].to_pylist()
+            s_arr = tbl["start_time_ms"].to_numpy(zero_copy_only=False).astype(np.float64, copy=False)
+            e_arr = tbl["end_time_ms"].to_numpy(zero_copy_only=False).astype(np.float64, copy=False)
+            l_arr = tbl["lane"].to_numpy(zero_copy_only=False).astype(np.uint8, copy=False)
+            ln_arr = tbl["is_ln"].to_numpy(zero_copy_only=False).astype(bool, copy=False)
+            hs_arr = tbl["hitsound"].to_numpy(zero_copy_only=False).astype(np.uint8, copy=False)
+            v_arr = tbl["volume"].to_numpy(zero_copy_only=False).astype(np.uint8, copy=False)
+
+            # Group contiguous runs by chart_id (events_{split}.parquet is globally sorted by chart_id!)
+            run_start = 0
+            n_rows = len(cids)
+            while run_start < n_rows:
+                cur = str(cids[run_start])
+                run_end = run_start + 1
+                while run_end < n_rows and cids[run_end] == cur:
+                    run_end += 1
+                ev_acc.setdefault(cur, []).append(
+                    (
+                        s_arr[run_start:run_end],
+                        e_arr[run_start:run_end],
+                        l_arr[run_start:run_end],
+                        ln_arr[run_start:run_end],
+                        hs_arr[run_start:run_end],
+                        v_arr[run_start:run_end],
+                    )
+                )
+                run_start = run_end
+
+        for cid, meta in meta_by_id.items():
+            chunks = ev_acc.get(cid)
+            if not chunks:
+                s_v = np.zeros(0, dtype=np.float64)
+                e_v = np.zeros(0, dtype=np.float64)
+                l_v = np.zeros(0, dtype=np.uint8)
+                ln_v = np.zeros(0, dtype=bool)
+                hs_v = np.zeros(0, dtype=np.uint8)
+                v_v = np.zeros(0, dtype=np.uint8)
+            else:
+                if len(chunks) == 1:
+                    s_v, e_v, l_v, ln_v, hs_v, v_v = chunks[0]
+                    s_v = s_v.copy()
+                    e_v = e_v.copy()
+                    l_v = l_v.copy()
+                    ln_v = ln_v.copy()
+                    hs_v = hs_v.copy()
+                    v_v = v_v.copy()
+                else:
+                    s_v = np.concatenate([c[0] for c in chunks])
+                    e_v = np.concatenate([c[1] for c in chunks])
+                    l_v = np.concatenate([c[2] for c in chunks])
+                    ln_v = np.concatenate([c[3] for c in chunks])
+                    hs_v = np.concatenate([c[4] for c in chunks])
+                    v_v = np.concatenate([c[5] for c in chunks])
+                order = np.lexsort((e_v, l_v, s_v))
+                s_v = s_v[order]
+                e_v = np.maximum(e_v[order], s_v)
+                l_v = l_v[order]
+                ln_v = ln_v[order]
+                hs_v = hs_v[order]
+                v_v = v_v[order]
+
+            charts_out[cid] = EvalChart(
+                start_ms=s_v,
+                end_ms=e_v,
+                lane=l_v,
+                is_ln=ln_v,
+                hitsound=hs_v,
+                volume=v_v,
+                beat_grid=grid_map[cid],
+                rc_ln_mode=meta.rc_ln_mode,
+                is_generated_v4_rc=False,
+                dan_tier=meta.dan_tier,
+                target_sunny_sr=meta.sunny_sr,
+                style_tags=meta.merged_style_tags,
+                has_nontrivial_hitsounds=meta.has_nontrivial_hitsounds,
+            )
+    return charts_out
