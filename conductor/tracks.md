@@ -11,3 +11,8 @@ This file tracks all major tracks for the project. Each track has its own detail
 
 - [x] **Track: Wave 1B — Canonical Dataset (`canonical-dataset`: Lossless Raw Audio, .osu v14 Parquet, Sidecar & WebDataset)**
   *Link: [./tracks/canonical_dataset_20261204/index.md](./tracks/canonical_dataset_20261204/index.md)*
+
+---
+
+- [~] **Track: Wave 2 — Evaluation & GRPO v4 (`eval-and-grpo`: Shared Audio-SSM, Layer-A Diagnostics, Keysound WAV, Audio Sidecar, CraftCriticV4 & Real-Chart Gate)**
+  *Link: [./tracks/eval_and_grpo_20261204/index.md](./tracks/eval_and_grpo_20261204/index.md)*

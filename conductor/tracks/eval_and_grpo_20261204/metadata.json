@@ -1,0 +1,8 @@
+{
+  "track_id": "eval_and_grpo_20261204",
+  "type": "feature",
+  "status": "in_progress",
+  "created_at": "2026-12-04T16:51:00+08:00",
+  "updated_at": "2026-12-04T16:51:00+08:00",
+  "description": "Wave 2 — Evaluation & GRPO v4 (shared Audio-SSM, Layer-A diagnostics, Keysound WAV renderer, Wave-2 audio_sidecar_v4.parquet, CraftCriticV4, startup-verified GrpoRewardEngine & Real-Chart Validation Gate)"
+}
