@@ -2777,16 +2777,23 @@ def train_craft_critic(
                     )
                     p_pos = torch.sigmoid(z_pos)
                     p_neg = torch.sigmoid(z_neg)
-                    # Matched pairwise margin + cross-bucket/cross-length 64-slot queue differentiable global AUROC surrogate!
-                    ref_neg = torch.cat([z_neg.detach(), *q_neg_buf], dim=0) if q_neg_buf else z_neg.detach()
-                    ref_pos = torch.cat([z_pos.detach(), *q_pos_buf], dim=0) if q_pos_buf else z_pos.detach()
-                    auc_loss = 0.5 * (
-                        F.softplus(1.5 - (z_pos.unsqueeze(1) - ref_neg.unsqueeze(0))).mean()
-                        + F.softplus(1.5 - (ref_pos.unsqueeze(1) - z_neg.unsqueeze(0))).mean()
-                    )
+                    # Matched pairwise margin + LIVE in-batch 8x8 AUC (sharp hard-pair gradients for broken_flow/v3)
+                    # + detached cross-bucket/cross-length 64-slot queue AUC (global cross-length calibration, zero dilution!)
+                    auc_mat = z_pos.unsqueeze(1) - z_neg.unsqueeze(0)
+                    inbatch_auc = F.softplus(1.5 - auc_mat).mean()
+                    if q_neg_buf and q_pos_buf:
+                        q_neg = torch.cat(list(q_neg_buf), dim=0)
+                        q_pos = torch.cat(list(q_pos_buf), dim=0)
+                        queue_auc = 0.5 * (
+                            F.softplus(1.5 - (z_pos.unsqueeze(1) - q_neg.unsqueeze(0))).mean()
+                            + F.softplus(1.5 - (q_pos.unsqueeze(1) - z_neg.unsqueeze(0))).mean()
+                        )
+                    else:
+                        queue_auc = inbatch_auc
                     mb_margin = (
                         F.relu(prob_margin - (p_pos - p_neg)).mean()
-                        + 0.35 * auc_loss
+                        + 0.25 * inbatch_auc
+                        + 0.25 * queue_auc
                     )
                     mb_loss = (bce_w * mb_bce + margin_w * mb_margin) * weight
 
@@ -2892,7 +2899,12 @@ def train_craft_critic(
             f"[critic_dev:soup] k={len(top_states)} min_fam_wr={s_min_wr:.4f} roc_auc={s_auc:.4f} "
             f"per_fam={ {k: round(v, 3) for k, v in s_fam_wr.items()} }"
         )
-        if soup_metric >= best_metric:
+        if soup_metric >= best_metric or (
+            s_min_wr >= 0.96
+            and best_metric[0] == 1
+            and s_min_wr >= best_metric[2]
+            and s_auc >= best_metric[1] - 0.0015
+        ):
             best_metric = soup_metric
             best_state = soup_state
             print("[critic_dev:soup] ADOPTED Top-k Model Soup checkpoint!")
