@@ -12,11 +12,13 @@ Liquid Decoder, K=1 SSM Recall, LiquidManiaV4Net, and RTX 4080 CUDA SLA.
 from __future__ import annotations
 
 import ast
+import contextlib
 import inspect
 import math
 from pathlib import Path
 import time
 import tracemalloc
+from typing import Any
 
 import numpy as np
 import pytest
@@ -4055,5 +4057,813 @@ class TestGroup8Phase4TrainingPipelineAndBridgedEval:
         bd = compute_v4_sft_losses(net(sub_batches[0]), sub_batches[0])
         md = bd.metrics_dict()
         assert "loss_total" in md and "offset_mae_ms" in md and all(math.isfinite(v) for v in md.values())
+
+    def test_compile_zero_graph_breaks_and_10_variable_shapes_no_thrash(self) -> None:
+        import warnings
+
+        from liquid_mania.v4.model.liquid_decoder import (
+            BarGroupedSSMRecall,
+            compute_chord_legality_mask,
+            compute_crossed_bar_novelty,
+            precompute_ssm_recall_plan,
+        )
+        from liquid_mania.v4.model.liquid_scan import parallel_linear_scan
+        from liquid_mania.v4.model.liquid_v4_net import LiquidManiaV4Net
+        from liquid_mania.v4.training.losses import compute_v4_sft_losses
+
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+        # 1) Branchless compute_chord_legality_mask: 0 graph breaks even when all lanes blocked
+        end_b = torch.full((2, 16, 4), 10.0, dtype=torch.float64, device=device)
+        end_b[0, :, 2] = 5.0
+        cur_b = torch.full((2, 16), 2.0, dtype=torch.float64, device=device)
+        torch._dynamo.reset()
+        exp_leg = torch._dynamo.explain(compute_chord_legality_mask)(
+            end_b, cur_b, release_buf_b=0.25
+        )
+        assert exp_leg.graph_break_count == 0, f"compute_chord_legality_mask breaks: {exp_leg.break_reasons}"
+
+        # 2) Power-of-2 padded parallel_linear_scan: exact parity on prime/odd lengths & zero padding leakage
+        torch.manual_seed(901)
+        for seq_len in (3, 17, 129, 257):
+            a_t = (torch.rand(2, seq_len, 16, dtype=torch.float32, device=device) * 0.9).requires_grad_(True)
+            u_t = torch.randn(2, seq_len, 16, dtype=torch.float32, device=device, requires_grad=True)
+            y_par = parallel_linear_scan(a_t, u_t)
+            y_ref = _naive_linear_scan_ref(a_t.detach().cpu(), u_t.detach().cpu()).to(device=device)
+            assert torch.allclose(y_par, y_ref, atol=1e-5)
+
+        # 3) Zero-sync precomputed SSM recall plan parity vs fallback + per-query-bar dropout
+        cfg = _make_small_v4_config()
+        model = LiquidManiaV4Net(cfg, grad_checkpoint_encoder=(device.type == "cuda")).to(device=device)
+
+        def _make_full_batch(seq_l: int, n_notes: int, seed_i: int) -> dict[str, Any]:
+            from liquid_mania.v4.model.liquid_decoder import (
+                STEP_PAD,
+                chord_class_to_lane_mask,
+                precompute_pointer_chunk_spans,
+            )
+
+            nt0 = [150.0 + 180.0 * j for j in range(n_notes)]
+            nt1 = [200.0 + 180.0 * j for j in range(max(4, n_notes - 3))]
+            b_d: dict[str, Any] = _make_synthetic_batch(
+                enc_lens=[seq_l, max(16, seq_l - 7)],
+                note_times_list=[nt0, nt1],
+                seed=seed_i,
+            )
+            bsz_i, n_st_i = b_d["step_type"].shape
+            b_d["is_deco_ln"] = torch.tensor([True, False], dtype=torch.bool)
+            b_d["has_nontrivial_hitsounds"] = torch.tensor([True, True], dtype=torch.bool)
+            b_d["target_hitsound"] = torch.zeros((bsz_i, n_st_i), dtype=torch.long)
+            b_d["target_volume"] = torch.zeros((bsz_i, n_st_i), dtype=torch.long)
+            b_d["active_lanes"] = chord_class_to_lane_mask(b_d["chord_class"]) & (b_d["step_type"] == 1).unsqueeze(-1)
+            k_min, s_max = precompute_pointer_chunk_spans(
+                b_d["times_ms"],
+                b_d["enc_lengths"],
+                b_d["t_before_ms"],
+                b_d["step_type"] != STEP_PAD,
+                q_chunk_size=cfg.q_chunk_size,
+                w_look_ms=cfg.w_look_sec * 1000.0,
+            )
+            b_d["ptr_chunk_k_min"] = k_min
+            b_d["ptr_chunk_s_max"] = s_max
+            return b_d
+
+        batch0 = _make_full_batch(seq_l=96, n_notes=36, seed_i=902)
+        bar_b, v_nov_c = compute_crossed_bar_novelty(
+            batch0["step_bars"],
+            batch0["ssm_novelty"],
+            batch0["ssm_n_bars"],
+            ssm_disabled=batch0.get("ssm_disabled"),
+        )
+        ssm_plan = precompute_ssm_recall_plan(
+            batch0["step_type"] == 1,
+            batch0["step_bars"],
+            batch0["ssm_matched_prior_bar"],
+            batch0["ssm_matched_prior_sim"],
+            batch0["ssm_n_bars"],
+            ssm_disabled=batch0.get("ssm_disabled"),
+            max_notes_per_chunk=model.decoder.ssm_recall.max_notes_per_chunk,
+        )
+        assert set(ssm_plan.keys()) >= {
+            "ssm_q_idx",
+            "ssm_k_idx",
+            "ssm_q_mask",
+            "ssm_k_mask",
+            "ssm_group_sim",
+            "ssm_chunk_group_id",
+        }
+        model.eval()
+        with torch.no_grad():
+            b_fallback = {
+                k: (v.to(device) if (isinstance(v, torch.Tensor) and k != "ptr_chunk_k_min") else v)
+                for k, v in batch0.items()
+            }
+            b_precomp = dict(b_fallback)
+            b_precomp["bar_boundary"] = bar_b.to(device)
+            b_precomp["v_nov_crossed"] = v_nov_c.to(device)
+            for k, v in ssm_plan.items():
+                b_precomp[k] = v.to(device)
+            out_fb = model(b_fallback)
+            out_pc = model(b_precomp)
+            assert torch.allclose(out_fb["pointer_nll"], out_pc["pointer_nll"], atol=1e-5)
+            assert torch.allclose(out_fb["logits_chord"], out_pc["logits_chord"], atol=1e-5)
+
+        # 4) Targeted compile_training_core: 0 graph breaks on compiled cores & 10 variable shapes < 5s, 0 recompile thrash!
+        model.train()
+        assert hasattr(model, "compile_training_core"), "Missing LiquidManiaV4Net.compile_training_core"
+
+        # Explain each compiled core directly (on encoder blocks when grad_checkpoint=True, else encoder)
+        torch._dynamo.reset()
+        if model.encoder.grad_checkpoint:
+            from liquid_mania.v4.model.liquid_encoder import compute_time_and_beat_deltas
+
+            _, _, dt_f, db_f, dt_r, db_r, _ = compute_time_and_beat_deltas(
+                b_precomp["times_ms"], b_precomp["beats"], b_precomp["enc_lengths"]
+            )
+            x_blk0 = torch.randn(
+                b_precomp["acoustic_u"].shape[0],
+                b_precomp["acoustic_u"].shape[1],
+                cfg.d_model,
+                device=device,
+            )
+            exp_enc = torch._dynamo.explain(model.encoder.layers[0])(
+                x_blk0, dt_f, db_f, dt_r, db_r, b_precomp["enc_lengths"]
+            )
+        else:
+            exp_enc = torch._dynamo.explain(model.encoder)(
+                b_precomp["acoustic_u"],
+                b_precomp["times_ms"],
+                b_precomp["beats"],
+                b_precomp["enc_lengths"],
+            )
+        assert exp_enc.graph_break_count == 0, f"Encoder graph breaks: {exp_enc.break_reasons}"
+
+        with torch.no_grad():
+            enc_out_0 = model.encoder(
+                b_precomp["acoustic_u"],
+                b_precomp["times_ms"],
+                b_precomp["beats"],
+                b_precomp["enc_lengths"],
+            )
+        torch._dynamo.reset()
+        exp_dec_core = torch._dynamo.explain(model.decoder._forward_pre_pointer)(enc_out_0, b_precomp)
+        assert exp_dec_core.graph_break_count == 0, f"Decoder pre-pointer breaks: {exp_dec_core.break_reasons}"
+
+        # Also explain per-chunk pointer kernel directly!
+        with torch.no_grad():
+            core_0 = model.decoder._forward_pre_pointer(enc_out_0, b_precomp)
+            q_all_0 = model.decoder.project_pointer_query(core_0["h_prev"])
+            enc_k_d0 = core_0["enc_k"].to(dtype=q_all_0.dtype)
+            q_sz_0 = min(cfg.q_chunk_size, q_all_0.shape[1])
+            s_max_0 = int(b_precomp["ptr_chunk_s_max"][0])
+            k_min_0 = b_precomp["ptr_chunk_k_min"][0].to(device=device, dtype=torch.long)
+            offsets_0 = torch.arange(s_max_0, device=device, dtype=torch.long)
+            bidx_0 = torch.arange(q_all_0.shape[0], device=device, dtype=torch.long).unsqueeze(1)
+        torch._dynamo.reset()
+        exp_ptr_chunk = torch._dynamo.explain(model.decoder._score_pointer_chunk)(
+            q_all_0[:, :q_sz_0, :],
+            enc_k_d0,
+            b_precomp["times_ms"].to(device=device, dtype=torch.float64),
+            b_precomp["beats"].to(device=device, dtype=torch.float64),
+            b_precomp["enc_lengths"].to(device=device, dtype=torch.long),
+            bidx_0,
+            model.decoder.ptr_k_skip.to(device=device, dtype=q_all_0.dtype),
+            model.decoder.ptr_k_eos.to(device=device, dtype=q_all_0.dtype),
+            b_precomp["t_before_ms"][:, :q_sz_0].to(device=device, dtype=torch.float64).unsqueeze(-1),
+            b_precomp["b_before"][:, :q_sz_0].to(device=device, dtype=torch.float64).unsqueeze(-1),
+            b_precomp["step_type"][:, :q_sz_0],
+            b_precomp["target_k"][:, :q_sz_0],
+            b_precomp["step_type"][:, :q_sz_0] != 0,
+            k_min_0,
+            offsets_0,
+            -1e9,
+        )
+        assert exp_ptr_chunk.graph_break_count == 0, f"Pointer chunk breaks: {exp_ptr_chunk.break_reasons}"
+
+        torch._dynamo.reset()
+        model.compile_training_core(backend="eager")
+        # state_dict keys MUST stay clean (no _orig_mod. leakage!)
+        assert all("_orig_mod" not in k for k in model.state_dict().keys())
+
+        amp_ctx = (
+            torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16)
+            if (device.type == "cuda" and torch.cuda.is_bf16_supported())
+            else contextlib.nullcontext()
+        )
+        shape_pairs = [
+            (73, 18),
+            (89, 25),
+            (113, 31),
+            (141, 39),
+            (197, 47),
+            (251, 59),
+            (307, 71),
+            (419, 85),
+            (521, 103),
+            (643, 127),
+        ]
+        # Pre-stage the 10 variable-length batches (matching real worker-precomputed pipeline)
+        staged_batches: list[dict[str, Any]] = []
+        for idx, (seq_l, n_nt) in enumerate(shape_pairs):
+            b_raw = _make_full_batch(seq_l=seq_l, n_notes=n_nt, seed_i=910 + idx)
+            bb_i, vn_i = compute_crossed_bar_novelty(
+                b_raw["step_bars"],
+                b_raw["ssm_novelty"],
+                b_raw["ssm_n_bars"],
+                ssm_disabled=b_raw.get("ssm_disabled"),
+            )
+            plan_i = precompute_ssm_recall_plan(
+                b_raw["step_type"] == 1,
+                b_raw["step_bars"],
+                b_raw["ssm_matched_prior_bar"],
+                b_raw["ssm_matched_prior_sim"],
+                b_raw["ssm_n_bars"],
+                ssm_disabled=b_raw.get("ssm_disabled"),
+                max_notes_per_chunk=model.decoder.ssm_recall.max_notes_per_chunk,
+            )
+            b_raw["bar_boundary"] = bb_i
+            b_raw["v_nov_crossed"] = vn_i
+            b_raw.update(plan_i)
+            staged_batches.append(
+                {
+                    k: (v.to(device) if (isinstance(v, torch.Tensor) and k != "ptr_chunk_k_min") else v)
+                    for k, v in b_raw.items()
+                }
+            )
+
+        # One warmup step pays one-time Dynamo/AOTAutograd cold initialization;
+        # then ALL 10 brand-new variable-length shapes MUST run with ~0 recompiles and < 5.0 s!
+        model.zero_grad(set_to_none=True)
+        with amp_ctx:
+            out_w = model(b_precomp)
+            bd_w = compute_v4_sft_losses(out_w, b_precomp)
+        bd_w.total.backward()
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+        graphs_after_warm = int(torch._dynamo.utils.counters["stats"]["unique_graphs"])
+
+        t0 = time.perf_counter()
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            for b_dev in staged_batches:
+                model.zero_grad(set_to_none=True)
+                with amp_ctx:
+                    out_i = model(b_dev)
+                    bd_i = compute_v4_sft_losses(out_i, b_dev)
+                bd_i.total.backward()
+                assert torch.isfinite(bd_i.total)
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+        compile_10_sec = time.perf_counter() - t0
+        graphs_delta = int(torch._dynamo.utils.counters["stats"]["unique_graphs"]) - graphs_after_warm
+        recompile_warns = [str(w.message) for w in caught if "recompile_limit" in str(w.message)]
+        assert not recompile_warns, f"Hit dynamo recompile_limit warnings: {recompile_warns}"
+        assert graphs_delta <= 1, f"Recompiled across 10 unseen variable shapes: graphs_delta={graphs_delta}"
+        assert compile_10_sec < 5.0, f"10 variable-shape compiled batches took {compile_10_sec:.2f}s >= 5.0s"
+
+    def test_nan_grad_guard_and_fp16_scaler_ema_safety(self) -> None:
+        from liquid_mania.v4.model.liquid_v4_net import LiquidManiaV4Net
+        from liquid_mania.v4.training.trainer_sft import (
+            ModelEMA,
+            make_fused_adamw,
+            make_grad_scaler,
+            step_optimizer_and_ema,
+        )
+
+        cfg = _make_small_v4_config()
+        model = LiquidManiaV4Net(cfg)
+        ema = ModelEMA(model, decay=0.99, warmup_steps=10)
+        opt = make_fused_adamw(model, lr=1e-3, device_type="cpu")
+        scaler = make_grad_scaler(enabled=False, device_type="cpu")
+
+        w_before = {k: v.detach().clone() for k, v in model.state_dict().items()}
+        ema_before = {k: v.detach().clone() for k, v in ema.shadow.items()}
+
+        # 1) Inject NaN gradient -> MUST skip optimizer.step() & ema.update(), keeping weights & EMA finite/unchanged!
+        for p in model.parameters():
+            p.grad = torch.ones_like(p) * 0.01
+        first_p = next(model.parameters())
+        first_p.grad.view(-1)[0] = float("nan")
+
+        applied, gnorm = step_optimizer_and_ema(
+            raw_model=model,
+            optimizer=opt,
+            ema=ema,
+            scaler=scaler,
+            use_scaler=False,
+            grad_clip=1.0,
+            step=0,
+        )
+        assert applied is False
+        assert not math.isfinite(gnorm)
+        assert ema.num_updates == 0
+        for k, v in model.state_dict().items():
+            assert torch.isfinite(v).all()
+            assert torch.equal(v, w_before[k]), f"Weight {k} mutated on NaN grad!"
+        for k, v in ema.shadow.items():
+            assert torch.isfinite(v).all()
+            assert torch.equal(v, ema_before[k]), f"EMA {k} mutated on NaN grad!"
+        assert all(p.grad is None for p in model.parameters())
+
+        # 2) Simulated fp16 GradScaler overflow (scale drops during step) -> EMA MUST NOT update!
+        class _DropScaleScaler:
+            def __init__(self) -> None:
+                self._scale = 65536.0
+                self.updated = False
+
+            def unscale_(self, _opt: Any) -> None:
+                pass
+
+            def get_scale(self) -> float:
+                return self._scale
+
+            def step(self, _opt: Any) -> None:
+                pass  # Simulates GradScaler skipping optimizer.step() on inf
+
+            def update(self) -> None:
+                self._scale *= 0.5
+                self.updated = True
+
+        for p in model.parameters():
+            p.grad = torch.ones_like(p) * 0.01
+        fake_scaler = _DropScaleScaler()
+        applied_fp16, gnorm_fp16 = step_optimizer_and_ema(
+            raw_model=model,
+            optimizer=opt,
+            ema=ema,
+            scaler=fake_scaler,
+            use_scaler=True,
+            grad_clip=1.0,
+            step=0,
+        )
+        assert fake_scaler.updated is True
+        assert applied_fp16 is False
+        assert math.isfinite(gnorm_fp16)
+        assert ema.num_updates == 0
+        for k, v in ema.shadow.items():
+            assert torch.equal(v, ema_before[k]), f"EMA {k} updated despite GradScaler skip!"
+
+        # 3) Clean finite gradient -> optimizer & EMA update cleanly!
+        for p in model.parameters():
+            p.grad = torch.ones_like(p) * 0.01
+        applied_ok, gnorm_ok = step_optimizer_and_ema(
+            raw_model=model,
+            optimizer=opt,
+            ema=ema,
+            scaler=scaler,
+            use_scaler=False,
+            grad_clip=1.0,
+            step=0,
+        )
+        assert applied_ok is True
+        assert math.isfinite(gnorm_ok) and gnorm_ok > 0.0
+        assert ema.num_updates == 1
+
+    def test_group8_m1_m2_m3_m4_logging_collator_cache_hygiene_and_nits(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        import json
+        import yaml
+
+        from liquid_mania.v4.dataset.audio_loader import AudioLoader
+        from liquid_mania.v4.model.cochlear_async import CochlearFrontendConfig, extract_cochlear_events
+        from liquid_mania.v4.model.liquid_v4_net import (
+            LiquidManiaV4Net,
+            V4GenerationRequest,
+            V4ModelConfig,
+        )
+        from liquid_mania.v4.timing.interface import BeatGrid, RedLine
+        from liquid_mania.v4.training.dataset import (
+            Stage1FeatureCache,
+            V4MicroBatchCollator,
+            V4SFTDataset,
+            build_or_load_sync_index,
+            collate_v4_sft_batch,
+            load_v4_rc_corpus_metadata,
+        )
+        from liquid_mania.v4.training.trainer_sft import (
+            evaluate_val_rollouts,
+            main as trainer_main,
+        )
+
+        # M1: YAML log_every: 50
+        abl_cfg = yaml.safe_load(Path("configs/v4/ablation_phase1.yaml").read_text(encoding="utf-8"))
+        ultra_cfg = yaml.safe_load(Path("configs/v4/train_v4_rc_ultra.yaml").read_text(encoding="utf-8"))
+        assert abl_cfg["training"]["log_every"] == 50
+        assert ultra_cfg["training"]["log_every"] == 50
+
+        # Nit 1: Stage1FeatureCache.save clips extreme values before fp16 cast (zero +-inf!)
+        s1_clip = Stage1FeatureCache(tmp_path / "s1_clip", max_gb=1.0)
+        t_c = np.linspace(0.0, 1001.0, 16, dtype=np.float64)
+        u_extreme = np.zeros((16, 216), dtype=np.float32)
+        u_extreme[0, 0] = 1e6
+        u_extreme[0, 1] = -1e6
+        assert s1_clip.save("sha_clip", 100, "hash0", t_c, u_extreme, 1000.0) is True
+        loaded_clip = s1_clip.load("sha_clip", 100, "hash0")
+        assert loaded_clip is not None
+        assert np.all(np.isfinite(loaded_clip[1]))
+        assert float(loaded_clip[1][0, 0]) == pytest.approx(65000.0, rel=1e-2)
+        assert float(loaded_clip[1][0, 1]) == pytest.approx(-65000.0, rel=1e-2)
+
+        # Nit 4: extract_cochlear_events(max_workers=1) bit-exact vs default
+        wav_n4 = _synth_broadband_clicks([200.0, 600.0, 1100.0, 1600.0], duration_sec=2.0, sr=SR)
+        fcfg_n4 = CochlearFrontendConfig()
+        out_def = extract_cochlear_events(wav_n4, fcfg_n4)
+        out_1w = extract_cochlear_events(wav_n4, fcfg_n4, max_workers=1)
+        assert np.array_equal(out_def.times_ms, out_1w.times_ms)
+        assert np.array_equal(out_def.acoustic_u, out_1w.acoustic_u)
+
+        # Nit 2 + Nit 3: float64 enc_beats in generate() & greedy temperature=0.0 sustain determinism
+        mcfg = _make_small_v4_config()
+        net = LiquidManiaV4Net(mcfg).eval()
+        seen_beats_dtypes: list[torch.dtype] = []
+        orig_encode = net.encode
+
+        def _spy_enc(u: torch.Tensor, t: torch.Tensor, b: torch.Tensor, lens: torch.Tensor | None = None) -> torch.Tensor:
+            seen_beats_dtypes.append(b.dtype)
+            return orig_encode(u, t, b, lens)
+
+        net.encode = _spy_enc  # type: ignore[method-assign]
+        bg = BeatGrid.from_red_lines([RedLine(time_ms=0.0, bpm=150.0, meter=4)])
+        # Bias sustain logits near 0 (debiased ~ 0.1) so random Bernoulli would flip across seeds,
+        # while greedy temperature=0.0 MUST stay 100% deterministic!
+        with torch.no_grad():
+            net.decoder.sustain_head[-1].bias[:4].fill_(math.log(mcfg.sustain_pos_weight) + 0.15)
+        req_g1 = V4GenerationRequest(
+            waveform=wav_n4,
+            beat_grid=bg,
+            diff_token="dan:alpha",
+            rc_ln_mode="deco_ln_only",
+            temperature=0.0,
+            seed=1,
+        )
+        req_g2 = V4GenerationRequest(
+            waveform=wav_n4,
+            beat_grid=bg,
+            diff_token="dan:alpha",
+            rc_ln_mode="deco_ln_only",
+            temperature=0.0,
+            seed=999,
+        )
+        c_g1 = net.generate(req_g1, max_steps=20)
+        c_g2 = net.generate(req_g2, max_steps=20)
+        assert seen_beats_dtypes and all(dt == torch.float64 for dt in seen_beats_dtypes)
+        assert np.array_equal(c_g1.note_start_ms, c_g2.note_start_ms)
+        assert np.array_equal(c_g1.note_end_ms, c_g2.note_end_ms)
+        assert np.array_equal(c_g1.lanes, c_g2.lanes)
+
+        # Build synthetic corpus for Dataset + Collator + M1/M2/M3/M4/Nit 2/Nit 6 checks
+        fix = _build_synthetic_canonical_corpus(tmp_path / "rev", n_train=4, n_val=2, duration_sec=4.0)
+        meta_all = load_v4_rc_corpus_metadata(fix["canonical_dir"], splits=("train", "val"))
+        meta_tr = [m for m in meta_all if m.split == "train"]
+        meta_va = [m for m in meta_all if m.split == "val"]
+        cache_dir = tmp_path / "rev_cache"
+        sync_idx = build_or_load_sync_index(
+            meta_all,
+            canonical_dir=fix["canonical_dir"],
+            salience_cache_dir=fix["salience_cache_dir"],
+            cache_dir=cache_dir,
+        )
+        audio_loader = AudioLoader(mode="local_ref", canonical_dir=fix["canonical_dir"])
+
+        # Nit 2 + M2: dataset enc_beats float64 & V4MicroBatchCollator precomputed CPU tensors
+        ds_tr = V4SFTDataset(
+            meta_tr,
+            sync_index=sync_idx,
+            canonical_dir=fix["canonical_dir"],
+            audio_loader=audio_loader,
+            salience_cache_dir=fix["salience_cache_dir"],
+            cache_dir=cache_dir,
+            model_config=mcfg,
+            is_train=False,
+            stage1_max_workers=1,
+        )
+        it0 = ds_tr[0]
+        assert it0["beats"].dtype == np.float64
+        batch_c = collate_v4_sft_batch([it0, ds_tr[1]], q_chunk_size=mcfg.q_chunk_size)
+        assert batch_c["beats"].dtype == torch.float64
+        for req_k in ("bar_boundary", "v_nov_crossed", "ssm_q_idx", "ssm_k_idx", "ssm_q_mask", "ssm_k_mask", "ssm_group_sim", "ssm_chunk_group_id"):
+            assert req_k in batch_c and isinstance(batch_c[req_k], torch.Tensor)
+
+        # M3 Wave-2 cache hygiene: shifted aligned_grid SSM MUST NOT write into --salience-cache-dir!
+        from dataclasses import replace as dc_replace
+
+        sal_ssm_dir = fix["salience_cache_dir"] / "ssm"
+        before_ssm_files = {p.name for p in sal_ssm_dir.glob("*.npz")} if sal_ssm_dir.exists() else set()
+        shifted_sync = {
+            cid: (dc_replace(se, shift_ms=26.122, is_synced=True) if cid in {m.chart_id for m in meta_va} else se)
+            for cid, se in sync_idx.items()
+        }
+        val_ds_shift = V4SFTDataset(
+            meta_va,
+            sync_index=shifted_sync,
+            canonical_dir=fix["canonical_dir"],
+            audio_loader=audio_loader,
+            salience_cache_dir=fix["salience_cache_dir"],
+            cache_dir=cache_dir,
+            model_config=mcfg,
+            is_train=False,
+        )
+        _ = evaluate_val_rollouts(
+            LiquidManiaV4Net(mcfg).eval(),
+            val_ds=val_ds_shift,
+            eval_val_limit=2,
+            max_steps=16,
+            aligned_ssm_cache_dir=cache_dir / "aligned_ssm",
+        )
+        after_ssm_files = {p.name for p in sal_ssm_dir.glob("*.npz")} if sal_ssm_dir.exists() else set()
+        assert after_ssm_files == before_ssm_files, (
+            f"Wave-2 salience_cache_dir polluted with shifted SSMs: {after_ssm_files - before_ssm_files}"
+        )
+        assert list((cache_dir / "aligned_ssm" / "ssm").glob("*.npz")), "Expected shifted SSM cached in cache_dir/aligned_ssm"
+
+        # Nit 6: D1 without --demucs-dir MUST fail fast with clear ValueError!
+        smoke_cfg = {
+            "model": {
+                "sample_rate": 48000,
+                "trigger_variant": "A2",
+                "demucs_variant": "D0",
+                "d_model": 32,
+                "enc_layers": 1,
+                "dec_layers": 2,
+                "d_ff": 64,
+                "n_heads": 4,
+                "d_ptr": 16,
+                "q_chunk_size": 16,
+                "w_look_sec": 3.0,
+                "w_stride_sec": 2.5,
+                "m_max": 24000,
+                "m_max_a3": 42000,
+                "theta_trig": 0.25,
+                "theta_pitch": 0.35,
+                "d_z": 8,
+                "sustain_pos_weight": 4.0,
+            },
+            "training": {
+                "seed": 42,
+                "total_steps": 3,
+                "warmup_steps": 1,
+                "log_every": 1,
+                "val_every": 2,
+                "early_stopping_patience": 0,
+                "lr": 1.0e-3,
+                "min_lr": 1.0e-4,
+                "weight_decay": 0.01,
+                "betas": [0.9, 0.95],
+                "grad_clip": 1.0,
+                "eff_batch_size": 2,
+                "bucket_batch_size": 2,
+                "bucket_window_size": 4,
+                "max_n_budget": 18000,
+                "max_l_budget": 96000,
+                "w_time": 1.0,
+                "w_note": 1.0,
+                "w_hs": 0.3,
+                "ema_decay": 0.99,
+                "ema_warmup_steps": 2,
+                "amp_dtype": "fp32",
+                "grad_checkpoint_encoder": False,
+                "torch_compile": False,
+                "num_workers": 0,
+                "val_max_charts": 2,
+                "eval_val_limit": 2,
+                "eval_cfg_scale": 1.0,
+                "eval_temperature": 0.85,
+                "eval_top_p": 0.92,
+                "eval_max_steps": 16,
+            },
+            "data": {
+                "min_sunny_sr": 3.0,
+                "max_sunny_sr": 9.5,
+                "min_note_count": 100,
+                "max_grouped_rows": 8000,
+                "core_multiplier": 2.0,
+                "max_cluster_mult": 2.5,
+                "max_oversample_cap": 3.5,
+                "target_zero_lag_ms": 3.0,
+                "min_coverage": 0.50,
+                "max_offgrid_ratio": 0.50,
+                "min_sync_contrast": 3.0,
+                "p_varispeed": 0.0,
+                "p_mirror": 0.5,
+                "p_grid_jitter": 0.0,
+                "p_octave_relabel": 0.0,
+                "cache_max_gb": 1.0,
+            },
+        }
+        cfg_path = tmp_path / "rev_smoke.yaml"
+        cfg_path.write_text(yaml.safe_dump(smoke_cfg), encoding="utf-8")
+        with pytest.raises(ValueError, match="D1 requires --demucs-dir"):
+            trainer_main(
+                [
+                    "--config",
+                    str(cfg_path),
+                    "--variant",
+                    "A2_D1",
+                    "--audio-mode",
+                    "local_ref",
+                    "--canonical-dir",
+                    str(fix["canonical_dir"]),
+                    "--out-dir",
+                    str(tmp_path / "d1_fail"),
+                    "--device",
+                    "cpu",
+                ]
+            )
+
+        # M1 + M4: 3-step run with log_every=1 emits running-window stdout & jsonl with elapsed_data_sec + grad_norm
+        out_m1 = tmp_path / "m1_run"
+        capsys.readouterr()
+        rc_m1 = trainer_main(
+            [
+                "--config",
+                str(cfg_path),
+                "--audio-mode",
+                "local_ref",
+                "--canonical-dir",
+                str(fix["canonical_dir"]),
+                "--salience-cache-dir",
+                str(fix["salience_cache_dir"]),
+                "--cache-dir",
+                str(cache_dir),
+                "--eval-val-metrics",
+                "--out-dir",
+                str(out_m1),
+                "--device",
+                "cpu",
+            ]
+        )
+        assert rc_m1 == 0
+        captured_out = capsys.readouterr().out
+        assert "step=1/3" in captured_out and "step=2/3" in captured_out and "step=3/3" in captured_out
+        log_lines = [
+            json.loads(line)
+            for line in (out_m1 / "train_log.jsonl").read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        assert [r["step"] for r in log_lines] == [1, 2, 3]
+        for rec in log_lines:
+            assert "grad_norm" in rec and math.isfinite(float(rec["grad_norm"]))
+            assert "elapsed_data_sec" in rec and float(rec["elapsed_data_sec"]) >= 0.0
+            assert "elapsed_train_sec" in rec and float(rec["elapsed_train_sec"]) > 0.0
+        st_m1 = torch.load(out_m1 / "trainer_state.pt", map_location="cpu", weights_only=False)
+        assert "elapsed_data_sec" in st_m1 and float(st_m1["elapsed_data_sec"]) >= 0.0
+        eval_m1 = json.loads((out_m1 / "eval_val_metrics.json").read_text(encoding="utf-8"))
+        assert eval_m1["checkpoint_kind"] == "best_val_loss"
+
+        # M3 --eval-only empty val_ds raises RuntimeError!
+        empty_fix = _build_synthetic_canonical_corpus(tmp_path / "empty_val", n_train=2, n_val=0, duration_sec=4.0)
+        with pytest.raises(RuntimeError, match="Zero synced eligible"):
+            trainer_main(
+                [
+                    "--config",
+                    str(cfg_path),
+                    "--audio-mode",
+                    "local_ref",
+                    "--canonical-dir",
+                    str(empty_fix["canonical_dir"]),
+                    "--salience-cache-dir",
+                    str(empty_fix["salience_cache_dir"]),
+                    "--cache-dir",
+                    str(tmp_path / "empty_val_cache"),
+                    "--eval-only",
+                    "--ckpt",
+                    str(out_m1 / "best_val_loss.pt"),
+                    "--out-dir",
+                    str(tmp_path / "empty_eval_out"),
+                    "--device",
+                    "cpu",
+                ]
+            )
+
+        # M3 early_stopped == True selects best_val_loss.pt (evaluated_step == 1, NOT degraded step 2)
+        import liquid_mania.v4.training.trainer_sft as trainer_mod
+
+        es_cfg = dict(smoke_cfg)
+        es_cfg["training"] = dict(smoke_cfg["training"], total_steps=4, val_every=1, early_stopping_patience=1)
+        es_cfg_path = tmp_path / "es_smoke.yaml"
+        es_cfg_path.write_text(yaml.safe_dump(es_cfg), encoding="utf-8")
+        out_es = tmp_path / "es_run"
+        orig_eval_tf = trainer_mod.evaluate_val_teacher_forced
+        tf_calls = {"n": 0}
+
+        def _fake_val_degrading(*args: Any, **kwargs: Any) -> dict[str, float]:
+            tf_calls["n"] += 1
+            vl = 1.0 if tf_calls["n"] == 1 else 2.5
+            return {
+                "val_loss": vl,
+                "val_l_time": vl * 0.5,
+                "val_l_note": vl * 0.4,
+                "val_l_hitsound": vl * 0.1,
+                "val_offset_mae_ms": 5.0,
+                "val_charts": 2.0,
+            }
+
+        trainer_mod.evaluate_val_teacher_forced = _fake_val_degrading  # type: ignore[assignment]
+        try:
+            es_res = trainer_mod.run_sft_trainer(
+                trainer_mod.build_arg_parser().parse_args(
+                    [
+                        "--config",
+                        str(es_cfg_path),
+                        "--audio-mode",
+                        "local_ref",
+                        "--canonical-dir",
+                        str(fix["canonical_dir"]),
+                        "--salience-cache-dir",
+                        str(fix["salience_cache_dir"]),
+                        "--cache-dir",
+                        str(cache_dir),
+                        "--eval-val-metrics",
+                        "--out-dir",
+                        str(out_es),
+                        "--device",
+                        "cpu",
+                    ]
+                )
+            )
+        finally:
+            trainer_mod.evaluate_val_teacher_forced = orig_eval_tf  # type: ignore[assignment]
+
+        assert es_res["early_stopped"] is True
+        assert es_res["step"] == 2
+        assert es_res["best_val_step"] == 1
+        es_eval = json.loads((out_es / "eval_val_metrics.json").read_text(encoding="utf-8"))
+        assert es_eval["checkpoint_kind"] == "best_val_loss"
+        assert es_eval["evaluated_step"] == 1
+        assert es_eval["early_stopped"] is True
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+    def test_cuda_amp_bf16_eval_rollout_on_fp32_model_and_pinned_collator(self, tmp_path: Path) -> None:
+        from torch.utils.data import DataLoader
+
+        from liquid_mania.v4.dataset.audio_loader import AudioLoader
+        from liquid_mania.v4.model.liquid_v4_net import LiquidManiaV4Net
+        from liquid_mania.v4.training.dataset import (
+            V4MicroBatchCollator,
+            V4SFTDataset,
+            build_or_load_sync_index,
+            load_v4_rc_corpus_metadata,
+        )
+        from liquid_mania.v4.training.trainer_sft import evaluate_val_rollouts
+
+        device = torch.device("cuda")
+        amp_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+        fix = _build_synthetic_canonical_corpus(tmp_path / "cuda_m3", n_train=2, n_val=2, duration_sec=4.0)
+        meta_all = load_v4_rc_corpus_metadata(fix["canonical_dir"], splits=("train", "val"))
+        cache_dir = tmp_path / "cuda_m3_cache"
+        sync_idx = build_or_load_sync_index(
+            meta_all,
+            canonical_dir=fix["canonical_dir"],
+            salience_cache_dir=fix["salience_cache_dir"],
+            cache_dir=cache_dir,
+        )
+        audio_loader = AudioLoader(mode="local_ref", canonical_dir=fix["canonical_dir"])
+        mcfg = _make_small_v4_config()
+
+        # 1) Pinned memory actually pins tensors returned by V4MicroBatchCollator in DataLoader!
+        tr_ds = V4SFTDataset(
+            [m for m in meta_all if m.split == "train"],
+            sync_index=sync_idx,
+            canonical_dir=fix["canonical_dir"],
+            audio_loader=audio_loader,
+            salience_cache_dir=fix["salience_cache_dir"],
+            cache_dir=cache_dir,
+            model_config=mcfg,
+            is_train=False,
+        )
+        collator = V4MicroBatchCollator(q_chunk_size=mcfg.q_chunk_size)
+        dl = DataLoader(tr_ds, batch_size=2, collate_fn=collator, pin_memory=True)
+        sub_batches = next(iter(dl))
+        assert len(sub_batches) >= 1
+        assert sub_batches[0]["acoustic_u"].is_pinned()
+        assert sub_batches[0]["times_ms"].is_pinned()
+        assert sub_batches[0]["bar_boundary"].is_pinned()
+        if sub_batches[0]["ssm_q_idx"].numel() > 0:
+            assert sub_batches[0]["ssm_q_idx"].is_pinned()
+
+        # 2) fp32 training model evaluated with bf16 AMP inside evaluate_val_rollouts (CUDAGraphs active at max_steps=48!)
+        va_ds = V4SFTDataset(
+            [m for m in meta_all if m.split == "val"],
+            sync_index=sync_idx,
+            canonical_dir=fix["canonical_dir"],
+            audio_loader=audio_loader,
+            salience_cache_dir=fix["salience_cache_dir"],
+            cache_dir=cache_dir,
+            model_config=mcfg,
+            is_train=False,
+        )
+        model_fp32 = LiquidManiaV4Net(mcfg).to(device=device, dtype=torch.float32).eval()
+        rep = evaluate_val_rollouts(
+            model_fp32,
+            val_ds=va_ds,
+            eval_val_limit=2,
+            max_steps=48,
+            amp_dtype=amp_dtype,
+            aligned_ssm_cache_dir=cache_dir / "aligned_ssm",
+        )
+        assert rep["n_evaluated"] == 2
+        assert math.isfinite(float(rep["LayerA_composite"]))
+
 
 

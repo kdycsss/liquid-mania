@@ -64,13 +64,16 @@ from liquid_mania.v4.model.cochlear_async import (
 )
 from liquid_mania.v4.model.liquid_decoder import (
     N_LANES,
+    SSM_MAX_NOTES_PER_CHUNK,
     STEP_NOTE,
     STEP_PAD,
     build_decoder_step_targets,
+    compute_crossed_bar_novelty,
     encode_hitsound_class,
     encode_volume_bucket,
     lanes_to_chord_class,
     precompute_pointer_chunk_spans,
+    precompute_ssm_recall_plan,
     sanitize_deco_ln_targets,
 )
 from liquid_mania.v4.model.liquid_v4_net import V4ModelConfig
@@ -930,7 +933,9 @@ class Stage1FeatureCache:
                     fh,
                     cache_version=np.asarray(STAGE1_CACHE_VERSION),
                     times_ms=np.asarray(times_ms, dtype=np.float64),
-                    acoustic_u=np.asarray(acoustic_u, dtype=np.float16),
+                    acoustic_u=np.clip(
+                        np.asarray(acoustic_u, dtype=np.float32), -65000.0, 65000.0
+                    ).astype(np.float16),
                     duration_ms=np.asarray(float(duration_ms), dtype=np.float64),
                 )
             try:
@@ -1087,6 +1092,7 @@ class V4SFTDataset(Dataset[dict[str, Any]]):
         p_style_drop_all: float = DEFAULT_P_STYLE_DROP_ALL,
         p_style_drop_each: float = DEFAULT_P_STYLE_DROP_EACH,
         seed: int = 42,
+        stage1_max_workers: int | None = None,
         grids: Mapping[str, BeatGrid] | None = None,
         charts: Mapping[str, EvalChart] | None = None,
     ) -> None:
@@ -1096,6 +1102,9 @@ class V4SFTDataset(Dataset[dict[str, Any]]):
         self.frontend_cfg: CochlearFrontendConfig = model_config.to_frontend_config()
         self.cfg_hash: str = frontend_cfg_hash(self.frontend_cfg)
         self.prefix_vocab = PrefixVocab()
+        self.stage1_max_workers: int | None = (
+            None if stage1_max_workers is None else max(1, int(stage1_max_workers))
+        )
 
         self.is_train = bool(is_train)
         self.p_varispeed = float(p_varispeed) if self.is_train else 0.0
@@ -1194,7 +1203,12 @@ class V4SFTDataset(Dataset[dict[str, Any]]):
         if rate_pct != 100:
             wav = resample_varispeed_anchor(wav, rate)
 
-        out = extract_cochlear_events(wav, self.frontend_cfg)
+        eff_workers = (
+            self.stage1_max_workers
+            if self.stage1_max_workers is not None
+            else (1 if torch.utils.data.get_worker_info() is not None else None)
+        )
+        out = extract_cochlear_events(wav, self.frontend_cfg, max_workers=eff_workers)
         self.stage1_cache.save(
             audio_sha256,
             rate_pct,
@@ -1303,7 +1317,7 @@ class V4SFTDataset(Dataset[dict[str, Any]]):
         # Step 7: Trailing-note extension, Wave-2 raw_grid SSM lookup, prefix tokens & decoder targets
         if row_times.size > 0 and float(row_times[-1]) >= float(times_ms[-1]):
             times_ms[-1] = float(row_times[-1]) + 1.0
-        enc_beats = grid.ms_to_beat(times_ms).astype(np.float32)
+        enc_beats = grid.ms_to_beat(times_ms).astype(np.float64)
 
         ssm = self._get_or_compute_ssm(meta.audio_sha256, raw_grid)
 
@@ -1361,7 +1375,7 @@ class V4SFTDataset(Dataset[dict[str, Any]]):
             "dec_len": n_steps,
             "acoustic_u": acoustic_u,  # (L, D) float32
             "times_ms": times_ms,  # (L,) float64
-            "beats": enc_beats,  # (L,) float32
+            "beats": enc_beats,  # (L,) float64
             "prefix_ids": prefix_ids,  # list[int]
             "step_type": step_type,
             "target_k": targets["target_k"],
@@ -1460,7 +1474,7 @@ def collate_v4_sft_batch(
 
     acoustic_u = torch.zeros((bsz, max_l, ac_dim), dtype=torch.float32)
     times_ms = torch.zeros((bsz, max_l), dtype=torch.float64)
-    beats = torch.zeros((bsz, max_l), dtype=torch.float32)
+    beats = torch.zeros((bsz, max_l), dtype=torch.float64)
     enc_lengths = torch.tensor(enc_lens, dtype=torch.long)
 
     step_type = torch.full((bsz, max_n), STEP_PAD, dtype=torch.long)
@@ -1497,7 +1511,7 @@ def collate_v4_sft_batch(
 
         acoustic_u[b, :l_b] = torch.from_numpy(np.asarray(it["acoustic_u"], dtype=np.float32))
         t_arr = np.asarray(it["times_ms"], dtype=np.float64)
-        b_arr = np.asarray(it["beats"], dtype=np.float32)
+        b_arr = np.asarray(it["beats"], dtype=np.float64)
         times_ms[b, :l_b] = torch.from_numpy(t_arr)
         beats[b, :l_b] = torch.from_numpy(b_arr)
         if l_b < max_l:
@@ -1549,7 +1563,8 @@ def collate_v4_sft_batch(
     prefix_vocab = PrefixVocab()
     prefix_ids, prefix_mask = prefix_vocab.pad_prefix_batch([it["prefix_ids"] for it in items])
 
-    # Precompute pointer chunk spans on CPU (zero GPU->CPU syncs during forward!)
+    # Precompute pointer chunk spans, crossed-bar novelty, and bar-grouped SSM plan on CPU
+    # (0 GPU->CPU syncs and 0 Dynamo graph breaks during CUDA forward!)
     ptr_chunk_k_min, ptr_chunk_s_max = precompute_pointer_chunk_spans(
         times_ms,
         enc_lengths,
@@ -1557,6 +1572,21 @@ def collate_v4_sft_batch(
         step_type != STEP_PAD,
         q_chunk_size=q_chunk_size,
         w_look_ms=w_look_ms,
+    )
+    bar_boundary, v_nov_crossed = compute_crossed_bar_novelty(
+        step_bars,
+        ssm_novelty,
+        ssm_n_bars,
+        ssm_disabled=ssm_disabled,
+    )
+    ssm_plan = precompute_ssm_recall_plan(
+        step_type == STEP_NOTE,
+        step_bars,
+        ssm_matched_prior_bar,
+        ssm_matched_prior_sim,
+        ssm_n_bars,
+        ssm_disabled=ssm_disabled,
+        max_notes_per_chunk=SSM_MAX_NOTES_PER_CHUNK,
     )
 
     return {
@@ -1586,6 +1616,14 @@ def collate_v4_sft_batch(
         "ssm_novelty": ssm_novelty,
         "ssm_n_bars": ssm_n_bars,
         "ssm_disabled": ssm_disabled,
+        "bar_boundary": bar_boundary,
+        "v_nov_crossed": v_nov_crossed,
+        "ssm_q_idx": ssm_plan["ssm_q_idx"],
+        "ssm_k_idx": ssm_plan["ssm_k_idx"],
+        "ssm_q_mask": ssm_plan["ssm_q_mask"],
+        "ssm_k_mask": ssm_plan["ssm_k_mask"],
+        "ssm_group_sim": ssm_plan["ssm_group_sim"],
+        "ssm_chunk_group_id": ssm_plan["ssm_chunk_group_id"],
         "ptr_chunk_k_min": ptr_chunk_k_min,
         "ptr_chunk_s_max": ptr_chunk_s_max,
         "is_deco_ln": is_deco_ln,

@@ -25,6 +25,7 @@ training:
   seed: 42
   total_steps: 40000
   warmup_steps: 1000
+  log_every: 50
   val_every: 2000
   early_stopping_patience: 6     # 6 x 2,000 = 12,000 steps without val_loss improvement (0 disables)
   lr: 3.0e-4

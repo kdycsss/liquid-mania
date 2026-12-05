@@ -435,7 +435,7 @@ class _CudaDecodeStepGraphs:
 
 def _strip_orig_mod_prefix(state_dict: dict[str, Tensor]) -> dict[str, Tensor]:
     return {
-        (k[10:] if k.startswith("_orig_mod.") else k): v
+        k.replace("._orig_mod.", ".").removeprefix("_orig_mod."): v
         for k, v in state_dict.items()
     }
 
@@ -526,6 +526,45 @@ class LiquidManiaV4Net(nn.Module):
             w_look_sec=self.config.w_look_sec,
             d_z=self.config.d_z,
         )
+        self._compiled_encoder_fn: Any = None
+
+    def compile_training_core(
+        self,
+        *,
+        backend: str = "inductor",
+        dynamic: bool = True,
+        **kwargs: Any,
+    ) -> LiquidManiaV4Net:
+        """Compile only the pure-tensor training cores (encoder, decoder pre-pointer, pointer chunk kernel).
+
+        Keeps the dynamic-chunk outer Python orchestrator outside Dynamo (eliminating per-chunk
+        ``s_max`` unrolling & recompile thrashing) and leaves ``state_dict()`` keys & ``generate()``
+        completely untouched.
+        """
+        if hasattr(torch, "_dynamo") and hasattr(torch._dynamo, "config"):
+            cur_limit = int(getattr(torch._dynamo.config, "cache_size_limit", 8))
+            if cur_limit < 32:
+                torch._dynamo.config.cache_size_limit = 32
+        if self.encoder.grad_checkpoint:
+            # Compile each LiquidEncoderBlock individually so torch.utils.checkpoint stays
+            # outside Dynamo (avoids Dynamo SubgraphTracer parameter-lifting crash under AC!).
+            self._compiled_encoder_fn = None
+            self.encoder._compiled_blocks = [
+                torch.compile(blk, backend=backend, dynamic=dynamic, **kwargs)
+                for blk in self.encoder.layers
+            ]
+        else:
+            self.encoder._compiled_blocks = None
+            self._compiled_encoder_fn = torch.compile(
+                self.encoder.forward, backend=backend, dynamic=dynamic, **kwargs
+            )
+        self.decoder._compiled_pre_pointer_fn = torch.compile(
+            self.decoder._forward_pre_pointer, backend=backend, dynamic=dynamic, **kwargs
+        )
+        self.decoder._compiled_score_pointer_chunk_fn = torch.compile(
+            self.decoder._score_pointer_chunk, backend=backend, dynamic=dynamic, **kwargs
+        )
+        return self
 
     def encode(
         self,
@@ -535,6 +574,8 @@ class LiquidManiaV4Net(nn.Module):
         lengths: Tensor | None = None,
     ) -> Tensor:
         """Strictly unconditional Stage-2 Bi-Liquid Encoder forward pass."""
+        if self.training and self._compiled_encoder_fn is not None:
+            return self._compiled_encoder_fn(acoustic_u, times_ms, beats, lengths)
         return self.encoder(acoustic_u, times_ms, beats, lengths)
 
     def score_pointer_step(
@@ -630,10 +671,10 @@ class LiquidManiaV4Net(nn.Module):
         # Stage 2: Strictly UNCONDITIONAL Encoder (1x pass ONLY even under CFG!)
         u_t = torch.from_numpy(cochlear.acoustic_u).unsqueeze(0).to(device=device, dtype=model_dtype)
         times_t = torch.from_numpy(times_ms_np).unsqueeze(0).to(device=device, dtype=torch.float64)
-        beats_f32_t = torch.from_numpy(beats_np.astype(np.float32)).unsqueeze(0).to(device=device)
+        beats_t = torch.from_numpy(beats_np).unsqueeze(0).to(device=device, dtype=torch.float64)
         lengths_t = torch.tensor([n_enc], dtype=torch.long, device=device)
 
-        enc_out = self.encode(u_t, times_t, beats_f32_t, lengths_t)  # (1, L, d_model)
+        enc_out = self.encode(u_t, times_t, beats_t, lengths_t)  # (1, L, d_model)
         enc_seq = enc_out[0]  # (L, d_model)
         enc_k_2d = self.decoder.project_encoder_keys(enc_out)[0].contiguous()  # (L - 1, d_ptr)
 
@@ -935,10 +976,13 @@ class LiquidManiaV4Net(nn.Module):
                 vol_val = int(VOLUME_BUCKET_VALUES[vol_cls])
 
                 active_lanes_np = _CHORD_CLASS_TO_LANES_NP[chord_cls]
-                # Unscaled debiased Bernoulli sampling for DECO_LN sustain gate
+                # Unscaled debiased Bernoulli sampling for DECO_LN sustain gate (deterministic if temperature == 0)
                 debiased_logits_np = gate_logits_np - float(log_pos_weight)
-                probs_s = 1.0 / (1.0 + np.exp(-np.clip(debiased_logits_np.astype(np.float64), -40.0, 40.0)))
-                sampled_sustain_np = (rng.random(N_LANES) < probs_s) & active_lanes_np
+                if float(req.temperature) <= 0.0:
+                    sampled_sustain_np = (debiased_logits_np > 0.0) & active_lanes_np
+                else:
+                    probs_s = 1.0 / (1.0 + np.exp(-np.clip(debiased_logits_np.astype(np.float64), -40.0, 40.0)))
+                    sampled_sustain_np = (rng.random(N_LANES) < probs_s) & active_lanes_np
 
                 final_sustain_np, final_end_ms_np, final_dur_np = enforce_deco_ln_inference_constraints(
                     rc_ln_mode=req.rc_ln_mode,

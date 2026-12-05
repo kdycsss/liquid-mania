@@ -224,6 +224,7 @@ class LiquidEncoder(nn.Module):
             ]
         )
         self.final_norm = RMSNorm(self.d_model, eps=eps)
+        self._compiled_blocks: list[Any] | None = None
 
     def forward(
         self,
@@ -252,10 +253,12 @@ class LiquidEncoder(nn.Module):
 
         x = self.in_norm(self.in_proj(u_full))
         use_ckpt = self.grad_checkpoint and self.training and torch.is_grad_enabled()
-        for block in self.layers:
+        compiled_blocks = self._compiled_blocks if self.training else None
+        for idx, block in enumerate(self.layers):
+            fn = compiled_blocks[idx] if compiled_blocks is not None else block
             if use_ckpt:
                 x = torch.utils.checkpoint.checkpoint(
-                    block,
+                    fn,
                     x,
                     dt_fwd_sec,
                     db_fwd,
@@ -265,7 +268,7 @@ class LiquidEncoder(nn.Module):
                     use_reentrant=False,
                 )
             else:
-                x = block(x, dt_fwd_sec, db_fwd, dt_rev_sec, db_rev, lengths)
+                x = fn(x, dt_fwd_sec, db_fwd, dt_rev_sec, db_rev, lengths)
 
         x = self.final_norm(x)
         if valid_mask is not None:

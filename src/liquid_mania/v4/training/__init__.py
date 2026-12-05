@@ -49,6 +49,7 @@ from liquid_mania.v4.training.trainer_sft import (
     run_sft_trainer,
     score_rollout_with_critic_bridge,
     select_deterministic_val_eval_subset,
+    step_optimizer_and_ema,
 )
 
 __all__ = [
@@ -88,5 +89,6 @@ __all__ = [
     "score_rollout_with_critic_bridge",
     "select_deterministic_val_eval_subset",
     "split_batch_to_token_budget",
+    "step_optimizer_and_ema",
     "trainer_sft_main",
 ]

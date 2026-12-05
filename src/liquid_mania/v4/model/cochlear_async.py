@@ -944,6 +944,7 @@ def extract_cochlear_events(
     theta_pitch: float | None = None,
     m_max: int | None = None,
     m_max_a3: int | None = None,
+    max_workers: int | None = None,
 ) -> CochlearFrontendOutput:
     """Run frozen Stage-1 cochlear frontend producing ``(times_ms, acoustic_u)``.
 
@@ -1036,10 +1037,13 @@ def extract_cochlear_events(
     b_ref = np.array([alpha_ref], dtype=np.float32)
     a_ref = np.array([1.0, -(1.0 - float(alpha_ref))], dtype=np.float32)
 
+    if max_workers is not None and int(max_workers) <= 0:
+        raise ValueError(f"max_workers must be positive when provided, got {max_workers}")
     cpu_n = max(1, os.cpu_count() or 1)
-    use_threads = n_chunks >= 4 and cpu_n >= 2
-    n_erb_w = min(8, n_chunks, cpu_n) if use_threads else 1
-    n_band_w = min(8, cpu_n) if (use_threads and t_2k >= 16_000) else 1
+    cap_w = cpu_n if max_workers is None else min(cpu_n, int(max_workers))
+    use_threads = n_chunks >= 4 and cap_w >= 2
+    n_erb_w = min(8, n_chunks, cap_w) if use_threads else 1
+    n_band_w = min(8, cap_w) if (use_threads and t_2k >= 16_000) else 1
 
     s_trig_parts: list[np.ndarray | None] = [None] * n_band_w
 

@@ -31,17 +31,49 @@ _LOG_TAU_BEAT_MIN: float = math.log(TAU_BEAT_MIN)
 _LOG_TAU_BEAT_MAX: float = math.log(TAU_BEAT_MAX)
 
 
+def _pow2_bucket_levels(seq_len: int) -> tuple[int, int]:
+    """Map ``seq_len >= 2`` to a bounded power-of-2 depth using range comparisons.
+
+    Under ``torch.compile(..., dynamic=True)``, range comparisons on a SymInt emit
+    coarse range guards (``1024 < s0 <= 2048``, ..., ``32768 < s0 <= 65536``) instead
+    of specializing to every unique integer length ``L``.
+    """
+    if seq_len <= 16:
+        return 4, 16
+    if seq_len <= 64:
+        return 6, 64
+    if seq_len <= 256:
+        return 8, 256
+    if seq_len <= 1024:
+        return 10, 1024
+    if seq_len <= 2048:
+        return 11, 2048
+    if seq_len <= 4096:
+        return 12, 4096
+    if seq_len <= 8192:
+        return 13, 8192
+    if seq_len <= 16384:
+        return 14, 16384
+    if seq_len <= 32768:
+        return 15, 32768
+    if seq_len <= 65536:
+        return 16, 65536
+    n_levels = (int(seq_len) - 1).bit_length()
+    return n_levels, 1 << n_levels
+
+
 def _blelloch_scan_forward(
     a: Tensor,
     u: Tensor,
     h_init: Tensor | None = None,
 ) -> Tensor:
-    """Iterative odd/even work-efficient Blelloch parallel prefix scan for h_k = a_k * h_{k-1} + u_k.
+    """Power-of-2 padded Blelloch parallel prefix scan for h_k = a_k * h_{k-1} + u_k.
 
-    Runs in O(L) total arithmetic work and ceil(log2(L)) sequential iterations for any L >= 0
-    without power-of-two padding overhead.
+    Pads ``(a, u)`` on the right with neutral identity ``(a=1.0, u=0.0)`` to a bounded
+    power-of-2 bucket so arbitrary sequence lengths collapse into <= 6 discrete scan
+    depths (``2^11..2^16``) during training without odd/even slice-guard thrashing.
     """
-    seq_len = u.shape[1]
+    bsz, seq_len, d_state = u.shape
     if seq_len == 0:
         return u.clone()
 
@@ -55,40 +87,35 @@ def _blelloch_scan_forward(
             return u.clone()
         u_eff = u
 
-    # Up-sweep: pair adjacent elements (2j, 2j+1) using affine monoid composition
-    # (a_even, u_even) (+) (a_odd, u_odd) = (a_odd * a_even, a_odd * u_even + u_odd).
+    n_levels, pad_len = _pow2_bucket_levels(seq_len)
+    pad = pad_len - seq_len
+    a_cur = F.pad(a, (0, 0, 0, pad), value=1.0)
+    u_cur = F.pad(u_eff, (0, 0, 0, pad), value=0.0)
+
+    # Up-sweep: exact power-of-2 halving (2^k -> 2^(k-1) -> ... -> 1), strictly even at every level.
     levels: list[tuple[Tensor, Tensor]] = []
-    a_cur = a
-    u_cur = u_eff
-    while u_cur.shape[1] > 1:
+    for _ in range(n_levels):
         levels.append((a_cur, u_cur))
-        n_pairs = u_cur.shape[1] // 2
-        stop = 2 * n_pairs
-        even_a = a_cur[:, 0:stop:2]
-        odd_a = a_cur[:, 1:stop:2]
-        even_u = u_cur[:, 0:stop:2]
-        odd_u = u_cur[:, 1:stop:2]
+        even_a = a_cur[:, 0::2]
+        odd_a = a_cur[:, 1::2]
+        even_u = u_cur[:, 0::2]
+        odd_u = u_cur[:, 1::2]
         a_cur = odd_a * even_a
         u_cur = odd_a * even_u + odd_u
 
-    # Down-sweep: expand odd prefix states res_u back into even positions (2j >= 2).
-    # Notice res_u alone suffices — scanned `a` values are never needed on the down-sweep.
+    # Down-sweep: pure functional expansion (zero strided slice mutation, zero odd-tail guards).
     res_u = u_cur
-    for a_lvl, u_lvl in reversed(levels):
-        n = u_lvl.shape[1]
-        n_pairs = n // 2
-        n_even_tail = (n - 1) // 2
-        out = torch.empty_like(u_lvl)
-        out[:, 0] = u_lvl[:, 0]
-        out[:, 1 : 2 * n_pairs : 2] = res_u
-        if n_even_tail > 0:
-            end_even = 2 + 2 * n_even_tail
-            out[:, 2:end_even:2] = (
-                a_lvl[:, 2:end_even:2] * res_u[:, :n_even_tail] + u_lvl[:, 2:end_even:2]
-            )
-        res_u = out
+    for idx in range(n_levels - 1, -1, -1):
+        a_lvl, u_lvl = levels[idx]
+        lvl_len = a_lvl.shape[1]
+        if idx == n_levels - 1:
+            even_out = u_lvl[:, :1]
+        else:
+            even_tail = a_lvl[:, 2::2] * res_u[:, :-1] + u_lvl[:, 2::2]
+            even_out = torch.cat([u_lvl[:, :1], even_tail], dim=1)
+        res_u = torch.stack([even_out, res_u], dim=2).reshape(bsz, lvl_len, d_state)
 
-    return res_u
+    return res_u[:, :seq_len, :]
 
 
 class _ParallelLinearScanFn(torch.autograd.Function):
@@ -182,6 +209,69 @@ class _ParallelLinearScanFn(torch.autograd.Function):
 
 _parallel_linear_scan_fn = _ParallelLinearScanFn.apply
 
+_USE_CUSTOM_OP_SCAN: bool = hasattr(torch, "library") and hasattr(torch.library, "custom_op")
+
+if _USE_CUSTOM_OP_SCAN:
+
+    @torch.library.custom_op(
+        "liquid_mania::parallel_linear_scan",
+        mutates_args=(),
+        schema="(Tensor a, Tensor u, Tensor? h_init=None) -> Tensor",
+    )
+    def _parallel_linear_scan_op(
+        a: Tensor,
+        u: Tensor,
+        h_init: Tensor | None = None,
+    ) -> Tensor:
+        if a.ndim != 3 or u.ndim != 3:
+            raise ValueError(
+                f"Expected 3D (B, L, D) tensors for parallel_linear_scan, got a={tuple(a.shape)}, u={tuple(u.shape)}"
+            )
+        if a.shape != u.shape:
+            raise ValueError(f"Shape mismatch: a={tuple(a.shape)} vs u={tuple(u.shape)}")
+        work_dtype = torch.float64 if a.dtype == torch.float64 else torch.float32
+        a_w = a.to(dtype=work_dtype)
+        u_w = u.to(dtype=work_dtype)
+        h0_w = None if h_init is None else h_init.to(dtype=work_dtype)
+        if h0_w is not None and h0_w.shape != (a.shape[0], a.shape[2]):
+            raise ValueError(
+                f"h_init shape {tuple(h0_w.shape)} != expected {(a.shape[0], a.shape[2])}"
+            )
+        return _blelloch_scan_forward(a_w, u_w, h0_w)
+
+    @_parallel_linear_scan_op.register_fake
+    def _parallel_linear_scan_fake(
+        a: Tensor,
+        u: Tensor,
+        h_init: Tensor | None = None,
+    ) -> Tensor:
+        work_dtype = torch.float64 if a.dtype == torch.float64 else torch.float32
+        return torch.empty_like(u, dtype=work_dtype)
+
+    def _parallel_linear_scan_setup_context(ctx: Any, inputs: tuple[Any, ...], output: Tensor) -> None:
+        a, u, h_init = inputs
+        work_dtype = torch.float64 if a.dtype == torch.float64 else torch.float32
+        a_w = a.to(dtype=work_dtype)
+        h0_w = None if h_init is None else h_init.to(dtype=work_dtype)
+        ctx.a_dtype = a.dtype
+        ctx.u_dtype = u.dtype
+        ctx.h0_dtype = None if h_init is None else h_init.dtype
+        ctx.has_init = h0_w is not None
+        if h0_w is not None:
+            ctx.save_for_backward(a_w, output, h0_w)
+        else:
+            ctx.save_for_backward(a_w, output)
+
+    def _parallel_linear_scan_backward(
+        ctx: Any, grad_h: Tensor
+    ) -> tuple[Tensor | None, Tensor | None, Tensor | None]:
+        return _ParallelLinearScanFn.backward(ctx, grad_h)
+
+    _parallel_linear_scan_op.register_autograd(
+        _parallel_linear_scan_backward,
+        setup_context=_parallel_linear_scan_setup_context,
+    )
+
 
 def parallel_linear_scan(
     a: Tensor,
@@ -189,6 +279,8 @@ def parallel_linear_scan(
     h_init: Tensor | None = None,
 ) -> Tensor:
     """Solve ``h_k = a_k * h_{k-1} + u_k`` via portable fp32 Blelloch scan + reverse-scan bwd."""
+    if _USE_CUSTOM_OP_SCAN:
+        return _parallel_linear_scan_op(a, u, h_init)
     return _parallel_linear_scan_fn(a, u, h_init)
 
 
@@ -223,14 +315,19 @@ def _as_step_delta(dt: Tensor, bsz: int, device: torch.device, dtype: torch.dtyp
     )
 
 
+try:
+    torch.is_autocast_enabled("cpu")
+    _HAS_AUTOCAST_DEVICE_ARG: bool = True
+except TypeError:  # pragma: no cover
+    _HAS_AUTOCAST_DEVICE_ARG = False
+
+
 def _autocast_active(device_type: str) -> bool:
-    try:
+    if _HAS_AUTOCAST_DEVICE_ARG:
         return bool(torch.is_autocast_enabled(device_type))
-    except TypeError:
-        # PyTorch 2.2-2.3 fallback where is_autocast_enabled() takes no arguments.
-        if device_type == "cpu":
-            return bool(torch.is_autocast_cpu_enabled())
-        return bool(torch.is_autocast_enabled())
+    if device_type == "cpu":
+        return bool(torch.is_autocast_cpu_enabled())
+    return bool(torch.is_autocast_enabled())
 
 
 class ContinuousLiquidScan(nn.Module):

@@ -42,7 +42,7 @@ from torch import Tensor, nn
 from torch.utils.data import DataLoader
 import yaml
 
-from liquid_mania.v4.audio_ssm import AudioSSMResult, compute_audio_ssm
+from liquid_mania.v4.audio_ssm import AudioSSMResult, compute_audio_ssm, extract_shared_100hz_features
 from liquid_mania.v4.dataset.audio_loader import AudioLoader
 from liquid_mania.v4.dataset.osu_lossless import LosslessNote, compute_has_nontrivial_hitsounds
 from liquid_mania.v4.eval._corpus_io import (
@@ -52,6 +52,7 @@ from liquid_mania.v4.eval._corpus_io import (
     atomic_write_text,
     configure_off_c_temp,
 )
+from liquid_mania.v4.eval.audio_salience import compute_audio_salience
 from liquid_mania.v4.eval.critic import CraftCriticV4
 from liquid_mania.v4.eval.diagnostics import compute_offline_diagnostics
 from liquid_mania.v4.eval.grpo_reward import compute_grpo_reward, resolve_target_sunny_sr
@@ -67,6 +68,7 @@ from liquid_mania.v4.training.dataset import (
     TARGET_ZERO_LAG_MS,
     SyncIndexEntry,
     V4ChartMeta,
+    V4MicroBatchCollator,
     V4SFTDataset,
     V4WindowedLengthBucketBatchSampler,
     build_or_load_sync_index,
@@ -85,9 +87,63 @@ from liquid_mania.v4.training.losses import compute_v4_sft_losses
 
 def _strip_orig_mod_prefix(state_dict: Mapping[str, Tensor]) -> dict[str, Tensor]:
     return {
-        (k[10:] if k.startswith("_orig_mod.") else k): v
+        k.replace("._orig_mod.", ".").removeprefix("_orig_mod."): v
         for k, v in state_dict.items()
     }
+
+
+def _cuda_sync(device: torch.device) -> None:
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+
+
+def step_optimizer_and_ema(
+    *,
+    raw_model: nn.Module,
+    optimizer: torch.optim.Optimizer,
+    ema: ModelEMA,
+    scaler: Any,
+    use_scaler: bool,
+    grad_clip: float,
+    step: int,
+) -> tuple[bool, float]:
+    """Unscale, clip gradients with non-finite guard, step optimizer, and safely update EMA.
+
+    Returns ``(step_applied, grad_norm)``. On non-finite gradients or ``fp16`` ``GradScaler``
+    step skips (detected via ``scaler.get_scale() < scale_before``), clears gradients and skips
+    ``optimizer.step()`` / ``ema.update()`` so weights and EMA shadow remain strictly finite.
+    """
+    scaler.unscale_(optimizer)
+    grad_norm_t = torch.nn.utils.clip_grad_norm_(raw_model.parameters(), float(grad_clip))
+    grad_norm = float(grad_norm_t.item()) if isinstance(grad_norm_t, Tensor) else float(grad_norm_t)
+
+    if not math.isfinite(grad_norm):
+        optimizer.zero_grad(set_to_none=True)
+        if use_scaler:
+            scaler.update()
+        print(
+            f"[warn] step={step} non-finite grad_norm={grad_norm} — skipping step & EMA update",
+            flush=True,
+        )
+        return False, grad_norm
+
+    scale_before = float(scaler.get_scale()) if use_scaler else 0.0
+    scaler.step(optimizer)
+    scaler.update()
+    optimizer.zero_grad(set_to_none=True)
+
+    if use_scaler:
+        scale_after = float(scaler.get_scale())
+        if scale_after < scale_before:
+            print(
+                f"[warn] step={step} fp16 GradScaler overflow "
+                f"(scale {scale_before:.1f} -> {scale_after:.1f}) — skipping EMA update",
+                flush=True,
+            )
+            return False, grad_norm
+
+    ema.update(raw_model)
+    return True, grad_norm
 
 
 class ModelEMA:
@@ -685,11 +741,26 @@ def evaluate_val_rollouts(
     critic: CraftCriticV4 | None = None,
     calibration: CalibrationConfig | None = None,
     target_zero_lag_ms: float = TARGET_ZERO_LAG_MS,
+    amp_dtype: torch.dtype | None = None,
+    aligned_ssm_cache_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Run unified autoregressive ``--eval-val-metrics`` on deterministic ``val`` subset with Critic bridge."""
     selected = select_deterministic_val_eval_subset(val_ds.meta_rows, limit=eval_val_limit, seed=seed)
     was_training = model.training
     model.eval()
+
+    dev = next(model.parameters()).device
+    amp_ctx: Any = (
+        torch.amp.autocast(device_type=dev.type, dtype=amp_dtype)
+        if (amp_dtype is not None and dev.type == "cuda")
+        else contextlib.nullcontext()
+    )
+    eff_aligned_dir = (
+        Path(aligned_ssm_cache_dir)
+        if aligned_ssm_cache_dir is not None
+        else ((val_ds.stage1_cache.cache_dir / "aligned_ssm") if val_ds.stage1_cache.cache_dir is not None else None)
+    )
+    aligned_ssm_cache = FeatureCache(eff_aligned_dir) if eff_aligned_dir is not None else None
 
     per_chart: list[dict[str, Any]] = []
     try:
@@ -706,12 +777,22 @@ def evaluate_val_rollouts(
                 wav = val_ds.audio_loader.load_mono_48k(sha)
                 mix = wav
 
+            # Strictly read-only on Wave-2 --salience-cache-dir! Never write shifted aligned_grid .npz into it.
+            aligned_hash = aligned_grid.base_beat_grid_hash()
             sal = val_ds.feature_cache.load_salience(sha)
-            eval_ssm = val_ds.feature_cache.load_ssm(sha, aligned_grid.base_beat_grid_hash())
+            eval_ssm = val_ds.feature_cache.load_ssm(sha, aligned_hash)
+            if eval_ssm is None and aligned_ssm_cache is not None:
+                eval_ssm = aligned_ssm_cache.load_ssm(sha, aligned_hash)
             if sal is None or eval_ssm is None:
-                sal, eval_ssm = val_ds.feature_cache.get_or_compute(
-                    sha, aligned_grid, val_ds.audio_loader, waveform=mix
-                )
+                spec = extract_shared_100hz_features(mix, sample_rate=model.config.sample_rate)
+                if sal is None:
+                    sal = compute_audio_salience(None, sample_rate=model.config.sample_rate, spectral=spec)
+                if eval_ssm is None:
+                    eval_ssm = compute_audio_ssm(
+                        mix, aligned_grid, sample_rate=model.config.sample_rate, spectral=spec
+                    )
+                    if aligned_ssm_cache is not None:
+                        aligned_ssm_cache.save_ssm(sha, aligned_hash, eval_ssm)
 
             diff_tok = (
                 model.prefix_vocab.format_dan_token(meta.dan_tier)
@@ -732,8 +813,11 @@ def evaluate_val_rollouts(
                 audio_ssm=eval_ssm,
             )
 
+            _cuda_sync(dev)
             t0 = time.perf_counter()
-            gen = model.generate(req, max_steps=int(max_steps))
+            with amp_ctx:
+                gen = model.generate(req, max_steps=int(max_steps))
+            _cuda_sync(dev)
             gen_sec = time.perf_counter() - t0
 
             eval_chart = generated_chart_to_eval_chart(
@@ -902,6 +986,9 @@ def run_sft_trainer(args: argparse.Namespace) -> dict[str, Any]:
         model_dict["demucs_variant"] = dem_v
 
     model_cfg = V4ModelConfig(**model_dict)
+    if (not args.eval_only) and model_cfg.demucs_variant == "D1" and not args.demucs_dir:
+        raise ValueError("D1 requires --demucs-dir")
+
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -955,23 +1042,10 @@ def run_sft_trainer(args: argparse.Namespace) -> dict[str, Any]:
     train_meta = [m for m in all_meta if m.split == "train"]
     val_meta = [m for m in all_meta if m.split == "val"]
 
-    val_ds = V4SFTDataset(
-        val_meta,
-        sync_index=sync_index,
-        canonical_dir=canonical_dir,
-        audio_loader=audio_loader,
-        salience_cache_dir=Path(args.salience_cache_dir) if args.salience_cache_dir else None,
-        cache_dir=cache_dir,
-        model_config=model_cfg,
-        is_train=False,
-        cache_max_gb=cache_max_gb,
-        seed=seed + 1000,
-    )
-
     eval_val_limit = int(args.eval_val_limit) if args.eval_val_limit is not None else int(train_cfg.get("eval_val_limit", 48))
 
     # ------------------------------------------------------------------
-    # --eval-only fast path (evaluate an existing saved Wave-4 checkpoint)
+    # --eval-only fast path (builds val_ds ONCE using checkpoint's model_config!)
     # ------------------------------------------------------------------
     if args.eval_only:
         ckpt_path = Path(args.ckpt) if args.ckpt else (out_dir / "best_val_loss.pt")
@@ -981,6 +1055,9 @@ def run_sft_trainer(args: argparse.Namespace) -> dict[str, Any]:
             raise FileNotFoundError(f"Checkpoint not found for --eval-only: {ckpt_path}")
 
         eval_model = LiquidManiaV4Net.from_checkpoint(ckpt_path, device=device, use_ema=True)
+        if eval_model.config.demucs_variant == "D1" and not args.demucs_dir:
+            raise ValueError("D1 requires --demucs-dir")
+
         val_ds_eval = V4SFTDataset(
             val_meta,
             sync_index=sync_index,
@@ -993,6 +1070,14 @@ def run_sft_trainer(args: argparse.Namespace) -> dict[str, Any]:
             cache_max_gb=cache_max_gb,
             seed=seed + 1000,
         )
+        if len(val_ds_eval) == 0:
+            d1_hint = (
+                " (demucs_variant=='D1' requires --demucs-dir with matching Demucs shards)"
+                if eval_model.config.demucs_variant == "D1"
+                else ""
+            )
+            raise RuntimeError(f"Zero synced eligible val charts available for --eval-only{d1_hint}")
+
         critic, cal = _load_optional_critic_and_calibration(
             Path(args.critic_ckpt) if args.critic_ckpt else None,
             Path(args.calibration_path) if args.calibration_path else None,
@@ -1010,6 +1095,8 @@ def run_sft_trainer(args: argparse.Namespace) -> dict[str, Any]:
             critic=critic,
             calibration=cal,
             target_zero_lag_ms=float(data_cfg.get("target_zero_lag_ms", TARGET_ZERO_LAG_MS)),
+            amp_dtype=amp_dtype,
+            aligned_ssm_cache_dir=cache_dir / "aligned_ssm",
         )
         eval_report["checkpoint"] = str(ckpt_path)
         atomic_write_text(out_dir / "eval_val_metrics.json", json.dumps(eval_report, indent=2, sort_keys=True) + "\n")
@@ -1018,6 +1105,20 @@ def run_sft_trainer(args: argparse.Namespace) -> dict[str, Any]:
     # ------------------------------------------------------------------
     # Full SFT Training Path
     # ------------------------------------------------------------------
+    num_workers = int(train_cfg.get("num_workers", 0))
+
+    val_ds = V4SFTDataset(
+        val_meta,
+        sync_index=sync_index,
+        canonical_dir=canonical_dir,
+        audio_loader=audio_loader,
+        salience_cache_dir=Path(args.salience_cache_dir) if args.salience_cache_dir else None,
+        cache_dir=cache_dir,
+        model_config=model_cfg,
+        is_train=False,
+        cache_max_gb=cache_max_gb,
+        seed=seed + 1000,
+    )
     train_ds = V4SFTDataset(
         train_meta,
         sync_index=sync_index,
@@ -1033,6 +1134,7 @@ def run_sft_trainer(args: argparse.Namespace) -> dict[str, Any]:
         p_grid_jitter=float(data_cfg.get("p_grid_jitter", 0.30)),
         p_octave_relabel=float(data_cfg.get("p_octave_relabel", 0.05)),
         seed=seed,
+        stage1_max_workers=(1 if num_workers > 0 else None),
     )
     if len(train_ds) == 0:
         raise RuntimeError("Zero synced eligible training charts available after Tri-Modal alignment")
@@ -1047,6 +1149,7 @@ def run_sft_trainer(args: argparse.Namespace) -> dict[str, Any]:
 
     total_steps = int(train_cfg.get("total_steps", 4000))
     warmup_steps = int(train_cfg.get("warmup_steps", 200))
+    log_every = max(1, int(train_cfg.get("log_every", 50)))
     val_every = max(1, int(train_cfg.get("val_every", 500)))
     early_stopping_patience = int(train_cfg.get("early_stopping_patience", 0))
     lr = float(train_cfg.get("lr", 3.0e-4))
@@ -1057,7 +1160,8 @@ def run_sft_trainer(args: argparse.Namespace) -> dict[str, Any]:
     grad_clip = float(train_cfg.get("grad_clip", 1.0))
     eff_batch_size = max(1, int(train_cfg.get("eff_batch_size", 32)))
     bucket_batch_size = max(1, int(train_cfg.get("bucket_batch_size", 4)))
-    bucket_window_size = max(bucket_batch_size, int(train_cfg.get("bucket_window_size", 64)))
+    eff_bucket_bs = min(bucket_batch_size, eff_batch_size)
+    bucket_window_size = max(eff_bucket_bs, int(train_cfg.get("bucket_window_size", 64)))
     max_n_budget = int(train_cfg.get("max_n_budget", 18000))
     max_l_budget = int(train_cfg.get("max_l_budget", 96000))
     w_time = float(train_cfg.get("w_time", 1.0))
@@ -1067,7 +1171,6 @@ def run_sft_trainer(args: argparse.Namespace) -> dict[str, Any]:
     ema_warmup_steps = int(train_cfg.get("ema_warmup_steps", 500))
     grad_ckpt_enc = bool(train_cfg.get("grad_checkpoint_encoder", True))
     use_compile = bool(train_cfg.get("torch_compile", False)) and device.type == "cuda" and (not sys.platform.startswith("win"))
-    num_workers = int(train_cfg.get("num_workers", 0))
     val_max_charts = int(train_cfg.get("val_max_charts", 0))
 
     raw_model = LiquidManiaV4Net(model_cfg, grad_checkpoint_encoder=grad_ckpt_enc).to(device=device)
@@ -1079,10 +1182,12 @@ def run_sft_trainer(args: argparse.Namespace) -> dict[str, Any]:
 
     step = 0
     best_val_loss = float("inf")
+    best_val_step = 0
     patience_counter = 0
     elapsed_train_sec = 0.0
+    elapsed_data_sec = 0.0
 
-    # Optional --resume restoring full trainer state (including ema_state["num_updates"]!)
+    # Optional --resume restoring full trainer state (including ema_state["num_updates"] & seed offset!)
     if args.resume:
         r_path = Path(args.resume)
         if not r_path.is_file():
@@ -1103,10 +1208,15 @@ def run_sft_trainer(args: argparse.Namespace) -> dict[str, Any]:
                 pass
         step = int(r_state.get("step", 0))
         best_val_loss = float(r_state.get("best_val_loss", float("inf")))
+        best_val_step = int(r_state.get("best_val_step", step))
         patience_counter = int(r_state.get("patience_counter", 0))
         elapsed_train_sec = float(r_state.get("elapsed_train_sec", 0.0))
+        elapsed_data_sec = float(r_state.get("elapsed_data_sec", 0.0))
+        train_ds.seed = seed + step
 
-    model: nn.Module = torch.compile(raw_model) if use_compile else raw_model  # type: ignore[assignment]
+    if use_compile:
+        raw_model.compile_training_core()
+    model: nn.Module = raw_model
     amp_ctx: Any = (
         torch.amp.autocast(device_type=device.type, dtype=amp_dtype)
         if (amp_dtype is not None and device.type == "cuda")
@@ -1122,10 +1232,12 @@ def run_sft_trainer(args: argparse.Namespace) -> dict[str, Any]:
         return cur_lr
 
     def _save_state_and_ckpt(cur_step: int, val_metrics: Mapping[str, float]) -> None:
+        _cuda_sync(device)
         ab_meta = {
             "variant": f"{model_cfg.trigger_variant}_{model_cfg.demucs_variant}",
             "step": int(cur_step),
             "elapsed_train_sec": float(elapsed_train_sec),
+            "elapsed_data_sec": float(elapsed_data_sec),
             **{k: float(v) for k, v in val_metrics.items()},
         }
         raw_model.save_checkpoint(
@@ -1142,26 +1254,42 @@ def run_sft_trainer(args: argparse.Namespace) -> dict[str, Any]:
             "scaler_state": scaler.state_dict(),
             "step": int(cur_step),
             "best_val_loss": float(best_val_loss),
+            "best_val_step": int(best_val_step),
             "patience_counter": int(patience_counter),
             "elapsed_train_sec": float(elapsed_train_sec),
+            "elapsed_data_sec": float(elapsed_data_sec),
             "config": cfg,
         }
         _save_torch_atomic(t_payload, out_dir / "trainer_state.pt")
 
+    # Round sampler.num_samples to an exact multiple of lcm(eff_bucket_bs, eff_batch_size)
+    # and enable persistent_workers=(num_workers > 0) to eliminate repeated worker-pool respawn.
+    sample_unit = math.lcm(eff_bucket_bs, eff_batch_size)
+    base_num_samples = max(len(train_ds), eff_batch_size * 4)
+    rounded_num_samples = ((base_num_samples + sample_unit - 1) // sample_unit) * sample_unit
+
     sampler = V4WindowedLengthBucketBatchSampler(
         weights=weights,
         length_costs=length_costs,
-        batch_size=bucket_batch_size,
-        num_samples=max(len(train_ds), eff_batch_size * 4),
+        batch_size=eff_bucket_bs,
+        num_samples=rounded_num_samples,
         window_size=bucket_window_size,
         seed=seed + step,
+        drop_last=False,
+    )
+    collator = V4MicroBatchCollator(
+        max_n_budget=max_n_budget,
+        max_l_budget=max_l_budget,
+        q_chunk_size=model_cfg.q_chunk_size,
+        w_look_ms=model_cfg.w_look_sec * 1000.0,
     )
     train_loader: DataLoader[Any] = DataLoader(
         train_ds,
         batch_sampler=sampler,
         num_workers=num_workers,
-        collate_fn=list,
+        collate_fn=collator,
         pin_memory=(device.type == "cuda"),
+        persistent_workers=(num_workers > 0),
     )
 
     log_path = out_dir / "train_log.jsonl"
@@ -1175,85 +1303,140 @@ def run_sft_trainer(args: argparse.Namespace) -> dict[str, Any]:
     step_note_sum = 0.0
     step_hs_sum = 0.0
     step_mae_sum = 0.0
+
+    # Running-window accumulators for M1 real-time logging
+    win_steps = 0
+    win_loss = 0.0
+    win_time = 0.0
+    win_note = 0.0
+    win_hs = 0.0
+    win_mae = 0.0
+    win_gnorm = 0.0
+
     early_stopped = False
+    consecutive_skips = 0
 
-    def _consume_items(chunk_items: list[dict[str, Any]]) -> None:
+    def _reset_micro_accum() -> None:
         nonlocal acc_charts, step_loss_sum, step_time_sum, step_note_sum, step_hs_sum, step_mae_sum
-        sub_batches = split_batch_to_token_budget(
-            chunk_items, max_n_budget=max_n_budget, max_l_budget=max_l_budget
-        )
-        for sub_items in sub_batches:
-            b_sz = len(sub_items)
-            batch = collate_v4_sft_batch(
-                sub_items,
-                q_chunk_size=model_cfg.q_chunk_size,
-                w_look_ms=model_cfg.w_look_sec * 1000.0,
-            )
-            batch_dev = _move_batch_to_device(batch, device)
-            with amp_ctx:
-                outputs = model(batch_dev)
-                bd = compute_v4_sft_losses(
-                    outputs,
-                    batch_dev,
-                    w_time=w_time,
-                    w_note=w_note,
-                    w_hs=w_hs,
-                    sustain_pos_weight=model_cfg.sustain_pos_weight,
+        acc_charts = 0
+        step_loss_sum = 0.0
+        step_time_sum = 0.0
+        step_note_sum = 0.0
+        step_hs_sum = 0.0
+        step_mae_sum = 0.0
+
+    loader_iter: Iterator[Any] | None = iter(train_loader)
+    try:
+        while step < total_steps and not early_stopped:
+            t_data0 = time.perf_counter()
+            assert loader_iter is not None
+            try:
+                sub_batches = next(loader_iter)
+            except StopIteration:
+                loader_iter = iter(train_loader)
+                sub_batches = next(loader_iter)
+            elapsed_data_sec += time.perf_counter() - t_data0
+
+            t_step_start = time.perf_counter()
+            for batch in sub_batches:
+                b_sz = int(batch["enc_lengths"].shape[0])
+                batch_dev = _move_batch_to_device(batch, device)
+                with amp_ctx:
+                    outputs = model(batch_dev)
+                    bd = compute_v4_sft_losses(
+                        outputs,
+                        batch_dev,
+                        w_time=w_time,
+                        w_note=w_note,
+                        w_hs=w_hs,
+                        sustain_pos_weight=model_cfg.sustain_pos_weight,
+                    )
+                    scale = float(b_sz) / float(eff_batch_size)
+                    scaled_loss = bd.total * scale
+                scaler.scale(scaled_loss).backward()
+                acc_charts += b_sz
+                step_loss_sum += float(bd.total.detach().item()) * scale
+                step_time_sum += float(bd.l_time.detach().item()) * scale
+                step_note_sum += float(bd.l_note.detach().item()) * scale
+                step_hs_sum += float(bd.l_hitsound.detach().item()) * scale
+                step_mae_sum += float(bd.offset_mae_ms.detach().item()) * scale
+
+            if acc_charts >= eff_batch_size:
+                if acc_charts != eff_batch_size:
+                    corr = float(eff_batch_size) / float(acc_charts)
+                    for p in raw_model.parameters():
+                        if p.grad is not None:
+                            p.grad.mul_(corr)
+                    step_loss_sum *= corr
+                    step_time_sum *= corr
+                    step_note_sum *= corr
+                    step_hs_sum *= corr
+                    step_mae_sum *= corr
+
+                step_applied, grad_norm_val = step_optimizer_and_ema(
+                    raw_model=raw_model,
+                    optimizer=optimizer,
+                    ema=ema,
+                    scaler=scaler,
+                    use_scaler=use_scaler,
+                    grad_clip=grad_clip,
+                    step=step,
                 )
-                scale = float(b_sz) / float(eff_batch_size)
-                scaled_loss = bd.total * scale
-            scaler.scale(scaled_loss).backward()
-            acc_charts += b_sz
-            step_loss_sum += float(bd.total.detach().item()) * scale
-            step_time_sum += float(bd.l_time.detach().item()) * scale
-            step_note_sum += float(bd.l_note.detach().item()) * scale
-            step_hs_sum += float(bd.l_hitsound.detach().item()) * scale
-            step_mae_sum += float(bd.offset_mae_ms.detach().item()) * scale
+                _cuda_sync(device)
+                elapsed_train_sec += time.perf_counter() - t_step_start
 
-    while step < total_steps and not early_stopped:
-        for bucket_items in train_loader:
-            if step >= total_steps or early_stopped:
-                break
-            pending = list(bucket_items)
-            while pending and step < total_steps and not early_stopped:
-                need = eff_batch_size - acc_charts
-                take = pending[:need]
-                pending = pending[need:]
+                if not step_applied:
+                    _reset_micro_accum()
+                    consecutive_skips += 1
+                    if consecutive_skips >= 50:
+                        raise RuntimeError(
+                            f"Aborting after {consecutive_skips} consecutive skipped non-finite/overflow steps"
+                        )
+                    continue
 
-                t_step_start = time.perf_counter()
-                _consume_items(take)
-                if acc_charts >= eff_batch_size:
-                    scaler.unscale_(optimizer)
-                    torch.nn.utils.clip_grad_norm_(raw_model.parameters(), grad_clip)
-                    scaler.step(optimizer)
-                    scaler.update()
-                    optimizer.zero_grad(set_to_none=True)
-                    ema.update(model)
-                    step += 1
-                    elapsed_train_sec += time.perf_counter() - t_step_start
+                consecutive_skips = 0
+                step += 1
+                win_steps += 1
+                win_loss += step_loss_sum
+                win_time += step_time_sum
+                win_note += step_note_sum
+                win_hs += step_hs_sum
+                win_mae += step_mae_sum
+                win_gnorm += grad_norm_val
 
-                    rec = {
+                step_lr = cur_lr
+                _reset_micro_accum()
+                cur_lr = _set_lr(step)
+
+                is_val_step = (step % val_every == 0) or (step == total_steps)
+                is_log_step = (step % log_every == 0) or is_val_step
+                if is_log_step:
+                    inv_w = 1.0 / float(max(1, win_steps))
+                    mean_loss = win_loss * inv_w
+                    mean_time = win_time * inv_w
+                    mean_note = win_note * inv_w
+                    mean_hs = win_hs * inv_w
+                    mean_mae = win_mae * inv_w
+                    mean_gnorm = win_gnorm * inv_w
+
+                    rec: dict[str, Any] = {
                         "step": step,
-                        "lr": cur_lr,
-                        "train_loss": step_loss_sum,
-                        "train_l_time": step_time_sum,
-                        "train_l_note": step_note_sum,
-                        "train_l_hitsound": step_hs_sum,
-                        "train_offset_mae_ms": step_mae_sum,
+                        "lr": step_lr,
+                        "window_steps": win_steps,
+                        "train_loss": mean_loss,
+                        "train_l_time": mean_time,
+                        "train_l_note": mean_note,
+                        "train_l_hitsound": mean_hs,
+                        "train_offset_mae_ms": mean_mae,
+                        "grad_norm": mean_gnorm,
                         "ema_num_updates": ema.num_updates,
                         "elapsed_train_sec": elapsed_train_sec,
+                        "elapsed_data_sec": elapsed_data_sec,
                     }
 
-                    acc_charts = 0
-                    step_loss_sum = 0.0
-                    step_time_sum = 0.0
-                    step_note_sum = 0.0
-                    step_hs_sum = 0.0
-                    step_mae_sum = 0.0
-                    cur_lr = _set_lr(step)
-
-                    if (step % val_every == 0) or (step == total_steps):
+                    if is_val_step:
                         # Strictly exclude val_loss & checkpoint saving from elapsed_train_sec!
+                        _cuda_sync(device)
                         val_m = evaluate_val_teacher_forced(
                             raw_model,
                             ema,
@@ -1269,9 +1452,11 @@ def run_sft_trainer(args: argparse.Namespace) -> dict[str, Any]:
                             w_hs=w_hs,
                             sustain_pos_weight=model_cfg.sustain_pos_weight,
                         )
+                        _cuda_sync(device)
                         rec.update(val_m)
                         if val_m["val_loss"] < best_val_loss:
                             best_val_loss = float(val_m["val_loss"])
+                            best_val_step = int(step)
                             patience_counter = 0
                             raw_model.save_checkpoint(
                                 out_dir / "best_val_loss.pt",
@@ -1280,6 +1465,7 @@ def run_sft_trainer(args: argparse.Namespace) -> dict[str, Any]:
                                     "variant": f"{model_cfg.trigger_variant}_{model_cfg.demucs_variant}",
                                     "step": step,
                                     "elapsed_train_sec": elapsed_train_sec,
+                                    "elapsed_data_sec": elapsed_data_sec,
                                     **val_m,
                                 },
                             )
@@ -1289,11 +1475,38 @@ def run_sft_trainer(args: argparse.Namespace) -> dict[str, Any]:
                                 early_stopped = True
 
                         _save_state_and_ckpt(step, val_m)
-                        _append_jsonl(log_path, rec)
+                        print(
+                            f"[train] step={step}/{total_steps} lr={step_lr:.2e} "
+                            f"loss={mean_loss:.4f} (t={mean_time:.4f} n={mean_note:.4f} hs={mean_hs:.4f}) "
+                            f"mae={mean_mae:.2f}ms gnorm={mean_gnorm:.3f} "
+                            f"val_loss={val_m['val_loss']:.4f} val_mae={val_m['val_offset_mae_ms']:.2f}ms "
+                            f"train={elapsed_train_sec:.1f}s data={elapsed_data_sec:.1f}s",
+                            flush=True,
+                        )
                         model.train()
-                else:
-                    elapsed_train_sec += time.perf_counter() - t_step_start
+                    else:
+                        print(
+                            f"[train] step={step}/{total_steps} lr={step_lr:.2e} "
+                            f"loss={mean_loss:.4f} (t={mean_time:.4f} n={mean_note:.4f} hs={mean_hs:.4f}) "
+                            f"mae={mean_mae:.2f}ms gnorm={mean_gnorm:.3f} "
+                            f"train={elapsed_train_sec:.1f}s data={elapsed_data_sec:.1f}s",
+                            flush=True,
+                        )
 
+                    _append_jsonl(log_path, rec)
+                    win_steps = 0
+                    win_loss = 0.0
+                    win_time = 0.0
+                    win_note = 0.0
+                    win_hs = 0.0
+                    win_mae = 0.0
+                    win_gnorm = 0.0
+            else:
+                elapsed_train_sec += time.perf_counter() - t_step_start
+    finally:
+        loader_iter = None
+
+    _cuda_sync(device)
     # Save final checkpoint
     raw_model.save_checkpoint(
         out_dir / "final.pt",
@@ -1302,14 +1515,18 @@ def run_sft_trainer(args: argparse.Namespace) -> dict[str, Any]:
             "variant": f"{model_cfg.trigger_variant}_{model_cfg.demucs_variant}",
             "step": step,
             "best_val_loss": best_val_loss,
+            "best_val_step": best_val_step,
             "elapsed_train_sec": elapsed_train_sec,
+            "elapsed_data_sec": elapsed_data_sec,
         },
     )
 
     result: dict[str, Any] = {
         "step": step,
         "best_val_loss": best_val_loss,
+        "best_val_step": best_val_step,
         "elapsed_train_sec": elapsed_train_sec,
+        "elapsed_data_sec": elapsed_data_sec,
         "early_stopped": early_stopped,
         "train_charts": len(train_ds),
         "val_charts": len(val_ds),
@@ -1321,9 +1538,11 @@ def run_sft_trainer(args: argparse.Namespace) -> dict[str, Any]:
             Path(args.calibration_path) if args.calibration_path else None,
             device,
         )
-        with ema.apply_to(raw_model):
+        best_ckpt_path = out_dir / "best_val_loss.pt"
+        if best_ckpt_path.is_file() and (early_stopped or best_val_step != step):
+            best_eval_model = LiquidManiaV4Net.from_checkpoint(best_ckpt_path, device=device, use_ema=True)
             eval_report = evaluate_val_rollouts(
-                raw_model,
+                best_eval_model,
                 val_ds=val_ds,
                 eval_val_limit=eval_val_limit,
                 seed=seed,
@@ -1334,9 +1553,38 @@ def run_sft_trainer(args: argparse.Namespace) -> dict[str, Any]:
                 critic=critic,
                 calibration=cal,
                 target_zero_lag_ms=float(data_cfg.get("target_zero_lag_ms", TARGET_ZERO_LAG_MS)),
+                amp_dtype=amp_dtype,
+                aligned_ssm_cache_dir=cache_dir / "aligned_ssm",
             )
+            eval_report["checkpoint"] = str(best_ckpt_path)
+            eval_report["checkpoint_kind"] = "best_val_loss"
+            eval_report["evaluated_step"] = int(best_val_step)
+        else:
+            with ema.apply_to(raw_model):
+                eval_report = evaluate_val_rollouts(
+                    raw_model,
+                    val_ds=val_ds,
+                    eval_val_limit=eval_val_limit,
+                    seed=seed,
+                    cfg_scale=float(train_cfg.get("eval_cfg_scale", 1.0)),
+                    temperature=float(train_cfg.get("eval_temperature", 0.85)),
+                    top_p=float(train_cfg.get("eval_top_p", 0.92)),
+                    max_steps=int(train_cfg.get("eval_max_steps", 8000)),
+                    critic=critic,
+                    calibration=cal,
+                    target_zero_lag_ms=float(data_cfg.get("target_zero_lag_ms", TARGET_ZERO_LAG_MS)),
+                    amp_dtype=amp_dtype,
+                    aligned_ssm_cache_dir=cache_dir / "aligned_ssm",
+                )
+            has_best = best_ckpt_path.is_file()
+            eval_report["checkpoint"] = str(best_ckpt_path if has_best else (out_dir / "final.pt"))
+            eval_report["checkpoint_kind"] = "best_val_loss" if has_best else "final"
+            eval_report["evaluated_step"] = int(best_val_step if has_best else step)
+
         eval_report["step"] = step
+        eval_report["early_stopped"] = early_stopped
         eval_report["elapsed_train_sec"] = elapsed_train_sec
+        eval_report["elapsed_data_sec"] = elapsed_data_sec
         atomic_write_text(
             out_dir / "eval_val_metrics.json",
             json.dumps(eval_report, indent=2, sort_keys=True) + "\n",
@@ -1412,6 +1660,7 @@ __all__ = [
     "run_sft_trainer",
     "score_rollout_with_critic_bridge",
     "select_deterministic_val_eval_subset",
+    "step_optimizer_and_ema",
 ]
 
 

@@ -87,6 +87,15 @@ _CHORD_CLASS_TO_LANES_NP.setflags(write=False)
 _CHORD_CLASS_TO_LANES_T: Tensor = torch.tensor(_CHORD_CLASS_TO_LANES_NP.tolist(), dtype=torch.bool)
 
 
+if hasattr(torch, "compiler") and hasattr(torch.compiler, "disable"):
+    _compiler_disable = torch.compiler.disable
+elif hasattr(torch, "_dynamo") and hasattr(torch._dynamo, "disable"):
+    _compiler_disable = torch._dynamo.disable
+else:  # pragma: no cover
+    def _compiler_disable(fn: Any) -> Any:
+        return fn
+
+
 def _match_linear_dtype(x: Tensor, linear: nn.Linear) -> Tensor:
     if not _autocast_active(x.device.type) and x.dtype != linear.weight.dtype:
         return x.to(dtype=linear.weight.dtype)
@@ -315,19 +324,19 @@ def compute_chord_legality_mask(
     blocked = b_cur < (end_b + float(release_buf_b))
 
     all_blocked = blocked.all(dim=-1, keepdim=True)
-    if release_buf_b > 0.0 and bool(all_blocked.any()):
+    if release_buf_b > 0.0:
         relaxed = b_cur < end_b
         blocked = torch.where(all_blocked, relaxed, blocked)
         all_blocked = blocked.all(dim=-1, keepdim=True)
 
-    if bool(all_blocked.any()):
-        # Last-resort guard against empty chord support (prevents all-masked softmax NaN)
-        earliest = end_b.argmin(dim=-1, keepdim=True)
-        unblock_one = torch.ones_like(blocked)
-        unblock_one.scatter_(-1, earliest, False)
-        blocked = torch.where(all_blocked, unblock_one, blocked)
+    # Branchless last-resort guard against empty chord support (zero GPU->CPU syncs / graph breaks)
+    earliest = end_b.argmin(dim=-1, keepdim=True)
+    unblock_one = torch.ones_like(blocked).scatter(-1, earliest, False)
+    blocked = torch.where(all_blocked, unblock_one, blocked)
 
-    class_lanes = _CHORD_CLASS_TO_LANES_T.to(device=end_b.device)
+    masks_15 = torch.arange(1, N_CHORD_CLASSES + 1, device=end_b.device, dtype=torch.long).unsqueeze(-1)
+    shifts_4 = torch.arange(N_LANES, device=end_b.device, dtype=torch.long).unsqueeze(0)
+    class_lanes = ((masks_15 >> shifts_4) & 1).to(dtype=torch.bool)
     # class_lanes: (15, 4); blocked: (..., 4) -> (..., 15, 4) -> legal: (..., 15)
     conflict = (blocked.unsqueeze(-2) & class_lanes).any(dim=-1)
     legal_chord = ~conflict
@@ -513,6 +522,7 @@ def build_decoder_step_targets(
     }
 
 
+@_compiler_disable
 def compute_crossed_bar_novelty(
     step_bars: Tensor,
     ssm_novelty: Tensor,
@@ -579,6 +589,7 @@ def compute_crossed_bar_novelty(
     return bar_boundary, v_crossed
 
 
+@_compiler_disable
 def precompute_pointer_chunk_spans(
     times_ms: Tensor,
     enc_lengths: Tensor,
@@ -636,6 +647,120 @@ def precompute_pointer_chunk_spans(
         s_max_list.append(chunk_s_max)
 
     return torch.from_numpy(k_mins), tuple(s_max_list)
+
+
+@_compiler_disable
+def precompute_ssm_recall_plan(
+    is_note_step: Tensor,
+    step_bars: Tensor,
+    ssm_matched_prior_bar: Tensor,
+    ssm_matched_prior_sim: Tensor,
+    ssm_n_bars: Tensor,
+    *,
+    ssm_disabled: Tensor | None = None,
+    max_notes_per_chunk: int = SSM_MAX_NOTES_PER_CHUNK,
+) -> dict[str, Tensor]:
+    """Precompute bar-grouped SSM recall chunk indices on CPU (zero GPU->CPU syncs in forward!).
+
+    Assigns every eligible ``(batch_item, query_bar)`` pair a unique group ID so GPU-side
+    per-query-bar SFT dropout drops/keeps all sub-chunks of the same bar atomically with
+    zero ``.item()`` calls or Dynamo graph breaks.
+    """
+    bsz, n_steps = is_note_step.shape
+    if n_steps == 0 or ssm_matched_prior_bar.shape[1] == 0:
+        return {
+            "ssm_q_idx": torch.zeros((0, 1), dtype=torch.long),
+            "ssm_k_idx": torch.zeros((0, 1), dtype=torch.long),
+            "ssm_q_mask": torch.zeros((0, 1), dtype=torch.bool),
+            "ssm_k_mask": torch.zeros((0, 1), dtype=torch.bool),
+            "ssm_group_sim": torch.zeros((0,), dtype=torch.float32),
+            "ssm_chunk_group_id": torch.zeros((0,), dtype=torch.long),
+        }
+
+    is_note_np = is_note_step.detach().cpu().numpy().astype(bool, copy=False)
+    bars_np = step_bars.detach().cpu().numpy().astype(np.int64, copy=False)
+    prior_np = ssm_matched_prior_bar.detach().cpu().numpy().astype(np.int64, copy=False)
+    sim_np = ssm_matched_prior_sim.detach().cpu().numpy().astype(np.float32, copy=False)
+    n_bars_np = ssm_n_bars.detach().cpu().numpy().astype(np.int64, copy=False)
+    dis_np = (
+        ssm_disabled.detach().cpu().numpy().astype(bool, copy=False)
+        if ssm_disabled is not None
+        else np.zeros(bsz, dtype=bool)
+    )
+
+    max_c = max(1, int(max_notes_per_chunk))
+    chunks_q: list[np.ndarray] = []
+    chunks_k: list[np.ndarray] = []
+    group_sims: list[float] = []
+    chunk_group_ids: list[int] = []
+
+    for b in range(bsz):
+        n_b = int(n_bars_np[b])
+        if dis_np[b] or n_b <= 0:
+            continue
+        note_pos = np.flatnonzero(is_note_np[b])
+        if note_pos.size == 0:
+            continue
+        note_bars = bars_np[b, note_pos]
+        base_off = b * n_steps
+
+        bar_to_notes: dict[int, list[int]] = {}
+        for pos_i, bar_i in zip(note_pos.tolist(), note_bars.tolist()):
+            bar_to_notes.setdefault(bar_i, []).append(base_off + pos_i)
+
+        for q_bar, q_indices in bar_to_notes.items():
+            if q_bar < 0 or q_bar >= n_b or q_bar >= prior_np.shape[1]:
+                continue
+            p_bar = int(prior_np[b, q_bar])
+            sim_val = float(sim_np[b, q_bar])
+            if p_bar < 0 or p_bar >= q_bar or sim_val <= 0.0:
+                continue
+            prior_notes = bar_to_notes.get(p_bar)
+            if not prior_notes:
+                continue
+
+            g_id = len(group_sims)
+            group_sims.append(sim_val)
+            k_arr = np.asarray(prior_notes[:max_c], dtype=np.int64)
+            for start in range(0, len(q_indices), max_c):
+                chunks_q.append(np.asarray(q_indices[start : start + max_c], dtype=np.int64))
+                chunks_k.append(k_arr)
+                chunk_group_ids.append(g_id)
+
+    if not chunks_q:
+        return {
+            "ssm_q_idx": torch.zeros((0, 1), dtype=torch.long),
+            "ssm_k_idx": torch.zeros((0, 1), dtype=torch.long),
+            "ssm_q_mask": torch.zeros((0, 1), dtype=torch.bool),
+            "ssm_k_mask": torch.zeros((0, 1), dtype=torch.bool),
+            "ssm_group_sim": torch.zeros((0,), dtype=torch.float32),
+            "ssm_chunk_group_id": torch.zeros((0,), dtype=torch.long),
+        }
+
+    n_chunks = len(chunks_q)
+    q_max = max(arr.size for arr in chunks_q)
+    k_max = max(arr.size for arr in chunks_k)
+
+    q_idx_np = np.zeros((n_chunks, q_max), dtype=np.int64)
+    k_idx_np = np.zeros((n_chunks, k_max), dtype=np.int64)
+    q_mask_np = np.zeros((n_chunks, q_max), dtype=bool)
+    k_mask_np = np.zeros((n_chunks, k_max), dtype=bool)
+    for c_i in range(n_chunks):
+        qa = chunks_q[c_i]
+        ka = chunks_k[c_i]
+        q_idx_np[c_i, : qa.size] = qa
+        q_mask_np[c_i, : qa.size] = True
+        k_idx_np[c_i, : ka.size] = ka
+        k_mask_np[c_i, : ka.size] = True
+
+    return {
+        "ssm_q_idx": torch.from_numpy(q_idx_np),
+        "ssm_k_idx": torch.from_numpy(k_idx_np),
+        "ssm_q_mask": torch.from_numpy(q_mask_np),
+        "ssm_k_mask": torch.from_numpy(k_mask_np),
+        "ssm_group_sim": torch.tensor(group_sims, dtype=torch.float32),
+        "ssm_chunk_group_id": torch.tensor(chunk_group_ids, dtype=torch.long),
+    }
 
 
 def _interp_1d_table(table: Tensor, x: Tensor, x_max: float) -> Tensor:
@@ -810,89 +935,60 @@ class BarGroupedSSMRecall(nn.Module):
         ssm_n_bars: Tensor,
         *,
         ssm_disabled: Tensor | None = None,
+        ssm_q_idx: Tensor | None = None,
+        ssm_k_idx: Tensor | None = None,
+        ssm_q_mask: Tensor | None = None,
+        ssm_k_mask: Tensor | None = None,
+        ssm_group_sim: Tensor | None = None,
+        ssm_chunk_group_id: Tensor | None = None,
     ) -> Tensor:
-        """Sub-chunked (<= 64 notes/chunk) parallel SFT bar-grouped SSM recall."""
+        """Sub-chunked (<= 64 notes/chunk) parallel SFT bar-grouped SSM recall (zero GPU->CPU syncs)."""
         bsz, n_steps, _ = h_pre.shape
         if n_steps == 0 or ssm_matched_prior_bar.shape[1] == 0:
             return h_pre
 
         device = h_pre.device
-        is_note_np = is_note_step.detach().cpu().numpy().astype(bool, copy=False)
-        bars_np = step_bars.detach().cpu().numpy().astype(np.int64, copy=False)
-        prior_np = ssm_matched_prior_bar.detach().cpu().numpy().astype(np.int64, copy=False)
-        sim_np = ssm_matched_prior_sim.detach().cpu().numpy().astype(np.float32, copy=False)
-        n_bars_np = ssm_n_bars.detach().cpu().numpy().astype(np.int64, copy=False)
-        dis_np = (
-            ssm_disabled.detach().cpu().numpy().astype(bool, copy=False)
-            if ssm_disabled is not None
-            else np.zeros(bsz, dtype=bool)
-        )
+        if (
+            ssm_q_idx is not None
+            and ssm_k_idx is not None
+            and ssm_q_mask is not None
+            and ssm_k_mask is not None
+            and ssm_group_sim is not None
+            and ssm_chunk_group_id is not None
+        ):
+            q_idx = ssm_q_idx.to(device=device, dtype=torch.long)
+            k_idx = ssm_k_idx.to(device=device, dtype=torch.long)
+            q_mask = ssm_q_mask.to(device=device, dtype=torch.bool)
+            k_mask = ssm_k_mask.to(device=device, dtype=torch.bool)
+            group_sim = ssm_group_sim.to(device=device, dtype=torch.float32)
+            chunk_group_id = ssm_chunk_group_id.to(device=device, dtype=torch.long)
+        else:
+            plan = precompute_ssm_recall_plan(
+                is_note_step,
+                step_bars,
+                ssm_matched_prior_bar,
+                ssm_matched_prior_sim,
+                ssm_n_bars,
+                ssm_disabled=ssm_disabled,
+                max_notes_per_chunk=self.max_notes_per_chunk,
+            )
+            q_idx = plan["ssm_q_idx"].to(device=device, dtype=torch.long)
+            k_idx = plan["ssm_k_idx"].to(device=device, dtype=torch.long)
+            q_mask = plan["ssm_q_mask"].to(device=device, dtype=torch.bool)
+            k_mask = plan["ssm_k_mask"].to(device=device, dtype=torch.bool)
+            group_sim = plan["ssm_group_sim"].to(device=device, dtype=torch.float32)
+            chunk_group_id = plan["ssm_chunk_group_id"].to(device=device, dtype=torch.long)
 
-        max_c = self.max_notes_per_chunk
-        do_drop = self.training and self.dropout_p > 0.0
-
-        chunks_q: list[np.ndarray] = []
-        chunks_k: list[np.ndarray] = []
-        chunks_sim: list[float] = []
-
-        for b in range(bsz):
-            n_b = int(n_bars_np[b])
-            if dis_np[b] or n_b <= 0:
-                continue
-            note_pos = np.flatnonzero(is_note_np[b])
-            if note_pos.size == 0:
-                continue
-            note_bars = bars_np[b, note_pos]
-            base_off = b * n_steps
-
-            # Group note step indices by bar (strictly excluding <SKIP_BREAK>/<EOS>/<PAD>)
-            bar_to_notes: dict[int, list[int]] = {}
-            for pos_i, bar_i in zip(note_pos.tolist(), note_bars.tolist()):
-                bar_to_notes.setdefault(bar_i, []).append(base_off + pos_i)
-
-            for q_bar, q_indices in bar_to_notes.items():
-                if q_bar < 0 or q_bar >= n_b or q_bar >= prior_np.shape[1]:
-                    continue
-                p_bar = int(prior_np[b, q_bar])
-                sim_val = float(sim_np[b, q_bar])
-                if p_bar < 0 or p_bar >= q_bar or sim_val <= 0.0:
-                    continue
-                prior_notes = bar_to_notes.get(p_bar)
-                if not prior_notes:
-                    continue
-                if do_drop and float(torch.rand((), device="cpu").item()) < self.dropout_p:
-                    continue
-
-                k_arr = np.asarray(prior_notes[:max_c], dtype=np.int64)
-                for start in range(0, len(q_indices), max_c):
-                    chunks_q.append(np.asarray(q_indices[start : start + max_c], dtype=np.int64))
-                    chunks_k.append(k_arr)
-                    chunks_sim.append(sim_val)
-
-        if not chunks_q:
+        if q_idx.shape[0] == 0:
             return h_pre
 
-        n_chunks = len(chunks_q)
-        q_max = max(arr.size for arr in chunks_q)
-        k_max = max(arr.size for arr in chunks_k)
-
-        q_idx_np = np.zeros((n_chunks, q_max), dtype=np.int64)
-        k_idx_np = np.zeros((n_chunks, k_max), dtype=np.int64)
-        q_mask_np = np.zeros((n_chunks, q_max), dtype=bool)
-        k_mask_np = np.zeros((n_chunks, k_max), dtype=bool)
-        for c_i in range(n_chunks):
-            qa = chunks_q[c_i]
-            ka = chunks_k[c_i]
-            q_idx_np[c_i, : qa.size] = qa
-            q_mask_np[c_i, : qa.size] = True
-            k_idx_np[c_i, : ka.size] = ka
-            k_mask_np[c_i, : ka.size] = True
-
-        q_idx = torch.from_numpy(q_idx_np).to(device=device)
-        k_idx = torch.from_numpy(k_idx_np).to(device=device)
-        q_mask = torch.from_numpy(q_mask_np).to(device=device)
-        k_mask = torch.from_numpy(k_mask_np).to(device=device)
-        sim_w = torch.tensor(chunks_sim, dtype=h_pre.dtype, device=device).view(n_chunks, 1, 1)
+        # Per-query-bar SFT dropout purely on device (zero .item() / zero Dynamo graph breaks!)
+        if self.training and self.dropout_p > 0.0:
+            keep_group = torch.rand(group_sim.shape, device=device, dtype=torch.float32) >= self.dropout_p
+            eff_group_sim = torch.where(keep_group, group_sim, torch.zeros_like(group_sim))
+        else:
+            eff_group_sim = group_sim
+        sim_w = eff_group_sim[chunk_group_id].to(dtype=h_pre.dtype).view(-1, 1, 1)
 
         q_norm_flat = self.q_norm(h_pre).reshape(bsz * n_steps, self.d_model)
         kv_src_flat = self.build_kv_source(emit_emb, step_beat_in_bar, step_meter).reshape(
@@ -905,10 +1001,10 @@ class BarGroupedSSMRecall(nn.Module):
         attn_out = self.attn(q_packed, kv_packed, kv_valid_mask=k_mask)  # (C, q_max, d_model)
         attn_out = (attn_out * sim_w).to(dtype=h_pre.dtype)
 
-        valid_q_flat = q_idx[q_mask]
-        valid_out_flat = attn_out[q_mask]
+        # Static-shape branchless scatter (eliminates q_idx[q_mask] boolean-index nonzero sync!)
+        masked_out = torch.where(q_mask.unsqueeze(-1), attn_out, torch.zeros_like(attn_out))
         delta_flat = torch.zeros(bsz * n_steps, self.d_model, dtype=h_pre.dtype, device=device)
-        delta_flat.index_add_(0, valid_q_flat, valid_out_flat)
+        delta_flat = delta_flat.index_add(0, q_idx.reshape(-1), masked_out.reshape(-1, self.d_model))
         return h_pre + delta_flat.view(bsz, n_steps, self.d_model)
 
 
@@ -972,18 +1068,24 @@ class LiquidDecoderBlock(nn.Module):
         ssm_n_bars: Tensor,
         *,
         ssm_disabled: Tensor | None = None,
+        bar_boundary: Tensor | None = None,
+        v_nov_crossed: Tensor | None = None,
     ) -> Tensor:
         """Compute Layer-3 novelty reset rate ``bar_boundary * softplus(w_nov * v_nov_crossed + b_nov)``."""
         if self.d_z <= 0 or self.w_nov is None or self.b_nov is None:
             raise ValueError("compute_r_nov requires a Layer-3 block with d_z > 0")
-        bar_boundary, v_crossed = compute_crossed_bar_novelty(
-            step_bars, ssm_novelty, ssm_n_bars, ssm_disabled=ssm_disabled
-        )
+        if bar_boundary is not None and v_nov_crossed is not None:
+            bb = bar_boundary.to(device=self.w_nov.device, dtype=torch.float32)
+            v_crossed = v_nov_crossed.to(device=self.w_nov.device, dtype=torch.float32)
+        else:
+            bb, v_crossed = compute_crossed_bar_novelty(
+                step_bars, ssm_novelty, ssm_n_bars, ssm_disabled=ssm_disabled
+            )
         rate_raw = F.softplus(
             v_crossed.unsqueeze(-1) * self.w_nov.to(dtype=torch.float32)
             + self.b_nov.to(dtype=torch.float32)
         )
-        return bar_boundary.unsqueeze(-1) * rate_raw
+        return bb.unsqueeze(-1) * rate_raw
 
     def compute_r_nov_step(self, bar_boundary: float, v_nov_crossed: float, bsz: int, device: torch.device) -> Tensor:
         """Compute single-step ``(B, d_z)`` fp32 novelty rate for inference."""
@@ -1171,6 +1273,10 @@ class LiquidDecoder(nn.Module):
 
         self.w_emit = nn.Linear(EMIT_EMB_DIM, self.d_model, bias=True)
         self.readout_norm = RMSNorm(self.d_model, eps=eps)
+
+        # Optional targeted torch.compile callables (never alter state_dict keys or inference path!)
+        self._compiled_pre_pointer_fn: Any = None
+        self._compiled_score_pointer_chunk_fn: Any = None
 
     # -----------------------------------------------------------------------
     # Shared Prefix / Projection / Embedding Helpers
@@ -1379,6 +1485,72 @@ class LiquidDecoder(nn.Module):
         s_skip = torch.where(has_any, s_skip, torch.full_like(s_skip, mask_val))
         return torch.cat([scores, s_skip, s_eos], dim=-1)
 
+    def _score_pointer_chunk(
+        self,
+        q_chunk: Tensor,
+        enc_k_d: Tensor,
+        t_64: Tensor,
+        b_64: Tensor,
+        len_col: Tensor,
+        batch_idx: Tensor,
+        k_skip: Tensor,
+        k_eos: Tensor,
+        t_cur_c: Tensor,
+        b_cur_c: Tensor,
+        st_c: Tensor,
+        tk_c: Tensor,
+        valid_c: Tensor,
+        k_min_b: Tensor,
+        offsets: Tensor,
+        mask_val: float,
+    ) -> Tensor:
+        """Pure-tensor per-chunk pointer NLL kernel (dynamic-shape compilable with 0 graph breaks)."""
+        out_dtype = q_chunk.dtype
+        s_skip = (q_chunk * k_skip).sum(dim=-1, keepdim=True) * self._ptr_scale  # (B, Q, 1)
+        s_eos = (q_chunk * k_eos).sum(dim=-1, keepdim=True) * self._ptr_scale  # (B, Q, 1)
+
+        n_int = t_64.shape[1] - 1
+        s_max = offsets.shape[0]
+
+        k_unclamped = k_min_b.unsqueeze(1) + offsets.unsqueeze(0)  # (B, S_max)
+        k_clamped = k_unclamped.clamp(0, n_int - 1)
+
+        # Gather per-item Encoder keys & timestamps: (B, S_max, d_ptr) & (B, 1, S_max)
+        k_span = enc_k_d[batch_idx, k_clamped]  # (B, S_max, d_ptr)
+        t_left = t_64[batch_idx, k_clamped].unsqueeze(1)  # (B, 1, S_max)
+        t_right = t_64[batch_idx, k_clamped + 1].unsqueeze(1)  # (B, 1, S_max)
+        b_left = b_64[batch_idx, k_clamped].unsqueeze(1)  # (B, 1, S_max)
+
+        dot = torch.bmm(q_chunk, k_span.transpose(1, 2)) * self._ptr_scale  # (B, Q, S_max)
+        dt_ms = (t_left - t_cur_c).clamp_min(0.0).to(dtype=torch.float32)
+        db = (b_left - b_cur_c).clamp_min(0.0).to(dtype=torch.float32)
+        bias_t = _interp_1d_table(self.bias_t_table, torch.log1p(dt_ms), PTR_BIAS_T_MAX).to(dtype=out_dtype)
+        bias_b = _interp_1d_table(self.bias_b_table, db, PTR_BIAS_B_MAX).to(dtype=out_dtype)
+        scores = dot + bias_t + bias_b
+
+        valid_k = (k_unclamped < (len_col.unsqueeze(1) - 1)).unsqueeze(1) & (t_right > t_left)
+        in_window = (
+            valid_k
+            & (t_right > (t_cur_c + self.eps_min_ms))
+            & (t_left <= (t_cur_c + self.w_look_ms))
+        )
+        scores = scores.masked_fill(~in_window, mask_val)
+
+        has_any = in_window.any(dim=-1, keepdim=True)
+        s_skip_m = torch.where(has_any, s_skip, torch.full_like(s_skip, mask_val))
+        logits_c = torch.cat([scores, s_skip_m, s_eos], dim=-1)  # (B, Q, S_max + 2)
+
+        note_local = (tk_c - k_min_b.unsqueeze(1)).clamp(0, s_max - 1)
+        local_tgt = torch.where(
+            st_c == STEP_NOTE,
+            note_local,
+            torch.where(st_c == STEP_SKIP, s_max, s_max + 1),
+        ).to(dtype=torch.long)
+
+        log_p = F.log_softmax(logits_c.float(), dim=-1)
+        nll_c = -log_p.gather(-1, local_tgt.unsqueeze(-1)).squeeze(-1)
+        return torch.where(valid_c, nll_c, torch.zeros_like(nll_c))
+
     def _compute_chunked_pointer_nll(
         self,
         h_prev: Tensor,
@@ -1430,6 +1602,20 @@ class LiquidDecoder(nn.Module):
         k_eos = self.ptr_k_eos.to(device=device, dtype=out_dtype)
 
         batch_idx = torch.arange(bsz, device=device, dtype=torch.long).unsqueeze(1)  # (B, 1)
+        chunk_k_min_dev = chunk_k_min_cpu.to(
+            device=device, dtype=torch.long, non_blocking=(device.type == "cuda")
+        )
+        max_s_chunk = max(1, max(int(s) for s in chunk_s_max_seq)) if chunk_s_max_seq else 1
+        use_compiled_chunk = self.training and self._compiled_score_pointer_chunk_fn is not None
+        offsets_full = (
+            None
+            if use_compiled_chunk
+            else torch.arange(max_s_chunk, device=device, dtype=torch.long)
+        )
+        score_chunk_fn = (
+            self._compiled_score_pointer_chunk_fn if use_compiled_chunk else self._score_pointer_chunk
+        )
+
         q_sz = max(1, self.q_chunk_size)
         nll_chunks: list[Tensor] = []
 
@@ -1442,56 +1628,49 @@ class LiquidDecoder(nn.Module):
             tk_c = target_k[:, q0:q1]  # (B, Q)
             valid_c = is_valid[:, q0:q1]  # (B, Q)
 
-            s_skip = (q_chunk * k_skip).sum(dim=-1, keepdim=True) * self._ptr_scale  # (B, Q, 1)
-            s_eos = (q_chunk * k_eos).sum(dim=-1, keepdim=True) * self._ptr_scale  # (B, Q, 1)
-
-            s_max = int(chunk_s_max_seq[c_idx])
-            k_min_b = chunk_k_min_cpu[c_idx].to(device=device, dtype=torch.long)  # (B,)
-
             if n_int == 0:
+                s_skip = (q_chunk * k_skip).sum(dim=-1, keepdim=True) * self._ptr_scale
+                s_eos = (q_chunk * k_eos).sum(dim=-1, keepdim=True) * self._ptr_scale
                 s_skip_m = torch.full_like(s_skip, mask_val)
                 logits_c = torch.cat([s_skip_m, s_eos], dim=-1)  # (B, Q, 2)
                 local_tgt = torch.where(st_c == STEP_SKIP, 0, 1).to(dtype=torch.long)
+                log_p = F.log_softmax(logits_c.float(), dim=-1)
+                nll_c = -log_p.gather(-1, local_tgt.unsqueeze(-1)).squeeze(-1)
+                nll_c = torch.where(valid_c, nll_c, torch.zeros_like(nll_c))
             else:
-                offsets = torch.arange(s_max, device=device, dtype=torch.long).unsqueeze(0)  # (1, S_max)
-                k_unclamped = k_min_b.unsqueeze(1) + offsets  # (B, S_max)
-                k_clamped = k_unclamped.clamp(0, n_int - 1)
-
-                # Gather per-item Encoder keys & timestamps: (B, S_max, d_ptr) & (B, 1, S_max)
-                k_span = enc_k_d[batch_idx, k_clamped]  # (B, S_max, d_ptr)
-                t_left = t_64[batch_idx, k_clamped].unsqueeze(1)  # (B, 1, S_max)
-                t_right = t_64[batch_idx, k_clamped + 1].unsqueeze(1)  # (B, 1, S_max)
-                b_left = b_64[batch_idx, k_clamped].unsqueeze(1)  # (B, 1, S_max)
-
-                dot = torch.bmm(q_chunk, k_span.transpose(1, 2)) * self._ptr_scale  # (B, Q, S_max)
-                dt_ms = (t_left - t_cur_c).clamp_min(0.0).to(dtype=torch.float32)
-                db = (b_left - b_cur_c).clamp_min(0.0).to(dtype=torch.float32)
-                bias_t = _interp_1d_table(self.bias_t_table, torch.log1p(dt_ms), PTR_BIAS_T_MAX).to(dtype=out_dtype)
-                bias_b = _interp_1d_table(self.bias_b_table, db, PTR_BIAS_B_MAX).to(dtype=out_dtype)
-                scores = dot + bias_t + bias_b
-
-                valid_k = (k_unclamped < (len_col.unsqueeze(1) - 1)).unsqueeze(1) & (t_right > t_left)
-                in_window = (
-                    valid_k
-                    & (t_right > (t_cur_c + self.eps_min_ms))
-                    & (t_left <= (t_cur_c + self.w_look_ms))
+                s_max = int(chunk_s_max_seq[c_idx])
+                k_min_b = chunk_k_min_dev[c_idx]
+                if use_compiled_chunk:
+                    # Fresh 1D arange (no _base view!) + contiguous chunk tensors (storage_offset==0)
+                    offsets = torch.arange(s_max, device=device, dtype=torch.long)
+                    q_chunk = q_chunk.contiguous()
+                    t_cur_c = t_cur_c.contiguous()
+                    b_cur_c = b_cur_c.contiguous()
+                    st_c = st_c.contiguous()
+                    tk_c = tk_c.contiguous()
+                    valid_c = valid_c.contiguous()
+                    k_min_b = k_min_b.clone()
+                else:
+                    assert offsets_full is not None
+                    offsets = offsets_full[:s_max]
+                nll_c = score_chunk_fn(
+                    q_chunk,
+                    enc_k_d,
+                    t_64,
+                    b_64,
+                    len_col,
+                    batch_idx,
+                    k_skip,
+                    k_eos,
+                    t_cur_c,
+                    b_cur_c,
+                    st_c,
+                    tk_c,
+                    valid_c,
+                    k_min_b,
+                    offsets,
+                    mask_val,
                 )
-                scores = scores.masked_fill(~in_window, mask_val)
-
-                has_any = in_window.any(dim=-1, keepdim=True)
-                s_skip_m = torch.where(has_any, s_skip, torch.full_like(s_skip, mask_val))
-                logits_c = torch.cat([scores, s_skip_m, s_eos], dim=-1)  # (B, Q, S_max + 2)
-
-                note_local = (tk_c - k_min_b.unsqueeze(1)).clamp(0, s_max - 1)
-                local_tgt = torch.where(
-                    st_c == STEP_NOTE,
-                    note_local,
-                    torch.where(st_c == STEP_SKIP, s_max, s_max + 1),
-                ).to(dtype=torch.long)
-
-            log_p = F.log_softmax(logits_c.float(), dim=-1)
-            nll_c = -log_p.gather(-1, local_tgt.unsqueeze(-1)).squeeze(-1)
-            nll_c = torch.where(valid_c, nll_c, torch.zeros_like(nll_c))
             nll_chunks.append(nll_c)
 
         return torch.cat(nll_chunks, dim=1)
@@ -1597,10 +1776,19 @@ class LiquidDecoder(nn.Module):
         ssm_disabled = batch.get("ssm_disabled")
         if ssm_disabled is not None:
             ssm_disabled = ssm_disabled.to(device=device, dtype=torch.bool)
+        bar_boundary_pre = batch.get("bar_boundary")
+        v_nov_crossed_pre = batch.get("v_nov_crossed")
 
         for layer_idx, blk in enumerate(self.layers):
             extra_rate = (
-                blk.compute_r_nov(step_bars, ssm_novelty, ssm_n_bars, ssm_disabled=ssm_disabled)
+                blk.compute_r_nov(
+                    step_bars,
+                    ssm_novelty,
+                    ssm_n_bars,
+                    ssm_disabled=ssm_disabled,
+                    bar_boundary=bar_boundary_pre,
+                    v_nov_crossed=v_nov_crossed_pre,
+                )
                 if (layer_idx == self.n_layers - 1 and blk.d_z > 0)
                 else None
             )
@@ -1634,6 +1822,12 @@ class LiquidDecoder(nn.Module):
             ssm_matched_prior_sim,
             ssm_n_bars,
             ssm_disabled=ssm_disabled,
+            ssm_q_idx=batch.get("ssm_q_idx"),
+            ssm_k_idx=batch.get("ssm_k_idx"),
+            ssm_q_mask=batch.get("ssm_q_mask"),
+            ssm_k_mask=batch.get("ssm_k_mask"),
+            ssm_group_sim=batch.get("ssm_group_sim"),
+            ssm_chunk_group_id=batch.get("ssm_chunk_group_id"),
         )
 
         h_post = self.fold_readout(h_pre, emit_emb_cur)
@@ -1688,8 +1882,12 @@ class LiquidDecoder(nn.Module):
         logits_volume = hs_out[..., 8:]
         return logits_chord_raw, logits_sustain_gate, dur_beats_pred, logits_hitsound, logits_volume
 
-    def forward(self, encoder_out: Tensor, batch: dict[str, Tensor]) -> dict[str, Tensor]:
-        """Run full parallel SFT forward pass returning chunked ``pointer_nll`` + all head outputs."""
+    def _forward_pre_pointer(
+        self,
+        encoder_out: Tensor,
+        batch: dict[str, Tensor],
+    ) -> dict[str, Tensor]:
+        """Pure-tensor Phase-B + heads + legality + key-proj + MLP_alpha core (0 graph breaks)."""
         device = encoder_out.device
         bsz, seq_l, _ = encoder_out.shape
 
@@ -1713,33 +1911,11 @@ class LiquidDecoder(nn.Module):
         )
         logits_chord = apply_legality_mask(logits_chord_raw, legal_chord_mask)
 
-        # Phase A: Chunked 1D-additive-bias pointer NLL + Bijective MLP_alpha
         times_ms = batch["times_ms"].to(device=device, dtype=torch.float64)
-        beats = batch["beats"].to(device=device)
-        enc_lengths = (
-            batch["enc_lengths"].to(device=device, dtype=torch.long)
-            if "enc_lengths" in batch
-            else torch.full((bsz,), seq_l, dtype=torch.long, device=device)
-        )
         t_before_ms = batch["t_before_ms"].to(device=device, dtype=torch.float64)
-        b_before = batch["b_before"].to(device=device, dtype=torch.float64)
-        step_type = batch["step_type"].to(device=device, dtype=torch.long)
         target_k = batch["target_k"].to(device=device, dtype=torch.long)
 
         enc_k = self.project_encoder_keys(encoder_out)
-        pointer_nll = self._compute_chunked_pointer_nll(
-            h_prev,
-            enc_k,
-            times_ms,
-            beats,
-            enc_lengths,
-            t_before_ms,
-            b_before,
-            step_type,
-            target_k,
-            ptr_chunk_k_min=batch.get("ptr_chunk_k_min"),
-            ptr_chunk_s_max=batch.get("ptr_chunk_s_max"),  # type: ignore[arg-type]
-        )
 
         # Bijective MLP_alpha across all steps (masked to is_note_step in L_time!)
         max_k0 = max(0, seq_l - 2)
@@ -1756,7 +1932,8 @@ class LiquidDecoder(nn.Module):
         )
 
         return {
-            "pointer_nll": pointer_nll,
+            "h_prev": h_prev,
+            "enc_k": enc_k,
             "alpha_pred": alpha_pred,
             "t_hat_ms": t_hat_ms,
             "t_lo_ms": t_lo_ms,
@@ -1770,6 +1947,62 @@ class LiquidDecoder(nn.Module):
             "remaining_ln_hold_b": remaining_ln_hold_b,
             "lane_hold_end_b_prev": lane_hold_end_b_prev,
             "legal_chord_mask": legal_chord_mask,
+        }
+
+    def forward(self, encoder_out: Tensor, batch: dict[str, Tensor]) -> dict[str, Tensor]:
+        """Run full parallel SFT forward pass returning chunked ``pointer_nll`` + all head outputs."""
+        device = encoder_out.device
+        bsz, seq_l, _ = encoder_out.shape
+
+        pre_fn = (
+            self._compiled_pre_pointer_fn
+            if (self.training and self._compiled_pre_pointer_fn is not None)
+            else self._forward_pre_pointer
+        )
+        core = pre_fn(encoder_out, batch)
+
+        # Phase A: Chunked 1D-additive-bias pointer NLL (dynamic chunk loop outside Dynamo!)
+        times_ms = batch["times_ms"].to(device=device, dtype=torch.float64)
+        beats = batch["beats"].to(device=device)
+        enc_lengths = (
+            batch["enc_lengths"].to(device=device, dtype=torch.long)
+            if "enc_lengths" in batch
+            else torch.full((bsz,), seq_l, dtype=torch.long, device=device)
+        )
+        t_before_ms = batch["t_before_ms"].to(device=device, dtype=torch.float64)
+        b_before = batch["b_before"].to(device=device, dtype=torch.float64)
+        step_type = batch["step_type"].to(device=device, dtype=torch.long)
+        target_k = batch["target_k"].to(device=device, dtype=torch.long)
+
+        pointer_nll = self._compute_chunked_pointer_nll(
+            core["h_prev"],
+            core["enc_k"],
+            times_ms,
+            beats,
+            enc_lengths,
+            t_before_ms,
+            b_before,
+            step_type,
+            target_k,
+            ptr_chunk_k_min=batch.get("ptr_chunk_k_min"),
+            ptr_chunk_s_max=batch.get("ptr_chunk_s_max"),  # type: ignore[arg-type]
+        )
+
+        return {
+            "pointer_nll": pointer_nll,
+            "alpha_pred": core["alpha_pred"],
+            "t_hat_ms": core["t_hat_ms"],
+            "t_lo_ms": core["t_lo_ms"],
+            "logits_chord": core["logits_chord"],
+            "logits_sustain_gate": core["logits_sustain_gate"],
+            "dur_beats_pred": core["dur_beats_pred"],
+            "logits_hitsound": core["logits_hitsound"],
+            "logits_volume": core["logits_volume"],
+            "is_valid_step": core["is_valid_step"],
+            "is_note_step": core["is_note_step"],
+            "remaining_ln_hold_b": core["remaining_ln_hold_b"],
+            "lane_hold_end_b_prev": core["lane_hold_end_b_prev"],
+            "legal_chord_mask": core["legal_chord_mask"],
         }
 
 
@@ -1819,5 +2052,6 @@ __all__ = [
     "enforce_deco_ln_inference_constraints",
     "lanes_to_chord_class",
     "precompute_pointer_chunk_spans",
+    "precompute_ssm_recall_plan",
     "sanitize_deco_ln_targets",
 ]

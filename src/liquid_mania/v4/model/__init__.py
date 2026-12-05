@@ -80,6 +80,7 @@ from liquid_mania.v4.model.liquid_decoder import (
     enforce_deco_ln_inference_constraints,
     lanes_to_chord_class,
     precompute_pointer_chunk_spans,
+    precompute_ssm_recall_plan,
     sanitize_deco_ln_targets,
 )
 from liquid_mania.v4.model.liquid_v4_net import (
@@ -192,6 +193,7 @@ __all__ = [
     "lanes_to_chord_class",
     "parallel_linear_scan",
     "precompute_pointer_chunk_spans",
+    "precompute_ssm_recall_plan",
     "rms_norm_fallback",
     "sanitize_deco_ln_targets",
 ]

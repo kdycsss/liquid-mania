@@ -26,6 +26,7 @@ training:
   seed: 42
   total_steps: 4000
   warmup_steps: 200
+  log_every: 50
   val_every: 500
   early_stopping_patience: 0     # Explicitly disabled so every ablation completes equal-step 4,000!
   lr: 3.0e-4
