@@ -338,6 +338,7 @@ def run_real_chart_validation_gate(
         mechanical_loop_p99_bars=mech_loop_p99,
         dan_median_sunny_sr=dan_median_sr,
         layer_a_quantiles=layer_a_quantiles,
+        train_ref_lag_ms=train_ref_lag_ms,
     )
     out_cal_path = Path(out_calibration)
     calibration.to_json(out_cal_path)

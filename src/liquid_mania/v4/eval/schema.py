@@ -124,6 +124,7 @@ class CalibrationConfig:
     mechanical_loop_p99_bars: int
     dan_median_sunny_sr: dict[str, float]
     layer_a_quantiles: dict[str, dict[str, float]]
+    train_ref_lag_ms: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -136,6 +137,7 @@ class CalibrationConfig:
                 str(k): {str(qk): float(qv) for qk, qv in qmap.items()}
                 for k, qmap in self.layer_a_quantiles.items()
             },
+            "train_ref_lag_ms": float(self.train_ref_lag_ms),
         }
 
     def to_json(self, path: Path) -> None:
@@ -173,6 +175,7 @@ class CalibrationConfig:
                 str(k): {str(qk): float(qv) for qk, qv in qmap.items()}
                 for k, qmap in raw["layer_a_quantiles"].items()
             },
+            train_ref_lag_ms=float(raw.get("train_ref_lag_ms", 0.0)),
         )
 
 
