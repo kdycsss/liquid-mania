@@ -17,7 +17,7 @@ model:
   w_stride_sec: 2.5
   m_max: 24000
   m_max_a3: 42000
-  theta_trig: 0.25
+  theta_trig: 0.15               # Calibrated on 30 synced val songs (A1 p50=12,389 events/3-min)
   theta_pitch: 0.35
   d_z: 64
   sustain_pos_weight: 4.0

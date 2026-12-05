@@ -80,11 +80,11 @@ def _blelloch_scan_forward(
     if h_init is not None:
         u0 = a[:, :1] * h_init.unsqueeze(1) + u[:, :1]
         if seq_len == 1:
-            return u0
+            return u0.contiguous()
         u_eff = torch.cat([u0, u[:, 1:]], dim=1)
     else:
         if seq_len == 1:
-            return u.clone()
+            return u.contiguous().clone()
         u_eff = u
 
     n_levels, pad_len = _pow2_bucket_levels(seq_len)
@@ -115,7 +115,7 @@ def _blelloch_scan_forward(
             even_out = torch.cat([u_lvl[:, :1], even_tail], dim=1)
         res_u = torch.stack([even_out, res_u], dim=2).reshape(bsz, lvl_len, d_state)
 
-    return res_u[:, :seq_len, :]
+    return res_u[:, :seq_len, :].contiguous()
 
 
 class _ParallelLinearScanFn(torch.autograd.Function):
@@ -246,26 +246,62 @@ if _USE_CUSTOM_OP_SCAN:
         h_init: Tensor | None = None,
     ) -> Tensor:
         work_dtype = torch.float64 if a.dtype == torch.float64 else torch.float32
-        return torch.empty_like(u, dtype=work_dtype)
+        return torch.empty(u.shape, dtype=work_dtype, device=u.device)
 
     def _parallel_linear_scan_setup_context(ctx: Any, inputs: tuple[Any, ...], output: Tensor) -> None:
         a, u, h_init = inputs
-        work_dtype = torch.float64 if a.dtype == torch.float64 else torch.float32
-        a_w = a.to(dtype=work_dtype)
-        h0_w = None if h_init is None else h_init.to(dtype=work_dtype)
         ctx.a_dtype = a.dtype
         ctx.u_dtype = u.dtype
         ctx.h0_dtype = None if h_init is None else h_init.dtype
-        ctx.has_init = h0_w is not None
-        if h0_w is not None:
-            ctx.save_for_backward(a_w, output, h0_w)
+        ctx.has_init = h_init is not None
+        if h_init is not None:
+            ctx.save_for_backward(a, output, h_init)
         else:
-            ctx.save_for_backward(a_w, output)
+            ctx.save_for_backward(a, output)
 
     def _parallel_linear_scan_backward(
         ctx: Any, grad_h: Tensor
     ) -> tuple[Tensor | None, Tensor | None, Tensor | None]:
-        return _ParallelLinearScanFn.backward(ctx, grad_h)
+        if ctx.has_init:
+            a_raw, h_w, h0_raw = ctx.saved_tensors
+        else:
+            a_raw, h_w = ctx.saved_tensors
+            h0_raw = None
+        work_dtype = h_w.dtype
+        a_w = a_raw.to(dtype=work_dtype)
+        h0_w = None if h0_raw is None else h0_raw.to(dtype=work_dtype)
+        g_w = grad_h.to(dtype=work_dtype)
+        seq_len = a_w.shape[1]
+        if seq_len == 0:
+            grad_a = torch.empty(a_w.shape, dtype=ctx.a_dtype, device=a_w.device) if ctx.needs_input_grad[0] else None
+            grad_u = torch.empty(g_w.shape, dtype=ctx.u_dtype, device=g_w.device) if ctx.needs_input_grad[1] else None
+            grad_h0 = (
+                torch.zeros_like(h0_w, dtype=ctx.h0_dtype)
+                if (h0_w is not None and ctx.needs_input_grad[2])
+                else None
+            )
+            return grad_a, grad_u, grad_h0
+        if seq_len == 1:
+            delta = g_w
+        else:
+            zeros_last = torch.zeros_like(a_w[:, :1])
+            a_next = torch.cat([a_w[:, 1:], zeros_last], dim=1)
+            a_rev = torch.flip(a_next, dims=[1])
+            g_rev = torch.flip(g_w, dims=[1])
+            delta_rev = _parallel_linear_scan_op(a_rev, g_rev, None)
+            delta = torch.flip(delta_rev, dims=[1])
+        grad_a: Tensor | None = None
+        grad_u: Tensor | None = None
+        grad_h0: Tensor | None = None
+        if ctx.needs_input_grad[0]:
+            h_prev0 = torch.zeros_like(h_w[:, :1]) if h0_w is None else h0_w.unsqueeze(1)
+            h_prev = h_prev0 if seq_len == 1 else torch.cat([h_prev0, h_w[:, :-1]], dim=1)
+            grad_a = (delta * h_prev).to(dtype=ctx.a_dtype)
+        if ctx.needs_input_grad[1]:
+            grad_u = delta.to(dtype=ctx.u_dtype)
+        if h0_w is not None and ctx.needs_input_grad[2]:
+            grad_h0 = (delta[:, 0] * a_w[:, 0]).to(dtype=ctx.h0_dtype)
+        return grad_a, grad_u, grad_h0
 
     _parallel_linear_scan_op.register_autograd(
         _parallel_linear_scan_backward,

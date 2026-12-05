@@ -99,8 +99,8 @@ STAGE1_CACHE_VERSION: str = "v4.0"
 #   1x: [+17, +41] ms (osu! stable BASS 1x LAME frame delay ~+26.1 ms)
 #   2x: [+42, +58] ms (2nd-pass rate-changed 1.05x-1.4x MP3s)
 LAME_MODE_WINDOWS: tuple[tuple[str, float, float], ...] = (
-    ("0x", -9.0, 15.0),
-    ("1x", 17.0, 41.0),
+    ("0x", -9.0, 16.0),
+    ("1x", 16.0, 41.0),
     ("2x", 42.0, 58.0),
 )
 _LOCKED_0X_EXTS: frozenset[str] = frozenset({".ogg", ".wav"})
