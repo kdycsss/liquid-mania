@@ -19,5 +19,5 @@ This file tracks all major tracks for the project. Each track has its own detail
 
 ---
 
-- [ ] **Track: Wave 3 — Continuous-Time LNN Model (`liquid-v4-model`: Cochlear Async Frontend, Parallel fp32 ContinuousLiquidScan Encoder, 2-Phase Causal Liquid Decoder, 3-Loss SFT & Phase-1 Ablations)**
+- [~] **Track: Wave 3 — Continuous-Time LNN Model (`liquid-v4-model`: Cochlear Async Frontend, Parallel fp32 ContinuousLiquidScan Encoder, 2-Phase Causal Liquid Decoder, 3-Loss SFT & Phase-1 Ablations)**
   *Link: [./tracks/liquid_v4_model_20261205/index.md](./tracks/liquid_v4_model_20261205/index.md)*
