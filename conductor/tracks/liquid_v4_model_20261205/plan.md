@@ -60,13 +60,15 @@
 
 ## Phase 5: Controlled Phase-1 Ablations & Full `v4-RC` SFT Execution on Colab G4
 
-- [ ] Task: Stage mix WebDataset to Colab G4 NVMe, tune `theta_trig`/`theta_pitch` on `val` if outside `[8k, 18k]`, and run Ablation 1 (`A1` vs `A2` vs `A3` under `D0`, `4,000` steps each)
-  - [ ] Stage `~17 GB` mix WebDataset shards + refreshed canonical + Wave-2 `ssm_cache.tar` + Wave-2 verified Critic/calibration onto local Colab G4 NVMe
-  - [ ] Execute `A1_D0`, `A2_D0`, and `A3_D0` (`ablation_phase1.yaml`, hard early stopping disabled, checkpoints every `500` steps) and evaluate equal-step (`4k`) + equal-wall-clock checkpoints via unified bridged `--eval-val-metrics --critic-ckpt --calibration-path` on the 48-song `val` subset; sync checkpoints/logs to Drive `liquid_mania/v4_runs/`
+- [~] Task: Stage mix WebDataset to Colab G4 NVMe, tune `theta_trig`/`theta_pitch` on `val` if outside `[8k, 18k]`, and run Ablation 1 (`A1` vs `A2` vs `A3` under `D0`, `4,000` steps each)
+  - [x] Stage `23.49 GB` (45/45) mix WebDataset shards + refreshed canonical + Wave-2 `ssm_cache.tar` + Wave-2 verified Critic/calibration onto local Colab G4 NVMe (`3014771`: calibrated `theta_trig=0.15, theta_pitch=0.35`, closed `+16 ms` LAME deadband, verified 12-step Blackwell smoke)
+  - [~] Execute `A1_D0`, `A2_D0`, and `A3_D0` (`ablation_phase1.yaml`, hard early stopping disabled, checkpoints every `500` steps) and evaluate equal-step (`4k`) + equal-wall-clock checkpoints via unified bridged `--eval-val-metrics --critic-ckpt --calibration-path` on the 48-song `val` subset; sync checkpoints/logs to Drive `liquid_mania/v4_runs/`
   - [ ] Select winning frontend `A*` per `LayerA_timing` + bridged `S_val`/`R_craft` & `pr_corr`
 - [ ] Task: Extract 4-stem `htdemucs` for `ablation_subset_2k + val RC` and run Ablation 2 (`D0` vs `D1` on winning `A*`)
   - [ ] Run existing `pack_webdataset.py --mode demucs --audio-mode webdataset --subset ablation_subset_2k.parquet --include-val-rc` on Colab G4 (syncing subset Demucs shards to Drive)
   - [ ] Execute `<A*>_D1` (`4,000` steps) and compare bridged `S_val` against `<A*>_D0`; write `E:\liquid_mania_v4\reports\ablation_phase1_report.json`; adopt `D1` for full SFT ONLY if `D1 - D0 >= +0.03`
+- [ ] Task: Pre-SFT Model Capacity Audit (`19.27M` vs `~40M` scaling check)
+  - [ ] Inspect Ablation 1/2 `train_loss` vs `val_loss` curves (gap vs plateau) and high-SR (`7–9★`) `val` rollout quality (`LayerA_timing`, `R_craft`, `offset MAE`); if clear underfitting appears, align with user on scaling `train_v4_rc_ultra.yaml` (`d_model: 384 -> 512`, `enc/dec` layers -> `~40M`, verifying local RTX 4080 `< 4 GB` / `< 15 s` SLA) before starting 40k Full SFT
 - [ ] Task: Train Full `v4-RC` SFT (`40,000` steps on winning `A* + D*`) and run Final Quality Gate & Audition
   - [ ] If `D1` won Ablation 2, extract full-corpus Demucs shards on Colab G4; else proceed directly on `D0`
   - [ ] Run `train_v4_rc_ultra.yaml` (`40,000` steps, `val_every = 2,000`, periodic Drive sync to `liquid_mania/v4_runs/v4_rc_sft`, `--resume`-safe) and download best verified EMA checkpoint to `E:\liquid_mania_v4\checkpoints\v4_rc_sft_best.pt`
