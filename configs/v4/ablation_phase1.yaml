@@ -1,0 +1,73 @@
+# Liquid-Mania v4-RC Phase-1 Controlled Ablation Config (Self-Contained)
+# Ablation 1: A1_D0 vs A2_D0 vs A3_D0 (4,000 steps each; hard early stopping DISABLED!)
+# Ablation 2: <A*>_D0 vs <A*>_D1 (4,000 steps; adopt D1 only if D1 - D0 >= +0.03 on bridged S_val)
+
+model:
+  sample_rate: 48000
+  trigger_variant: "A2"          # Overridden via --variant (A1_D0 | A2_D0 | A3_D0 | A*_D1)
+  demucs_variant: "D0"
+  d_model: 384
+  enc_layers: 6
+  dec_layers: 3
+  d_ff: 1024
+  n_heads: 6
+  d_ptr: 128
+  q_chunk_size: 128
+  w_look_sec: 3.0
+  w_stride_sec: 2.5
+  m_max: 24000
+  m_max_a3: 42000
+  theta_trig: 0.25
+  theta_pitch: 0.35
+  d_z: 64
+  sustain_pos_weight: 4.0
+
+training:
+  seed: 42
+  total_steps: 4000
+  warmup_steps: 200
+  val_every: 500
+  early_stopping_patience: 0     # Explicitly disabled so every ablation completes equal-step 4,000!
+  lr: 3.0e-4
+  min_lr: 1.0e-5
+  weight_decay: 0.02
+  betas: [0.9, 0.95]
+  grad_clip: 1.0
+  eff_batch_size: 32
+  bucket_batch_size: 4
+  bucket_window_size: 64
+  max_n_budget: 18000
+  max_l_budget: 96000
+  w_time: 1.0
+  w_note: 1.0
+  w_hs: 0.3
+  ema_decay: 0.999
+  ema_warmup_steps: 500
+  amp_dtype: "bf16"
+  grad_checkpoint_encoder: true
+  torch_compile: true            # Automatically disabled on Windows and CPU
+  num_workers: 4
+  val_max_charts: 0              # 0 = evaluate full synced val split for apples-to-apples val_loss
+  eval_val_limit: 48
+  eval_cfg_scale: 1.0
+  eval_temperature: 0.85
+  eval_top_p: 0.92
+  eval_max_steps: 8000
+
+data:
+  min_sunny_sr: 3.0
+  max_sunny_sr: 9.5
+  min_note_count: 100
+  max_grouped_rows: 8000
+  core_multiplier: 2.0
+  max_cluster_mult: 2.5
+  max_oversample_cap: 3.5
+  target_zero_lag_ms: 3.0
+  min_coverage: 0.50
+  max_offgrid_ratio: 0.50
+  min_sync_contrast: 3.0
+  p_varispeed: 0.30
+  p_mirror: 0.50
+  p_grid_jitter: 0.30
+  p_octave_relabel: 0.05
+  cache_max_gb: 30

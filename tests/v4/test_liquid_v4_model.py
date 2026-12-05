@@ -2726,3 +2726,1334 @@ class TestGroup7CudaSLABenchmark:
         if ln_idx.size > 0:
             dur_b = bg.ms_to_beat(chart.note_end_ms[ln_idx]) - bg.ms_to_beat(chart.note_start_ms[ln_idx])
             assert float(np.min(dur_b)) >= 1.0 - 1e-6
+
+
+# ===========================================================================
+# Static Two-Tier DAG Isolation Gate for src/liquid_mania/v4/training/
+# ===========================================================================
+
+
+def test_static_ast_isolation_v4_training_zero_forbidden_imports() -> None:
+    train_dir = Path("src/liquid_mania/v4/training")
+    files = sorted(train_dir.glob("*.py"))
+    expected = {"__init__.py", "dataset.py", "losses.py", "trainer_sft.py"}
+    assert expected.issubset({f.name for f in files}), (
+        f"Expected {sorted(expected)} in {train_dir}, got {[f.name for f in files]}"
+    )
+
+    forbidden_prefixes = (
+        "ncps",
+        "beat_this",
+        "torchaudio",
+        "liquid_mania.protocol",
+        "liquid_mania.data",
+        "liquid_mania.training",
+    )
+    forbidden_names = {"ncps", "beat_this", "torchaudio", "grpo_v3", "flex_attention"}
+
+    for fpath in files:
+        tree = ast.parse(fpath.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    for pref in forbidden_prefixes:
+                        assert not alias.name.startswith(pref), f"{fpath} imports forbidden {alias.name}"
+                    assert "grpo_v3" not in alias.name, f"{fpath} imports forbidden {alias.name}"
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                for pref in forbidden_prefixes:
+                    assert not mod.startswith(pref), f"{fpath} imports from forbidden {mod}"
+                assert "grpo_v3" not in mod, f"{fpath} imports from forbidden {mod}"
+                for alias in node.names:
+                    assert alias.name not in forbidden_names, f"{fpath} imports forbidden {alias.name} from {mod}"
+            elif isinstance(node, ast.Attribute):
+                assert node.attr != "flex_attention", f"{fpath} references forbidden flex_attention"
+
+
+# ===========================================================================
+# Test Group 8: Phase-4 Training Pipeline, Tri-Modal Alignment & Bridged Eval
+# ===========================================================================
+
+
+def _write_wav_mono_48k(path: Path, wav: np.ndarray, sr: int = SR) -> None:
+    import wave
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pcm = np.clip(np.asarray(wav, dtype=np.float32), -1.0, 1.0)
+    pcm_i16 = np.round(pcm * 32767.0).astype("<i2")
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(pcm_i16.tobytes())
+
+
+def _build_synthetic_canonical_corpus(
+    root: Path,
+    *,
+    n_train: int = 4,
+    n_val: int = 2,
+    duration_sec: float = 4.0,
+    bpm: float = 150.0,
+    include_audio_sidecar: bool = True,
+) -> dict[str, Any]:
+    """Create a minimal canonical v4 Parquet + local WAV + FeatureCache fixture strictly under root."""
+    import hashlib
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from liquid_mania.v4.dataset.build_sidecar import SUNNY_RATE_ANCHORS
+    from liquid_mania.v4.dataset.schema import (
+        ablation_subset_pa_schema,
+        charts_pa_schema,
+        events_pa_schema,
+        sidecar_pa_schema,
+        songs_pa_schema,
+        timing_points_pa_schema,
+    )
+    from liquid_mania.v4.eval._corpus_io import FeatureCache
+    from liquid_mania.v4.eval.audio_salience import PEAK_RISING_EDGE_SHIFT_MS
+    from liquid_mania.v4.timing.interface import BeatGrid, RedLine
+
+    canonical_dir = root / "canonical"
+    canonical_dir.mkdir(parents=True, exist_ok=True)
+    blobs_dir = canonical_dir / "extra_blobs"
+    blobs_dir.mkdir(parents=True, exist_ok=True)
+    sal_cache_dir = root / "salience_cache"
+    fcache = FeatureCache(sal_cache_dir)
+
+    beat_ms = 60000.0 / bpm
+    n_beats = int(duration_sec * 1000.0 / beat_ms) - 1
+    song_rows: list[dict[str, Any]] = []
+    chart_rows: list[dict[str, Any]] = []
+    sidecar_rows: list[dict[str, Any]] = []
+    audio_sc_rows: list[dict[str, Any]] = []
+    tp_rows: list[dict[str, Any]] = []
+    ev_by_split: dict[str, list[dict[str, Any]]] = {"train": [], "val": []}
+    subset_rows: list[dict[str, Any]] = []
+
+    total = n_train + n_val
+    for idx in range(total):
+        split = "train" if idx < n_train else "val"
+        cid = f"chart_{split}_{idx:02d}"
+        # Alternate .mp3 (with +26ms LAME delay on audio vs notes) and .ogg (0ms)
+        is_mp3 = (idx % 2 == 0)
+        ext = ".mp3" if is_mp3 else ".ogg"
+        true_lag_ms = 29.0 if is_mp3 else 3.0
+        click_shift_ms = true_lag_ms + PEAK_RISING_EDGE_SHIFT_MS
+
+        # Click times on every 1/2 beat (stronger on downbeats)
+        click_ts = [b * beat_ms + click_shift_ms for b in range(n_beats)]
+        click_ts_half = [(b + 0.5) * beat_ms + click_shift_ms for b in range(n_beats)]
+        wav = _synth_broadband_clicks(click_ts, duration_sec=duration_sec, sr=SR, amp=0.85)
+        wav = np.clip(
+            wav + _synth_broadband_clicks(click_ts_half, duration_sec=duration_sec, sr=SR, amp=0.45),
+            -0.98,
+            0.98,
+        ).astype(np.float32)
+
+        rel_wav = f"extra_blobs/song_{idx:02d}.wav"
+        wav_path = canonical_dir / rel_wav
+        _write_wav_mono_48k(wav_path, wav, sr=SR)
+        sha = hashlib.sha256(f"song_{idx:02d}".encode()).hexdigest()
+
+        song_rows.append(
+            {
+                "audio_sha256": sha,
+                "source_root": "extra_blobs",
+                "local_blob_relpath": rel_wav,
+                "duration_sec": float(duration_sec),
+            }
+        )
+
+        # Notes: >= 104 notes so note_count >= 100! 4 rows per beat with chords on downbeats/half-beats
+        note_rows_this: list[dict[str, Any]] = []
+        n_rows_chart = 0
+        row_lane_sets: list[tuple[float, set[int]]] = []
+        for step_q in range(n_beats * 4):
+            t_ms = float(step_q) * (beat_ms / 4.0)
+            if t_ms >= duration_sec * 1000.0 - 100.0:
+                break
+            n_rows_chart += 1
+            if step_q % 4 == 0:
+                lanes_here = [0, 1, 2]
+            elif step_q % 2 == 0:
+                lanes_here = [1, 3]
+            else:
+                lanes_here = [step_q % 4, (step_q + 2) % 4]
+            row_lane_sets.append((t_ms, set(lanes_here)))
+            is_deco_chart = (idx % 2 == 1)
+            for l_i in lanes_here:
+                make_ln = is_deco_chart and (step_q == 4 and l_i == 0)
+                end_t = t_ms + 1.5 * beat_ms if make_ln else t_ms
+                hs_val = 4 if (idx % 2 == 0 and step_q % 4 == 0) else 0
+                vol_val = 80 if (idx % 2 == 0 and step_q % 4 == 0) else 50
+                note_rows_this.append(
+                    {
+                        "chart_id": cid,
+                        "start_time_ms": t_ms,
+                        "end_time_ms": end_t,
+                        "lane": l_i,
+                        "is_ln": make_ln,
+                        "hitsound": hs_val,
+                        "normal_set": 1,
+                        "addition_set": 1,
+                        "sample_index": 0,
+                        "volume": vol_val,
+                        "filename": None,
+                    }
+                )
+
+        # Pad unused lanes on existing rows if short duration_sec yields < 104 notes
+        for r_i, (t_ms, used_lanes) in enumerate(row_lane_sets):
+            if len(note_rows_this) >= 104:
+                break
+            for cand_l in range(4):
+                if cand_l not in used_lanes:
+                    used_lanes.add(cand_l)
+                    note_rows_this.append(
+                        {
+                            "chart_id": cid,
+                            "start_time_ms": t_ms,
+                            "end_time_ms": t_ms,
+                            "lane": cand_l,
+                            "is_ln": False,
+                            "hitsound": 2 if (idx % 2 == 0 and r_i % 3 == 0) else 0,
+                            "normal_set": 1,
+                            "addition_set": 1,
+                            "sample_index": 0,
+                            "volume": 75 if (idx % 2 == 0 and r_i % 3 == 0) else 50,
+                            "filename": None,
+                        }
+                    )
+                    if len(note_rows_this) >= 104:
+                        break
+
+        ev_by_split[split].extend(note_rows_this)
+        ln_cnt = sum(1 for r in note_rows_this if r["is_ln"])
+        tier = ["dan_single", "tech_pack", "unsubmitted", "ranked", "loved", "graveyard"][idx % 6]
+        sr_base = 5.5 + 0.5 * (idx % 4)
+        sr_rates = [float(sr_base * r) for r in SUNNY_RATE_ANCHORS]
+
+        chart_rows.append(
+            {
+                "chart_id": cid,
+                "audio_sha256": sha,
+                "cluster_id": f"cl_{idx:02d}",
+                "pattern_fp": f"fp_{idx:02d}",
+                "split": split,
+                "source_tier": tier,
+                "keycount": 4,
+                "duration_sec": float(duration_sec),
+                "note_count": len(note_rows_this),
+                "grouped_rows_1ms": n_rows_chart,
+                "ln_ratio": float(ln_cnt) / float(max(1, len(note_rows_this))),
+                "overall_difficulty": 8.0,
+                "hp_drain_rate": 8.0,
+                "preview_time_ms": 0,
+                "audio_filename": f"audio_{idx:02d}{ext}",
+                "general_sample_set": "Normal",
+                "has_nontrivial_hitsounds": bool(idx % 2 == 0),
+                "title": f"Song {idx}",
+                "title_unicode": f"Song {idx}",
+                "artist": "Synth",
+                "artist_unicode": "Synth",
+                "creator": "Mapper",
+                "version": f"Diff {idx}",
+                "beatmap_id": 1000 + idx,
+                "beatmapset_id": 2000 + idx,
+                "source_origin": "exports_osz",
+            }
+        )
+        sidecar_rows.append(
+            {
+                "chart_id": cid,
+                "sunny_sr": float(sr_base),
+                "sunny_sr_rates": sr_rates,
+                "dan_tier": "gamma" if idx % 2 == 0 else "alpha",
+                "is_vibro_spam": False,
+                "ln_median_beats": 1.5 if ln_cnt > 0 else 0.0,
+                "ln_stub_frac_095": 0.0,
+                "chart_mode_v4": "DECO_LN" if ln_cnt > 0 else "PURE_RC",
+                "tags": ["tech", "stream"] if idx % 2 == 0 else ["jumpstream"],
+            }
+        )
+        audio_sc_rows.append(
+            {
+                "chart_id": cid,
+                "pr_corr": -0.45 if idx == 1 else 0.40,
+                "is_pitch_relevant": bool(idx % 2 == 0),
+            }
+        )
+        tp_rows.append(
+            {
+                "chart_id": cid,
+                "tp_order": 0,
+                "time_ms": 0.0,
+                "beat_length_ms": beat_ms,
+                "meter": 4,
+                "sample_set": 1,
+                "sample_index": 0,
+                "volume": 80,
+                "uninherited": True,
+                "effects": 0,
+            }
+        )
+        if split == "train":
+            subset_rows.append(
+                {
+                    "chart_id": cid,
+                    "audio_sha256": sha,
+                    "cluster_id": f"cl_{idx:02d}",
+                    "source_tier": tier,
+                    "primary_stratum": "tech_pack:tech",
+                }
+            )
+
+        # Pre-warm Wave-2 FeatureCache (salience + unshifted raw_grid SSM)
+        bg = BeatGrid.from_red_lines([RedLine(time_ms=0.0, bpm=bpm, meter=4)])
+        fcache.get_or_compute(sha, bg, audio_loader=None, sample_rate=SR, waveform=wav)
+
+    pq.write_table(pa.Table.from_pylist(song_rows, schema=songs_pa_schema()), canonical_dir / "songs.parquet")
+    pq.write_table(pa.Table.from_pylist(chart_rows, schema=charts_pa_schema()), canonical_dir / "charts.parquet")
+    pq.write_table(pa.Table.from_pylist(sidecar_rows, schema=sidecar_pa_schema()), canonical_dir / "sidecar_v4.parquet")
+    pq.write_table(
+        pa.Table.from_pylist(tp_rows, schema=timing_points_pa_schema()), canonical_dir / "timing_points.parquet"
+    )
+    for sp, evs in ev_by_split.items():
+        pq.write_table(
+            pa.Table.from_pylist(evs, schema=events_pa_schema()), canonical_dir / f"events_{sp}.parquet"
+        )
+    pq.write_table(
+        pa.Table.from_pylist(subset_rows, schema=ablation_subset_pa_schema()),
+        canonical_dir / "ablation_subset_2k.parquet",
+    )
+    if include_audio_sidecar:
+        asc_schema = pa.schema(
+            [
+                pa.field("chart_id", pa.string(), nullable=False),
+                pa.field("pr_corr", pa.float32(), nullable=False),
+                pa.field("is_pitch_relevant", pa.bool_(), nullable=False),
+            ]
+        )
+        pq.write_table(
+            pa.Table.from_pylist(audio_sc_rows, schema=asc_schema), canonical_dir / "audio_sidecar_v4.parquet"
+        )
+
+    return {
+        "canonical_dir": canonical_dir,
+        "salience_cache_dir": sal_cache_dir,
+        "subset_path": canonical_dir / "ablation_subset_2k.parquet",
+    }
+
+
+class TestGroup8Phase4TrainingPipelineAndBridgedEval:
+    def test_corpus_eligibility_unsubmitted_and_dual_sampling_caps(self, tmp_path: Path) -> None:
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        from liquid_mania.v4.dataset.schema import charts_pa_schema, sidecar_pa_schema
+        from liquid_mania.v4.training.dataset import (
+            V4ChartMeta,
+            compute_v4_sampling_weights,
+            load_v4_rc_corpus_metadata,
+        )
+
+        # Build corpus with valid + invalid edge cases
+        cdir = tmp_path / "canon"
+        cdir.mkdir(parents=True, exist_ok=True)
+        base_chart = {
+            "audio_sha256": "a" * 64,
+            "cluster_id": "cl_ok",
+            "pattern_fp": "fp",
+            "split": "train",
+            "source_tier": "unsubmitted",
+            "keycount": 4,
+            "duration_sec": 120.0,
+            "note_count": 500,
+            "grouped_rows_1ms": 400,
+            "ln_ratio": 0.0,
+            "overall_difficulty": 8.0,
+            "hp_drain_rate": 8.0,
+            "preview_time_ms": 0,
+            "audio_filename": "song.mp3",
+            "general_sample_set": "Normal",
+            "has_nontrivial_hitsounds": True,
+            "title": "T",
+            "title_unicode": "T",
+            "artist": "A",
+            "artist_unicode": "A",
+            "creator": "C",
+            "version": "V",
+            "beatmap_id": 1,
+            "beatmapset_id": 1,
+            "source_origin": "exports_osz",
+        }
+        base_sc = {
+            "sunny_sr": 6.5,
+            "sunny_sr_rates": [5.7, 6.1, 6.5, 6.9, 7.3, 7.7],
+            "dan_tier": "gamma",
+            "is_vibro_spam": False,
+            "ln_median_beats": 0.0,
+            "ln_stub_frac_095": 0.0,
+            "chart_mode_v4": "PURE_RC",
+            "tags": ["tech"],
+        }
+
+        cases = [
+            ("ok_unsubmitted", {}, {}),
+            ("ok_deco_core", {"source_tier": "dan_single"}, {"chart_mode_v4": "DECO_LN"}),
+            ("bad_hybrid", {}, {"chart_mode_v4": "HYBRID"}),
+            ("bad_vibro", {}, {"is_vibro_spam": True}),
+            ("bad_low_sr", {}, {"sunny_sr": 2.9}),
+            ("bad_high_sr", {}, {"sunny_sr": 9.6}),
+            ("bad_tachyon", {}, {"dan_tier": "tachyon"}),
+            ("bad_low_notes", {"note_count": 99}, {}),
+            ("bad_too_many_rows", {"grouped_rows_1ms": 8001}, {}),
+        ]
+        ch_rows = []
+        sc_rows = []
+        for cid, ch_ov, sc_ov in cases:
+            ch = dict(base_chart, chart_id=cid, **ch_ov)
+            sc = dict(base_sc, chart_id=cid, **sc_ov)
+            ch_rows.append(ch)
+            sc_rows.append(sc)
+
+        pq.write_table(pa.Table.from_pylist(ch_rows, schema=charts_pa_schema()), cdir / "charts.parquet")
+        pq.write_table(pa.Table.from_pylist(sc_rows, schema=sidecar_pa_schema()), cdir / "sidecar_v4.parquet")
+        # Audio sidecar present for only ok_unsubmitted (pr_corr=-0.42 -> pr_pol:neg), missing for ok_deco_core!
+        asc_schema = pa.schema(
+            [
+                pa.field("chart_id", pa.string(), nullable=False),
+                pa.field("pr_corr", pa.float32(), nullable=False),
+                pa.field("is_pitch_relevant", pa.bool_(), nullable=False),
+            ]
+        )
+        pq.write_table(
+            pa.Table.from_pylist(
+                [{"chart_id": "ok_unsubmitted", "pr_corr": -0.42, "is_pitch_relevant": True}],
+                schema=asc_schema,
+            ),
+            cdir / "audio_sidecar_v4.parquet",
+        )
+
+        loaded = load_v4_rc_corpus_metadata(cdir, splits=("train",))
+        ids = {r.chart_id for r in loaded}
+        assert ids == {"ok_unsubmitted", "ok_deco_core"}
+        by_id = {r.chart_id: r for r in loaded}
+        assert by_id["ok_unsubmitted"].initial_pr_polarity == "pr_pol:neg"
+        assert by_id["ok_unsubmitted"].is_pitch_relevant is True
+        assert by_id["ok_deco_core"].initial_pr_polarity == "pr_pol:pos"
+        assert by_id["ok_deco_core"].is_pitch_relevant is False
+        assert len(by_id["ok_deco_core"].sunny_sr_rates) == 6
+
+        # Non-contradictory dual sampling caps:
+        # 10 charts in cluster_big (same SR 6.5, Core) vs 1 chart in cluster_single (SR 6.5, Core)
+        # + 1 rare chart in sr_9_95 (Core) triggering <= 3.5/N per-chart cap!
+        def _mk_meta(cid: str, cl: str, sr: float, tier: str) -> V4ChartMeta:
+            return V4ChartMeta(
+                chart_id=cid,
+                audio_sha256=cid,
+                cluster_id=cl,
+                split="train",
+                source_tier=tier,
+                note_count=500,
+                grouped_rows_1ms=400,
+                duration_sec=120.0,
+                audio_filename="a.mp3",
+                has_nontrivial_hitsounds=False,
+                chart_mode_v4="PURE_RC",
+                is_vibro_spam=False,
+                sunny_sr=sr,
+                sunny_sr_rates=(sr,) * 6,
+                dan_tier=None,
+                tags=(),
+            )
+
+        rows_cap: list[V4ChartMeta] = []
+        for i in range(10):
+            rows_cap.append(_mk_meta(f"big_{i}", "cluster_big", 6.5, "dan_single"))
+        rows_cap.append(_mk_meta("single_core", "cluster_single_core", 6.5, "dan_single"))
+        rows_cap.append(_mk_meta("single_unsub", "cluster_single_unsub", 6.5, "unsubmitted"))
+        rows_cap.append(_mk_meta("rare_9", "cluster_rare", 9.2, "dan_single"))
+        for i in range(6):
+            rows_cap.append(_mk_meta(f"mid_{i}", f"cl_mid_{i}", 5.5, "ranked"))
+
+        w = compute_v4_sampling_weights(
+            rows_cap, core_multiplier=2.0, max_cluster_mult=2.5, max_oversample_cap=3.5
+        )
+        n = len(rows_cap)
+        assert float(np.sum(w)) == pytest.approx(1.0, abs=1e-9)
+        assert float(np.max(w)) <= (3.5 / float(n)) + 1e-9, f"Exceeded 3.5x cap: max={np.max(w)} vs {3.5/n}"
+        # Core 2.0x vs unsubmitted 1.0x ratio preserved!
+        assert w[10] == pytest.approx(2.0 * w[11], rel=1e-5)
+        # 10-chart cluster capped at <= 2.5x single-chart cluster of identical SR/tier!
+        big_sum = float(np.sum(w[:10]))
+        assert big_sum <= 2.5 * float(w[10]) + 1e-9, f"Cluster cap violated: {big_sum} > 2.5 * {w[10]}"
+        assert big_sum == pytest.approx(2.5 * float(w[10]), rel=1e-5)
+
+    def test_discrete_trimodal_lame_lag_estimator_240bpm_anti_aliasing_and_sync_cache(
+        self, tmp_path: Path
+    ) -> None:
+        from liquid_mania.v4.eval._corpus_io import sha256_file
+        from liquid_mania.v4.eval.audio_salience import compute_audio_salience
+        from liquid_mania.v4.eval.schema import EvalChart
+        from liquid_mania.v4.timing.interface import BeatGrid, RedLine
+        from liquid_mania.v4.training.dataset import (
+            build_or_load_sync_index,
+            estimate_discrete_lame_lag_ms,
+            load_v4_rc_corpus_metadata,
+        )
+
+        # 240 BPM (1 beat = 250 ms, 1/4 beat = 62.5 ms): test anti-aliasing across 0x, 1x, 2x!
+        bpm = 240.0
+        beat_ms = 60000.0 / bpm  # 250 ms
+        q_ms = beat_ms / 4.0  # 62.5 ms
+        dur_sec = 4.0
+        bg = BeatGrid.from_red_lines([RedLine(time_ms=0.0, bpm=bpm, meter=4)])
+
+        # 1/4-beat stream with jumps (k=2) on downbeats and single notes on off-beats
+        starts_l: list[float] = []
+        lanes_l: list[int] = []
+        for q in range(4, 56):
+            t_q = float(q) * q_ms
+            if q % 4 == 0:
+                starts_l.extend([t_q, t_q])
+                lanes_l.extend([0, 3])
+            else:
+                starts_l.append(t_q)
+                lanes_l.append(q % 4)
+        s_arr = np.asarray(starts_l, dtype=np.float64)
+        chart_240 = EvalChart(
+            start_ms=s_arr,
+            end_ms=s_arr.copy(),
+            lane=np.asarray(lanes_l, dtype=np.uint8),
+            is_ln=np.zeros(s_arr.size, dtype=bool),
+            hitsound=np.zeros(s_arr.size, dtype=np.uint8),
+            volume=np.full(s_arr.size, 80, dtype=np.uint8),
+            beat_grid=bg,
+        )
+
+        from liquid_mania.v4.eval.audio_salience import PEAK_RISING_EDGE_SHIFT_MS
+
+        def _make_sal(true_lag: float):
+            # AudioSalience raw flux peaks ~PEAK_RISING_EDGE_SHIFT_MS (5.2 ms) before physical click onset
+            click_lag = true_lag + PEAK_RISING_EDGE_SHIFT_MS
+            downbeats = [b * beat_ms + click_lag for b in range(1, 15)]
+            halfbeats = [(b + 0.5) * beat_ms + click_lag for b in range(1, 15)]
+            quarters = [(b + 0.25) * beat_ms + click_lag for b in range(1, 15)] + [
+                (b + 0.75) * beat_ms + click_lag for b in range(1, 15)
+            ]
+            wav = _synth_broadband_clicks(downbeats, duration_sec=dur_sec, sr=SR, amp=0.90)
+            wav += _synth_broadband_clicks(halfbeats, duration_sec=dur_sec, sr=SR, amp=0.50)
+            wav += _synth_broadband_clicks(quarters, duration_sec=dur_sec, sr=SR, amp=0.18)
+            wav = np.clip(wav, -0.99, 0.99).astype(np.float32)
+            return compute_audio_salience(wav, sample_rate=SR)
+
+        # 0x, 1x (+29 ms), and 2x (+52 ms) on .mp3
+        for expected_mode, true_lag in (("0x", 3.0), ("1x", 29.0), ("2x", 52.0)):
+            sal = _make_sal(true_lag)
+            res = estimate_discrete_lame_lag_ms(chart_240, sal, "track.mp3")
+            assert res.is_synced is True, f"Failed {expected_mode}: {res}"
+            assert res.lame_mode == expected_mode
+            assert abs(res.lag_ms - true_lag) <= 4.0, f"{expected_mode}: lag={res.lag_ms} vs {true_lag}"
+            assert res.contrast >= 3.0
+
+        # .ogg & .wav strictly locked to 0x: +3 ms passes, +29 ms (1x) REJECTED!
+        sal_0x = _make_sal(3.0)
+        sal_1x = _make_sal(29.0)
+        assert estimate_discrete_lame_lag_ms(chart_240, sal_0x, "track.ogg").is_synced is True
+        assert estimate_discrete_lame_lag_ms(chart_240, sal_0x, "track.wav").is_synced is True
+        res_ogg_1x = estimate_discrete_lame_lag_ms(chart_240, sal_1x, "track.ogg")
+        assert res_ogg_1x.is_synced is False
+        res_wav_1x = estimate_discrete_lame_lag_ms(chart_240, sal_1x, "track.wav")
+        assert res_wav_1x.is_synced is False
+
+        # Out-of-window peak (-42 ms) & flat zero-contrast salience rejected
+        res_oob = estimate_discrete_lame_lag_ms(chart_240, _make_sal(-42.0), "track.mp3")
+        assert res_oob.is_synced is False
+        sal_flat = compute_audio_salience(np.zeros(int(dur_sec * SR), dtype=np.float32), sample_rate=SR)
+        res_flat = estimate_discrete_lame_lag_ms(chart_240, sal_flat, "track.mp3")
+        assert res_flat.is_synced is False
+
+        # Lazy <cache_dir>/sync_index_v4.parquet write & reload with ZERO mutation to audio_sidecar_v4.parquet!
+        fix = _build_synthetic_canonical_corpus(tmp_path / "syn", n_train=2, n_val=1)
+        asc_path = fix["canonical_dir"] / "audio_sidecar_v4.parquet"
+        asc_sha_before = sha256_file(asc_path)
+        meta_all = load_v4_rc_corpus_metadata(fix["canonical_dir"], splits=("train", "val"))
+        cache_dir = tmp_path / "stage1_cache"
+
+        idx1 = build_or_load_sync_index(
+            meta_all,
+            canonical_dir=fix["canonical_dir"],
+            salience_cache_dir=fix["salience_cache_dir"],
+            cache_dir=cache_dir,
+        )
+        sync_pq = cache_dir / "sync_index_v4.parquet"
+        assert sync_pq.is_file()
+        assert len(idx1) == len(meta_all)
+        assert all(e.is_synced for e in idx1.values())
+        assert sha256_file(asc_path) == asc_sha_before, "audio_sidecar_v4.parquet MUST NOT be mutated!"
+
+        # Reload purely from cached parquet without touching salience cache!
+        idx2 = build_or_load_sync_index(
+            meta_all,
+            canonical_dir=fix["canonical_dir"],
+            salience_cache_dir=tmp_path / "nonexistent_sal_cache",
+            cache_dir=cache_dir,
+        )
+        assert set(idx2.keys()) == set(idx1.keys())
+        for cid in idx1:
+            assert idx2[cid].shift_ms == pytest.approx(idx1[cid].shift_ms, abs=1e-9)
+
+    def test_varispeed_early_clamp_stage1_cache_raw_grid_ssm_and_dataset_collate(
+        self, tmp_path: Path
+    ) -> None:
+        from liquid_mania.v4.dataset.audio_loader import AudioLoader
+        from liquid_mania.v4.dataset.build_sidecar import SUNNY_RATE_ANCHORS
+        from liquid_mania.v4.model.cochlear_async import CochlearFrontendConfig, frontend_cfg_hash
+        from liquid_mania.v4.model.liquid_v4_net import LiquidManiaV4Net
+        from liquid_mania.v4.training.dataset import (
+            Stage1FeatureCache,
+            V4SFTDataset,
+            apply_trimodal_alignment_to_notes,
+            build_or_load_sync_index,
+            collate_v4_sft_batch,
+            load_v4_rc_corpus_metadata,
+            resample_varispeed_anchor,
+        )
+
+        # 1) Early [0, 15) ms note shifted negatively clamps safely to >= 0.0 ms with end >= start
+        s_al, e_al, keep = apply_trimodal_alignment_to_notes(
+            np.array([4.0, 12.0, 200.0], dtype=np.float64),
+            np.array([4.0, 600.0, 200.0], dtype=np.float64),
+            shift_ms=-8.0,
+        )
+        assert keep.tolist() == [True, True, True]
+        assert s_al.tolist() == pytest.approx([0.0, 4.0, 192.0])
+        assert float(e_al[0]) >= float(s_al[0])
+        assert float(e_al[1]) == pytest.approx(592.0)
+
+        # 2) 6-anchor polyphase resampling for 1D (D0) & 5-ch (D1)
+        wav_1d = _synth_broadband_clicks([250.0, 500.0], duration_sec=1.0, sr=SR)
+        wav_5ch = np.stack([wav_1d] * 5, axis=0)
+        for rate in SUNNY_RATE_ANCHORS:
+            r1 = resample_varispeed_anchor(wav_1d, rate)
+            r5 = resample_varispeed_anchor(wav_5ch, rate)
+            assert r1.ndim == 1 and r5.shape == (5, r1.shape[0])
+            expected_len = int(round(wav_1d.shape[0] / rate))
+            assert abs(r1.shape[0] - expected_len) <= 16
+            assert np.all(np.isfinite(r5))
+
+        # 3) Lock-free write-once Stage1FeatureCache keyed by (sha, rate_pct, frontend_cfg_hash) + cap!
+        fcfg = CochlearFrontendConfig()
+        fhash = frontend_cfg_hash(fcfg)
+        s1_cache = Stage1FeatureCache(tmp_path / "s1_cap", max_gb=0.0004)  # ~400 KB cap
+        t_arr = np.linspace(0.0, 2001.0, 600, dtype=np.float64)
+        u_arr = np.ones((600, 216), dtype=np.float32) * 0.25  # ~259 KB in float16
+        assert s1_cache.save("sha_1", 100, fhash, t_arr, u_arr, 2000.0) is True
+        loaded_s1 = s1_cache.load("sha_1", 100, fhash)
+        assert loaded_s1 is not None
+        assert np.array_equal(loaded_s1[0], t_arr)
+        assert np.allclose(loaded_s1[1], u_arr, atol=1e-3)
+        # Different rate_pct misses cleanly
+        assert s1_cache.load("sha_1", 112, fhash) is None
+        # Second save pushes past 400 KB cap -> third save skipped (populate-until-cap, zero eviction!)
+        s1_cache.save("sha_2", 100, fhash, t_arr, u_arr, 2000.0)
+        assert s1_cache.save("sha_3", 100, fhash, t_arr, u_arr, 2000.0) is False
+        assert s1_cache.load("sha_1", 100, fhash) is not None
+
+        # 4) V4SFTDataset end-to-end (varispeed drops dan->anchor sunny, mirror flips pr_pol,
+        #    octave relabel zeroes ssm_disabled, raw_grid bar lookup at t*rate - shift_ms, forward passes!)
+        fix = _build_synthetic_canonical_corpus(tmp_path / "ds", n_train=2, n_val=1)
+        meta_tr = load_v4_rc_corpus_metadata(fix["canonical_dir"], splits=("train",))
+        cache_dir = tmp_path / "ds_cache"
+        sync_idx = build_or_load_sync_index(
+            meta_tr,
+            canonical_dir=fix["canonical_dir"],
+            salience_cache_dir=fix["salience_cache_dir"],
+            cache_dir=cache_dir,
+        )
+        audio_loader = AudioLoader(mode="local_ref", canonical_dir=fix["canonical_dir"])
+        model_cfg = _make_small_v4_config()
+
+        # Force varispeed=1.0, mirror=1.0, grid_jitter=1.0, octave_relabel=1.0 to assert every augmentation!
+        ds_aug = V4SFTDataset(
+            meta_tr,
+            sync_index=sync_idx,
+            canonical_dir=fix["canonical_dir"],
+            audio_loader=audio_loader,
+            salience_cache_dir=fix["salience_cache_dir"],
+            cache_dir=cache_dir,
+            model_config=model_cfg,
+            is_train=True,
+            p_varispeed=1.0,
+            p_mirror=1.0,
+            p_grid_jitter=1.0,
+            p_octave_relabel=1.0,
+            p_diff_drop=0.0,
+            seed=77,
+        )
+        item0 = ds_aug[0]
+        assert item0["rate"] != 1.0 and item0["rate"] in SUNNY_RATE_ANCHORS
+        assert item0["ssm_disabled"] is True
+        # Varispeed dropped dan:* -> sunny:<anchor_bin>!
+        from liquid_mania.v4.model.prefix_cond import PrefixVocab
+
+        vocab = PrefixVocab()
+        toks0 = vocab.decode_ids(item0["prefix_ids"])
+        assert toks0[0].startswith("sunny:"), f"Expected varispeed to drop dan->sunny, got {toks0[0]}"
+        # Mirror flipped initial pr_pol:pos -> pr_pol:neg (idx 0 had pr_corr=+0.40 -> pos -> mirrored neg!)
+        assert toks0[2] == "pr_pol:neg"
+        # Raw grid bar invariant: step_bars == raw_grid.bar_index(t_after_ms * rate - shift_ms)!
+        raw_grid = ds_aug.get_raw_grid(meta_tr[0].chart_id)
+        expected_bars = raw_grid.bar_index(item0["t_after_ms"] * item0["rate"] - item0["shift_ms"])
+        assert np.array_equal(item0["step_bars"], expected_bars)
+
+        # Collate 2 items and run through real LiquidManiaV4Net.forward(batch)!
+        item1 = ds_aug[1]
+        batch = collate_v4_sft_batch([item0, item1], q_chunk_size=model_cfg.q_chunk_size)
+        model = LiquidManiaV4Net(model_cfg)
+        out = model(batch)
+        assert torch.isfinite(out["pointer_nll"]).all()
+        assert batch["is_deco_ln"].shape == (2,)
+        assert batch["has_nontrivial_hitsounds"].shape == (2,)
+        assert batch["target_hitsound"].shape == batch["step_type"].shape
+        assert batch["target_volume"].shape == batch["step_type"].shape
+        assert batch["active_lanes"].shape == (*batch["step_type"].shape, 4)
+
+    def test_windowed_length_bucket_sampler_micro_splitting_and_grad_accum_parity(self) -> None:
+        from liquid_mania.v4.model.liquid_v4_net import LiquidManiaV4Net
+        from liquid_mania.v4.training.dataset import (
+            V4WindowedLengthBucketBatchSampler,
+            split_batch_to_token_budget,
+        )
+        from liquid_mania.v4.training.losses import compute_v4_sft_losses
+
+        # 1) V4WindowedLengthBucketBatchSampler buckets by L_est + 4*N deterministically
+        n_items = 64
+        costs = [float(2000 + (i % 16) * 1500) for i in range(n_items)]
+        weights = np.ones(n_items, dtype=np.float64) / float(n_items)
+        sampler_a = V4WindowedLengthBucketBatchSampler(
+            weights=weights, length_costs=costs, batch_size=4, num_samples=64, window_size=32, seed=42
+        )
+        sampler_b = V4WindowedLengthBucketBatchSampler(
+            weights=weights, length_costs=costs, batch_size=4, num_samples=64, window_size=32, seed=42
+        )
+        batches_a = list(sampler_a)
+        batches_b = list(sampler_b)
+        assert batches_a == batches_b
+        assert len(batches_a) == 16
+        assert all(len(b) == 4 for b in batches_a)
+        mean_spread = float(np.mean([max(costs[i] for i in b) - min(costs[i] for i in b) for b in batches_a]))
+        assert mean_spread < 6000.0, f"Windowed bucketing failed to tighten cost spread: {mean_spread}"
+
+        # 2) Dual-budget runtime micro-splitting (max_n_budget=18000, max_l_budget=96000)
+        ok_items = [{"id": i, "enc_len": 12000, "dec_len": 3000} for i in range(4)]
+        assert len(split_batch_to_token_budget(ok_items, max_n_budget=18000, max_l_budget=96000)) == 1
+
+        over_n = [{"id": i, "enc_len": 10000, "dec_len": 6000} for i in range(4)]
+        subs_n = split_batch_to_token_budget(over_n, max_n_budget=18000, max_l_budget=96000)
+        assert [len(s) for s in subs_n] == [2, 2]
+        assert sorted(x["id"] for s in subs_n for x in s) == [0, 1, 2, 3]
+
+        over_l = [{"id": i, "enc_len": 30000, "dec_len": 1000} for i in range(4)]
+        subs_l = split_batch_to_token_budget(over_l, max_n_budget=18000, max_l_budget=96000)
+        assert [len(s) for s in subs_l] == [2, 2]
+
+        extreme = [
+            {"id": 0, "enc_len": 10000, "dec_len": 2000},
+            {"id": 1, "enc_len": 10000, "dec_len": 2000},
+            {"id": 2, "enc_len": 10000, "dec_len": 9500},
+            {"id": 3, "enc_len": 10000, "dec_len": 9500},
+        ]
+        subs_ex = split_batch_to_token_budget(extreme, max_n_budget=18000, max_l_budget=96000)
+        assert [len(s) for s in subs_ex] == [2, 1, 1]
+        for s in subs_ex:
+            if len(s) > 1:
+                assert len(s) * max(x["dec_len"] for x in s) <= 18000
+                assert len(s) * max(x["enc_len"] for x in s) <= 96000
+
+        # 3) Exact gradient accumulation parity with len(sub_batch) / eff_batch_size scaling
+        torch.manual_seed(811)
+        cfg = _make_small_v4_config()
+        model_full = LiquidManiaV4Net(cfg).eval()
+        model_split = LiquidManiaV4Net(cfg).eval()
+        model_split.load_state_dict(model_full.state_dict())
+
+        # Equal-length items so per-step mean over batch matches mean of sub-batch means exactly
+        b_full = _make_synthetic_batch(
+            enc_lens=[40, 40, 40, 40],
+            note_times_list=[
+                [100.0, 300.0, 600.0],
+                [120.0, 340.0, 620.0],
+                [150.0, 380.0, 650.0],
+                [180.0, 400.0, 700.0],
+            ],
+            seed=811,
+        )
+        b_full["is_deco_ln"] = torch.tensor([False, False, False, False])
+        b_full["has_nontrivial_hitsounds"] = torch.tensor([False, False, False, False])
+        b_full["target_hitsound"] = torch.zeros_like(b_full["step_type"])
+        b_full["target_volume"] = torch.zeros_like(b_full["step_type"])
+
+        loss_full = compute_v4_sft_losses(model_full(b_full), b_full).total
+        loss_full.backward()
+
+        eff_b = 4
+        for sl in (slice(0, 2), slice(2, 3), slice(3, 4)):
+            sub_b = {
+                k: (v[sl] if isinstance(v, torch.Tensor) and v.shape[0] == 4 else v)
+                for k, v in b_full.items()
+            }
+            sub_b.pop("ptr_chunk_k_min", None)
+            sub_b.pop("ptr_chunk_s_max", None)
+            sub_len = int(sub_b["step_type"].shape[0])
+            l_sub = compute_v4_sft_losses(model_split(sub_b), sub_b).total * (float(sub_len) / float(eff_b))
+            l_sub.backward()
+
+        for (n1, p1), (_, p2) in zip(model_full.named_parameters(), model_split.named_parameters()):
+            if p1.grad is not None and p2.grad is not None:
+                assert torch.allclose(p1.grad, p2.grad, atol=1e-4, rtol=1e-3), f"Grad mismatch on {n1}"
+
+    def test_3loss_sft_exact_weighting_zero_log0_nan_and_strict_masking(self) -> None:
+        from liquid_mania.v4.model.liquid_v4_net import LiquidManiaV4Net
+        from liquid_mania.v4.training.losses import compute_v4_sft_losses
+
+        torch.manual_seed(821)
+        cfg = _make_small_v4_config()
+        model = LiquidManiaV4Net(cfg)
+
+        # Case A: PURE_RC + flat hitsounds -> zero sustain/dur/hitsound losses, zero log(0) NaN, zero hitsound grad!
+        b_rice = _make_synthetic_batch(enc_lens=[40], note_times_list=[[100.0, 350.0, 700.0]], seed=821)
+        b_rice["is_deco_ln"] = torch.tensor([False])
+        b_rice["has_nontrivial_hitsounds"] = torch.tensor([False])
+        b_rice["target_hitsound"] = torch.zeros_like(b_rice["step_type"])
+        b_rice["target_volume"] = torch.zeros_like(b_rice["step_type"])
+
+        out_r = model(b_rice)
+        bd_r = compute_v4_sft_losses(out_r, b_rice, w_time=1.0, w_note=1.0, w_hs=0.3, sustain_pos_weight=4.0)
+        assert torch.isfinite(bd_r.total)
+        assert float(bd_r.l_sustain_gate.item()) == 0.0
+        assert float(bd_r.l_sustain_dur.item()) == 0.0
+        assert float(bd_r.l_hitsound.item()) == 0.0
+        assert float(bd_r.total.item()) == pytest.approx(
+            float(bd_r.l_time.item() + bd_r.l_note.item()), abs=1e-6
+        )
+        bd_r.total.backward()
+        for p in model.decoder.hitsound_head.parameters():
+            assert p.grad is None or float(p.grad.abs().sum().item()) == 0.0
+        for p in model.decoder.sustain_head.parameters():
+            assert p.grad is None or float(p.grad.abs().sum().item()) == 0.0
+
+        # Case B: DECO_LN + nontrivial hitsounds -> all 3 losses active with exact weights
+        model.zero_grad(set_to_none=True)
+        sg = np.array([[True, False, False, False], [False, False, False, False], [False, True, False, False]])
+        db = np.array([[2.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0], [0.0, 1.5, 0.0, 0.0]], dtype=np.float32)
+        ch = np.array([0, 2, 1], dtype=np.int64)  # lane 0, lane 1, lane 1 -> wait: 0=lane0, 1=lane1!
+        ch = np.array([0, 3, 1], dtype=np.int64)  # 0->lane0, 3->lanes 0,1, 1->lane1
+        b_ln = _make_synthetic_batch(
+            enc_lens=[48],
+            note_times_list=[[100.0, 1200.0, 1800.0]],
+            sustain_override=[(sg, db)],
+            chord_override=[ch],
+            seed=822,
+        )
+        b_ln["is_deco_ln"] = torch.tensor([True])
+        b_ln["has_nontrivial_hitsounds"] = torch.tensor([True])
+        b_ln["target_hitsound"] = torch.full_like(b_ln["step_type"], 2)
+        b_ln["target_volume"] = torch.full_like(b_ln["step_type"], 3)
+
+        out_ln = model(b_ln)
+        bd_ln = compute_v4_sft_losses(out_ln, b_ln, w_time=1.0, w_note=1.0, w_hs=0.3, sustain_pos_weight=4.0)
+        assert float(bd_ln.l_time.item()) > 0.0
+        assert float(bd_ln.l_sustain_gate.item()) > 0.0
+        assert float(bd_ln.l_sustain_dur.item()) > 0.0
+        assert float(bd_ln.l_hitsound.item()) > 0.0
+        assert float(bd_ln.total.item()) == pytest.approx(
+            float(1.0 * bd_ln.l_time.item() + 1.0 * bd_ln.l_note.item() + 0.3 * bd_ln.l_hitsound.item()),
+            abs=1e-5,
+        )
+        bd_ln.total.backward()
+        assert any(p.grad is not None and float(p.grad.abs().sum()) > 0.0 for p in model.decoder.hitsound_head.parameters())
+        assert any(p.grad is not None and float(p.grad.abs().sum()) > 0.0 for p in model.decoder.sustain_head.parameters())
+
+    def test_model_ema_resume_num_updates_grad_scaler_and_yaml_configs(self) -> None:
+        import yaml
+
+        from liquid_mania.v4.model.liquid_v4_net import V4ModelConfig
+        from liquid_mania.v4.training.trainer_sft import ModelEMA, make_grad_scaler
+
+        # 1) ModelEMA persists num_updates across resume & strips _orig_mod. prefix!
+        lin = torch.nn.Linear(4, 4, bias=False)
+        torch.nn.init.ones_(lin.weight)
+        ema = ModelEMA(lin, decay=0.999, warmup_steps=500)
+        for _ in range(500):
+            ema.update(lin)
+        assert ema.num_updates == 500
+        sd = ema.state_dict()
+        assert sd["num_updates"] == 500
+
+        # Simulate compiled-model _orig_mod. prefix in shadow & update
+        class _CompiledWrap(torch.nn.Module):
+            def __init__(self, inner: torch.nn.Module) -> None:
+                super().__init__()
+                self._orig_mod = inner
+
+        wrapped = _CompiledWrap(lin)
+        ema_resumed = ModelEMA(wrapped, decay=0.999, warmup_steps=500)
+        ema_resumed.load_state_dict(sd)
+        assert ema_resumed.num_updates == 500
+        assert "weight" in ema_resumed.shadow and "_orig_mod.weight" not in ema_resumed.shadow
+
+        with torch.no_grad():
+            lin.weight.fill_(10.0)
+        eff_d = ema_resumed.update(wrapped)
+        assert ema_resumed.num_updates == 501
+        assert eff_d == pytest.approx(0.999, abs=1e-9), f"EMA warmup reset on resume! decay={eff_d}"
+        # shadow = 0.999 * 1.0 + 0.001 * 10.0 = 1.009 (NOT ~9.98 as a reset warmup would yield!)
+        assert float(ema_resumed.shadow["weight"][0, 0].item()) == pytest.approx(1.009, abs=1e-5)
+
+        # 2) PyTorch 2.2.x GradScaler guard
+        scaler = make_grad_scaler(enabled=False, device_type="cpu")
+        assert hasattr(scaler, "scale") and hasattr(scaler, "step") and hasattr(scaler, "update")
+
+        # 3) Both self-contained YAML configs validate cleanly
+        abl_cfg = yaml.safe_load(Path("configs/v4/ablation_phase1.yaml").read_text(encoding="utf-8"))
+        ultra_cfg = yaml.safe_load(Path("configs/v4/train_v4_rc_ultra.yaml").read_text(encoding="utf-8"))
+        V4ModelConfig(**abl_cfg["model"])
+        V4ModelConfig(**ultra_cfg["model"])
+        assert abl_cfg["training"]["total_steps"] == 4000
+        assert abl_cfg["training"]["warmup_steps"] == 200
+        assert abl_cfg["training"]["val_every"] == 500
+        assert abl_cfg["training"]["early_stopping_patience"] == 0
+        assert abl_cfg["data"]["cache_max_gb"] == 30
+        assert ultra_cfg["training"]["total_steps"] == 40000
+        assert ultra_cfg["training"]["warmup_steps"] == 1000
+        assert ultra_cfg["training"]["val_every"] == 2000
+        assert ultra_cfg["training"]["grad_checkpoint_encoder"] is True
+        assert ultra_cfg["data"]["cache_max_gb"] == 80
+
+    def test_critic_bridge_val_selector_advisory_scalars_and_e2e_train_resume_eval_smoke(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import json
+        import yaml
+
+        from liquid_mania.v4.audio_ssm import compute_audio_ssm
+        from liquid_mania.v4.dataset.schema import DAN_TIERS
+        from liquid_mania.v4.eval.audio_salience import compute_audio_salience
+        from liquid_mania.v4.eval.critic import CraftCriticV4
+        from liquid_mania.v4.eval.schema import LAYER_A_QUANTILE_KEYS, CalibrationConfig
+        from liquid_mania.v4.model.liquid_v4_net import V4GeneratedChart
+        from liquid_mania.v4.timing.interface import BeatGrid, RedLine
+        from liquid_mania.v4.training.dataset import V4ChartMeta
+        from liquid_mania.v4.training.trainer_sft import (
+            compute_advisory_craft_scalars,
+            generated_chart_to_eval_chart,
+            main as trainer_main,
+            score_rollout_with_critic_bridge,
+            select_deterministic_val_eval_subset,
+        )
+
+        # 1) Advisory v3-regression scalars: {0,1}<->{2,3} split-jump oscillation & 4K quad ratio
+        gen = V4GeneratedChart(
+            note_start_ms=np.array([100.0, 100.0, 200.0, 200.0, 300.0, 300.0, 600.0, 600.0, 600.0, 600.0]),
+            note_end_ms=np.array([100.0, 100.0, 200.0, 200.0, 300.0, 300.0, 600.0, 600.0, 600.0, 600.0]),
+            lanes=np.array([0, 1, 2, 3, 0, 1, 0, 1, 2, 3], dtype=np.uint8),
+            hitsound=np.array([0, 0, 4, 4, 0, 0, 8, 8, 8, 8], dtype=np.uint8),
+            volume=np.array([55, 55, 75, 75, 55, 55, 95, 95, 95, 95], dtype=np.uint8),
+            metadata={},
+        )
+        # 4 rows: {0,1}@100 -> {2,3}@200 (osc!), {2,3}@200 -> {0,1}@300 (osc!), {0,1}@300 -> {0,1,2,3}@600 (quad!)
+        adv = compute_advisory_craft_scalars(gen)
+        assert adv["split_jump_osc_rate"] == pytest.approx(2.0 / 3.0, abs=1e-6)
+        assert adv["quad_4k_ratio"] == pytest.approx(1.0 / 4.0, abs=1e-6)
+
+        # 2) Adapter + Thin Phase-4 Critic Zero-Point Offset Bridge
+        bg = BeatGrid.from_red_lines([RedLine(time_ms=0.0, bpm=150.0, meter=4)])
+        ev_chart = generated_chart_to_eval_chart(
+            gen, bg, rc_ln_mode="pure_rice", dan_tier="gamma", target_sunny_sr=None, style_tags=("tech",)
+        )
+        assert ev_chart.is_generated_v4_rc is True
+        assert not np.any(ev_chart.is_ln)
+        assert ev_chart.has_nontrivial_hitsounds is True
+
+        cal = CalibrationConfig(
+            calibration_split="train",
+            active_hole_p99_beats=8.0,
+            boundary_uncovered_p99_beats=8.0,
+            mechanical_loop_p99_bars=6,
+            dan_median_sunny_sr={t: 4.0 + 0.3 * i for i, t in enumerate(DAN_TIERS)},
+            layer_a_quantiles={k: {"p10": 0.0, "p50": 0.5, "p90": 1.0} for k in LAYER_A_QUANTILE_KEYS},
+            train_ref_lag_ms=26.13,
+        )
+        critic = CraftCriticV4(d_model=32, d_ff=64, cond_dim=16, dilations=(1, 2), grad_checkpoint=False).eval()
+        wav_c = _synth_broadband_clicks([100.0, 500.0, 900.0], duration_sec=1.5, sr=SR)
+        sal_c = compute_audio_salience(wav_c, sample_rate=SR)
+        ssm_c = compute_audio_ssm(wav_c, bg, sample_rate=SR)
+
+        captured_bridge: dict[str, Any] = {}
+        orig_score = critic.score
+
+        def _spy_score(chart_arg, sal_arg, ssm_arg, *, ssm_beat_grid=None, ssm_crop_offset_ms=0.0):
+            captured_bridge["chart"] = chart_arg
+            captured_bridge["ssm_beat_grid"] = ssm_beat_grid
+            captured_bridge["ssm_crop_offset_ms"] = ssm_crop_offset_ms
+            return orig_score(
+                chart_arg,
+                sal_arg,
+                ssm_arg,
+                ssm_beat_grid=ssm_beat_grid,
+                ssm_crop_offset_ms=ssm_crop_offset_ms,
+            )
+
+        monkeypatch.setattr(critic, "score", _spy_score)
+        r_craft = score_rollout_with_critic_bridge(critic, ev_chart, sal_c, ssm_c, cal, target_zero_lag_ms=3.0)
+        assert 0.0 <= r_craft <= 1.0
+        expected_delta = -(26.13 - 3.0)
+        assert captured_bridge["ssm_beat_grid"] is bg
+        assert captured_bridge["ssm_crop_offset_ms"] == pytest.approx(-expected_delta, abs=1e-6)
+        assert captured_bridge["chart"].target_sunny_sr == pytest.approx(cal.dan_median_sunny_sr["gamma"], abs=1e-6)
+        assert float(captured_bridge["chart"].start_ms[0]) == pytest.approx(100.0 + expected_delta, abs=1e-6)
+        assert float(captured_bridge["chart"].beat_grid.red_lines[0].time_ms) == pytest.approx(expected_delta, abs=1e-6)
+
+        # 3) Deterministic val subset selector deduplicates audio_sha256 via TIER_RANK & stratifies cleanly
+        val_pool: list[V4ChartMeta] = []
+        for i in range(20):
+            val_pool.append(
+                V4ChartMeta(
+                    chart_id=f"val_low_{i:02d}",
+                    audio_sha256=f"sha_{i % 12:02d}",
+                    cluster_id=f"cl_{i % 12:02d}",
+                    split="val",
+                    source_tier="graveyard" if i >= 12 else "dan_single",
+                    note_count=300,
+                    grouped_rows_1ms=250,
+                    duration_sec=90.0,
+                    audio_filename="v.mp3",
+                    has_nontrivial_hitsounds=False,
+                    chart_mode_v4="PURE_RC",
+                    is_vibro_spam=False,
+                    sunny_sr=4.0 + 0.4 * (i % 10),
+                    sunny_sr_rates=(5.0,) * 6,
+                    dan_tier="alpha",
+                    tags=("tech",) if i % 2 == 0 else ("stream",),
+                )
+            )
+        sel1 = select_deterministic_val_eval_subset(val_pool, limit=8, seed=42)
+        sel2 = select_deterministic_val_eval_subset(val_pool, limit=8, seed=42)
+        assert [r.chart_id for r in sel1] == [r.chart_id for r in sel2]
+        assert len(sel1) == 8
+        assert len({r.audio_sha256 for r in sel1}) == 8
+        assert all(r.source_tier == "dan_single" for r in sel1)
+
+        # 4) End-to-end 2-step train + --resume to 4 steps + --eval-val-metrics + --eval-only smoke test!
+        fix = _build_synthetic_canonical_corpus(tmp_path / "e2e", n_train=4, n_val=2, duration_sec=4.0)
+        critic_path = tmp_path / "e2e" / "critic.pt"
+        cal_path = tmp_path / "e2e" / "calibration_v4.json"
+        critic.save_checkpoint(critic_path)
+        cal.to_json(cal_path)
+
+        smoke_cfg = {
+            "model": {
+                "sample_rate": 48000,
+                "trigger_variant": "A2",
+                "demucs_variant": "D0",
+                "d_model": 32,
+                "enc_layers": 1,
+                "dec_layers": 2,
+                "d_ff": 64,
+                "n_heads": 4,
+                "d_ptr": 16,
+                "q_chunk_size": 16,
+                "w_look_sec": 3.0,
+                "w_stride_sec": 2.5,
+                "m_max": 24000,
+                "m_max_a3": 42000,
+                "theta_trig": 0.25,
+                "theta_pitch": 0.35,
+                "d_z": 8,
+                "sustain_pos_weight": 4.0,
+            },
+            "training": {
+                "seed": 42,
+                "total_steps": 2,
+                "warmup_steps": 1,
+                "val_every": 2,
+                "early_stopping_patience": 0,
+                "lr": 1.0e-3,
+                "min_lr": 1.0e-4,
+                "weight_decay": 0.01,
+                "betas": [0.9, 0.95],
+                "grad_clip": 1.0,
+                "eff_batch_size": 2,
+                "bucket_batch_size": 2,
+                "bucket_window_size": 4,
+                "max_n_budget": 18000,
+                "max_l_budget": 96000,
+                "w_time": 1.0,
+                "w_note": 1.0,
+                "w_hs": 0.3,
+                "ema_decay": 0.99,
+                "ema_warmup_steps": 2,
+                "amp_dtype": "fp32",
+                "grad_checkpoint_encoder": False,
+                "torch_compile": False,
+                "num_workers": 0,
+                "val_max_charts": 2,
+                "eval_val_limit": 2,
+                "eval_cfg_scale": 1.0,
+                "eval_temperature": 0.85,
+                "eval_top_p": 0.92,
+                "eval_max_steps": 30,
+            },
+            "data": {
+                "min_sunny_sr": 3.0,
+                "max_sunny_sr": 9.5,
+                "min_note_count": 100,
+                "max_grouped_rows": 8000,
+                "core_multiplier": 2.0,
+                "max_cluster_mult": 2.5,
+                "max_oversample_cap": 3.5,
+                "target_zero_lag_ms": 3.0,
+                "min_coverage": 0.50,
+                "max_offgrid_ratio": 0.50,
+                "min_sync_contrast": 3.0,
+                "p_varispeed": 0.0,
+                "p_mirror": 0.5,
+                "p_grid_jitter": 0.0,
+                "p_octave_relabel": 0.0,
+                "cache_max_gb": 1.0,
+            },
+        }
+        cfg_path = tmp_path / "e2e" / "smoke.yaml"
+        cfg_path.write_text(yaml.safe_dump(smoke_cfg), encoding="utf-8")
+        out_dir = tmp_path / "e2e" / "run_out"
+        cache_dir = tmp_path / "e2e" / "stage1_cache"
+
+        # Step 1-2 train
+        rc1 = trainer_main(
+            [
+                "--config",
+                str(cfg_path),
+                "--audio-mode",
+                "local_ref",
+                "--canonical-dir",
+                str(fix["canonical_dir"]),
+                "--subset",
+                str(fix["subset_path"]),
+                "--salience-cache-dir",
+                str(fix["salience_cache_dir"]),
+                "--cache-dir",
+                str(cache_dir),
+                "--cache-max-gb",
+                "1",
+                "--out-dir",
+                str(out_dir),
+                "--device",
+                "cpu",
+            ]
+        )
+        assert rc1 == 0
+        assert (out_dir / "ckpt_step_000002.pt").is_file()
+        assert (out_dir / "best_val_loss.pt").is_file()
+        assert (out_dir / "final.pt").is_file()
+        tstate_path = out_dir / "trainer_state.pt"
+        assert tstate_path.is_file()
+        st2 = torch.load(tstate_path, map_location="cpu", weights_only=False)
+        assert st2["step"] == 2
+        assert st2["ema_state"]["num_updates"] == 2
+        assert st2["elapsed_train_sec"] > 0.0
+
+        # Resume to step 4 + run unified bridged --eval-val-metrics!
+        smoke_cfg["training"]["total_steps"] = 4
+        cfg_path.write_text(yaml.safe_dump(smoke_cfg), encoding="utf-8")
+        rc2 = trainer_main(
+            [
+                "--config",
+                str(cfg_path),
+                "--audio-mode",
+                "local_ref",
+                "--canonical-dir",
+                str(fix["canonical_dir"]),
+                "--salience-cache-dir",
+                str(fix["salience_cache_dir"]),
+                "--cache-dir",
+                str(cache_dir),
+                "--critic-ckpt",
+                str(critic_path),
+                "--calibration-path",
+                str(cal_path),
+                "--eval-val-metrics",
+                "--eval-val-limit",
+                "2",
+                "--resume",
+                str(tstate_path),
+                "--out-dir",
+                str(out_dir),
+                "--device",
+                "cpu",
+            ]
+        )
+        assert rc2 == 0
+        assert (out_dir / "ckpt_step_000004.pt").is_file()
+        st4 = torch.load(tstate_path, map_location="cpu", weights_only=False)
+        assert st4["step"] == 4
+        assert st4["ema_state"]["num_updates"] == 4
+        assert st4["elapsed_train_sec"] >= st2["elapsed_train_sec"]
+
+        eval_json = json.loads((out_dir / "eval_val_metrics.json").read_text(encoding="utf-8"))
+        assert eval_json["n_evaluated"] == 2
+        for k in (
+            "LayerA_timing",
+            "LayerA_composite",
+            "r_craft",
+            "S_val",
+            "pr_corr",
+            "split_jump_osc_rate",
+            "quad_4k_ratio",
+        ):
+            assert k in eval_json and math.isfinite(float(eval_json[k])), f"Missing/non-finite {k}"
+
+        # --eval-only smoke test on saved checkpoint
+        eval_only_dir = tmp_path / "e2e" / "eval_only_out"
+        rc3 = trainer_main(
+            [
+                "--config",
+                str(cfg_path),
+                "--audio-mode",
+                "local_ref",
+                "--canonical-dir",
+                str(fix["canonical_dir"]),
+                "--salience-cache-dir",
+                str(fix["salience_cache_dir"]),
+                "--cache-dir",
+                str(cache_dir),
+                "--critic-ckpt",
+                str(critic_path),
+                "--calibration-path",
+                str(cal_path),
+                "--eval-only",
+                "--ckpt",
+                str(out_dir / "best_val_loss.pt"),
+                "--eval-val-limit",
+                "2",
+                "--out-dir",
+                str(eval_only_dir),
+                "--device",
+                "cpu",
+            ]
+        )
+        assert rc3 == 0
+        assert (eval_only_dir / "eval_val_metrics.json").is_file()
+
+    def test_phase4_edge_cases_variant_lr_trailing_note_sync_guards_and_collator(
+        self, tmp_path: Path
+    ) -> None:
+        from liquid_mania.v4.dataset.audio_loader import AudioLoader
+        from liquid_mania.v4.eval.schema import EvalChart
+        from liquid_mania.v4.model.liquid_v4_net import LiquidManiaV4Net
+        from liquid_mania.v4.timing.interface import BeatGrid, RedLine
+        from liquid_mania.v4.training.dataset import (
+            V4MicroBatchCollator,
+            V4SFTDataset,
+            build_or_load_sync_index,
+            load_v4_rc_corpus_metadata,
+        )
+        from liquid_mania.v4.training.losses import compute_v4_sft_losses
+        from liquid_mania.v4.training.trainer_sft import compute_cosine_lr, parse_variant_override
+
+        # 1) --variant parser & cosine LR schedule
+        assert parse_variant_override("A1_D0") == ("A1", "D0")
+        assert parse_variant_override("a3_d1") == ("A3", "D1")
+        with pytest.raises(ValueError):
+            parse_variant_override("A4_D0")
+        assert compute_cosine_lr(0, total_steps=100, warmup_steps=10, lr=1e-3, min_lr=1e-5) == pytest.approx(1e-4)
+        assert compute_cosine_lr(9, total_steps=100, warmup_steps=10, lr=1e-3, min_lr=1e-5) == pytest.approx(1e-3)
+        assert compute_cosine_lr(100, total_steps=100, warmup_steps=10, lr=1e-3, min_lr=1e-5) == pytest.approx(1e-5)
+
+        # 2) build_or_load_sync_index rejects low_coverage (<0.50) & high_offgrid (>0.50)
+        fix = _build_synthetic_canonical_corpus(tmp_path / "edge", n_train=2, n_val=0, duration_sec=4.0)
+        meta_tr = load_v4_rc_corpus_metadata(fix["canonical_dir"], splits=("train",))
+        bg = BeatGrid.from_red_lines([RedLine(time_ms=0.0, bpm=150.0, meter=4)])
+        low_cov_chart = EvalChart(
+            start_ms=np.array([100.0, 200.0, 300.0], dtype=np.float64),
+            end_ms=np.array([100.0, 200.0, 300.0], dtype=np.float64),
+            lane=np.array([0, 1, 2], dtype=np.uint8),
+            is_ln=np.zeros(3, dtype=bool),
+            hitsound=np.zeros(3, dtype=np.uint8),
+            volume=np.full(3, 50, dtype=np.uint8),
+            beat_grid=bg,
+        )
+        # Off-grid chart: every note at beat + 0.10 (+40 ms @ 150 BPM -> min(d4, d6) = 0.0667 > 0.04 -> offgrid = 1.0!)
+        off_s = np.arange(0, 9, dtype=np.float64) * 400.0 + 40.0
+        high_offgrid_chart = EvalChart(
+            start_ms=off_s,
+            end_ms=off_s.copy(),
+            lane=(np.arange(off_s.size) % 4).astype(np.uint8),
+            is_ln=np.zeros(off_s.size, dtype=bool),
+            hitsound=np.zeros(off_s.size, dtype=np.uint8),
+            volume=np.full(off_s.size, 50, dtype=np.uint8),
+            beat_grid=bg,
+        )
+        bad_sync = build_or_load_sync_index(
+            meta_tr,
+            canonical_dir=fix["canonical_dir"],
+            salience_cache_dir=fix["salience_cache_dir"],
+            cache_dir=tmp_path / "bad_sync_cache",
+            grids={meta_tr[0].chart_id: bg, meta_tr[1].chart_id: bg},
+            charts={meta_tr[0].chart_id: low_cov_chart, meta_tr[1].chart_id: high_offgrid_chart},
+        )
+        assert bad_sync[meta_tr[0].chart_id].is_synced is False
+        assert bad_sync[meta_tr[0].chart_id].sync_reason == "low_coverage"
+        assert bad_sync[meta_tr[1].chart_id].is_synced is False
+        assert bad_sync[meta_tr[1].chart_id].sync_reason == "high_offgrid"
+
+        # 3) Trailing-note times_ms[-1] = max_gt_ms + 1.0 extension + V4MicroBatchCollator + metrics_dict()
+        ok_sync = build_or_load_sync_index(
+            meta_tr,
+            canonical_dir=fix["canonical_dir"],
+            salience_cache_dir=fix["salience_cache_dir"],
+            cache_dir=tmp_path / "ok_sync_cache",
+        )
+        audio_loader = AudioLoader(mode="local_ref", canonical_dir=fix["canonical_dir"])
+        mcfg = _make_small_v4_config()
+        ds_trail = V4SFTDataset(
+            meta_tr,
+            sync_index=ok_sync,
+            canonical_dir=fix["canonical_dir"],
+            audio_loader=audio_loader,
+            salience_cache_dir=fix["salience_cache_dir"],
+            cache_dir=tmp_path / "ok_sync_cache",
+            model_config=mcfg,
+            is_train=False,
+        )
+        # Inject a trailing note past T_song (4500 ms > 4000 ms) on chart 0
+        c0 = ds_trail.get_eval_chart(meta_tr[0].chart_id)
+        trailing_t = 4500.0
+        ds_trail._charts[meta_tr[0].chart_id] = EvalChart(
+            start_ms=np.append(c0.start_ms, trailing_t),
+            end_ms=np.append(c0.end_ms, trailing_t),
+            lane=np.append(c0.lane, np.uint8(0)),
+            is_ln=np.append(c0.is_ln, False),
+            hitsound=np.append(c0.hitsound, np.uint8(0)),
+            volume=np.append(c0.volume, np.uint8(50)),
+            beat_grid=c0.beat_grid,
+            rc_ln_mode=c0.rc_ln_mode,
+        )
+        it0 = ds_trail[0]
+        it1 = ds_trail[1]
+        expected_tail = trailing_t + ok_sync[meta_tr[0].chart_id].shift_ms + 1.0
+        assert float(it0["times_ms"][-1]) == pytest.approx(expected_tail, abs=1e-6)
+
+        # V4MicroBatchCollator forces split when max_n_budget is tiny
+        collator = V4MicroBatchCollator(max_n_budget=5, max_l_budget=96000, q_chunk_size=mcfg.q_chunk_size)
+        sub_batches = collator([it0, it1])
+        assert len(sub_batches) == 2
+        net = LiquidManiaV4Net(mcfg)
+        bd = compute_v4_sft_losses(net(sub_batches[0]), sub_batches[0])
+        md = bd.metrics_dict()
+        assert "loss_total" in md and "offset_mae_ms" in md and all(math.isfinite(v) for v in md.values())
+
+
