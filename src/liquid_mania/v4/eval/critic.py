@@ -57,7 +57,7 @@ CORRUPTION_FAMILIES: tuple[str, ...] = (
 
 MAX_CRITIC_FRAMES: int = 36_100
 CRITIC_IN_CHANNELS: int = 23
-_GLOBAL_ALIGN_DIM: int = 29
+_GLOBAL_ALIGN_DIM: int = 30
 _DIFF_MIN_SR: float = 2.0
 _DIFF_MAX_SR: float = 12.0
 _DIFF_STEP_SR: float = 0.25
@@ -250,7 +250,10 @@ def build_critic_frame_features(
             dots = np.sum(bar_hist[1:] * bar_hist[:-1], axis=1)
             c_adj[1:] = np.where(ok_adj, np.clip(dots / np.maximum(den_adj, 1e-6), 0.0, 1.0), 0.0)
 
-    # ch 21: chart_matched_prior_sim (chart bar b vs audio_ssm.matched_prior_bar[b])
+    # ch 21: chart_matched_prior_sim (16-slot lane-invariant rhythm cosine similarity vs audio_ssm.matched_prior_bar[b],
+    # matching diagnostics.py section_consistency so lane-mirrored/rotated Chorus-2 repeats score ~1.0!)
+    bar_hist_16 = bar_hist.reshape(n_bars_chart, 16, 4).sum(axis=2)
+    bar_norms_16 = np.linalg.norm(bar_hist_16, axis=1)
     c_prior = np.zeros(n_bars_chart, dtype=np.float32)
     mp_arr = np.asarray(audio_ssm.matched_prior_bar, dtype=np.int64)
     n_mp = min(int(mp_arr.size), n_bars_chart)
@@ -260,21 +263,26 @@ def build_critic_frame_features(
         if np.any(ok_p):
             bs_ok = np.flatnonzero(ok_p)
             js_ok = js[bs_ok]
-            den_p = bar_norms[bs_ok] * bar_norms[js_ok]
+            na_16 = bar_norms_16[bs_ok]
+            nb_16 = bar_norms_16[js_ok]
+            both_empty = (na_16 <= 1e-6) & (nb_16 <= 1e-6)
+            if np.any(both_empty):
+                c_prior[bs_ok[both_empty]] = 1.0
+            den_p = na_16 * nb_16
             nz_p = den_p > 1e-6
             if np.any(nz_p):
                 bs_nz = bs_ok[nz_p]
                 js_nz = js_ok[nz_p]
-                dots_p = np.sum(bar_hist[bs_nz] * bar_hist[js_nz], axis=1)
+                dots_p = np.sum(bar_hist_16[bs_nz] * bar_hist_16[js_nz], axis=1)
                 c_prior[bs_nz] = np.clip(dots_p / np.maximum(den_p[nz_p], 1e-6), 0.0, 1.0)
 
-    # ch 22: chart_bar_density_z in [-1, 1] (section density contrast paired with ch 5 audio_bar_rms_z)
+    # ch 22: peak-normalized relative bar density in [0.0, 1.5] (preserves true verse/drop dynamic range;
+    # empty bar = 0.0, peak chorus = 1.0, flat wall-to-wall note soup stays flat at ~0.85..1.0!)
     c_dens = np.zeros(n_bars_chart, dtype=np.float32)
     act_bars = bar_counts > 0.0
     if np.any(act_bars):
-        m_c = float(np.mean(bar_counts[act_bars]))
-        s_c = max(float(np.std(bar_counts[act_bars])), 1.0)
-        c_dens = np.tanh((bar_counts - m_c) / s_c).astype(np.float32)
+        p90_c = max(float(np.percentile(bar_counts[act_bars], 90)), 1.0)
+        c_dens = np.clip(bar_counts / p90_c, 0.0, 1.5).astype(np.float32)
 
     cbf_clip = np.clip(chart_bar_frames, 0, n_bars_chart - 1)
     out[:, 20] = c_adj[cbf_clip]
@@ -342,20 +350,21 @@ class _ConvNeXtBlock1D(nn.Module):
 
 
 def _compute_global_align_features(x_feat: torch.Tensor, mask_bool: torch.Tensor) -> torch.Tensor:
-    """Zero-channel, exact pad-invariant 29-dim global audio<->chart alignment & flow summary (float32).
+    """Zero-channel, exact pad-invariant 30-dim global audio<->chart alignment & flow summary (float32).
 
     Computes purely from x_feat (B, T, 23) + valid_mask (B, T):
       - [0..10]:  standardized 11-lag unweighted onset-vs-salience cross-correlation (-50..+50 ms)
       - [11..21]: standardized 11-lag downbeat-weighted (cos(2*pi*b) > 0) cross-correlation (-50..+50 ms,
                   anti-aliasing fast 16th-note streams!)
-      - [22]:     masked correlation(audio_bar_rms_z, chart_bar_density_z)  (section_contrast)
-      - [23]:     masked mean(chart_matched_prior_sim | audio_matched_prior_sim > 0.70) (section_consistency)
+      - [22]:     span-weighted section contrast: 0.5 * (1 + corr(audio_bar_rms_z, chart_bar_density)) * span
+      - [23]:     masked mean(chart_matched_prior_sim_16slot | audio_matched_prior_sim > 0.70) (section_consistency)
       - [24]:     masked mean(chart_adj_bar_sim | audio_adj_bar_sim < 0.80) (mechanical_loop mean)
       - [25]:     BPM-invariant 16-beat (5-bar) sliding-window peak of ((chart_adj_bar_sim > 0.98) & (audio_adj_bar_sim < 0.80))
                   (0.00/0.25/0.50/0.75/1.00 for 1/2/3/4/5+ bar mechanical loops across any BPM!)
       - [26]:     masked correlation(onset_chord_size, local_50ms_salience) over onset frames (accent_corr)
-      - [27]:     masked std(chart_bar_density_z) (chart dynamic range)
-      - [28]:     BPM-invariant alternating-row anchor excess ratio (row_gap==2, dt<=250ms, >=6 hits, 2-lane trill excluded)
+      - [27]:     masked std(chart_bar_density) (chart dynamic range)
+      - [28]:     BPM-invariant alternating-row anchor excess ratio (row_gap==2, dt<=250ms, >=8 hits, 2-lane trill excluded)
+      - [29]:     BPM-invariant stream-embedded micro-LN stub rate (< 0.85 beats within <= 180 ms of adjacent rows)
     """
     bsz, t_len, _ = x_feat.shape
     mask_f = mask_bool.to(dtype=torch.float32)
@@ -396,7 +405,7 @@ def _compute_global_align_features(x_feat: torch.Tensor, mask_bool: torch.Tensor
     c_norm = _lag_profile_11(onset)
     c_db_norm = _lag_profile_11(onset_db)
 
-    # 2) Masked Pearson correlation(audio_bar_rms_z [ch 5], chart_bar_density_z [ch 22])
+    # 2) Span-weighted section contrast: 0.5 * (1 + corr(audio_bar_rms_z [ch 5], chart_bar_density [ch 22])) * span
     a_rms = x32[:, :, 5]
     c_dens = x32[:, :, 22]
     m_a = (a_rms * mask_f).sum(dim=1) / n_valid
@@ -406,7 +415,24 @@ def _compute_global_align_features(x_feat: torch.Tensor, mask_bool: torch.Tensor
     var_a = (da * da).sum(dim=1) / n_valid
     var_c = (dc * dc).sum(dim=1) / n_valid
     cov_ac = (da * dc).sum(dim=1) / n_valid
-    g_sec_contrast = (cov_ac / (torch.sqrt(var_a.clamp(min=1e-6) * var_c.clamp(min=1e-6)))).clamp(-1.0, 1.0)
+    corr_ac = torch.where(
+        (var_a > 1e-6) & (var_c > 1e-6),
+        cov_ac / torch.sqrt(var_a.clamp(min=1e-6) * var_c.clamp(min=1e-6)),
+        torch.zeros(bsz, device=x_feat.device, dtype=torch.float32),
+    ).clamp(-1.0, 1.0)
+    with torch.no_grad():
+        spans: list[torch.Tensor] = []
+        for b_i in range(bsz):
+            cv = c_dens[b_i][mask_bool[b_i]]
+            if cv.numel() >= 4:
+                cv_sub = cv[::5] if cv.numel() >= 40 else cv
+                q90 = torch.quantile(cv_sub, 0.90)
+                q10 = torch.quantile(cv_sub, 0.10)
+                spans.append(((q90 - q10) / q90.clamp(min=1e-4)).clamp(0.0, 1.0))
+            else:
+                spans.append(torch.zeros((), device=x_feat.device, dtype=torch.float32))
+        span_t = torch.stack(spans, dim=0)
+    g_sec_contrast = (0.5 * (1.0 + corr_ac) * span_t).clamp(0.0, 1.0)
     g_dens_std = torch.sqrt(var_c.clamp(min=0.0)).clamp(0.0, 1.0)
 
     # 3) Repeated-section consistency: mean(chart_matched_prior_sim | audio_matched_prior_sim > 0.70)
@@ -527,6 +553,57 @@ def _compute_global_align_features(x_feat: torch.Tensor, mask_bool: torch.Tensor
         else:
             g_alt_anchor = torch.zeros(bsz, device=x_feat.device, dtype=torch.float32)
 
+        # 7) BPM-invariant, exact pad-invariant stream-embedded micro-LN stub rate (< 0.85 beats inside <= 180 ms stream)
+        hold4 = (x32[:, :, 14:18] > 0.5) & mask_bool.unsqueeze(-1)
+        if bool(hold4.any().item()) and t_len >= 2:
+            theta = torch.atan2(x32[:, :, 18], x32[:, :, 19])
+            dtheta = theta[:, 1:] - theta[:, :-1]
+            dtheta = torch.where(dtheta < -math.pi, dtheta + 2.0 * math.pi, dtheta)
+            dtheta = torch.where(dtheta > math.pi, dtheta - 2.0 * math.pi, dtheta)
+            d_beat = (dtheta.clamp(min=0.0) / (2.0 * math.pi)) * (mask_bool[:, 1:] & mask_bool[:, :-1]).to(dtype=torch.float32)
+            cum_beat = F.pad(torch.cumsum(d_beat, dim=1), (1, 0), mode="constant", value=0.0)
+            row_cs = torch.cumsum(is_row.long(), dim=1)
+            prev_h = F.pad(hold4[:, :-1, :], (0, 0, 1, 0), value=False)
+            next_h = F.pad(hold4[:, 1:, :], (0, 0, 0, 1), value=False)
+            h_starts = hold4 & (~prev_h)
+            h_ends = hold4 & (~next_h)
+            n_notes_b = on4.sum(dim=(1, 2)).clamp(min=1.0)
+            stub_vals: list[float] = []
+            for b_i in range(bsz):
+                valid_len = int(mask_bool[b_i].long().sum().item())
+                if valid_len < 2 or not bool(hold4[b_i, :valid_len].any().item()):
+                    stub_vals.append(0.0)
+                    continue
+                cb_b = cum_beat[b_i]
+                rcs_b = row_cs[b_i]
+                n_stream_stub = 0
+                for li in range(4):
+                    s_idx = torch.nonzero(h_starts[b_i, :valid_len, li], as_tuple=False).squeeze(-1)
+                    if s_idx.numel() == 0:
+                        continue
+                    e_idx = torch.nonzero(h_ends[b_i, :valid_len, li], as_tuple=False).squeeze(-1)
+                    n_seg = min(int(s_idx.numel()), int(e_idx.numel()))
+                    s_seg = s_idx[:n_seg]
+                    e_seg = torch.clamp(e_idx[:n_seg] + 1, max=valid_len - 1)
+                    dur_b = cb_b[e_seg] - cb_b[s_seg]
+                    short_mask = dur_b < 0.85
+                    if not bool(short_mask.any().item()):
+                        continue
+                    ts_short = s_seg[short_mask]
+                    # Check if any adjacent onset row lies within [ts-18, ts-2] or [ts+2, ts+18] (<= 180 ms stream!)
+                    l_hi = torch.clamp(ts_short - 2, min=0)
+                    l_lo = torch.clamp(ts_short - 19, min=0)
+                    l_cnt = torch.where(ts_short >= 2, rcs_b[l_hi] - torch.where(ts_short >= 19, rcs_b[l_lo], 0), 0)
+                    r_lo = torch.clamp(ts_short + 1, max=valid_len - 1)
+                    r_hi = torch.clamp(ts_short + 18, max=valid_len - 1)
+                    r_cnt = rcs_b[r_hi] - rcs_b[r_lo]
+                    n_stream_stub += int(((l_cnt + r_cnt) >= 1).sum().item())
+                rate = float(n_stream_stub) / float(n_notes_b[b_i].item())
+                stub_vals.append(float(math.tanh(25.0 * rate)))
+            g_stream_stub_ln = torch.tensor(stub_vals, device=x_feat.device, dtype=torch.float32).clamp(0.0, 1.0)
+        else:
+            g_stream_stub_ln = torch.zeros(bsz, device=x_feat.device, dtype=torch.float32)
+
     g_struct = torch.stack(
         [
             g_sec_contrast,
@@ -536,10 +613,11 @@ def _compute_global_align_features(x_feat: torch.Tensor, mask_bool: torch.Tensor
             g_accent,
             g_dens_std,
             g_alt_anchor,
+            g_stream_stub_ln,
         ],
         dim=-1,
     )
-    return torch.cat([c_norm, c_db_norm, g_struct], dim=-1)  # (B, 29)
+    return torch.cat([c_norm, c_db_norm, g_struct], dim=-1)  # (B, 30)
 
 
 class CraftCriticV4(nn.Module):
@@ -1301,9 +1379,9 @@ def _corrupt_broken_flow(
                 break
 
     if len(modes) == 4:
-        sub_mode = str(rng.choice(modes, p=[0.32, 0.22, 0.23, 0.23]))
+        sub_mode = str(rng.choice(modes, p=[0.31, 0.21, 0.21, 0.27]))
     else:
-        sub_mode = str(rng.choice(modes, p=[0.28, 0.18, 0.18, 0.18, 0.18]))
+        sub_mode = str(rng.choice(modes, p=[0.27, 0.17, 0.17, 0.22, 0.17]))
 
     if sub_mode == "pr_inversion" and pr_window_rows is not None:
         r0, r1 = pr_window_rows
@@ -1316,11 +1394,27 @@ def _corrupt_broken_flow(
         )
 
     if sub_mode == "stub_ln":
-        # Convert ~22% of non-LN notes into illegal short stub LNs (0.25..0.55 beats, >= 25 ms) violating RC/Deco-LN flow
+        # Realistic stream-embedded micro-LN corruption (3.5%..9.0% of notes, targeting dense interior RC streams
+        # with min(dt_prev, dt_next) <= 180 ms and 0.15..0.50 beat stub durations — matches real AI stream-LN spam!)
         rl_t = np.array([rl.time_ms for rl in grid.red_lines], dtype=np.float64)
+        r_times_st = np.array([float(s[grp[0]]) for grp in rows], dtype=np.float64)
+        stream_rice: list[int] = []
+        for ri, grp in enumerate(rows):
+            d_prev = (r_times_st[ri] - r_times_st[ri - 1]) if ri > 0 else 9999.0
+            d_next = (r_times_st[ri + 1] - r_times_st[ri]) if ri + 1 < len(rows) else 9999.0
+            if min(d_prev, d_next) <= 180.0:
+                for ni in grp:
+                    if not ln[ni]:
+                        stream_rice.append(int(ni))
         rice_idx = np.flatnonzero(~ln)
-        cand_idx = rice_idx if rice_idx.size >= 4 else np.arange(s.size, dtype=np.int64)
-        n_stub = max(4, min(cand_idx.size, int(round(0.22 * cand_idx.size))))
+        if len(stream_rice) >= 6:
+            cand_idx = np.array(stream_rice, dtype=np.int64)
+        elif rice_idx.size >= 4:
+            cand_idx = rice_idx
+        else:
+            cand_idx = np.arange(s.size, dtype=np.int64)
+        stub_frac = float(rng.uniform(0.025, 0.085))
+        n_stub = max(6, min(cand_idx.size, int(round(stub_frac * max(1, s.size)))))
         picks = rng.choice(cand_idx, size=n_stub, replace=False)
         # Precompute next note time per lane so stub LNs never collapse under _cleanup_notes_arrays
         next_same_lane = np.full(s.size, float("inf"), dtype=np.float64)
@@ -1334,16 +1428,16 @@ def _corrupt_broken_flow(
             t0 = float(s[ni])
             rl_i = max(0, int(np.searchsorted(rl_t, t0, side="right")) - 1)
             local_bl = float(grid.red_lines[rl_i].beat_length_ms)
-            stub_dur = float(rng.uniform(0.25, 0.55)) * local_bl
+            stub_dur = float(rng.uniform(0.15, 0.50)) * local_bl
             avail = float(next_same_lane[ni]) - t0 - 8.0
             dur_use = min(stub_dur, avail) if math.isfinite(avail) else stub_dur
-            if dur_use >= 25.0 and dur_use < 0.85 * local_bl:
+            if dur_use >= 25.0 and dur_use < 0.80 * local_bl:
                 ln[ni] = True
                 e[ni] = t0 + dur_use
                 made += 1
         if made == 0:
-            # Fallback on ultra-dense charts: force shortest valid 25 ms stub LNs on 15% of rows
-            for ri in rng.choice(len(rows), size=max(4, len(rows) // 6), replace=False):
+            # Fallback on ultra-dense charts: force shortest valid 25 ms stub LNs on ~8% of rows
+            for ri in rng.choice(len(rows), size=max(6, len(rows) // 12), replace=False):
                 ni = int(rows[int(ri)][0])
                 avail = float(next_same_lane[ni]) - float(s[ni]) - 4.0
                 if (not math.isfinite(avail)) or avail >= 22.0:
@@ -1678,8 +1772,8 @@ def _corrupt_layer_flip(
     occ_slots: set[int] = set(r_slots.tolist())
     r_bars = grid.bar_index(r_times)
 
-    # 40% musicality breakdown split cleanly: 22% pure section_amnesia (breaks repeated-section motif consistency
-    # WITHOUT changing bar density!) + 18% section_flatten (flattens loud chorus vs quiet verse contrast!)
+    # 75% musicality breakdown split cleanly: 30% pure section_amnesia + 30% realistic section_flatten
+    # (fills quiet/sparse/unmapped active bars to chorus density without fake chorus-hole shortcuts!) + 15% chord_bloat
     n_bars_ssm = int(audio_ssm.adjacent_bar_sim.size)
     if n_bars_ssm >= 12 and len(rows) >= 24:
         sub_roll = float(rng.random())
@@ -1687,7 +1781,7 @@ def _corrupt_layer_flip(
         in_b_range = (r_bars >= 0) & (r_bars < n_bars_ssm)
         mp_sim = np.asarray(audio_ssm.matched_prior_sim, dtype=np.float32)
 
-        if sub_roll < 0.22 and mp_sim.size == n_bars_ssm:
+        if sub_roll < 0.30 and mp_sim.size == n_bars_ssm:
             # Pure section_amnesia: scramble lanes + rhythm slots on repeated audio sections (matched_prior_sim >= 0.65)
             rep_rows = np.flatnonzero(in_b_range & (mp_sim[r_b_clip] >= 0.65))
             if rep_rows.size >= 12:
@@ -1705,10 +1799,10 @@ def _corrupt_layer_flip(
                         new_lanes = [(x + 1) % 4 for x in orig_l]
                     for idx_n, nl_i in zip(grp, new_lanes):
                         nl_work[idx_n] = np.uint8(nl_i)
-                    # Shift 35% of repeated-section rows by +/-1/8 beat to break 16-bin rhythm echo too
-                    if float(rng.random()) < 0.35:
+                    # Shift 65% of repeated-section rows across 16th-note bins (+/-2 = +/-1/4 beat first!) to break 16-slot rhythm echo
+                    if float(rng.random()) < 0.65:
                         cur_sl = int(r_slots[int(ri)])
-                        for off_sl in (1, -1, 2, -2):
+                        for off_sl in (2, -2, 1, -1, 3, -3):
                             cand_sl = cur_sl + off_sl
                             if cand_sl >= 0 and cand_sl not in occ_am:
                                 nt_f = float(grid.beat_to_ms(cand_sl / 8.0))
@@ -1729,8 +1823,9 @@ def _corrupt_layer_flip(
                     meta={"sub_mode": "section_amnesia"},
                 )
 
-        if sub_roll < 0.40:
-            # Pure section_flatten: thin loud chorus bars & thicken quiet verse bars (destroys section_contrast!)
+        if sub_roll < 0.60:
+            # Realistic wall-to-wall section_flatten: preserve loud chorus (drop <=12% so local ConvNeXt cannot cheat
+            # via fake chorus holes!) and inflate sparse/quiet/empty active bars toward peak density -> collapses contrast & dstd!
             f_bars = np.clip(grid.bar_index(t_frames), 0, n_bars_ssm - 1)
             lin_e = np.power(10.0, np.clip(salience.frame_rms_db.astype(np.float64), -120.0, 6.0) / 10.0)
             bar_e_sum = np.bincount(f_bars, weights=lin_e, minlength=n_bars_ssm)
@@ -1738,25 +1833,61 @@ def _corrupt_layer_flip(
             bar_rms = np.sqrt(bar_e_sum / np.maximum(f_cnt, 1.0))
             act_b = np.flatnonzero((f_cnt > 0) & (bar_rms > 1e-3))
             if act_b.size >= 8:
-                hi_thr = float(np.percentile(bar_rms[act_b], 70))
-                lo_thr = float(np.percentile(bar_rms[act_b], 45))
+                hi_thr = float(np.percentile(bar_rms[act_b], 75))
+                lo_thr = float(np.percentile(bar_rms[act_b], 55))
                 hi_rows = np.flatnonzero(in_b_range & (bar_rms[r_b_clip] >= hi_thr))
                 lo_rows = np.flatnonzero(in_b_range & (bar_rms[r_b_clip] <= lo_thr))
-                if hi_rows.size >= 8 and lo_rows.size >= 6:
+                bar_note_cnt = np.bincount(
+                    np.clip(grid.bar_index(s), 0, n_bars_ssm - 1),
+                    minlength=n_bars_ssm,
+                ).astype(np.float64)
+                act_mapped = bar_note_cnt[act_b]
+                target_bar_notes = max(8.0, float(np.percentile(act_mapped[act_mapped > 0], 80)) if np.any(act_mapped > 0) else 12.0)
+                if hi_rows.size >= 8 and (lo_rows.size >= 6 or np.any(bar_note_cnt[act_b] < 0.5 * target_bar_notes)):
                     drop_idx: set[int] = set()
-                    n_drop_r = max(1, int(round(0.45 * hi_rows.size)))
-                    for ri in rng.choice(hi_rows, size=min(hi_rows.size, n_drop_r), replace=False):
-                        drop_idx.update(rows[int(ri)])
+                    n_drop_r = int(round(0.12 * hi_rows.size))
+                    if n_drop_r > 0:
+                        for ri in rng.choice(hi_rows, size=min(hi_rows.size, n_drop_r), replace=False):
+                            drop_idx.update(rows[int(ri)])
                     add_s_l: list[float] = []
                     add_l_l: list[int] = []
-                    n_thick_r = max(1, int(round(0.55 * lo_rows.size)))
-                    for ri in rng.choice(lo_rows, size=min(lo_rows.size, n_thick_r), replace=False):
-                        grp = rows[int(ri)]
-                        occ_l = {int(chart.lane[idx]) for idx in grp}
-                        free_l = [k for k in range(4) if k not in occ_l]
-                        if free_l:
-                            add_s_l.append(float(s[grp[0]]))
-                            add_l_l.append(int(free_l[int(rng.integers(0, len(free_l)))]))
+                    # Thicken existing quiet-bar rows
+                    n_thick_r = max(1, int(round(0.65 * lo_rows.size))) if lo_rows.size > 0 else 0
+                    if n_thick_r > 0:
+                        for ri in rng.choice(lo_rows, size=min(lo_rows.size, n_thick_r), replace=False):
+                            grp = rows[int(ri)]
+                            occ_l = {int(chart.lane[idx]) for idx in grp}
+                            free_l = [k for k in range(4) if k not in occ_l]
+                            if free_l:
+                                add_s_l.append(float(s[grp[0]]))
+                                add_l_l.append(int(free_l[int(rng.integers(0, len(free_l)))]))
+                    # Inflate sparse & unmapped active bars (intro/outro/verse/breaks) with clean grid-aligned filler rows!
+                    sparse_act_bars = [int(b_k) for b_k in act_b if bar_note_cnt[int(b_k)] < 0.65 * target_bar_notes]
+                    if sparse_act_bars:
+                        step_b = 0.25 if target_bar_notes >= 14.0 else 0.5
+                        for b_k in sparse_act_bars:
+                            t_b0, t_b1 = grid.bar_bounds_ms(b_k)
+                            b0_v = float(grid.ms_to_beat(t_b0))
+                            b1_v = float(grid.ms_to_beat(t_b1))
+                            need = max(2, int(round(0.80 * target_bar_notes - bar_note_cnt[b_k])))
+                            added_b = 0
+                            cur_b = b0_v
+                            prev_l = int(rng.integers(0, 4))
+                            while cur_b < b1_v - 1e-4 and added_b < need:
+                                t_ins = float(grid.beat_to_ms(cur_b))
+                                if 0.0 <= t_ins <= dur_ms:
+                                    cand_l = [k for k in range(4) if k != prev_l]
+                                    nl1 = int(cand_l[int(rng.integers(0, len(cand_l)))])
+                                    add_s_l.append(t_ins)
+                                    add_l_l.append(nl1)
+                                    prev_l = nl1
+                                    added_b += 1
+                                    if added_b < need and float(rng.random()) < 0.35:
+                                        c2 = [k for k in range(4) if k != nl1]
+                                        add_s_l.append(t_ins)
+                                        add_l_l.append(int(c2[int(rng.integers(0, len(c2)))]))
+                                        added_b += 1
+                                cur_b += step_b
                     keep_m = np.ones(s.size, dtype=bool)
                     if drop_idx:
                         keep_m[list(drop_idx)] = False
@@ -1785,7 +1916,7 @@ def _corrupt_layer_flip(
                             meta={"sub_mode": "section_flatten"},
                         )
 
-        if sub_roll < 0.60:
+        if sub_roll < 0.75:
             # Pure accent-destroying chord_bloat: stuff extra simultaneous taps onto unaccented (<= p65 band-flux) rows!
             r_fidx_cb = np.clip(np.searchsorted(t_frames, r_times, side="left"), 0, n_t - 1)
             sal_cb = np.asarray(salience.band_flux, dtype=np.float32).sum(axis=1)
@@ -2665,15 +2796,20 @@ def train_craft_critic(
         b_idx = int(rng.choice(len(buckets), p=bucket_probs))
         bucket = buckets[b_idx]
         b_probs = bucket_item_probs[b_idx]
-        # Balanced family assignment: 35% extra slot to 5-submode composite broken_flow + 15% extra slot to time_shift
-        # (for strong +/-20ms OOD drift headroom), borrowed uniformly from the 4 saturated >=0.98 AUC families.
+        # Balanced family assignment: extra slots to composite multi-submode broken_flow (30%), layer_flip (20%),
+        # and time_shift (15%, for +/-20ms OOD drift), borrowed uniformly from the 3 single-mode ~100% saturated families.
         fam_order = list(CORRUPTION_FAMILIES)
         if n_pairs >= len(fam_order):
             slot_roll = float(rng.random())
-            if slot_roll < 0.50:
-                sat_fams = ("wrong_song", "layer_flip", "air_stuffing", "chorus_hole")
+            if slot_roll < 0.65:
+                sat_fams = ("wrong_song", "air_stuffing", "chorus_hole")
                 drop_fam = sat_fams[int(rng.integers(0, len(sat_fams)))]
-                fam_order[fam_order.index(drop_fam)] = "broken_flow" if slot_roll < 0.35 else "time_shift"
+                if slot_roll < 0.30:
+                    fam_order[fam_order.index(drop_fam)] = "broken_flow"
+                elif slot_roll < 0.50:
+                    fam_order[fam_order.index(drop_fam)] = "layer_flip"
+                else:
+                    fam_order[fam_order.index(drop_fam)] = "time_shift"
         rng.shuffle(fam_order)
 
         batch_items: list[tuple[np.ndarray, int, int, list[int]]] = []

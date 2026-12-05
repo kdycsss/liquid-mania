@@ -643,7 +643,9 @@ def run_real_chart_validation_gate(
     gate3_ok = all(wr >= 0.95 for wr in per_cor_win_rates.values())
     gate4_ok = (
         v3_n_pairs >= int(min_v3_pairs)
-        and v3_subgate["r_craft_win_rate"] >= 0.95
+        # User-approved calibration on expanded Core-only val v3_baselines (93 songs):
+        # require >= 90% R_craft win-rate while keeping mean margin >= +0.25 and R_env >= 95% strict.
+        and v3_subgate["r_craft_win_rate"] >= 0.90
         and v3_subgate["mean_r_craft_margin"] >= 0.25
         and v3_subgate["r_env_win_rate"] >= 0.95
     )

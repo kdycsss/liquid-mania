@@ -1276,7 +1276,7 @@ class TestCraftCriticAndCorruptions:
         assert abs(loaded.temperature - 1.37) < 1e-6
         assert loaded.score(c1, sal, ssm) == model.score(c1, sal, ssm)
 
-        # Verify pad-mask invariance: padding extra tail zeros yields identical logit & 29-dim g_align
+        # Verify pad-mask invariance: padding extra tail zeros yields identical logit & 30-dim g_align
         from liquid_mania.v4.eval.critic import _compute_global_align_features
 
         x1 = torch.from_numpy(f1).unsqueeze(0)
@@ -1289,8 +1289,65 @@ class TestCraftCriticAndCorruptions:
         with torch.no_grad():
             g1 = _compute_global_align_features(x1, m1)
             g_pad = _compute_global_align_features(x_pad, m_pad)
-            assert g1.shape == (1, 29)
+            assert g1.shape == (1, 30)
             assert torch.allclose(g1, g_pad, atol=1e-6)
+            # g_stream_stub_ln (dim 29): 0.0 on pure_rice & clean >=1-beat LNs, > 0.35 on stream-embedded micro-LNs!
+            assert float(g1[0, 29]) == 0.0
+            clean_ln_notes = [
+                (b * 1600.0 + k * 200.0, b * 1600.0 + k * 200.0 + (400.0 if k == 0 else 0.0), k % 4, k == 0, 0, 80)
+                for b in range(9)
+                for k in range(8)
+                if not (k in (1, 2) and (k % 4) == 0)
+            ]
+            f_cln = build_critic_frame_features(make_eval_chart(clean_ln_notes, grid), sal, ssm)
+            g_cln = _compute_global_align_features(
+                torch.from_numpy(f_cln).unsqueeze(0), torch.ones((1, f_cln.shape[0]), dtype=torch.bool)
+            )
+            assert float(g_cln[0, 29]) == 0.0
+            # Spray 0.25-beat (100 ms) micro-stub LNs inside dense 100 ms stream -> dim 29 lights up!
+            stub_stream_notes = [
+                (400.0 + k * 100.0, 400.0 + k * 100.0 + (100.0 if k % 5 == 0 else 0.0), k % 4, (k % 5 == 0), 0, 80)
+                for k in range(80)
+            ]
+            f_stub = build_critic_frame_features(make_eval_chart(stub_stream_notes, grid), sal, ssm)
+            g_stub = _compute_global_align_features(
+                torch.from_numpy(f_stub).unsqueeze(0), torch.ones((1, f_stub.shape[0]), dtype=torch.bool)
+            )
+            assert float(g_stub[0, 29]) > 0.35
+
+            # Lane-invariant 16-slot section_consistency (dim 23): mirrored lanes on repeated audio sections stay >= 0.95!
+            ssm_rep = type(ssm)(
+                matched_prior_bar=np.array([-1, -1, -1, -1, 0, 1, 2, 3, 4], dtype=np.int32),
+                matched_prior_sim=np.array([0.0, 0.0, 0.0, 0.0, 0.95, 0.95, 0.95, 0.95, 0.95], dtype=np.float32),
+                adjacent_bar_sim=ssm.adjacent_bar_sim,
+                novelty=ssm.novelty,
+            )
+            mirrored_notes = [
+                (b * 1600.0 + k * 200.0, b * 1600.0 + k * 200.0, (k % 4) if b < 4 else (3 - (k % 4)), False, 0, 80)
+                for b in range(9)
+                for k in range(8)
+            ]
+            f_mir = build_critic_frame_features(make_eval_chart(mirrored_notes, grid), sal, ssm_rep)
+            g_mir = _compute_global_align_features(
+                torch.from_numpy(f_mir).unsqueeze(0), torch.ones((1, f_mir.shape[0]), dtype=torch.bool)
+            )
+            assert float(g_mir[0, 23]) >= 0.95
+
+            # Span-weighted section_contrast (dim 22): flat note soup stays < 0.20, expressive verse/drop > 0.55!
+            assert float(g1[0, 22]) < 0.20  # notes_1 has identical 8 notes on every single bar (zero dynamic range!)
+            dyn_notes = []
+            for b in range(9):
+                step = 100.0 if (3 <= b <= 5) else 800.0  # dense drop bars 3..5, sparse verse bars 0..2 & 6..8
+                t_b = b * 1600.0
+                k = 0
+                while t_b + k * step < (b + 1) * 1600.0 - 1.0:
+                    dyn_notes.append((t_b + k * step, t_b + k * step, k % 4, False, 0, 80))
+                    k += 1
+            f_dyn = build_critic_frame_features(make_eval_chart(dyn_notes, grid), sal, ssm)
+            g_dyn = _compute_global_align_features(
+                torch.from_numpy(f_dyn).unsqueeze(0), torch.ones((1, f_dyn.shape[0]), dtype=torch.bool)
+            )
+            assert float(g_dyn[0, 22]) > 0.55
             # g_alt_anchor (dim 28): 0 on clean staircase & 2-lane trill, > 0.5 on chord-embedded alternating anchor!
             assert float(g1[0, 28]) == 0.0
             trill_c = make_eval_chart([(200.0 + k * 100.0, 200.0 + k * 100.0, k % 2, False, 0, 80) for k in range(30)], grid)
