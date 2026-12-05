@@ -27,18 +27,18 @@
 
 ---
 
-## Phase 3: Stage-3/4 Prefix Conditioning, Two-Phase Causal Liquid Decoder, SSM Recall & `LiquidManiaV4Net`
+## Phase 3: Stage-3/4 Prefix Conditioning, Two-Phase Causal Liquid Decoder, SSM Recall & `LiquidManiaV4Net` [checkpoint: 6f1b7e6]
 
-- [ ] Task: Implement `src/liquid_mania/v4/model/prefix_cond.py`, `src/liquid_mania/v4/model/liquid_decoder.py`, and `src/liquid_mania/v4/model/liquid_v4_net.py` via TDD
-  - [ ] Red: Write failing Test Groups 3, 4, 5, 6, and 7 in `tests/v4/test_liquid_v4_model.py` covering:
+- [x] Task: Implement `src/liquid_mania/v4/model/prefix_cond.py`, `src/liquid_mania/v4/model/liquid_decoder.py`, and `src/liquid_mania/v4/model/liquid_v4_net.py` via TDD `6f1b7e6`
+  - [x] Red: Write failing Test Groups 3, 4, 5, 6, and 7 in `tests/v4/test_liquid_v4_model.py` covering:
     - Group 3: Strict Phase-A causality via `score_pointer_step(..., lengths=...)`, chunked 1D-additive-bias `pointer_nll` parity vs unchunked reference (including empty-`W_i` chunk masking `<SKIP_BREAK>` and leaving ONLY `<EOS>`), and `float64` bijective monotonicity (`t_0 = 0.0 ms`, `t ≈ 400,000 ms`, multi-note `60 ms` gaps)
     - Group 4: `<SKIP_BREAK>` & `<EOS>` state machine on 10 s silent intro + 8 s mid-song break, Layer-3 `z_layer` `r_nov` injected before BOTH `a_i` and `u_i^{in}`, zero intra-bar decay, crossed-bar Drop reset, and `2×` octave-relabel / `bar_i >= len(v_nov)` bounds guard
     - Group 5: `DECO_LN` overlap-first pre- & post-jitter `< 1.0 beat` sanitization, zero `log(0)` `NaN`, 1-step right-shifted `remaining_ln_hold_b` `cummax` causality & step parity, locked LSB-first 15-class chord bitmask, post-CFG legality mask (`-1e4`/`-1e9`, zero `NaN`), `<= 3` blocked-lane cap, `T_song` LN clamp conversion to Rice if `< 1.0 beat`, `PURE_RICE` 0-LN invariant, and `emit_emb`-decoupled hitsound/volume (`vol_5bin`, `hitsound = cls << 1`)
     - Group 6: Unconditional `1×` Encoder pass under CFG (`pos`/`neg` sync, `pointer` strictly `pos`-only), `PR_POLARITY` mirror flip, `K=1` sub-chunked (`<= 64` notes) bar-grouped `AudioSSMResult` recall (`0`-note prior bar, `<SKIP_BREAK>`, `b >= len` -> `0` residual), `D1` `(5, S)` `mix = waveform[0]` slice guard before `compute_audio_ssm`, `weights_only=True` `from_checkpoint(use_ema=True)` round-trip, `~19.0M` total params, and static AST test asserting zero `ncps`, `beat_this`, `torchaudio`, or `v4.eval` imports inside `src/liquid_mania/v4/model/`
     - Group 7: `@pytest.mark.skipif(not torch.cuda.is_available(), ...)` benchmark asserting `< 4.0 GB` peak VRAM and `< 15 s` latency across a `2,500`-step decode (`bf16`/`fp16`, `batch=1`, `cfg_scale=1.5`, 3–4 min track)
-  - [ ] Green: Implement `src/liquid_mania/v4/model/prefix_cond.py`, `src/liquid_mania/v4/model/liquid_decoder.py`, `src/liquid_mania/v4/model/liquid_v4_net.py`, and update `src/liquid_mania/v4/model/__init__.py` exports
-  - [ ] Refactor & verify Groups 1–6 pass under `.venv` AND Group 7 passes **non-skipped** under `E:\liquid_mania_v4\_venv_cuda\Scripts\python.exe` on RTX 4080; commit code + attach Git Note + record commit SHA
-- [ ] Task: Phase Verification & Checkpoint (Refer to workflow.md)
+  - [x] Green: Implement `src/liquid_mania/v4/model/prefix_cond.py`, `src/liquid_mania/v4/model/liquid_decoder.py`, `src/liquid_mania/v4/model/liquid_v4_net.py`, and update `src/liquid_mania/v4/model/__init__.py` exports
+  - [x] Refactor & verify Groups 1–6 pass under `.venv` AND Group 7 passes **non-skipped** under `E:\liquid_mania_v4\_venv_cuda\Scripts\python.exe` on RTX 4080; commit code + attach Git Note + record commit SHA
+- [x] Task: Phase Verification & Checkpoint (39 passed / 1 skipped CPU `test_liquid_v4_model.py` [14/14 new Group 3–6 + AST isolation], 102 passed / 2 skipped full `tests/v4/` regression, 1/1 non-skipped RTX 4080 CUDA Group-7 SLA pass [`8.077 s < 15 s`, `0.131 GB` alloc / `0.193 GB` reserved `< 4.0 GB` VRAM, full `2,500`-step `bf16` `cfg_scale=1.5` `deco_ln_only` decode -> `2,637` notes, `0.000000 ms` CUDAGraph-vs-eager parity]; `91.5%` Phase-3 line coverage; `LiquidManiaV4Net` `19,272,901` total params [`10,715,520` Encoder + `8,557,381` Decoder])
 
 ---
 
