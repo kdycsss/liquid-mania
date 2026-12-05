@@ -35,6 +35,7 @@ import sys
 import threading
 import time
 from typing import Any, Literal
+import warnings
 
 import numpy as np
 import torch
@@ -727,6 +728,52 @@ def evaluate_val_teacher_forced(
     }
 
 
+def load_val_eval_chart_ids(path: Path | str) -> list[str]:
+    """Load ordered unique validation ``chart_id``s from YAML or JSON.
+
+    Accepts ``configs/v4/val_eval_48.yaml`` format (``{"charts": [{"chart_id": ...}, ...]}``),
+    ``{"chart_ids": [...]}``, or a top-level list of strings / ``{"chart_id": ...}`` dicts.
+    """
+    p = Path(path)
+    if not p.is_file():
+        raise FileNotFoundError(f"Missing val_eval_ids file: {p}")
+    text = p.read_text(encoding="utf-8")
+    raw: Any = json.loads(text) if p.suffix.lower() == ".json" else yaml.safe_load(text)
+    if isinstance(raw, Mapping):
+        if "charts" in raw:
+            items = raw["charts"]
+        elif "chart_ids" in raw:
+            items = raw["chart_ids"]
+        else:
+            raise ValueError(f"Expected 'charts' or 'chart_ids' key in val_eval_ids mapping: {p}")
+    elif isinstance(raw, list):
+        items = raw
+    else:
+        raise ValueError(f"Expected list or mapping in val_eval_ids file {p}, got {type(raw).__name__}")
+    if not isinstance(items, list):
+        raise ValueError(f"Expected list of chart entries in val_eval_ids file {p}, got {type(items).__name__}")
+
+    out: list[str] = []
+    seen: set[str] = set()
+    for entry in items:
+        if isinstance(entry, str):
+            cid = entry.strip()
+        elif isinstance(entry, Mapping) and "chart_id" in entry:
+            cid = str(entry["chart_id"]).strip()
+        else:
+            raise ValueError(
+                f"Invalid entry in val_eval_ids file {p}: expected str or mapping with 'chart_id'"
+            )
+        if not cid:
+            continue
+        if cid not in seen:
+            seen.add(cid)
+            out.append(cid)
+    if not out:
+        raise ValueError(f"No valid chart_id entries found in val_eval_ids file: {p}")
+    return out
+
+
 @torch.no_grad()
 def evaluate_val_rollouts(
     model: LiquidManiaV4Net,
@@ -743,9 +790,38 @@ def evaluate_val_rollouts(
     target_zero_lag_ms: float = TARGET_ZERO_LAG_MS,
     amp_dtype: torch.dtype | None = None,
     aligned_ssm_cache_dir: Path | None = None,
+    val_eval_chart_ids: Sequence[str] | None = None,
 ) -> dict[str, Any]:
-    """Run unified autoregressive ``--eval-val-metrics`` on deterministic ``val`` subset with Critic bridge."""
-    selected = select_deterministic_val_eval_subset(val_ds.meta_rows, limit=eval_val_limit, seed=seed)
+    """Run unified autoregressive ``--eval-val-metrics`` on explicit or deterministic ``val`` subset."""
+    if val_eval_chart_ids is not None:
+        by_id = {m.chart_id: m for m in val_ds.meta_rows}
+        selected: list[V4ChartMeta] = []
+        missing: list[str] = []
+        seen_req: set[str] = set()
+        for raw_cid in val_eval_chart_ids:
+            cid = str(raw_cid).strip()
+            if not cid or cid in seen_req:
+                continue
+            seen_req.add(cid)
+            row = by_id.get(cid)
+            if row is not None:
+                selected.append(row)
+            else:
+                missing.append(cid)
+        if not selected:
+            raise ValueError(
+                f"None of the {len(seen_req)} requested val_eval_chart_ids matched synced val_ds "
+                f"(val_ds has {len(val_ds.meta_rows)} charts)"
+            )
+        if missing:
+            msg = (
+                f"{len(missing)} requested val_eval_chart_ids missing from synced val_ds "
+                f"(evaluating {len(selected)} matched): {missing[:5]}"
+            )
+            warnings.warn(msg, UserWarning, stacklevel=2)
+            print(f"[warn] {msg}", flush=True)
+    else:
+        selected = select_deterministic_val_eval_subset(val_ds.meta_rows, limit=eval_val_limit, seed=seed)
     was_training = model.training
     model.eval()
 
@@ -1024,6 +1100,8 @@ def run_sft_trainer(args: argparse.Namespace) -> dict[str, Any]:
         max_sunny_sr=float(data_cfg.get("max_sunny_sr", 9.5)),
         min_note_count=int(data_cfg.get("min_note_count", 100)),
         max_grouped_rows=int(data_cfg.get("max_grouped_rows", 8000)),
+        drop_packs_all=data_cfg.get("drop_packs_all"),
+        drop_packs_le_epsilon=data_cfg.get("drop_packs_le_epsilon"),
     )
 
     # Lazy <cache_dir>/sync_index_v4.parquet (never mutates Wave-2 audio_sidecar_v4.parquet!)
@@ -1043,6 +1121,11 @@ def run_sft_trainer(args: argparse.Namespace) -> dict[str, Any]:
     val_meta = [m for m in all_meta if m.split == "val"]
 
     eval_val_limit = int(args.eval_val_limit) if args.eval_val_limit is not None else int(train_cfg.get("eval_val_limit", 48))
+    cli_val_eval_ids = getattr(args, "val_eval_ids", None)
+    val_eval_ids_raw = cli_val_eval_ids if cli_val_eval_ids else train_cfg.get("val_eval_ids")
+    val_eval_chart_ids: list[str] | None = None
+    if val_eval_ids_raw and (args.eval_only or args.eval_val_metrics or cli_val_eval_ids):
+        val_eval_chart_ids = load_val_eval_chart_ids(Path(str(val_eval_ids_raw)))
 
     # ------------------------------------------------------------------
     # --eval-only fast path (builds val_ds ONCE using checkpoint's model_config!)
@@ -1097,6 +1180,7 @@ def run_sft_trainer(args: argparse.Namespace) -> dict[str, Any]:
             target_zero_lag_ms=float(data_cfg.get("target_zero_lag_ms", TARGET_ZERO_LAG_MS)),
             amp_dtype=amp_dtype,
             aligned_ssm_cache_dir=cache_dir / "aligned_ssm",
+            val_eval_chart_ids=val_eval_chart_ids,
         )
         eval_report["checkpoint"] = str(ckpt_path)
         atomic_write_text(out_dir / "eval_val_metrics.json", json.dumps(eval_report, indent=2, sort_keys=True) + "\n")
@@ -1167,6 +1251,7 @@ def run_sft_trainer(args: argparse.Namespace) -> dict[str, Any]:
     w_time = float(train_cfg.get("w_time", 1.0))
     w_note = float(train_cfg.get("w_note", 1.0))
     w_hs = float(train_cfg.get("w_hs", 0.3))
+    chord_label_smoothing = float(train_cfg.get("chord_label_smoothing", 0.0))
     ema_decay = float(train_cfg.get("ema_decay", 0.999))
     ema_warmup_steps = int(train_cfg.get("ema_warmup_steps", 500))
     grad_ckpt_enc = bool(train_cfg.get("grad_checkpoint_encoder", True))
@@ -1350,6 +1435,7 @@ def run_sft_trainer(args: argparse.Namespace) -> dict[str, Any]:
                         w_note=w_note,
                         w_hs=w_hs,
                         sustain_pos_weight=model_cfg.sustain_pos_weight,
+                        chord_label_smoothing=chord_label_smoothing,
                     )
                     scale = float(b_sz) / float(eff_batch_size)
                     scaled_loss = bd.total * scale
@@ -1555,6 +1641,7 @@ def run_sft_trainer(args: argparse.Namespace) -> dict[str, Any]:
                 target_zero_lag_ms=float(data_cfg.get("target_zero_lag_ms", TARGET_ZERO_LAG_MS)),
                 amp_dtype=amp_dtype,
                 aligned_ssm_cache_dir=cache_dir / "aligned_ssm",
+                val_eval_chart_ids=val_eval_chart_ids,
             )
             eval_report["checkpoint"] = str(best_ckpt_path)
             eval_report["checkpoint_kind"] = "best_val_loss"
@@ -1575,6 +1662,7 @@ def run_sft_trainer(args: argparse.Namespace) -> dict[str, Any]:
                     target_zero_lag_ms=float(data_cfg.get("target_zero_lag_ms", TARGET_ZERO_LAG_MS)),
                     amp_dtype=amp_dtype,
                     aligned_ssm_cache_dir=cache_dir / "aligned_ssm",
+                    val_eval_chart_ids=val_eval_chart_ids,
                 )
             has_best = best_ckpt_path.is_file()
             eval_report["checkpoint"] = str(best_ckpt_path if has_best else (out_dir / "final.pt"))
@@ -1629,6 +1717,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--calibration-path", type=str, default=None, help="Wave-2 calibration_v4.json path")
     parser.add_argument("--eval-val-metrics", action="store_true", help="Run deterministic val rollout eval after training")
     parser.add_argument("--eval-val-limit", type=int, default=None, help="Max val songs for rollout eval (default 48)")
+    parser.add_argument(
+        "--val-eval-ids",
+        type=str,
+        default=None,
+        help="Optional YAML/JSON file listing explicit val chart_ids for rollout eval (overrides training.val_eval_ids)",
+    )
     parser.add_argument("--resume", type=str, default=None, help="Resume from atomic trainer_state.pt checkpoint")
     parser.add_argument("--eval-only", action="store_true", help="Skip training and run bridged val rollout eval on --ckpt")
     parser.add_argument("--ckpt", type=str, default=None, help="Checkpoint path for --eval-only")
@@ -1653,6 +1747,7 @@ __all__ = [
     "evaluate_val_rollouts",
     "evaluate_val_teacher_forced",
     "generated_chart_to_eval_chart",
+    "load_val_eval_chart_ids",
     "main",
     "make_fused_adamw",
     "make_grad_scaler",

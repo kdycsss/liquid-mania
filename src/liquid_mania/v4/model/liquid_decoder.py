@@ -1026,11 +1026,13 @@ class LiquidDecoderBlock(nn.Module):
         *,
         d_z: int = 0,
         tau_beat_z_range: tuple[float, float] | None = None,
+        residual_dropout: float = 0.0,
         eps: float = 1e-6,
     ) -> None:
         super().__init__()
         self.d_model = int(d_model)
         self.d_z = int(d_z)
+        self.residual_dropout = float(residual_dropout)
 
         self.norm1 = RMSNorm(self.d_model, eps=eps)
         self.scan = ContinuousLiquidScan(
@@ -1042,6 +1044,7 @@ class LiquidDecoderBlock(nn.Module):
             tau_beat_z_range=tau_beat_z_range,
         )
         self.scan_out_proj = nn.Linear(self.d_model, self.d_model, bias=False)
+        self.drop = nn.Dropout(self.residual_dropout)
 
         if self.d_z > 0:
             self.w_nov = nn.Parameter(torch.ones(self.d_z, dtype=torch.float32))
@@ -1118,9 +1121,9 @@ class LiquidDecoderBlock(nn.Module):
             reverse=False,
             extra_rate=extra_rate,
         )
-        x = x + self.scan_out_proj(_match_linear_dtype(h_scan, self.scan_out_proj))
+        x = x + self.drop(self.scan_out_proj(_match_linear_dtype(h_scan, self.scan_out_proj)))
         x = x + self.prefix_attn(self.norm2(x), prefix_emb, kv_valid_mask=prefix_mask)
-        x = x + self.ffn(self.norm3(x))
+        x = x + self.drop(self.ffn(self.norm3(x)))
         return x
 
     def step(
@@ -1181,6 +1184,7 @@ class LiquidDecoder(nn.Module):
         d_z: int = 64,
         *,
         ssm_dropout_p: float = SSM_DROPOUT_P,
+        residual_dropout: float = 0.0,
         eps: float = 1e-6,
     ) -> None:
         super().__init__()
@@ -1199,6 +1203,7 @@ class LiquidDecoder(nn.Module):
         self.w_look_ms = float(w_look_sec) * 1000.0
         self.eps_min_ms = EPS_MIN_MS
         self.d_z = int(d_z)
+        self.residual_dropout = float(residual_dropout)
         self._ptr_scale = 1.0 / math.sqrt(float(self.d_ptr))
 
         # Stage-3 Prefix Embedding & Step-0 Readout Initialization
@@ -1241,6 +1246,7 @@ class LiquidDecoder(nn.Module):
                     tau_beat_range=tb_rng,
                     d_z=self.d_z if is_last else 0,
                     tau_beat_z_range=Z_LAYER_TAU_BEAT_RANGE if (is_last and self.d_z > 0) else None,
+                    residual_dropout=self.residual_dropout,
                     eps=eps,
                 )
             )

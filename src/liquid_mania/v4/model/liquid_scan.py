@@ -20,6 +20,11 @@ import torch
 from torch import Tensor, nn
 import torch.nn.functional as F
 
+from liquid_mania.v4.model._triton_scan import (
+    _should_use_triton_scan,
+    _triton_linear_scan_forward,
+)
+
 TAU_PHYS_MIN_SEC: float = 1e-3
 TAU_PHYS_MAX_SEC: float = 1e2
 TAU_BEAT_MIN: float = 1e-2
@@ -118,6 +123,17 @@ def _blelloch_scan_forward(
     return res_u[:, :seq_len, :].contiguous()
 
 
+def _linear_scan_forward_dispatch(
+    a: Tensor,
+    u: Tensor,
+    h_init: Tensor | None = None,
+) -> Tensor:
+    """Dispatch fp32 CUDA scans (L >= 2) to fused Triton when enabled, else portable Blelloch."""
+    if _should_use_triton_scan(a, u):
+        return _triton_linear_scan_forward(a, u, h_init)
+    return _blelloch_scan_forward(a, u, h_init)
+
+
 class _ParallelLinearScanFn(torch.autograd.Function):
     """Custom autograd parallel linear scan with O(L) reverse-scan backward in fp32/fp64."""
 
@@ -144,7 +160,7 @@ class _ParallelLinearScanFn(torch.autograd.Function):
                 f"h_init shape {tuple(h0_w.shape)} != expected {(a.shape[0], a.shape[2])}"
             )
 
-        h_w = _blelloch_scan_forward(a_w, u_w, h0_w)
+        h_w = _linear_scan_forward_dispatch(a_w, u_w, h0_w)
 
         ctx.a_dtype = a.dtype
         ctx.u_dtype = u.dtype
@@ -186,7 +202,7 @@ class _ParallelLinearScanFn(torch.autograd.Function):
             a_next = torch.cat([a_w[:, 1:], zeros_last], dim=1)
             a_rev = torch.flip(a_next, dims=[1])
             g_rev = torch.flip(g_w, dims=[1])
-            delta_rev = _blelloch_scan_forward(a_rev, g_rev, h_init=None)
+            delta_rev = _linear_scan_forward_dispatch(a_rev, g_rev, h_init=None)
             delta = torch.flip(delta_rev, dims=[1])
 
         grad_a: Tensor | None = None
@@ -237,7 +253,7 @@ if _USE_CUSTOM_OP_SCAN:
             raise ValueError(
                 f"h_init shape {tuple(h0_w.shape)} != expected {(a.shape[0], a.shape[2])}"
             )
-        return _blelloch_scan_forward(a_w, u_w, h0_w)
+        return _linear_scan_forward_dispatch(a_w, u_w, h0_w)
 
     @_parallel_linear_scan_op.register_fake
     def _parallel_linear_scan_fake(

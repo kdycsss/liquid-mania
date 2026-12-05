@@ -208,6 +208,9 @@ def is_v4_rc_eligible(
     return True
 
 
+_ABOVE_EPSILON_DAN_TIERS: frozenset[str] = frozenset({"zeta", "eta"})
+
+
 def load_v4_rc_corpus_metadata(
     canonical_dir: Path | str,
     *,
@@ -217,6 +220,8 @@ def load_v4_rc_corpus_metadata(
     max_sunny_sr: float = 9.5,
     min_note_count: int = 100,
     max_grouped_rows: int = 8000,
+    drop_packs_all: Sequence[str] | None = None,
+    drop_packs_le_epsilon: Sequence[str] | None = None,
 ) -> list[V4ChartMeta]:
     """Load Wave-3 eligible RC metadata (left-joining read-only ``audio_sidecar_v4.parquet``)."""
     cdir = Path(canonical_dir)
@@ -227,15 +232,33 @@ def load_v4_rc_corpus_metadata(
         rc_only=False,
     )
 
-    # Read grouped_rows_1ms from charts.parquet and sunny_sr_rates from sidecar_v4.parquet
-    ch_tbl = pq.read_table(cdir / "charts.parquet", columns=["chart_id", "grouped_rows_1ms"])
+    drop_all_pats = tuple(str(p).strip().lower() for p in (drop_packs_all or ()) if str(p).strip())
+    drop_le_eps_pats = tuple(str(p).strip().lower() for p in (drop_packs_le_epsilon or ()) if str(p).strip())
+    need_pack_text = bool(drop_all_pats or drop_le_eps_pats)
+
+    # Read grouped_rows_1ms (and optional metadata strings for train pack hygiene) from charts.parquet
+    ch_cols = ["chart_id", "grouped_rows_1ms"]
+    if need_pack_text:
+        ch_cols.extend(["artist", "title", "version", "creator"])
+    ch_tbl = pq.read_table(cdir / "charts.parquet", columns=ch_cols)
+    ch_ids_py = ch_tbl["chart_id"].to_pylist()
     grouped_map: dict[str, int] = {
         str(cid): int(gr)
         for cid, gr in zip(
-            ch_tbl["chart_id"].to_pylist(),
+            ch_ids_py,
             ch_tbl["grouped_rows_1ms"].to_pylist(),
         )
     }
+    pack_text_map: dict[str, str] = {}
+    if need_pack_text:
+        for cid, art, tit, ver, cre in zip(
+            ch_ids_py,
+            ch_tbl["artist"].to_pylist(),
+            ch_tbl["title"].to_pylist(),
+            ch_tbl["version"].to_pylist(),
+            ch_tbl["creator"].to_pylist(),
+        ):
+            pack_text_map[str(cid)] = f"{art or ''} {tit or ''} {ver or ''} {cre or ''}".lower()
 
     sc_tbl = pq.read_table(cdir / "sidecar_v4.parquet", columns=["chart_id", "sunny_sr_rates"])
     rates_map: dict[str, tuple[float, ...]] = {}
@@ -258,6 +281,13 @@ def load_v4_rc_corpus_metadata(
     for r in base_rows:
         if subset_ids is not None and r.split == "train" and r.chart_id not in subset_ids:
             continue
+        if r.split == "train" and need_pack_text:
+            haystack = pack_text_map.get(r.chart_id, "")
+            if drop_all_pats and any(pat in haystack for pat in drop_all_pats):
+                continue
+            if drop_le_eps_pats and any(pat in haystack for pat in drop_le_eps_pats):
+                if r.dan_tier not in _ABOVE_EPSILON_DAN_TIERS:
+                    continue
         gr_1ms = grouped_map.get(r.chart_id, int(r.note_count))
         if not is_v4_rc_eligible(
             chart_mode_v4=r.chart_mode_v4,

@@ -94,6 +94,7 @@ class V4ModelConfig:
     theta_pitch: float = 0.35
     d_z: int = 64
     sustain_pos_weight: float = 4.0
+    residual_dropout: float = 0.0
 
     def __post_init__(self) -> None:
         if int(self.sample_rate) != CANONICAL_SAMPLE_RATE:
@@ -112,6 +113,8 @@ class V4ModelConfig:
             raise ValueError(f"d_z ({self.d_z}) must be in [0, d_model={self.d_model}]")
         if self.sustain_pos_weight <= 0.0:
             raise ValueError(f"sustain_pos_weight must be > 0, got {self.sustain_pos_weight}")
+        if not (0.0 <= float(self.residual_dropout) < 1.0):
+            raise ValueError(f"residual_dropout must be in [0, 1), got {self.residual_dropout}")
 
     @property
     def acoustic_dim(self) -> int:
@@ -514,6 +517,7 @@ class LiquidManiaV4Net(nn.Module):
             n_layers=self.config.enc_layers,
             d_ff=self.config.d_ff,
             grad_checkpoint=grad_checkpoint_encoder,
+            residual_dropout=self.config.residual_dropout,
         )
         self.decoder = LiquidDecoder(
             prefix_vocab_size=self.prefix_vocab.vocab_size,
@@ -525,6 +529,7 @@ class LiquidManiaV4Net(nn.Module):
             q_chunk_size=self.config.q_chunk_size,
             w_look_sec=self.config.w_look_sec,
             d_z=self.config.d_z,
+            residual_dropout=self.config.residual_dropout,
         )
         self._compiled_encoder_fn: Any = None
 

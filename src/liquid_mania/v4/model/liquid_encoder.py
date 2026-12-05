@@ -143,6 +143,7 @@ class LiquidEncoderBlock(nn.Module):
         tau_phys_range: tuple[float, float] = (2e-3, 50e-3),
         tau_beat_range: tuple[float, float] = (0.01, 0.25),
         *,
+        residual_dropout: float = 0.0,
         eps: float = 1e-6,
     ) -> None:
         super().__init__()
@@ -151,6 +152,7 @@ class LiquidEncoderBlock(nn.Module):
         self.d_model = int(d_model)
         self.d_half = self.d_model // 2
         self.d_ff = int(d_ff)
+        self.residual_dropout = float(residual_dropout)
 
         self.norm1 = RMSNorm(self.d_model, eps=eps)
         self.fwd_scan = ContinuousLiquidScan(
@@ -160,6 +162,7 @@ class LiquidEncoderBlock(nn.Module):
             self.d_model, self.d_half, tau_phys_range, tau_beat_range
         )
         self.out_proj = nn.Linear(self.d_model, self.d_model, bias=False)
+        self.drop = nn.Dropout(self.residual_dropout)
 
         self.norm2 = RMSNorm(self.d_model, eps=eps)
         self.ffn = SwiGLU(d_model=self.d_model, d_ff=self.d_ff, bias=False)
@@ -179,8 +182,8 @@ class LiquidEncoderBlock(nn.Module):
         h_cat = torch.cat([h_fwd, h_rev], dim=-1)
         if h_cat.dtype != self.out_proj.weight.dtype:
             h_cat = h_cat.to(dtype=self.out_proj.weight.dtype)
-        x = x + self.out_proj(h_cat)
-        x = x + self.ffn(self.norm2(x))
+        x = x + self.drop(self.out_proj(h_cat))
+        x = x + self.drop(self.ffn(self.norm2(x)))
         return x
 
 
@@ -195,6 +198,7 @@ class LiquidEncoder(nn.Module):
         d_ff: int = 1024,
         grad_checkpoint: bool = False,
         *,
+        residual_dropout: float = 0.0,
         eps: float = 1e-6,
     ) -> None:
         super().__init__()
@@ -206,6 +210,7 @@ class LiquidEncoder(nn.Module):
         self.n_layers = int(n_layers)
         self.d_ff = int(d_ff)
         self.grad_checkpoint = bool(grad_checkpoint)
+        self.residual_dropout = float(residual_dropout)
 
         self.in_proj = nn.Linear(self.acoustic_dim + self.beat_phase_dim, self.d_model, bias=True)
         self.in_norm = RMSNorm(self.d_model, eps=eps)
@@ -218,6 +223,7 @@ class LiquidEncoder(nn.Module):
                     d_ff=self.d_ff,
                     tau_phys_range=tau_phys_range,
                     tau_beat_range=tau_beat_range,
+                    residual_dropout=self.residual_dropout,
                     eps=eps,
                 )
                 for tau_phys_range, tau_beat_range in layer_specs

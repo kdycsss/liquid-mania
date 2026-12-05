@@ -3630,11 +3630,19 @@ class TestGroup8Phase4TrainingPipelineAndBridgedEval:
         assert abl_cfg["training"]["val_every"] == 500
         assert abl_cfg["training"]["early_stopping_patience"] == 0
         assert abl_cfg["data"]["cache_max_gb"] == 30
-        assert ultra_cfg["training"]["total_steps"] == 40000
-        assert ultra_cfg["training"]["warmup_steps"] == 1000
+        assert ultra_cfg["model"]["residual_dropout"] == pytest.approx(0.10)
+        assert ultra_cfg["training"]["total_steps"] == 20000
+        assert ultra_cfg["training"]["warmup_steps"] == 600
         assert ultra_cfg["training"]["val_every"] == 2000
+        assert ultra_cfg["training"]["early_stopping_patience"] == 0
+        assert ultra_cfg["training"]["weight_decay"] == pytest.approx(0.05)
+        assert ultra_cfg["training"]["chord_label_smoothing"] == pytest.approx(0.05)
+        assert ultra_cfg["training"]["val_eval_ids"] == "configs/v4/val_eval_48.yaml"
         assert ultra_cfg["training"]["grad_checkpoint_encoder"] is True
+        assert ultra_cfg["data"]["p_varispeed"] == pytest.approx(0.50)
         assert ultra_cfg["data"]["cache_max_gb"] == 80
+        assert len(ultra_cfg["data"]["drop_packs_all"]) == 2
+        assert len(ultra_cfg["data"]["drop_packs_le_epsilon"]) == 4
 
     def test_critic_bridge_val_selector_advisory_scalars_and_e2e_train_resume_eval_smoke(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -4864,6 +4872,592 @@ class TestGroup8Phase4TrainingPipelineAndBridgedEval:
         )
         assert rep["n_evaluated"] == 2
         assert math.isfinite(float(rep["LayerA_composite"]))
+
+
+# ===========================================================================
+# Test Group 9: Wave-3 Hardening — Triton Scan, --val-eval-ids, Dropout,
+#               Legal-Only Label Smoothing & Train Pack Hygiene
+# ===========================================================================
+
+
+class TestGroup9Wave3HardeningAndTritonScan:
+    def test_triton_scan_chunked_reference_math_and_env_killswitch(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import os
+
+        import liquid_mania.v4.model._triton_scan as ts_mod
+        import liquid_mania.v4.model.liquid_scan as ls_mod
+        from liquid_mania.v4.model._triton_scan import (
+            TRITON_SCAN_BLOCK_D,
+            TRITON_SCAN_BLOCK_L,
+            _chunked_scan_reference,
+            _should_use_triton_scan,
+        )
+        from liquid_mania.v4.model.liquid_scan import _blelloch_scan_forward, parallel_linear_scan
+
+        assert TRITON_SCAN_BLOCK_L >= 64 and (TRITON_SCAN_BLOCK_L & (TRITON_SCAN_BLOCK_L - 1)) == 0
+        assert TRITON_SCAN_BLOCK_D >= 16 and (TRITON_SCAN_BLOCK_D & (TRITON_SCAN_BLOCK_D - 1)) == 0
+
+        # 1) Exact parity of 3-pass chunked scan algorithm across edge & multi-chunk lengths
+        torch.manual_seed(9011)
+        for seq_len in (1, 2, 37, 255, 256, 257, 1024, 1025, 2500):
+            a = torch.rand(2, seq_len, 19, dtype=torch.float32) * 0.92
+            u = torch.randn(2, seq_len, 19, dtype=torch.float32)
+            h0 = torch.randn(2, 19, dtype=torch.float32)
+            for use_init in (False, True):
+                hi = h0 if use_init else None
+                y_chunk = _chunked_scan_reference(a, u, h_init=hi, block_l=TRITON_SCAN_BLOCK_L)
+                y_blel = _blelloch_scan_forward(a, u, hi)
+                assert y_chunk.shape == y_blel.shape and y_chunk.dtype == torch.float32
+                assert torch.allclose(y_chunk, y_blel, atol=1e-5), (
+                    f"L={seq_len}, init={use_init}: max diff={(y_chunk - y_blel).abs().max().item():.3e}"
+                )
+
+        # 2) Multi-level recursive hierarchy check (L=200 with block_l=8 -> 3 recursive levels!)
+        a_rec = torch.rand(2, 200, 11, dtype=torch.float32) * 0.9
+        u_rec = torch.randn(2, 200, 11, dtype=torch.float32)
+        h0_rec = torch.randn(2, 11, dtype=torch.float32)
+        for hi in (None, h0_rec):
+            y_rec = _chunked_scan_reference(a_rec, u_rec, h_init=hi, block_l=8)
+            y_ref = _blelloch_scan_forward(a_rec, u_rec, hi)
+            assert torch.allclose(y_rec, y_ref, atol=1e-5)
+
+        # 3) Dispatch predicate & LIQUID_DISABLE_TRITON_SCAN=1 kill-switch
+        cpu_t = torch.randn(2, 16, 8, dtype=torch.float32)
+        monkeypatch.delenv("LIQUID_DISABLE_TRITON_SCAN", raising=False)
+        monkeypatch.setattr(ts_mod, "_HAS_TRITON", True)
+        assert _should_use_triton_scan(cpu_t, cpu_t) is False
+
+        class _FakeCudaTensor:
+            def __init__(self, shape: tuple[int, ...], dtype: torch.dtype, is_cuda: bool = True) -> None:
+                self.shape = shape
+                self.dtype = dtype
+                self.is_cuda = is_cuda
+
+            def numel(self) -> int:
+                n = 1
+                for s in self.shape:
+                    n *= s
+                return n
+
+        fake_f32 = _FakeCudaTensor((2, 16, 32), torch.float32, is_cuda=True)
+        fake_f64 = _FakeCudaTensor((2, 16, 32), torch.float64, is_cuda=True)
+        fake_l1 = _FakeCudaTensor((2, 1, 32), torch.float32, is_cuda=True)
+        assert _should_use_triton_scan(fake_f32, fake_f32) is True  # type: ignore[arg-type]
+        assert _should_use_triton_scan(fake_f64, fake_f64) is False  # type: ignore[arg-type]
+        assert _should_use_triton_scan(fake_l1, fake_l1) is False  # type: ignore[arg-type]
+
+        monkeypatch.setenv("LIQUID_DISABLE_TRITON_SCAN", "1")
+        assert _should_use_triton_scan(fake_f32, fake_f32) is False  # type: ignore[arg-type]
+        monkeypatch.delenv("LIQUID_DISABLE_TRITON_SCAN", raising=False)
+        monkeypatch.setattr(ts_mod, "_HAS_TRITON", False)
+        assert _should_use_triton_scan(fake_f32, fake_f32) is False  # type: ignore[arg-type]
+
+        # 4) Spy verifies forward + reverse-scan backward dispatch AND kill-switch fallback
+        calls: list[int] = []
+
+        def _spy_triton_fwd(a_in: torch.Tensor, u_in: torch.Tensor, h0_in: torch.Tensor | None = None) -> torch.Tensor:
+            calls.append(int(a_in.shape[1]))
+            return _chunked_scan_reference(a_in, u_in, h_init=h0_in, block_l=8)
+
+        monkeypatch.setattr(ls_mod, "_triton_linear_scan_forward", _spy_triton_fwd)
+        monkeypatch.setattr(
+            ls_mod,
+            "_should_use_triton_scan",
+            lambda a_in, u_in: os.environ.get("LIQUID_DISABLE_TRITON_SCAN", "0") != "1" and a_in.shape[1] >= 2,
+        )
+
+        a_t = (torch.rand(2, 37, 12, dtype=torch.float32) * 0.9).requires_grad_(True)
+        u_t = torch.randn(2, 37, 12, dtype=torch.float32, requires_grad=True)
+        h0_t = torch.randn(2, 12, dtype=torch.float32, requires_grad=True)
+        a_ref = a_t.detach().clone().requires_grad_(True)
+        u_ref = u_t.detach().clone().requires_grad_(True)
+        h0_ref = h0_t.detach().clone().requires_grad_(True)
+
+        y_tr = parallel_linear_scan(a_t, u_t, h_init=h0_t)
+        g_out = torch.randn_like(y_tr)
+        y_tr.backward(g_out)
+        assert calls == [37, 37], f"Expected Triton dispatch on both fwd and bwd, got {calls}"
+
+        y_rf = _naive_linear_scan_ref(a_ref, u_ref, h_init=h0_ref)
+        y_rf.backward(g_out)
+        assert torch.allclose(y_tr, y_rf, atol=1e-5)
+        assert a_t.grad is not None and a_ref.grad is not None
+        assert u_t.grad is not None and u_ref.grad is not None
+        assert h0_t.grad is not None and h0_ref.grad is not None
+        assert torch.allclose(a_t.grad, a_ref.grad, atol=1e-5)
+        assert torch.allclose(u_t.grad, u_ref.grad, atol=1e-5)
+        assert torch.allclose(h0_t.grad, h0_ref.grad, atol=1e-5)
+
+        calls.clear()
+        monkeypatch.setenv("LIQUID_DISABLE_TRITON_SCAN", "1")
+        y_fb = parallel_linear_scan(a_t.detach(), u_t.detach(), h_init=h0_t.detach())
+        assert calls == [], "Kill-switch LIQUID_DISABLE_TRITON_SCAN=1 MUST bypass Triton!"
+        assert torch.allclose(y_fb, y_rf.detach(), atol=1e-5)
+
+    def test_val_eval_ids_loader_and_deterministic_ordering(self, tmp_path: Path) -> None:
+        import json
+        import warnings
+        import yaml
+
+        from liquid_mania.v4.dataset.audio_loader import AudioLoader
+        from liquid_mania.v4.model.liquid_v4_net import LiquidManiaV4Net
+        from liquid_mania.v4.training.dataset import (
+            V4SFTDataset,
+            build_or_load_sync_index,
+            load_v4_rc_corpus_metadata,
+        )
+        from liquid_mania.v4.training.trainer_sft import (
+            build_arg_parser,
+            evaluate_val_rollouts,
+            load_val_eval_chart_ids,
+        )
+
+        # 1) Official configs/v4/val_eval_48.yaml loads all 48 IDs in exact listed order
+        raw_48 = yaml.safe_load(Path("configs/v4/val_eval_48.yaml").read_text(encoding="utf-8"))
+        expected_48 = [str(row["chart_id"]) for row in raw_48["charts"]]
+        loaded_48 = load_val_eval_chart_ids("configs/v4/val_eval_48.yaml")
+        assert len(loaded_48) == 48
+        assert loaded_48 == expected_48
+
+        # 2) Supports YAML list[str], JSON list[dict], JSON list[str], and rejects empty/invalid
+        y_list = tmp_path / "ids_list.yaml"
+        y_list.write_text("- c_b\n- c_a\n- c_b\n", encoding="utf-8")
+        assert load_val_eval_chart_ids(y_list) == ["c_b", "c_a"]
+
+        j_dicts = tmp_path / "ids_dicts.json"
+        j_dicts.write_text(json.dumps([{"chart_id": "id_2"}, {"chart_id": "id_1"}]), encoding="utf-8")
+        assert load_val_eval_chart_ids(j_dicts) == ["id_2", "id_1"]
+
+        j_strs = tmp_path / "ids_strs.json"
+        j_strs.write_text(json.dumps(["id_x", "id_y"]), encoding="utf-8")
+        assert load_val_eval_chart_ids(j_strs) == ["id_x", "id_y"]
+
+        j_empty = tmp_path / "ids_empty.json"
+        j_empty.write_text("[]", encoding="utf-8")
+        with pytest.raises(ValueError):
+            load_val_eval_chart_ids(j_empty)
+
+        # 3) CLI parser exposes --val-eval-ids
+        parser = build_arg_parser()
+        parsed = parser.parse_args(
+            [
+                "--config",
+                "configs/v4/train_v4_rc_ultra.yaml",
+                "--canonical-dir",
+                str(tmp_path),
+                "--out-dir",
+                str(tmp_path / "out"),
+                "--val-eval-ids",
+                "configs/v4/val_eval_48.yaml",
+            ]
+        )
+        assert parsed.val_eval_ids == "configs/v4/val_eval_48.yaml"
+
+        # 4) evaluate_val_rollouts preserves explicit listed order, warns on missing, errors on zero match
+        fix = _build_synthetic_canonical_corpus(tmp_path, n_train=2, n_val=2, duration_sec=4.0)
+        audio_loader = AudioLoader(mode="local_ref", canonical_dir=fix["canonical_dir"])
+        val_meta = load_v4_rc_corpus_metadata(fix["canonical_dir"], splits=("val",))
+        cache_dir = tmp_path / "stage1_cache"
+        sync_idx = build_or_load_sync_index(
+            val_meta,
+            canonical_dir=fix["canonical_dir"],
+            salience_cache_dir=fix["salience_cache_dir"],
+            cache_dir=cache_dir,
+            audio_loader=audio_loader,
+        )
+        mcfg = _make_small_v4_config()
+        val_ds = V4SFTDataset(
+            val_meta,
+            sync_index=sync_idx,
+            canonical_dir=fix["canonical_dir"],
+            audio_loader=audio_loader,
+            salience_cache_dir=fix["salience_cache_dir"],
+            cache_dir=cache_dir,
+            model_config=mcfg,
+            is_train=False,
+        )
+        assert len(val_ds.meta_rows) == 2
+        c0, c1 = val_ds.meta_rows[0].chart_id, val_ds.meta_rows[1].chart_id
+        model = LiquidManiaV4Net(mcfg).eval()
+
+        # Reversed order strictly respected (bypassing select_deterministic_val_eval_subset sorting!)
+        rep_rev = evaluate_val_rollouts(
+            model,
+            val_ds=val_ds,
+            eval_val_limit=1,  # Must NOT truncate explicit val_eval_chart_ids!
+            max_steps=16,
+            val_eval_chart_ids=[c1, c0],
+            aligned_ssm_cache_dir=cache_dir / "aligned_ssm",
+        )
+        assert [r["chart_id"] for r in rep_rev["per_chart"]] == [c1, c0]
+
+        # Partial match emits warning & evaluates matched charts in listed order
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            rep_part = evaluate_val_rollouts(
+                model,
+                val_ds=val_ds,
+                max_steps=16,
+                val_eval_chart_ids=["nonexistent_chart_999", c1],
+                aligned_ssm_cache_dir=cache_dir / "aligned_ssm",
+            )
+        assert [r["chart_id"] for r in rep_part["per_chart"]] == [c1]
+        assert any("nonexistent_chart_999" in str(w.message) or "missing" in str(w.message).lower() for w in caught)
+
+        # Zero match raises clear ValueError
+        with pytest.raises(ValueError, match="val_eval_chart_ids"):
+            evaluate_val_rollouts(
+                model,
+                val_ds=val_ds,
+                max_steps=16,
+                val_eval_chart_ids=["does_not_exist_1", "does_not_exist_2"],
+                aligned_ssm_cache_dir=cache_dir / "aligned_ssm",
+            )
+
+        # 5) End-to-end --eval-only: CLI --val-eval-ids overrides YAML training.val_eval_ids
+        from dataclasses import asdict
+        from liquid_mania.v4.training.trainer_sft import main as trainer_main
+
+        yaml_ids_path = tmp_path / "yaml_ids.yaml"
+        yaml_ids_path.write_text(yaml.safe_dump({"charts": [{"chart_id": c0}]}), encoding="utf-8")
+        cli_ids_path = tmp_path / "cli_ids.json"
+        cli_ids_path.write_text(json.dumps([c1, c0]), encoding="utf-8")
+
+        e2e_cfg = {
+            "model": asdict(mcfg),
+            "training": {
+                "seed": 42,
+                "eval_val_limit": 1,
+                "val_eval_ids": str(yaml_ids_path),
+                "eval_max_steps": 12,
+                "amp_dtype": "fp32",
+            },
+            "data": {"cache_max_gb": 1.0},
+        }
+        e2e_cfg_path = tmp_path / "e2e_val_ids.yaml"
+        e2e_cfg_path.write_text(yaml.safe_dump(e2e_cfg), encoding="utf-8")
+        e2e_ckpt = tmp_path / "e2e_model.pt"
+        model.save_checkpoint(e2e_ckpt)
+
+        # Without CLI flag -> uses YAML training.val_eval_ids ([c0])
+        out_yaml = tmp_path / "out_yaml_ids"
+        trainer_main(
+            [
+                "--config",
+                str(e2e_cfg_path),
+                "--audio-mode",
+                "local_ref",
+                "--canonical-dir",
+                str(fix["canonical_dir"]),
+                "--salience-cache-dir",
+                str(fix["salience_cache_dir"]),
+                "--cache-dir",
+                str(cache_dir),
+                "--eval-only",
+                "--ckpt",
+                str(e2e_ckpt),
+                "--out-dir",
+                str(out_yaml),
+                "--device",
+                "cpu",
+            ]
+        )
+        rep_yaml = json.loads((out_yaml / "eval_val_metrics.json").read_text(encoding="utf-8"))
+        assert [r["chart_id"] for r in rep_yaml["per_chart"]] == [c0]
+
+        # With CLI --val-eval-ids -> overrides YAML ([c1, c0] in exact order!)
+        out_cli = tmp_path / "out_cli_ids"
+        trainer_main(
+            [
+                "--config",
+                str(e2e_cfg_path),
+                "--audio-mode",
+                "local_ref",
+                "--canonical-dir",
+                str(fix["canonical_dir"]),
+                "--salience-cache-dir",
+                str(fix["salience_cache_dir"]),
+                "--cache-dir",
+                str(cache_dir),
+                "--eval-only",
+                "--ckpt",
+                str(e2e_ckpt),
+                "--val-eval-ids",
+                str(cli_ids_path),
+                "--out-dir",
+                str(out_cli),
+                "--device",
+                "cpu",
+            ]
+        )
+        rep_cli = json.loads((out_cli / "eval_val_metrics.json").read_text(encoding="utf-8"))
+        assert [r["chart_id"] for r in rep_cli["per_chart"]] == [c1, c0]
+
+    def test_residual_dropout_train_eval_state_dict_parity_and_legacy_checkpoint(
+        self, tmp_path: Path
+    ) -> None:
+        from dataclasses import asdict
+
+        from liquid_mania.v4.model.liquid_v4_net import LiquidManiaV4Net, V4ModelConfig
+
+        base_cfg = _make_small_v4_config()
+        assert base_cfg.residual_dropout == 0.0
+
+        drop_dict = asdict(base_cfg)
+        drop_dict["residual_dropout"] = 0.10
+        drop_cfg = V4ModelConfig(**drop_dict)
+        assert drop_cfg.residual_dropout == pytest.approx(0.10)
+
+        with pytest.raises(ValueError):
+            V4ModelConfig(**{**drop_dict, "residual_dropout": -0.05})
+        with pytest.raises(ValueError):
+            V4ModelConfig(**{**drop_dict, "residual_dropout": 1.0})
+
+        torch.manual_seed(9021)
+        model_0 = LiquidManiaV4Net(base_cfg)
+        model_d = LiquidManiaV4Net(drop_cfg)
+
+        # Exact state_dict key parity (nn.Dropout adds zero params/buffers!)
+        assert list(model_0.state_dict().keys()) == list(model_d.state_dict().keys())
+        model_d.load_state_dict(model_0.state_dict(), strict=True)
+
+        batch = _make_synthetic_batch(
+            enc_lens=[48, 40],
+            note_times_list=[[200.0 + 250.0 * i for i in range(10)], [250.0 + 250.0 * i for i in range(8)]],
+            seed=9022,
+        )
+
+        # Eval mode: deterministic & bit-exact parity with residual_dropout=0.0
+        model_0.eval()
+        model_d.eval()
+        with torch.no_grad():
+            out_0 = model_0(batch)
+            out_d1 = model_d(batch)
+            out_d2 = model_d(batch)
+        assert torch.equal(out_d1["logits_chord"], out_d2["logits_chord"])
+        assert torch.equal(out_0["logits_chord"], out_d1["logits_chord"])
+        assert torch.equal(out_0["pointer_nll"], out_d1["pointer_nll"])
+
+        # Train mode: residual_dropout=0.10 injects stochasticity in BOTH encoder and decoder
+        model_0.train()
+        model_d.train()
+        torch.manual_seed(11)
+        enc_0_a = model_0.encode(batch["acoustic_u"], batch["times_ms"], batch["beats"], batch["enc_lengths"])
+        torch.manual_seed(22)
+        enc_0_b = model_0.encode(batch["acoustic_u"], batch["times_ms"], batch["beats"], batch["enc_lengths"])
+        assert torch.equal(enc_0_a, enc_0_b)
+
+        torch.manual_seed(11)
+        enc_d_a = model_d.encode(batch["acoustic_u"], batch["times_ms"], batch["beats"], batch["enc_lengths"])
+        torch.manual_seed(22)
+        enc_d_b = model_d.encode(batch["acoustic_u"], batch["times_ms"], batch["beats"], batch["enc_lengths"])
+        assert not torch.allclose(enc_d_a, enc_d_b, atol=1e-6), "Encoder residual_dropout had no effect in train()!"
+
+        # Decoder dropout active independently (disable SSM dropout to isolate residual dropout)
+        model_d.decoder.ssm_recall.dropout_p = 0.0
+        torch.manual_seed(33)
+        dec_d_a = model_d.decoder(enc_0_a.detach(), batch)["logits_chord"]
+        torch.manual_seed(44)
+        dec_d_b = model_d.decoder(enc_0_a.detach(), batch)["logits_chord"]
+        assert not torch.allclose(dec_d_a, dec_d_b, atol=1e-6), "Decoder residual_dropout had no effect in train()!"
+
+        # Legacy checkpoint without residual_dropout key loads cleanly with strict=True
+        legacy_ckpt = tmp_path / "legacy_pre_wave3.pt"
+        model_0.save_checkpoint(legacy_ckpt)
+        payload = torch.load(legacy_ckpt, map_location="cpu", weights_only=True)
+        payload["model_config"].pop("residual_dropout", None)
+        assert "residual_dropout" not in payload["model_config"]
+        torch.save(payload, legacy_ckpt)
+
+        reloaded = LiquidManiaV4Net.from_checkpoint(legacy_ckpt, device="cpu")
+        assert reloaded.config.residual_dropout == 0.0
+        reloaded.eval()
+        with torch.no_grad():
+            assert torch.equal(reloaded(batch)["logits_chord"], out_0["logits_chord"])
+
+    def test_legal_class_only_chord_label_smoothing_zero_nan_with_3_blocked_lanes(self) -> None:
+        from liquid_mania.v4.model.liquid_decoder import (
+            N_CHORD_CLASSES,
+            compute_chord_legality_mask,
+        )
+        from liquid_mania.v4.model.prefix_cond import apply_legality_mask
+        from liquid_mania.v4.training.losses import compute_v4_sft_losses
+
+        bsz, n_steps = 2, 4
+        torch.manual_seed(9031)
+        raw_logits = torch.randn(bsz, n_steps, N_CHORD_CLASSES, dtype=torch.float32)
+
+        # Build legality mask:
+        #   step 0: 0 lanes blocked -> all 15 classes legal
+        #   step 1: 3 lanes (0, 1, 2) blocked by held LNs -> ONLY lane 3 (class 7: 0b1000 - 1) legal!
+        #   step 2: 2 lanes (0, 3) blocked -> 3 classes legal ({1}, {2}, {1,2})
+        #   step 3: PAD step
+        end_b = torch.full((bsz, n_steps, 4), float("-inf"), dtype=torch.float64)
+        cur_b = torch.tensor([[1.0, 2.0, 3.0, 4.0], [1.0, 2.0, 3.0, 4.0]], dtype=torch.float64)
+        end_b[:, 1, 0:3] = 5.0  # lanes 0, 1, 2 held past cur_b=2.0 -> 3 lanes blocked!
+        end_b[:, 2, 0] = 5.0
+        end_b[:, 2, 3] = 5.0  # lanes 0, 3 held -> 2 lanes blocked (3 legal chords: 1, 3, 5 -> 0b0010, 0b0100, 0b0110)
+
+        legal_mask, blocked = compute_chord_legality_mask(end_b, cur_b, release_buf_b=0.0)
+        assert int(blocked[0, 1].sum().item()) == 3
+        assert int(legal_mask[0, 1].sum().item()) == 1
+        assert int(legal_mask[0, 2].sum().item()) == 3
+
+        chord_tgt = torch.tensor([[0, 7, 1, 0], [4, 7, 5, 0]], dtype=torch.long)
+        is_valid = torch.tensor([[True, True, True, False], [True, True, True, False]])
+        is_note = is_valid.clone()
+
+        def _make_io(mask_val_dtype: torch.dtype, include_legal_key: bool) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor], torch.Tensor]:
+            logits_leaf = raw_logits.clone().detach().requires_grad_(True)
+            masked = apply_legality_mask(logits_leaf.to(dtype=mask_val_dtype), legal_mask).float()
+            outputs: dict[str, torch.Tensor] = {
+                "pointer_nll": torch.zeros((bsz, n_steps), dtype=torch.float32),
+                "t_hat_ms": torch.zeros((bsz, n_steps), dtype=torch.float64),
+                "logits_chord": masked,
+                "logits_sustain_gate": torch.zeros((bsz, n_steps, 4), dtype=torch.float32),
+                "dur_beats_pred": torch.ones((bsz, n_steps, 4), dtype=torch.float32),
+                "logits_hitsound": torch.zeros((bsz, n_steps, 8), dtype=torch.float32),
+                "logits_volume": torch.zeros((bsz, n_steps, 5), dtype=torch.float32),
+                "is_valid_step": is_valid,
+                "is_note_step": is_note,
+            }
+            if include_legal_key:
+                outputs["legal_chord_mask"] = legal_mask
+            batch = {
+                "t_after_ms": torch.zeros((bsz, n_steps), dtype=torch.float64),
+                "chord_class": chord_tgt,
+                "sustain_gate": torch.zeros((bsz, n_steps, 4), dtype=torch.bool),
+                "dur_beats": torch.zeros((bsz, n_steps, 4), dtype=torch.float32),
+                "is_deco_ln": torch.zeros((bsz,), dtype=torch.bool),
+                "has_nontrivial_hitsounds": torch.zeros((bsz,), dtype=torch.bool),
+            }
+            return outputs, batch, logits_leaf
+
+        # 1) Exact parity when chord_label_smoothing == 0.0
+        out0, b0, _ = _make_io(torch.float32, include_legal_key=True)
+        bd_def = compute_v4_sft_losses(out0, b0)
+        bd_zero = compute_v4_sft_losses(out0, b0, chord_label_smoothing=0.0)
+        assert torch.allclose(bd_def.l_chord, bd_zero.l_chord, atol=0.0)
+
+        # 2) Zero NaN/Inf on BOTH fp32 (-1e9) and fp16 (-1e4) masked illegal classes, with or without legal_chord_mask key
+        for mask_dtype in (torch.float32, torch.float16):
+            for incl_key in (True, False):
+                outs, b_in, leaf = _make_io(mask_dtype, include_legal_key=incl_key)
+                bd = compute_v4_sft_losses(outs, b_in, chord_label_smoothing=0.05)
+                assert torch.isfinite(bd.l_chord) and torch.isfinite(bd.total)
+                assert float(bd.l_chord.item()) < 50.0, f"Illegal -1e9/-1e4 leaked into smooth loss: {bd.l_chord.item()}"
+                bd.total.backward()
+                assert leaf.grad is not None and torch.all(torch.isfinite(leaf.grad))
+                # Gradients on every illegal class MUST be strictly 0.0!
+                illegal_grads = leaf.grad[~legal_mask]
+                assert torch.all(illegal_grads == 0.0), f"Non-zero grad on illegal chord class: {illegal_grads.abs().max()}"
+
+        # 3) Exact mathematical match vs F.cross_entropy(label_smoothing=0.05) when all 15 classes are legal
+        all_legal_out, all_legal_b, _ = _make_io(torch.float32, include_legal_key=False)
+        all_legal_out["logits_chord"] = raw_logits.clone()
+        all_legal_out["is_note_step"] = torch.ones((bsz, n_steps), dtype=torch.bool)
+        bd_all = compute_v4_sft_losses(all_legal_out, all_legal_b, chord_label_smoothing=0.05)
+        ref_ce = torch.nn.functional.cross_entropy(
+            raw_logits.reshape(-1, N_CHORD_CLASSES),
+            chord_tgt.reshape(-1),
+            label_smoothing=0.05,
+        )
+        assert torch.allclose(bd_all.l_chord, ref_ce, atol=1e-6)
+
+        # 4) Single legal class (3 lanes blocked) yields exact 0.0 smoothed loss
+        only_3blk_out, only_3blk_b, _ = _make_io(torch.float32, include_legal_key=True)
+        only_3blk_mask = torch.zeros((bsz, n_steps), dtype=torch.bool)
+        only_3blk_mask[:, 1] = True
+        only_3blk_out["is_note_step"] = only_3blk_mask
+        bd_1legal = compute_v4_sft_losses(only_3blk_out, only_3blk_b, chord_label_smoothing=0.05)
+        assert float(bd_1legal.l_chord.item()) == pytest.approx(0.0, abs=1e-6)
+
+        # 5) Invalid smoothing values rejected
+        with pytest.raises(ValueError):
+            compute_v4_sft_losses(out0, b0, chord_label_smoothing=-0.01)
+        with pytest.raises(ValueError):
+            compute_v4_sft_losses(out0, b0, chord_label_smoothing=1.0)
+
+    def test_pack_hygiene_drop_packs_all_and_le_epsilon_train_only(self, tmp_path: Path) -> None:
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        from liquid_mania.v4.dataset.schema import charts_pa_schema, sidecar_pa_schema
+        from liquid_mania.v4.training.dataset import load_v4_rc_corpus_metadata
+
+        # Build a 9-chart corpus: 7 train charts + 2 val charts
+        fix = _build_synthetic_canonical_corpus(tmp_path, n_train=7, n_val=2, duration_sec=4.0)
+        cdir = fix["canonical_dir"]
+
+        ch_rows = pq.read_table(cdir / "charts.parquet").to_pylist()
+        sc_rows = pq.read_table(cdir / "sidecar_v4.parquet").to_pylist()
+        assert len(ch_rows) == 9 and len(sc_rows) == 9
+
+        # Customize metadata & dan_tier across the 7 train + 2 val charts:
+        #  0 (train): drop_packs_all match (mixed case in title) even at zeta -> DROP
+        #  1 (train): drop_packs_le_epsilon match ("WDS0 Dan") at epsilon -> DROP
+        #  2 (train): drop_packs_le_epsilon match ("Epsilon Fragmented Nexus") at delta -> DROP
+        #  3 (train): drop_packs_le_epsilon match ("Beajek's Epsilon Speed Practice Pack" in creator/version) at None -> DROP
+        #  4 (train): drop_packs_le_epsilon match ("WDS0 Dan") at zeta -> KEEP (> epsilon!)
+        #  5 (train): drop_packs_le_epsilon match ("Epsilon Eternal Sonic Eclipse") at eta -> KEEP (> epsilon!)
+        #  6 (train): normal clean chart at 10th -> KEEP
+        #  7 (val):   drop_packs_all match at 10th -> KEEP (val MUST NEVER be mutated!)
+        #  8 (val):   drop_packs_le_epsilon match at epsilon -> KEEP (val MUST NEVER be mutated!)
+        specs = [
+            ("Various", "Million Master 2024 Jack Entrance Test", "10th", "Mapper", "zeta"),
+            ("Various", "WDS0 Dan Pack", "Epsilon", "WDS0", "epsilon"),
+            ("Various", "Epsilon Fragmented Nexus", "V2", "Author", "delta"),
+            ("Various", "Practice Song", "Speed", "Beajek's Epsilon Speed Practice Pack", None),
+            ("Various", "WDS0 Dan Pack", "Zeta", "WDS0", "zeta"),
+            ("Various", "Epsilon Eternal Sonic Eclipse", "Eta", "Mapper", "eta"),
+            ("Camellia", "Clean Tournament Song", "Extra", "shadiaojunshi", "10th"),
+            ("Various", "Anto's Neutral Pack - Dense Chordjack Edition", "CJ", "Anto", "10th"),
+            ("Various", "WDS0 Dan Pack", "Epsilon", "WDS0", "epsilon"),
+        ]
+        for idx, (art, tit, ver, cre, d_tier) in enumerate(specs):
+            ch_rows[idx]["artist"] = art
+            ch_rows[idx]["title"] = tit
+            ch_rows[idx]["version"] = ver
+            ch_rows[idx]["creator"] = cre
+            sc_rows[idx]["dan_tier"] = d_tier
+
+        pq.write_table(pa.Table.from_pylist(ch_rows, schema=charts_pa_schema()), cdir / "charts.parquet")
+        pq.write_table(pa.Table.from_pylist(sc_rows, schema=sidecar_pa_schema()), cdir / "sidecar_v4.parquet")
+
+        drop_all = [
+            "million master 2024 jack entrance test",
+            "anto's neutral pack - dense chordjack edition",
+        ]
+        drop_le_eps = [
+            "wds0 dan",
+            "epsilon fragmented nexus",
+            "epsilon eternal sonic eclipse",
+            "beajek's epsilon speed practice pack",
+        ]
+
+        # Without pack rules: all 9 eligible charts loaded
+        all_unfiltered = load_v4_rc_corpus_metadata(cdir, splits=("train", "val"))
+        assert len(all_unfiltered) == 9
+
+        # With pack rules: strictly train 0..3 dropped; train 4,5,6 + BOTH val 7,8 kept!
+        filtered = load_v4_rc_corpus_metadata(
+            cdir,
+            splits=("train", "val"),
+            drop_packs_all=drop_all,
+            drop_packs_le_epsilon=drop_le_eps,
+        )
+        kept_ids = {m.chart_id for m in filtered}
+        expected_kept = {
+            ch_rows[4]["chart_id"],
+            ch_rows[5]["chart_id"],
+            ch_rows[6]["chart_id"],
+            ch_rows[7]["chart_id"],
+            ch_rows[8]["chart_id"],
+        }
+        assert kept_ids == expected_kept, f"Expected {sorted(expected_kept)}, got {sorted(kept_ids)}"
+
 
 
 

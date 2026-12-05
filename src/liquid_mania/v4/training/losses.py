@@ -77,8 +77,13 @@ def compute_v4_sft_losses(
     w_note: float = 1.0,
     w_hs: float = 0.3,
     sustain_pos_weight: float = 4.0,
+    chord_label_smoothing: float = 0.0,
 ) -> V4LossBreakdown:
     """Compute exact 3-loss native `.osu` SFT breakdown with clamped masked denominators."""
+    smooth_eps = float(chord_label_smoothing)
+    if not (0.0 <= smooth_eps < 1.0):
+        raise ValueError(f"chord_label_smoothing must be in [0, 1), got {chord_label_smoothing}")
+
     pointer_nll = outputs["pointer_nll"].float()  # (B, N)
     device = pointer_nll.device
     bsz, n_steps = pointer_nll.shape
@@ -112,14 +117,30 @@ def compute_v4_sft_losses(
     logits_chord = outputs["logits_chord"].float()  # (B, N, 15), legality-masked
     chord_tgt = batch["chord_class"].to(device=device, dtype=torch.long).clamp(0, N_CHORD_CLASSES - 1)
     if n_steps > 0:
-        chord_ce_per = F.cross_entropy(
-            logits_chord.reshape(-1, N_CHORD_CLASSES),
-            chord_tgt.reshape(-1),
-            reduction="none",
-        ).view(bsz, n_steps)
+        if smooth_eps == 0.0:
+            chord_ce_per = F.cross_entropy(
+                logits_chord.reshape(-1, N_CHORD_CLASSES),
+                chord_tgt.reshape(-1),
+                reduction="none",
+            ).view(bsz, n_steps)
+        else:
+            # Smooth strictly over LEGAL classes so masked -1e4/-1e9 illegal classes NEVER inject NaN/inf!
+            legal_from_logits = logits_chord > -1e3
+            if "legal_chord_mask" in outputs:
+                legal_mask = outputs["legal_chord_mask"].to(device=device, dtype=torch.bool) & legal_from_logits
+            else:
+                legal_mask = legal_from_logits
+            has_any_legal = legal_mask.any(dim=-1, keepdim=True)
+            legal_mask = torch.where(has_any_legal, legal_mask, torch.ones_like(legal_mask))
+
+            log_probs = F.log_softmax(logits_chord, dim=-1)
+            nll_gt = -log_probs.gather(-1, chord_tgt.unsqueeze(-1)).squeeze(-1)
+            n_legal = legal_mask.float().sum(dim=-1).clamp_min(1.0)
+            smooth_mean = -torch.where(legal_mask, log_probs, torch.zeros_like(log_probs)).sum(dim=-1) / n_legal
+            chord_ce_per = (1.0 - smooth_eps) * nll_gt + smooth_eps * smooth_mean
     else:
         chord_ce_per = torch.zeros((bsz, 0), dtype=torch.float32, device=device)
-    l_chord = (chord_ce_per * note_f).sum() / note_den
+    l_chord = torch.where(is_note, chord_ce_per, torch.zeros_like(chord_ce_per)).sum() / note_den
 
     sustain_tgt = batch["sustain_gate"].to(device=device, dtype=torch.bool)
     if "active_lanes" in batch:
