@@ -1,0 +1,74 @@
+# Implementation Plan: Wave 3 — Continuous-Time LNN Model (`liquid_v4_model_20261205`)
+
+> **Methodology**: Strict TDD (Red → Green → Refactor) per [`conductor/workflow.md`](../../workflow.md).  
+> **Authoritative Spec**: [`spec/SPEC-liquid-v4-model.md`](../../../spec/SPEC-liquid-v4-model.md) & [`./spec.md`](./spec.md)  
+> **CPU Unit Test Command**: `$env:TEMP = $env:TMP = "E:\liquid_mania_v4\tmp\pytest-tmp"; .venv\Scripts\python.exe -m pytest --basetemp=E:\liquid_mania_v4\tmp\pytest tests/v4/test_liquid_v4_model.py -q`  
+> **RTX 4080 CUDA SLA Command**: `$env:TEMP = $env:TMP = "E:\liquid_mania_v4\tmp\pytest-tmp"; E:\liquid_mania_v4\_venv_cuda\Scripts\python.exe -m pytest --basetemp=E:\liquid_mania_v4\tmp\pytest tests/v4/test_liquid_v4_model.py -k cuda -q`
+
+---
+
+## Phase 1: Stage-1 Chunked Causal Cochlear Asynchronous Event Frontend (`cochlear_async.py`)
+
+- [ ] Task: Implement `src/liquid_mania/v4/model/__init__.py` and `src/liquid_mania/v4/model/cochlear_async.py` via TDD
+  - [ ] Red: Write failing Test Group 1 in `tests/v4/test_liquid_v4_model.py` covering Glasberg-Moore ERB-spaced 64-band strictly causal 4th-order complex Gammatone impulse alignment (`40 Hz` vs `4 kHz` peak timestamp diff `< 1.0 ms`, `< 2%` carrier ripple on sustained `40 Hz` tone / `< 0.1%` at `150 Hz`), `n_fft=8192` non-zero `C2/F2` chroma bins via `v4/audio_ssm.py:build_semitone_filterbank`, `A1`/`A2` pre-heartbeat pruning + `60.0 ms` heartbeat insertion on a `360 s` noisy signal asserting BOTH `L <= 24,000` AND `max(diff(times_ms)) <= 60.0 ms`, `A3` `m_max_a3 = 42,000` @ `0.88×` varispeed (`409.1 s`, appending `T_song + 1.0 ms`), `dE_dt_slope` `t_k - 2.0 ms >= 0.0` clamp, `D1` `(5, S)` shape validation + mix-gain / 16-group mix-stat standardization preserving silent stems, `< 100 MB/chunk` memory bound, and `< 0.5 s` CPU latency on a 3-min track
+  - [ ] Green: Create `src/liquid_mania/v4/model/__init__.py` and implement `src/liquid_mania/v4/model/cochlear_async.py` reusing `v4/timing/flux.py:compute_global_rms` and `v4/audio_ssm.py:build_semitone_filterbank(48000, 8192, 24)`
+  - [ ] Refactor & verify CPU latency `< 0.5 s` on 3-min track and zero `ncps`/`beat_this`/`v4.eval` imports; commit code + attach Git Note + record commit SHA
+- [ ] Task: Phase Verification & Checkpoint (Refer to workflow.md)
+
+---
+
+## Phase 2: Stage-2 Portable `fp32` Parallel `ContinuousLiquidScan` & Unconditional Bi-Liquid Encoder
+
+- [ ] Task: Implement `src/liquid_mania/v4/model/layers.py`, `src/liquid_mania/v4/model/liquid_scan.py`, and `src/liquid_mania/v4/model/liquid_encoder.py` via TDD
+  - [ ] Red: Write failing Test Group 2 in `tests/v4/test_liquid_v4_model.py` covering `RMSNorm` `fp32`-variance `fp16` fallback parity, `SwiGLU(384, 1024, bias=False)`, unified `ContinuousLiquidScan` parallel-scan vs naive-sequential forward/backward equivalence (`atol=1e-5`), single-step `step(..., state_prev, is_first_step)` parity vs parallel scan, `exp(clamp(...))` overflow-free backward, separate `Δt_sec` & `Δb` gradient flow (including Slow tier `τ = 30 s` under `bf16` AMP), padded-batch vs single-item equivalence (`atol=1e-4`), dynamic 8-dim `beat_phase_sin_cos` inside `encode()`, unconditional Encoder parameter budget (`~10.7M`), and `grad_checkpoint_encoder` with `use_reentrant=False`
+  - [ ] Green: Implement `src/liquid_mania/v4/model/layers.py`, `src/liquid_mania/v4/model/liquid_scan.py`, and `src/liquid_mania/v4/model/liquid_encoder.py`
+  - [ ] Refactor & verify `PyTorch >= 2.2.0` compatibility, zero `ncps`/`flex_attention` usage, and all Group 1–2 tests pass; commit code + attach Git Note + record commit SHA
+- [ ] Task: Phase Verification & Checkpoint (Refer to workflow.md)
+
+---
+
+## Phase 3: Stage-3/4 Prefix Conditioning, Two-Phase Causal Liquid Decoder, SSM Recall & `LiquidManiaV4Net`
+
+- [ ] Task: Implement `src/liquid_mania/v4/model/prefix_cond.py`, `src/liquid_mania/v4/model/liquid_decoder.py`, and `src/liquid_mania/v4/model/liquid_v4_net.py` via TDD
+  - [ ] Red: Write failing Test Groups 3, 4, 5, 6, and 7 in `tests/v4/test_liquid_v4_model.py` covering:
+    - Group 3: Strict Phase-A causality via `score_pointer_step(..., lengths=...)`, chunked 1D-additive-bias `pointer_nll` parity vs unchunked reference (including empty-`W_i` chunk masking `<SKIP_BREAK>` and leaving ONLY `<EOS>`), and `float64` bijective monotonicity (`t_0 = 0.0 ms`, `t ≈ 400,000 ms`, multi-note `60 ms` gaps)
+    - Group 4: `<SKIP_BREAK>` & `<EOS>` state machine on 10 s silent intro + 8 s mid-song break, Layer-3 `z_layer` `r_nov` injected before BOTH `a_i` and `u_i^{in}`, zero intra-bar decay, crossed-bar Drop reset, and `2×` octave-relabel / `bar_i >= len(v_nov)` bounds guard
+    - Group 5: `DECO_LN` overlap-first pre- & post-jitter `< 1.0 beat` sanitization, zero `log(0)` `NaN`, 1-step right-shifted `remaining_ln_hold_b` `cummax` causality & step parity, locked LSB-first 15-class chord bitmask, post-CFG legality mask (`-1e4`/`-1e9`, zero `NaN`), `<= 3` blocked-lane cap, `T_song` LN clamp conversion to Rice if `< 1.0 beat`, `PURE_RICE` 0-LN invariant, and `emit_emb`-decoupled hitsound/volume (`vol_5bin`, `hitsound = cls << 1`)
+    - Group 6: Unconditional `1×` Encoder pass under CFG (`pos`/`neg` sync, `pointer` strictly `pos`-only), `PR_POLARITY` mirror flip, `K=1` sub-chunked (`<= 64` notes) bar-grouped `AudioSSMResult` recall (`0`-note prior bar, `<SKIP_BREAK>`, `b >= len` -> `0` residual), `D1` `(5, S)` `mix = waveform[0]` slice guard before `compute_audio_ssm`, `weights_only=True` `from_checkpoint(use_ema=True)` round-trip, `~19.0M` total params, and static AST test asserting zero `ncps`, `beat_this`, `torchaudio`, or `v4.eval` imports inside `src/liquid_mania/v4/model/`
+    - Group 7: `@pytest.mark.skipif(not torch.cuda.is_available(), ...)` benchmark asserting `< 4.0 GB` peak VRAM and `< 15 s` latency across a `2,500`-step decode (`bf16`/`fp16`, `batch=1`, `cfg_scale=1.5`, 3–4 min track)
+  - [ ] Green: Implement `src/liquid_mania/v4/model/prefix_cond.py`, `src/liquid_mania/v4/model/liquid_decoder.py`, `src/liquid_mania/v4/model/liquid_v4_net.py`, and update `src/liquid_mania/v4/model/__init__.py` exports
+  - [ ] Refactor & verify Groups 1–6 pass under `.venv` AND Group 7 passes **non-skipped** under `E:\liquid_mania_v4\_venv_cuda\Scripts\python.exe` on RTX 4080; commit code + attach Git Note + record commit SHA
+- [ ] Task: Phase Verification & Checkpoint (Refer to workflow.md)
+
+---
+
+## Phase 4: Wave-3 Training Pipeline, Discrete Tri-Modal Alignment, 3-Loss SFT & Unified Bridged Eval
+
+- [ ] Task: Implement `src/liquid_mania/v4/training/{__init__,dataset,losses,trainer_sft}.py` and self-contained run configs `configs/v4/{ablation_phase1,train_v4_rc_ultra}.yaml` via TDD
+  - [ ] Red: Write failing training-pipeline tests in `tests/v4/test_liquid_v4_model.py` covering:
+    - Corpus eligibility (`rc_only=False` + Wave-3 RC filter including `unsubmitted` at `1.0×`, `note_count >= 100`, `grouped_rows_1ms <= 8,000`, 7-tier `CORE_RC_TIERS`) and non-contradictory dual sampling caps (`cluster_id` `<= 2.5 * max_chart_weight_in_cluster` BEFORE `<= 3.5×` per-chart water-filling via `RC_INVERTED_U_SR_BINS`)
+    - Discrete Tri-Modal LAME `0 ms` lag estimator (`.ogg`/`.wav` locked to `0×`; `.mp3` narrow `0×`/`1×`/`2×` windows + contrast floor `>= 3.0`, zero `1/4`-beat aliasing at `240 BPM`), lazy `<cache_dir>/sync_index_v4.parquet` write/reload (zero mutation to Wave-2 `audio_sidecar_v4.parquet`), early `[0, 15) ms` clamp `>= 0.0 ms`, and `raw_grid` SSM/z_layer/phase lookup at `t_note * rate - shift_ms`
+    - 6-anchor `SUNNY_RATE_ANCHORS` cacheable varispeed (`dan:*` -> exact anchor `sunny:<bin>`), lock-free write-once NVMe cache keyed by `(sha, rate_pct, frontend_cfg_hash)`, `AudioLoader` reuse, and dual-budget `V4WindowedLengthBucketBatchSampler` + runtime micro-splitting stepping strictly every `eff_batch_size` charts
+    - 3-Loss native `.osu` SFT (`1.0*L_time + 1.0*L_note + 0.3*L_hitsound`, clamped masked denominators, zero `log(0)` `NaN`)
+    - Self-contained `ModelEMA` persisting `num_updates` across `--resume` and stripping `_orig_mod.`, PyTorch `2.2.x` `GradScaler` fallback, thin Phase-4 Critic Zero-Point Offset Bridge (`delta = -(train_ref_lag_ms - 3.0)`, `ssm_beat_grid=orig_grid, ssm_crop_offset_ms=-delta`, `resolve_target_sunny_sr`), `V4GeneratedChart -> EvalChart` adapter, deterministic 48-song `val` selection, advisory split-jump/4K-quad log scalars, and synthetic end-to-end 2-step train + `--resume` + `--eval-val-metrics` smoke test
+  - [ ] Green: Implement `src/liquid_mania/v4/training/__init__.py`, `dataset.py`, `losses.py`, `trainer_sft.py`, and `configs/v4/{ablation_phase1,train_v4_rc_ultra}.yaml`
+  - [ ] Refactor & verify full `tests/v4/` regression (Wave 1A + 1B + 2 + 3) passes under `.venv`, Group 7 passes under `_venv_cuda`, and AST isolation holds (zero `ncps`, `beat_this`, `torchaudio`, or legacy `protocol`/`data`/`training` imports); commit code + attach Git Note + record commit SHA
+- [ ] Task: Phase Verification & Checkpoint (Refer to workflow.md)
+
+---
+
+## Phase 5: Controlled Phase-1 Ablations & Full `v4-RC` SFT Execution on Colab G4
+
+- [ ] Task: Stage mix WebDataset to Colab G4 NVMe, tune `theta_trig`/`theta_pitch` on `val` if outside `[8k, 18k]`, and run Ablation 1 (`A1` vs `A2` vs `A3` under `D0`, `4,000` steps each)
+  - [ ] Stage `~17 GB` mix WebDataset shards + refreshed canonical + Wave-2 `ssm_cache.tar` + Wave-2 verified Critic/calibration onto local Colab G4 NVMe
+  - [ ] Execute `A1_D0`, `A2_D0`, and `A3_D0` (`ablation_phase1.yaml`, hard early stopping disabled, checkpoints every `500` steps) and evaluate equal-step (`4k`) + equal-wall-clock checkpoints via unified bridged `--eval-val-metrics --critic-ckpt --calibration-path` on the 48-song `val` subset; sync checkpoints/logs to Drive `liquid_mania/v4_runs/`
+  - [ ] Select winning frontend `A*` per `LayerA_timing` + bridged `S_val`/`R_craft` & `pr_corr`
+- [ ] Task: Extract 4-stem `htdemucs` for `ablation_subset_2k + val RC` and run Ablation 2 (`D0` vs `D1` on winning `A*`)
+  - [ ] Run existing `pack_webdataset.py --mode demucs --audio-mode webdataset --subset ablation_subset_2k.parquet --include-val-rc` on Colab G4 (syncing subset Demucs shards to Drive)
+  - [ ] Execute `<A*>_D1` (`4,000` steps) and compare bridged `S_val` against `<A*>_D0`; write `E:\liquid_mania_v4\reports\ablation_phase1_report.json`; adopt `D1` for full SFT ONLY if `D1 - D0 >= +0.03`
+- [ ] Task: Train Full `v4-RC` SFT (`40,000` steps on winning `A* + D*`) and run Final Quality Gate & Audition
+  - [ ] If `D1` won Ablation 2, extract full-corpus Demucs shards on Colab G4; else proceed directly on `D0`
+  - [ ] Run `train_v4_rc_ultra.yaml` (`40,000` steps, `val_every = 2,000`, periodic Drive sync to `liquid_mania/v4_runs/v4_rc_sft`, `--resume`-safe) and download best verified EMA checkpoint to `E:\liquid_mania_v4\checkpoints\v4_rc_sft_best.pt`
+  - [ ] Evaluate on `93` archived pure-Core `val` `v3_baselines` (`>= +0.25` mean bridged `R_craft`, strictly higher `R_env`, calibrated human Layer-A band, `veto_active_hole == 0`, `0` stub/overlapping LNs, `0` 50 s loops)
+  - [ ] Perform single post-selection unseal on `benchmark_holdout` (`configs/v4/benchmark_holdout.yaml`, including `Fastest Crash ~ Gamma ~`): export `.osu` (`serialize_osu_lossless`) + Keysound-Only WAV (`render_keysound_to_file`) for blind audition and record final sign-off report
+- [ ] Task: Phase Verification & Checkpoint (Refer to workflow.md)

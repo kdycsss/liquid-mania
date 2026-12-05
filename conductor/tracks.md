@@ -16,3 +16,8 @@ This file tracks all major tracks for the project. Each track has its own detail
 
 - [x] **Track: Wave 2 — Evaluation & GRPO v4 (`eval-and-grpo`: Shared Audio-SSM, Layer-A Diagnostics, Keysound WAV, Audio Sidecar, CraftCriticV4 & Real-Chart Gate)**
   *Link: [./tracks/eval_and_grpo_20261204/index.md](./tracks/eval_and_grpo_20261204/index.md)*
+
+---
+
+- [ ] **Track: Wave 3 — Continuous-Time LNN Model (`liquid-v4-model`: Cochlear Async Frontend, Parallel fp32 ContinuousLiquidScan Encoder, 2-Phase Causal Liquid Decoder, 3-Loss SFT & Phase-1 Ablations)**
+  *Link: [./tracks/liquid_v4_model_20261205/index.md](./tracks/liquid_v4_model_20261205/index.md)*

@@ -1,0 +1,8 @@
+{
+  "track_id": "liquid_v4_model_20261205",
+  "type": "feature",
+  "status": "new",
+  "created_at": "2026-12-05T14:27:00+08:00",
+  "updated_at": "2026-12-05T14:27:00+08:00",
+  "description": "Wave 3 — Continuous-Time LNN Model (Stage-1 cochlear async frontend, portable fp32 parallel ContinuousLiquidScan encoder, 2-phase causal liquid decoder with Audio-SSM recall & z_layer, 6-anchor cacheable varispeed & discrete Tri-Modal LAME 0ms SFT, Phase-1 ablations A1/A2/A3 + D0/D1, and full v4-RC SFT)"
+}
