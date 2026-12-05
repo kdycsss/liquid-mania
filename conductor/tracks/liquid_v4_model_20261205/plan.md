@@ -7,13 +7,13 @@
 
 ---
 
-## Phase 1: Stage-1 Chunked Causal Cochlear Asynchronous Event Frontend (`cochlear_async.py`)
+## Phase 1: Stage-1 Chunked Causal Cochlear Asynchronous Event Frontend (`cochlear_async.py`) [checkpoint: 7adb323]
 
-- [ ] Task: Implement `src/liquid_mania/v4/model/__init__.py` and `src/liquid_mania/v4/model/cochlear_async.py` via TDD
-  - [ ] Red: Write failing Test Group 1 in `tests/v4/test_liquid_v4_model.py` covering Glasberg-Moore ERB-spaced 64-band strictly causal 4th-order complex Gammatone impulse alignment (`40 Hz` vs `4 kHz` peak timestamp diff `< 1.0 ms`, `< 2%` carrier ripple on sustained `40 Hz` tone / `< 0.1%` at `150 Hz`), `n_fft=8192` non-zero `C2/F2` chroma bins via `v4/audio_ssm.py:build_semitone_filterbank`, `A1`/`A2` pre-heartbeat pruning + `60.0 ms` heartbeat insertion on a `360 s` noisy signal asserting BOTH `L <= 24,000` AND `max(diff(times_ms)) <= 60.0 ms`, `A3` `m_max_a3 = 42,000` @ `0.88×` varispeed (`409.1 s`, appending `T_song + 1.0 ms`), `dE_dt_slope` `t_k - 2.0 ms >= 0.0` clamp, `D1` `(5, S)` shape validation + mix-gain / 16-group mix-stat standardization preserving silent stems, `< 100 MB/chunk` memory bound, and `< 0.5 s` CPU latency on a 3-min track
-  - [ ] Green: Create `src/liquid_mania/v4/model/__init__.py` and implement `src/liquid_mania/v4/model/cochlear_async.py` reusing `v4/timing/flux.py:compute_global_rms` and `v4/audio_ssm.py:build_semitone_filterbank(48000, 8192, 24)`
-  - [ ] Refactor & verify CPU latency `< 0.5 s` on 3-min track and zero `ncps`/`beat_this`/`v4.eval` imports; commit code + attach Git Note + record commit SHA
-- [ ] Task: Phase Verification & Checkpoint (Refer to workflow.md)
+- [x] Task: Implement `src/liquid_mania/v4/model/__init__.py` and `src/liquid_mania/v4/model/cochlear_async.py` via TDD `7adb323`
+  - [x] Red: Write failing Test Group 1 in `tests/v4/test_liquid_v4_model.py` covering Glasberg-Moore ERB-spaced 64-band strictly causal 4th-order complex Gammatone impulse alignment (`40 Hz` vs `4 kHz` peak timestamp diff `< 1.0 ms`, `< 2%` carrier ripple on sustained `40 Hz` tone / `< 0.1%` at `150 Hz`), `n_fft=8192` non-zero `C2/F2` chroma bins via `v4/audio_ssm.py:build_semitone_filterbank`, `A1`/`A2` pre-heartbeat pruning + `60.0 ms` heartbeat insertion on a `360 s` noisy signal asserting BOTH `L <= 24,000` AND `max(diff(times_ms)) <= 60.0 ms`, `A3` `m_max_a3 = 42,000` @ `0.88×` varispeed (`409.1 s`, appending `T_song + 1.0 ms`), `dE_dt_slope` `t_k - 2.0 ms >= 0.0` clamp, `D1` `(5, S)` shape validation + mix-gain / 16-group mix-stat standardization preserving silent stems, `< 100 MB/chunk` memory bound, and `< 0.5 s` CPU latency on a 3-min track
+  - [x] Green: Create `src/liquid_mania/v4/model/__init__.py` and implement `src/liquid_mania/v4/model/cochlear_async.py` reusing `v4/timing/flux.py:compute_global_rms` and `v4/audio_ssm.py:build_semitone_filterbank(48000, 8192, 24)`
+  - [x] Refactor & verify CPU latency `< 0.5 s` on 3-min track and zero `ncps`/`beat_this`/`v4.eval` imports; commit code + attach Git Note + record commit SHA
+- [x] Task: Phase Verification & Checkpoint (14/14 Phase-1 tests passed, 83.7% line coverage, full `tests/v4/` regression clean; 3-min `A2_D0` median `368.2 ms`, 3-chunk peak `15.90 MB`, 40 Hz vs 4 kHz diff `0.00 ms`, ripple `1.3033%` @ 40 Hz / `0.0384%` @ 150 Hz)
 
 ---
 
