@@ -1,0 +1,1099 @@
+"""Public Liquid-Mania v4-RC Model Contract, Autoregressive Inference & Checkpoint I/O.
+
+Implements ``SPEC-liquid-v4-model.md §3.5`` (~19.0M params total: ~10.7M unconditional
+Stage-2 Bi-Liquid Encoder + ~8.5M Stage-4 Causal Liquid Decoder):
+- Typed frozen dataclasses: ``V4ModelConfig``, ``V4GenerationRequest``, ``V4GeneratedChart``.
+- ``LiquidManiaV4Net``: ``encode()``, ``score_pointer_step()``, ``forward(batch)``,
+  ``generate(req, max_steps=8000)``, ``save_checkpoint()``, and
+  ``from_checkpoint(..., weights_only=True)``.
+- Strict waveform validation (``(S,)`` for ``D0``, ``(5, S)`` for ``D1``) slicing
+  ``mix = waveform[0]`` before calling Wave-2 ``compute_audio_ssm``.
+
+Zero ``ncps``, ``beat_this``, ``torchaudio``, ``v4.eval``, ``flex_attention``, or legacy imports.
+"""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+import math
+import os
+from pathlib import Path
+from typing import Any, Literal
+
+import numpy as np
+import torch
+from torch import Tensor, nn
+import torch.nn.functional as F
+
+from liquid_mania.v4.audio_ssm import AudioSSMResult, compute_audio_ssm
+from liquid_mania.v4.model.cochlear_async import (
+    ACOUSTIC_DIM_D0,
+    ACOUSTIC_DIM_D1,
+    CANONICAL_SAMPLE_RATE,
+    M_MAX_A3,
+    M_MAX_ASYNC,
+    STEM_CHANNEL_ORDER,
+    CochlearFrontendConfig,
+    extract_cochlear_events,
+)
+from liquid_mania.v4.model.liquid_decoder import (
+    CHORD_BOS_ID,
+    CHORD_SKIP_ID,
+    EPS_MIN_MS,
+    INFERENCE_RELEASE_BUF_BEATS,
+    LN_DUR_MAX_BEATS,
+    LN_DUR_MIN_BEATS,
+    N_LANES,
+    PTR_BIAS_B_MAX,
+    PTR_BIAS_T_MAX,
+    SSM_MAX_NOTES_PER_CHUNK,
+    VOLUME_BUCKET_VALUES,
+    LiquidDecoder,
+    _CHORD_CLASS_TO_LANES_NP,
+    _match_linear_dtype,
+    decode_hitsound_class,
+    enforce_deco_ln_inference_constraints,
+    sanitize_deco_ln_targets,
+)
+from liquid_mania.v4.model.liquid_encoder import LiquidEncoder
+from liquid_mania.v4.model.prefix_cond import (
+    PR_POL_POS,
+    PrefixVocab,
+    apply_legality_mask,
+    blend_cfg_logits,
+)
+from liquid_mania.v4.timing.interface import BeatGrid
+
+CHECKPOINT_SCHEMA_VERSION: str = "v4.0"
+
+
+# ---------------------------------------------------------------------------
+# Public Dataclasses (SPEC-liquid-v4-model.md §3.5)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class V4ModelConfig:
+    """Persisted model configuration for Liquid-Mania v4-RC."""
+
+    sample_rate: int = CANONICAL_SAMPLE_RATE
+    trigger_variant: Literal["A1", "A2", "A3"] = "A2"
+    demucs_variant: Literal["D0", "D1"] = "D0"
+    d_model: int = 384
+    enc_layers: int = 6
+    dec_layers: int = 3
+    d_ff: int = 1024
+    n_heads: int = 6
+    d_ptr: int = 128
+    q_chunk_size: int = 128
+    w_look_sec: float = 3.0
+    w_stride_sec: float = 2.5
+    m_max: int = M_MAX_ASYNC
+    m_max_a3: int = M_MAX_A3
+    theta_trig: float = 0.25
+    theta_pitch: float = 0.35
+    d_z: int = 64
+    sustain_pos_weight: float = 4.0
+
+    def __post_init__(self) -> None:
+        if int(self.sample_rate) != CANONICAL_SAMPLE_RATE:
+            raise ValueError(f"Expected sample_rate={CANONICAL_SAMPLE_RATE}, got {self.sample_rate}")
+        if self.trigger_variant not in ("A1", "A2", "A3"):
+            raise ValueError(f"Unsupported trigger_variant={self.trigger_variant!r}")
+        if self.demucs_variant not in ("D0", "D1"):
+            raise ValueError(f"Unsupported demucs_variant={self.demucs_variant!r}")
+        if self.d_model <= 0 or self.d_model % 2 != 0 or self.d_model % self.n_heads != 0:
+            raise ValueError(
+                f"d_model ({self.d_model}) must be positive, even, and divisible by n_heads ({self.n_heads})"
+            )
+        if self.enc_layers <= 0 or self.dec_layers <= 0:
+            raise ValueError("enc_layers and dec_layers must be positive")
+        if self.d_z < 0 or self.d_z > self.d_model:
+            raise ValueError(f"d_z ({self.d_z}) must be in [0, d_model={self.d_model}]")
+        if self.sustain_pos_weight <= 0.0:
+            raise ValueError(f"sustain_pos_weight must be > 0, got {self.sustain_pos_weight}")
+
+    @property
+    def acoustic_dim(self) -> int:
+        return ACOUSTIC_DIM_D0 if self.demucs_variant == "D0" else ACOUSTIC_DIM_D1
+
+    def to_frontend_config(self) -> CochlearFrontendConfig:
+        return CochlearFrontendConfig(
+            sample_rate=self.sample_rate,
+            trigger_variant=self.trigger_variant,
+            demucs_variant=self.demucs_variant,
+            theta_trig=self.theta_trig,
+            theta_pitch=self.theta_pitch,
+            m_max=self.m_max,
+            m_max_a3=self.m_max_a3,
+        )
+
+
+@dataclass(frozen=True)
+class V4GenerationRequest:
+    """Typed inference request consumed by ``LiquidManiaV4Net.generate()``."""
+
+    waveform: np.ndarray
+    beat_grid: BeatGrid
+    diff_token: str
+    rc_ln_mode: Literal["pure_rice", "deco_ln_only"]
+    style_tags: tuple[str, ...] = ()
+    negative_style_tags: tuple[str, ...] = ()
+    cfg_scale: float = 1.5
+    temperature: float = 0.85
+    top_p: float = 0.92
+    seed: int | None = None
+    audio_ssm: AudioSSMResult | None = None
+
+
+@dataclass(frozen=True)
+class V4GeneratedChart:
+    """Typed generated 4K chart returned by ``LiquidManiaV4Net.generate()``."""
+
+    note_start_ms: np.ndarray  # (N_notes,) float64 sorted non-decreasing by (note_start_ms, lanes)
+    note_end_ms: np.ndarray  # (N_notes,) float64 (== start for Rice; >= start + 1 beat for DECO_LN)
+    lanes: np.ndarray  # (N_notes,) uint8 in 0..3
+    hitsound: np.ndarray  # (N_notes,) uint8 bitmask (0, 2, 4, 8 combinations)
+    volume: np.ndarray  # (N_notes,) uint8 in [15, 35, 55, 75, 95]
+    metadata: dict[str, Any]
+
+
+# ---------------------------------------------------------------------------
+# Internal Sampling & Checkpoint Helpers
+# ---------------------------------------------------------------------------
+
+
+def _sample_categorical_np(
+    logits: np.ndarray,
+    temperature: float,
+    top_p: float,
+    rng: np.random.Generator,
+) -> int:
+    arr = np.asarray(logits, dtype=np.float64)
+    if arr.size == 0:
+        raise ValueError("Cannot sample from empty logits")
+    if float(temperature) <= 0.0:
+        return int(np.argmax(arr))
+    scaled = arr / float(temperature)
+    max_v = float(np.max(scaled))
+    if not math.isfinite(max_v):
+        return int(np.argmax(arr))
+    probs = np.exp(scaled - max_v)
+    total = float(np.sum(probs))
+    if not math.isfinite(total) or total <= 0.0:
+        return int(np.argmax(arr))
+    probs /= total
+
+    if float(top_p) < 1.0:
+        order = np.argsort(-probs, kind="mergesort")
+        sorted_p = probs[order]
+        cum = np.cumsum(sorted_p)
+        cutoff = int(np.searchsorted(cum, float(top_p), side="left")) + 1
+        cutoff = max(1, min(sorted_p.size, cutoff))
+        keep_idx = order[:cutoff]
+        keep_p = sorted_p[:cutoff]
+        keep_p = keep_p / float(np.sum(keep_p))
+        u = float(rng.random())
+        pick = int(np.searchsorted(np.cumsum(keep_p), u, side="right"))
+        pick = min(pick, keep_p.size - 1)
+        return int(keep_idx[pick])
+
+    u = float(rng.random())
+    pick = int(np.searchsorted(np.cumsum(probs), u, side="right"))
+    return min(pick, probs.size - 1)
+
+
+def _interp_1d_table_np(table: np.ndarray, x: np.ndarray, x_max: float) -> np.ndarray:
+    """Exact NumPy mirror of ``_interp_1d_table`` for zero-launch local pointer scoring."""
+    n_segs = table.shape[0] - 1
+    pos = (np.clip(x, 0.0, float(x_max)) / float(x_max)) * float(n_segs)
+    i0 = np.clip(np.floor(pos).astype(np.int64), 0, n_segs - 1)
+    frac = (pos - i0).astype(np.float32)
+    return table[i0] + frac * (table[i0 + 1] - table[i0])
+
+
+def _compute_blocked_and_legal_np(
+    lane_hold_end_b: np.ndarray,
+    b_cur: float,
+    release_buf_b: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    blocked = b_cur < (lane_hold_end_b + float(release_buf_b))
+    if bool(np.all(blocked)) and release_buf_b > 0.0:
+        blocked = b_cur < lane_hold_end_b
+    if bool(np.all(blocked)):
+        blocked = np.ones(N_LANES, dtype=bool)
+        blocked[int(np.argmin(lane_hold_end_b))] = False
+    # _CHORD_CLASS_TO_LANES_NP: (15, 4)
+    legal_15 = ~np.any(_CHORD_CLASS_TO_LANES_NP & blocked[None, :], axis=1)
+    return blocked, legal_15
+
+
+class _CudaDecodeStepGraphs:
+    """Static-shape CUDA Graphs eliminating Windows WDDM kernel-launch overhead per decode step.
+
+    Captures:
+    1. ``g_blocks``: ``in_proj`` + all ``dec_layers`` of ``LiquidDecoderBlock.step()`` (with
+       branchless Layer-3 ``r_nov = bb * softplus(v_nov * w_nov + b_nov)``) + in-place state update.
+    2. ``g_heads``: ``sustain_head`` + ``hitsound_head`` + CFG blending + ``dur_beats`` clamp -> 21 floats.
+    3. ``g_fold``: ``build_emit_embedding`` + ``fold_readout`` + ``ptr_q(h_prev[0:1])``.
+    """
+
+    def __init__(
+        self,
+        dec: LiquidDecoder,
+        bsz_dec: int,
+        cached_prefix_kv: list[tuple[Tensor, Tensor]],
+        prefix_mask: Tensor,
+        cfg_scale: float,
+        use_cfg: bool,
+        device: torch.device,
+        act_dtype: torch.dtype,
+    ) -> None:
+        self.device = device
+        self.bsz_dec = bsz_dec
+        self.use_cfg = use_cfg
+        self.n_layers = dec.n_layers
+
+        sustain_first = dec.sustain_head[0]
+        hitsound_first = dec.hitsound_head[0]
+        assert isinstance(sustain_first, nn.Linear)
+        assert isinstance(hitsound_first, nn.Linear)
+
+        # Reusable pinned CPU staging buffers for async H2D scalar copies
+        self.host_scalars = torch.zeros(8, dtype=torch.float32, pin_memory=True)
+        self.host_sustain_dur = torch.zeros((2, N_LANES), dtype=torch.float32, pin_memory=True)
+        self.host_chord_cls = torch.zeros(1, dtype=torch.long, pin_memory=True)
+
+        # Static GPU buffers for Graph 1 (3-layer liquid decoder step)
+        self.g_e_anc = torch.zeros((1, dec.d_model), dtype=act_dtype, device=device)
+        self.g_emit_prev = torch.zeros((bsz_dec, 144), dtype=act_dtype, device=device)
+        self.g_scalars = torch.zeros(8, dtype=torch.float32, device=device)
+        self.g_states: list[Tensor] = [
+            torch.zeros((bsz_dec, dec.d_model), dtype=torch.float32, device=device)
+            for _ in range(dec.n_layers)
+        ]
+        self.g_h_pre = torch.zeros((bsz_dec, dec.d_model), dtype=act_dtype, device=device)
+        self.g_chord_raw_no_ssm = torch.zeros((bsz_dec, 15), dtype=act_dtype, device=device)
+
+        # Static GPU buffers for Graph 2 (sustain + hitsound/volume heads -> 21 fp32 floats)
+        self.g_x_post_ssm = torch.zeros((bsz_dec, dec.d_model), dtype=act_dtype, device=device)
+        self.g_chord_cls = torch.zeros(1, dtype=torch.long, device=device)
+        self.g_head_out = torch.zeros(21, dtype=torch.float32, device=device)
+
+        # Static GPU buffers for Graph 3 (emit_emb + readout fold + next pointer query)
+        self.g_sustain_dur = torch.zeros((2, N_LANES), dtype=torch.float32, device=device)
+        self.g_emit_cur = torch.zeros((bsz_dec, 144), dtype=act_dtype, device=device)
+        self.g_emit_single = torch.zeros(144, dtype=act_dtype, device=device)
+        self.g_h_next = torch.zeros((bsz_dec, dec.d_model), dtype=act_dtype, device=device)
+        self.g_q_next = torch.zeros(dec.d_ptr, dtype=act_dtype, device=device)
+
+        def _run_blocks() -> None:
+            dt_s = self.g_scalars[0]
+            dt_b = self.g_scalars[1]
+            rem = self.g_scalars[2:6].to(dtype=act_dtype).unsqueeze(0).expand(bsz_dec, -1)
+            bb = self.g_scalars[6]
+            v_nov = self.g_scalars[7]
+            e_exp = self.g_e_anc.expand(bsz_dec, -1)
+            dec_in = torch.cat([e_exp, self.g_emit_prev, rem], dim=-1)
+            x = dec.in_proj(_match_linear_dtype(dec_in, dec.in_proj))
+            for l_idx, blk in enumerate(dec.layers):
+                if l_idx == dec.n_layers - 1 and blk.d_z > 0:
+                    assert blk.w_nov is not None and blk.b_nov is not None
+                    r_nov_1d = bb * F.softplus(
+                        v_nov * blk.w_nov.to(dtype=torch.float32) + blk.b_nov.to(dtype=torch.float32)
+                    )
+                    extra_t: Tensor | None = r_nov_1d.unsqueeze(0).expand(bsz_dec, -1)
+                else:
+                    extra_t = None
+                x, nxt = blk.step(
+                    x,
+                    dt_s,
+                    dt_b,
+                    self.g_states[l_idx],
+                    cached_prefix_kv[l_idx],
+                    prefix_mask,
+                    is_first_step=False,
+                    extra_rate_t=extra_t,
+                )
+                self.g_states[l_idx].copy_(nxt)
+            self.g_h_pre.copy_(x)
+            self.g_chord_raw_no_ssm.copy_(dec.chord_head(dec.head_norm(x)))
+
+        def _run_heads() -> None:
+            c_tok = self.g_chord_cls.expand(bsz_dec)
+            c_emb = dec.chord_emb(c_tok)
+            e_exp = self.g_e_anc.expand(bsz_dec, -1)
+            cond = torch.cat([self.g_x_post_ssm, e_exp, c_emb.to(dtype=act_dtype)], dim=-1)
+            s_out = dec.sustain_head(_match_linear_dtype(cond, sustain_first))
+            hs_out = dec.hitsound_head(_match_linear_dtype(cond, hitsound_first))
+            gate_cfg = blend_cfg_logits(
+                s_out[0, :N_LANES], s_out[1, :N_LANES] if use_cfg else None, cfg_scale
+            ).float()
+            dur_pos = torch.clamp(
+                LN_DUR_MIN_BEATS + F.softplus(s_out[0, N_LANES:].float()),
+                min=LN_DUR_MIN_BEATS,
+                max=LN_DUR_MAX_BEATS,
+            )
+            hs_cfg = blend_cfg_logits(
+                hs_out[0, :8], hs_out[1, :8] if use_cfg else None, cfg_scale
+            ).float()
+            vol_cfg = blend_cfg_logits(
+                hs_out[0, 8:], hs_out[1, 8:] if use_cfg else None, cfg_scale
+            ).float()
+            self.g_head_out.copy_(torch.cat([gate_cfg, dur_pos, hs_cfg, vol_cfg], dim=0))
+
+        def _run_fold() -> None:
+            em1 = dec.build_emit_embedding(
+                self.g_chord_cls,
+                self.g_sustain_dur[0:1],
+                self.g_sustain_dur[1:2],
+            ).to(dtype=act_dtype)
+            self.g_emit_single.copy_(em1[0])
+            em_b = em1.expand(bsz_dec, -1)
+            self.g_emit_cur.copy_(em_b)
+            h_nxt = dec.fold_readout(self.g_x_post_ssm, em_b)
+            self.g_h_next.copy_(h_nxt)
+            self.g_q_next.copy_(dec.project_pointer_query(h_nxt[0:1])[0])
+
+        # Warmup & capture on a dedicated side stream
+        cap_stream = torch.cuda.Stream(device=device)
+        cap_stream.wait_stream(torch.cuda.current_stream(device))
+        with torch.cuda.stream(cap_stream):
+            for _ in range(2):
+                _run_blocks()
+                _run_heads()
+                _run_fold()
+        torch.cuda.current_stream(device).wait_stream(cap_stream)
+
+        self.graph_blocks = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(self.graph_blocks, stream=cap_stream):
+            _run_blocks()
+
+        self.graph_heads = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(self.graph_heads, stream=cap_stream):
+            _run_heads()
+
+        self.graph_fold = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(self.graph_fold, stream=cap_stream):
+            _run_fold()
+
+        torch.cuda.current_stream(device).wait_stream(cap_stream)
+
+    def sync_states_from(self, states: list[Tensor | None]) -> None:
+        for l_idx, st in enumerate(states):
+            assert st is not None
+            self.g_states[l_idx].copy_(st)
+
+    def run_blocks(
+        self,
+        e_anc_1: Tensor,
+        emit_prev: Tensor,
+        dt_sec: float,
+        dt_beat: float,
+        rem_np: np.ndarray,
+        bb_val: float,
+        v_nov_val: float,
+    ) -> tuple[Tensor, Tensor]:
+        self.g_e_anc.copy_(e_anc_1)
+        self.g_emit_prev.copy_(emit_prev)
+        self.host_scalars[0] = dt_sec
+        self.host_scalars[1] = dt_beat
+        self.host_scalars[2] = float(rem_np[0])
+        self.host_scalars[3] = float(rem_np[1])
+        self.host_scalars[4] = float(rem_np[2])
+        self.host_scalars[5] = float(rem_np[3])
+        self.host_scalars[6] = bb_val
+        self.host_scalars[7] = v_nov_val
+        self.g_scalars.copy_(self.host_scalars, non_blocking=True)
+        self.graph_blocks.replay()
+        return self.g_h_pre, self.g_chord_raw_no_ssm
+
+    def run_heads(self, x_post_ssm: Tensor, chord_cls: int) -> Tensor:
+        self.g_x_post_ssm.copy_(x_post_ssm)
+        self.host_chord_cls[0] = chord_cls
+        self.g_chord_cls.copy_(self.host_chord_cls, non_blocking=True)
+        self.graph_heads.replay()
+        return self.g_head_out
+
+    def run_fold(
+        self,
+        x_post_ssm: Tensor,
+        chord_cls: int,
+        sustain_np: np.ndarray,
+        dur_np: np.ndarray,
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        self.g_x_post_ssm.copy_(x_post_ssm)
+        self.host_chord_cls[0] = chord_cls
+        self.g_chord_cls.copy_(self.host_chord_cls, non_blocking=True)
+        for lane in range(N_LANES):
+            self.host_sustain_dur[0, lane] = 1.0 if bool(sustain_np[lane]) else 0.0
+            self.host_sustain_dur[1, lane] = float(dur_np[lane])
+        self.g_sustain_dur.copy_(self.host_sustain_dur, non_blocking=True)
+        self.graph_fold.replay()
+        return self.g_h_next, self.g_emit_cur, self.g_emit_single, self.g_q_next
+
+
+def _strip_orig_mod_prefix(state_dict: dict[str, Tensor]) -> dict[str, Tensor]:
+    return {
+        (k[10:] if k.startswith("_orig_mod.") else k): v
+        for k, v in state_dict.items()
+    }
+
+
+def _extract_ema_weights(ema_state: dict[str, Any] | None) -> dict[str, Tensor] | None:
+    if ema_state is None:
+        return None
+    raw = ema_state["shadow"] if ("shadow" in ema_state and isinstance(ema_state["shadow"], dict)) else ema_state
+    cleaned = _strip_orig_mod_prefix(raw)
+    return {k: v.detach().cpu() for k, v in cleaned.items()}
+
+
+# ---------------------------------------------------------------------------
+# Full LiquidManiaV4Net Module
+# ---------------------------------------------------------------------------
+
+
+class LiquidManiaV4Net(nn.Module):
+    """End-to-end Continuous-Time LNN for 4K Rice-dominant beatmap generation (~19.0M params).
+
+    ``forward(batch)`` Input Contract (consumed by Phase-4 ``dataset.py``, ``losses.py``, ``trainer_sft.py``):
+        - ``acoustic_u``: ``(B, L, 216 | 344)`` ``float32/bf16`` Stage-1 acoustic features
+        - ``times_ms``: ``(B, L)`` ``float64`` event timestamps (padded tails replicated)
+        - ``beats``: ``(B, L)`` ``float32/float64`` event beats from final jittered ``BeatGrid``
+        - ``enc_lengths``: ``(B,)`` ``int64`` valid encoder lengths ``L_b``
+        - ``prefix_ids``: ``(B, P)`` ``int64`` ``PrefixVocab`` token IDs (``0 = <PAD>``)
+        - ``prefix_mask``: ``(B, P)`` ``bool`` non-pad prefix mask
+        - ``step_type``: ``(B, N)`` ``int64`` (``0=PAD, 1=NOTE, 2=SKIP_BREAK, 3=EOS``)
+        - ``dec_lengths`` (optional): ``(B,)`` ``int64`` valid decoder lengths ``N_b``
+        - ``target_k``: ``(B, N)`` ``int64`` target interval ``k_i* in [0, L_b - 2]`` on NOTE steps
+        - ``k_anchor`` (optional): ``(B, N)`` ``int64`` encoder anchor index for Phase B
+        - ``t_before_ms``, ``t_after_ms``: ``(B, N)`` ``float64`` step timestamps (step 0 before = ``-1.0``)
+        - ``b_before``, ``b_after``: ``(B, N)`` ``float32/float64`` step beats
+        - ``chord_class``: ``(B, N)`` ``int64`` LSB-first chord class ``0..14``
+        - ``sustain_gate``: ``(B, N, 4)`` ``bool`` sanitized DECO_LN gate targets
+        - ``dur_beats``: ``(B, N, 4)`` ``float32`` sanitized DECO_LN durations (``0.0`` on Rice)
+        - ``step_bars``: ``(B, N)`` ``int64`` unshifted ``raw_grid`` bar indices
+        - ``step_beat_in_bar``: ``(B, N)`` ``float32`` unshifted ``raw_grid`` ``beat_in_bar``
+        - ``step_meter`` (optional): ``(B, N)`` ``float32`` unshifted ``raw_grid`` meter (default ``4.0``)
+        - ``ssm_matched_prior_bar``: ``(B, M_bars)`` ``int32/int64`` (``-1`` sentinel)
+        - ``ssm_matched_prior_sim``: ``(B, M_bars)`` ``float32`` in ``[0, 1]``
+        - ``ssm_novelty``: ``(B, M_bars)`` ``float32`` >= 0
+        - ``ssm_n_bars``: ``(B,)`` ``int64`` valid SSM bar count per item
+        - ``ssm_disabled`` (optional): ``(B,)`` ``bool`` (``True`` on ``0.5x/2x`` octave relabel)
+        - ``ptr_chunk_k_min``, ``ptr_chunk_s_max`` (optional): CPU precomputed pointer chunk spans
+        - ``ln_end_beats`` (optional): ``(B, N, 4)`` ``float64`` exact GT LN end beats
+
+    ``forward(batch)`` Output Dict Keys:
+        - ``pointer_nll``: ``(B, N)`` ``float32`` chunk-local NLL (``0.0`` on PAD)
+        - ``alpha_pred``: ``(B, N)`` ``float32`` in ``(0, 1)``
+        - ``t_hat_ms``, ``t_lo_ms``: ``(B, N)`` ``float64`` bijective sub-interval prediction
+        - ``logits_chord``: ``(B, N, 15)`` legality-masked (``release_buf_b=0.0``)
+        - ``logits_sustain_gate``: ``(B, N, 4)`` raw BCE logits
+        - ``dur_beats_pred``: ``(B, N, 4)`` ``float32`` in ``[1.0, 16.0]``
+        - ``logits_hitsound``: ``(B, N, 8)`` raw CE logits
+        - ``logits_volume``: ``(B, N, 5)`` raw CE logits
+        - ``is_valid_step``, ``is_note_step``: ``(B, N)`` ``bool``
+        - ``remaining_ln_hold_b``: ``(B, N, 4)`` ``float32``
+        - ``lane_hold_end_b_prev``: ``(B, N, 4)`` ``float64``
+        - ``legal_chord_mask``: ``(B, N, 15)`` ``bool``
+    """
+
+    def __init__(
+        self,
+        config: V4ModelConfig | None = None,
+        *,
+        grad_checkpoint_encoder: bool = False,
+    ) -> None:
+        super().__init__()
+        self.config: V4ModelConfig = V4ModelConfig() if config is None else config
+        self.prefix_vocab: PrefixVocab = PrefixVocab()
+
+        self.encoder = LiquidEncoder(
+            acoustic_dim=self.config.acoustic_dim,
+            d_model=self.config.d_model,
+            n_layers=self.config.enc_layers,
+            d_ff=self.config.d_ff,
+            grad_checkpoint=grad_checkpoint_encoder,
+        )
+        self.decoder = LiquidDecoder(
+            prefix_vocab_size=self.prefix_vocab.vocab_size,
+            d_model=self.config.d_model,
+            n_layers=self.config.dec_layers,
+            d_ff=self.config.d_ff,
+            n_heads=self.config.n_heads,
+            d_ptr=self.config.d_ptr,
+            q_chunk_size=self.config.q_chunk_size,
+            w_look_sec=self.config.w_look_sec,
+            d_z=self.config.d_z,
+        )
+
+    def encode(
+        self,
+        acoustic_u: Tensor,
+        times_ms: Tensor,
+        beats: Tensor,
+        lengths: Tensor | None = None,
+    ) -> Tensor:
+        """Strictly unconditional Stage-2 Bi-Liquid Encoder forward pass."""
+        return self.encoder(acoustic_u, times_ms, beats, lengths)
+
+    def score_pointer_step(
+        self,
+        q_step: Tensor,
+        enc_k: Tensor,
+        times_ms: Tensor,
+        beats: Tensor,
+        t_cur: Tensor,
+        b_cur: Tensor,
+        lengths: Tensor | None = None,
+    ) -> Tensor:
+        """Score raw ``(B, L + 1)`` pointer logits for a single step (``q_step: (B, d_ptr)``)."""
+        return self.decoder.score_pointer_step(
+            q_step, enc_k, times_ms, beats, t_cur, b_cur, lengths=lengths
+        )
+
+    def forward(self, batch: dict[str, Tensor]) -> dict[str, Tensor]:
+        """Run Stage-2 Encoder + Stage-4 Two-Phase Causal Decoder in parallel SFT mode."""
+        enc_out = self.encode(
+            batch["acoustic_u"],
+            batch["times_ms"],
+            batch["beats"],
+            batch.get("enc_lengths"),
+        )
+        return self.decoder(enc_out, batch)
+
+    def _validate_and_extract_mix(self, waveform: np.ndarray) -> np.ndarray:
+        raw = np.asarray(waveform, dtype=np.float32)
+        if self.config.demucs_variant == "D0":
+            if raw.ndim != 1 or raw.size == 0:
+                raise ValueError(
+                    f"D0 requires non-empty 1D mono waveform (S,), got shape={raw.shape}"
+                )
+            return raw
+        if raw.ndim != 2 or raw.shape[0] != 5 or raw.shape[1] == 0:
+            raise ValueError(
+                f"D1 requires non-empty 5-channel waveform (5, S) in order {STEM_CHANNEL_ORDER}, "
+                f"got shape={raw.shape}"
+            )
+        # Slice mix = waveform[0] strictly before compute_audio_ssm (audio_ssm.py:212 flattens via reshape(-1))!
+        return np.ascontiguousarray(raw[0], dtype=np.float32)
+
+    @torch.inference_mode()
+    def generate(
+        self,
+        req: V4GenerationRequest,
+        *,
+        max_steps: int = 8000,
+    ) -> V4GeneratedChart:
+        """Generate a complete 4K chart via 1x Encoder + cached incremental Causal Liquid Decoder."""
+        if int(max_steps) <= 0:
+            raise ValueError(f"max_steps must be positive, got {max_steps}")
+        if float(req.cfg_scale) < 0.0:
+            raise ValueError(f"cfg_scale must be >= 0, got {req.cfg_scale}")
+        if float(req.temperature) < 0.0:
+            raise ValueError(f"temperature must be >= 0, got {req.temperature}")
+        if not (0.0 < float(req.top_p) <= 1.0):
+            raise ValueError(f"top_p must be in (0, 1], got {req.top_p}")
+
+        mix = self._validate_and_extract_mix(req.waveform)
+
+        # Validate prefix tokens & CFG disjointness upfront (always pr_pol:pos at inference)
+        cfg_pair = self.prefix_vocab.build_cfg_prefix_pair(
+            req.diff_token,
+            req.rc_ln_mode,
+            req.style_tags,
+            req.negative_style_tags,
+            pr_polarity=PR_POL_POS,
+        )
+        use_cfg = not self.prefix_vocab.should_short_circuit_cfg(
+            cfg_pair.pos_ids, cfg_pair.neg_ids, req.cfg_scale
+        )
+        bsz_dec = 2 if use_cfg else 1
+
+        # Stage 1: Frozen deterministic CPU DSP + Wave-2 Audio-SSM (on 1D mix ONLY!)
+        cochlear = extract_cochlear_events(req.waveform, self.config.to_frontend_config())
+        audio_ssm = (
+            req.audio_ssm
+            if req.audio_ssm is not None
+            else compute_audio_ssm(mix, req.beat_grid, sample_rate=self.config.sample_rate)
+        )
+
+        times_ms_np = cochlear.times_ms  # (L,) float64
+        n_enc = int(times_ms_np.size)
+        t_song_ms = float(cochlear.duration_ms)
+        beats_np = req.beat_grid.ms_to_beat(times_ms_np).astype(np.float64)
+
+        first_param = next(self.parameters())
+        device = first_param.device
+        model_dtype = first_param.dtype
+
+        # Stage 2: Strictly UNCONDITIONAL Encoder (1x pass ONLY even under CFG!)
+        u_t = torch.from_numpy(cochlear.acoustic_u).unsqueeze(0).to(device=device, dtype=model_dtype)
+        times_t = torch.from_numpy(times_ms_np).unsqueeze(0).to(device=device, dtype=torch.float64)
+        beats_f32_t = torch.from_numpy(beats_np.astype(np.float32)).unsqueeze(0).to(device=device)
+        lengths_t = torch.tensor([n_enc], dtype=torch.long, device=device)
+
+        enc_out = self.encode(u_t, times_t, beats_f32_t, lengths_t)  # (1, L, d_model)
+        enc_seq = enc_out[0]  # (L, d_model)
+        enc_k_2d = self.decoder.project_encoder_keys(enc_out)[0].contiguous()  # (L - 1, d_ptr)
+
+        # Stage 3: Cached Prefix K/V across all 3 Decoder layers (computed ONCE per song!)
+        p_seqs = [cfg_pair.pos_ids, cfg_pair.neg_ids] if use_cfg else [cfg_pair.pos_ids]
+        prefix_ids, prefix_mask = self.prefix_vocab.pad_prefix_batch(p_seqs, device=device)
+        prefix_emb = self.decoder.embed_prefix(prefix_ids)
+        cached_prefix_kv = self.decoder.precompute_prefix_kv(prefix_emb)
+        h_prev = self.decoder.init_hidden(prefix_ids, prefix_mask, prefix_emb=prefix_emb)
+
+        # Stage 4: Incremental Autoregressive Loop (O(1) per-step liquid scan + fast local pointer)
+        rng = np.random.default_rng(req.seed)
+        dec = self.decoder
+        act_dtype = enc_seq.dtype
+        emit_emb_prev = dec.build_special_emit_embedding(CHORD_BOS_ID, bsz_dec, device).to(dtype=act_dtype)
+        skip_emit_emb = dec.build_special_emit_embedding(CHORD_SKIP_ID, bsz_dec, device).to(dtype=act_dtype)
+        scan_states: list[Tensor | None] = [None] * dec.n_layers
+
+        matched_prior_bar_np = np.asarray(audio_ssm.matched_prior_bar, dtype=np.int64)
+        matched_prior_sim_np = np.asarray(audio_ssm.matched_prior_sim, dtype=np.float32)
+        novelty_np = np.asarray(audio_ssm.novelty, dtype=np.float32)
+        n_bars = int(matched_prior_bar_np.size)
+
+        bar_note_kv_src: dict[int, list[Tensor]] = {}
+        bar_kv_proj_cache: dict[int, tuple[Tensor, Tensor]] = {}
+        lane_hold_end_b = np.full(N_LANES, -math.inf, dtype=np.float64)
+
+        w_look_ms = self.config.w_look_sec * 1000.0
+        w_stride_ms = self.config.w_stride_sec * 1000.0
+        log_pos_weight = math.log(float(self.config.sustain_pos_weight))
+        ptr_scale = dec._ptr_scale
+        ptr_mask_val = -1e4 if act_dtype == torch.float16 else -1e9
+
+        # Pre-extract 1D pointer bias tables + special keys for zero-overhead local window scoring
+        bias_t_np = dec.bias_t_table.detach().float().cpu().numpy()
+        bias_b_np = dec.bias_b_table.detach().float().cpu().numpy()
+        k_special = torch.stack(
+            [
+                dec.ptr_k_skip.to(device=device, dtype=enc_k_2d.dtype),
+                dec.ptr_k_eos.to(device=device, dtype=enc_k_2d.dtype),
+            ],
+            dim=0,
+        )  # (2, d_ptr)
+
+        t_cur = -EPS_MIN_MS
+        b_cur = float(req.beat_grid.ms_to_beat(t_cur))
+        prev_bar = 0
+
+        note_starts: list[float] = []
+        note_ends: list[float] = []
+        note_lanes: list[int] = []
+        note_hs: list[int] = []
+        note_vols: list[int] = []
+
+        steps_executed = 0
+        skip_steps = 0
+        eos_reason = "max_steps"
+
+        t_enc_left = times_ms_np[:-1]
+        t_enc_right = times_ms_np[1:]
+        b_enc_left = beats_np[:-1]
+        mlp_alpha_first = dec.mlp_alpha[0]
+        sustain_first = dec.sustain_head[0]
+        hitsound_first = dec.hitsound_head[0]
+        assert isinstance(mlp_alpha_first, nn.Linear)
+        assert isinstance(sustain_first, nn.Linear)
+        assert isinstance(hitsound_first, nn.Linear)
+
+        # Optional static CUDA Graphs for step_idx >= 1 (100% pure PyTorch, bit-exact, zero WDDM launch bottleneck!)
+        cuda_graphs: _CudaDecodeStepGraphs | None = None
+        if device.type == "cuda" and int(max_steps) >= 32:
+            cuda_graphs = _CudaDecodeStepGraphs(
+                dec=dec,
+                bsz_dec=bsz_dec,
+                cached_prefix_kv=cached_prefix_kv,
+                prefix_mask=prefix_mask,
+                cfg_scale=float(req.cfg_scale),
+                use_cfg=use_cfg,
+                device=device,
+                act_dtype=act_dtype,
+            )
+
+        q_pos_1d = dec.project_pointer_query(h_prev[0:1])[0]
+
+        for step_idx in range(int(max_steps)):
+            if t_cur >= t_song_ms:
+                eos_reason = "t_song_reached"
+                break
+
+            # --- Phase A (strictly pos branch, w_cfg = 1.0) ---
+            k_lo = int(np.searchsorted(t_enc_right, t_cur + EPS_MIN_MS, side="right"))
+            k_hi = int(np.searchsorted(t_enc_left, t_cur + w_look_ms, side="right"))
+            if k_lo >= k_hi or k_lo >= (n_enc - 1):
+                eos_reason = "empty_window"
+                break
+
+            # 1 GPU matvec for local window keys + 2 special keys, then exact float64 bias & mask on CPU
+            s_win = k_hi - k_lo
+            q_d = q_pos_1d.to(dtype=enc_k_2d.dtype)
+            dot_win = torch.mv(enc_k_2d[k_lo:k_hi], q_d)
+            dot_spec = torch.mv(k_special, q_d)
+            dots_np = (torch.cat([dot_win, dot_spec], dim=0).float() * ptr_scale).cpu().numpy()
+
+            t_l_win = t_enc_left[k_lo:k_hi]
+            t_r_win = t_enc_right[k_lo:k_hi]
+            b_l_win = b_enc_left[k_lo:k_hi]
+            dt_win = np.maximum(0.0, t_l_win - t_cur).astype(np.float32)
+            db_win = np.maximum(0.0, b_l_win - b_cur).astype(np.float32)
+            scores_win = (
+                dots_np[:s_win]
+                + _interp_1d_table_np(bias_t_np, np.log1p(dt_win), PTR_BIAS_T_MAX)
+                + _interp_1d_table_np(bias_b_np, db_win, PTR_BIAS_B_MAX)
+            )
+            in_win = (
+                (t_r_win > t_l_win)
+                & (t_r_win > (t_cur + EPS_MIN_MS))
+                & (t_l_win <= (t_cur + w_look_ms))
+            )
+            scores_win = np.where(in_win, scores_win, ptr_mask_val)
+            s_skip_val = float(dots_np[s_win]) if bool(np.any(in_win)) else ptr_mask_val
+            s_eos_val = float(dots_np[s_win + 1])
+
+            ptr_logits_np = np.empty(s_win + 2, dtype=np.float32)
+            ptr_logits_np[:s_win] = scores_win
+            ptr_logits_np[s_win] = s_skip_val
+            ptr_logits_np[s_win + 1] = s_eos_val
+
+            action = _sample_categorical_np(ptr_logits_np, req.temperature, req.top_p, rng)
+
+            if action == s_win + 1:
+                eos_reason = "eos_sampled"
+                break
+
+            t_prev = t_cur
+            b_prev = b_cur
+            if action == s_win:
+                # <SKIP_BREAK>
+                t_cur = t_cur + w_stride_ms
+                b_cur = float(req.beat_grid.ms_to_beat(t_cur))
+                k_anchor = max(0, min(n_enc - 1, int(np.searchsorted(times_ms_np, t_cur, side="right")) - 1))
+                is_note = False
+                skip_steps += 1
+            else:
+                k_star = k_lo + action
+                t_k_val = float(times_ms_np[k_star])
+                t_kn_val = float(times_ms_np[k_star + 1])
+                t_lo_val = max(t_k_val, t_cur + EPS_MIN_MS)
+                dw_val = max(t_kn_val - t_lo_val, 1e-3)
+
+                log_dw_t = torch.tensor([[math.log1p(dw_val)]], device=device, dtype=h_prev.dtype)
+                alpha_in = torch.cat(
+                    [
+                        h_prev[0:1],
+                        enc_seq[k_star : k_star + 1].to(dtype=h_prev.dtype),
+                        enc_seq[k_star + 1 : k_star + 2].to(dtype=h_prev.dtype),
+                        log_dw_t,
+                    ],
+                    dim=-1,
+                )
+                raw_alpha = dec.mlp_alpha(_match_linear_dtype(alpha_in, mlp_alpha_first)).squeeze()
+                alpha_val = float(torch.sigmoid(raw_alpha.float()).item())
+                t_cur = t_lo_val + alpha_val * (t_kn_val - t_lo_val)
+                b_cur = float(req.beat_grid.ms_to_beat(t_cur))
+                k_anchor = k_star
+                is_note = True
+
+            # --- Phase B (synchronous pos/neg step!) ---
+            dt_sec_val = max(0.0, (t_cur - t_prev) / 1000.0)
+            dt_beat_val = max(0.0, b_cur - b_prev)
+
+            finite_hold = np.isfinite(lane_hold_end_b)
+            rem_np = np.clip(np.where(finite_hold, lane_hold_end_b - b_cur, 0.0), 0.0, 8.0) / 8.0
+
+            cur_bar = int(req.beat_grid.bar_index(t_cur))
+            if step_idx > 0 and cur_bar > prev_bar and n_bars > 0:
+                lo_b = max(0, prev_bar + 1)
+                hi_b = min(cur_bar, n_bars - 1)
+                if lo_b <= hi_b:
+                    bb_val = 1.0
+                    v_nov_val = float(np.max(novelty_np[lo_b : hi_b + 1]))
+                else:
+                    bb_val = 0.0
+                    v_nov_val = 0.0
+            else:
+                bb_val = 0.0
+                v_nov_val = 0.0
+
+            e_anc_1 = enc_seq[k_anchor : k_anchor + 1]
+            use_graph_step = cuda_graphs is not None and step_idx > 0
+
+            if use_graph_step:
+                assert cuda_graphs is not None
+                x_t, chord_raw_no_ssm = cuda_graphs.run_blocks(
+                    e_anc_1, emit_emb_prev, dt_sec_val, dt_beat_val, rem_np, bb_val, v_nov_val
+                )
+            else:
+                step_scalars = torch.tensor(
+                    [dt_sec_val, dt_beat_val, rem_np[0], rem_np[1], rem_np[2], rem_np[3]],
+                    device=device,
+                    dtype=torch.float32,
+                )
+                dt_sec_t = step_scalars[0]
+                dt_beat_t = step_scalars[1]
+                rem_t = step_scalars[2:].to(dtype=act_dtype).unsqueeze(0).expand(bsz_dec, -1)
+
+                e_anc = e_anc_1.expand(bsz_dec, -1)
+                dec_in = torch.cat([e_anc, emit_emb_prev.to(dtype=act_dtype), rem_t], dim=-1)
+                x_t = dec.in_proj(_match_linear_dtype(dec_in, dec.in_proj))
+
+                is_first = step_idx == 0
+                for l_idx, blk in enumerate(dec.layers):
+                    extra_rate_t = (
+                        blk.compute_r_nov_step(bb_val, v_nov_val, bsz_dec, device)
+                        if (l_idx == dec.n_layers - 1 and blk.d_z > 0)
+                        else None
+                    )
+                    x_t, scan_states[l_idx] = blk.step(
+                        x_t,
+                        dt_sec_t,
+                        dt_beat_t,
+                        scan_states[l_idx],
+                        cached_prefix_kv[l_idx],
+                        prefix_mask,
+                        is_first_step=is_first,
+                        extra_rate_t=extra_rate_t,
+                    )
+                if cuda_graphs is not None and step_idx == 0:
+                    cuda_graphs.sync_states_from(scan_states)
+                chord_raw_no_ssm = None
+
+            if is_note:
+                # K=1 Bar-Grouped SSM Recall (cached K/V per matched prior bar b'*)
+                did_ssm = False
+                if 0 <= cur_bar < n_bars:
+                    p_bar = int(matched_prior_bar_np[cur_bar])
+                    sim_w = float(matched_prior_sim_np[cur_bar])
+                    if 0 <= p_bar < cur_bar and sim_w > 0.0 and p_bar in bar_note_kv_src:
+                        if p_bar not in bar_kv_proj_cache:
+                            kv_stack = torch.stack(bar_note_kv_src[p_bar], dim=0).unsqueeze(0)
+                            bar_kv_proj_cache[p_bar] = dec.ssm_recall.project_kv(kv_stack)
+                        x_t = dec.ssm_recall.recall_step(x_t, bar_kv_proj_cache[p_bar], sim_w)
+                        did_ssm = True
+
+                # Chord Head: blend RAW logits first, apply inference legality mask AFTER CFG!
+                blocked_np, legal_15_np = _compute_blocked_and_legal_np(
+                    lane_hold_end_b, b_cur, INFERENCE_RELEASE_BUF_BEATS
+                )
+                chord_raw = (
+                    chord_raw_no_ssm
+                    if (chord_raw_no_ssm is not None and not did_ssm)
+                    else dec.chord_head(dec.head_norm(x_t))
+                )
+                chord_raw_np = chord_raw.float().cpu().numpy()
+                if use_cfg:
+                    chord_cfg_np = chord_raw_np[1] + float(req.cfg_scale) * (
+                        chord_raw_np[0] - chord_raw_np[1]
+                    )
+                else:
+                    chord_cfg_np = chord_raw_np[0]
+                chord_masked_np = np.where(legal_15_np, chord_cfg_np, ptr_mask_val)
+                chord_cls = _sample_categorical_np(chord_masked_np, req.temperature, req.top_p, rng)
+
+                # Sustain & Hitsound/Volume Heads conditioned on [h_pre, E_anchor, chord_emb(c_i)]
+                if use_graph_step:
+                    assert cuda_graphs is not None
+                    head_vec = cuda_graphs.run_heads(x_t, chord_cls).cpu().numpy()
+                else:
+                    c_tok_t = torch.full((bsz_dec,), chord_cls, dtype=torch.long, device=device)
+                    c_emb = dec.chord_emb(c_tok_t)
+                    e_anc = e_anc_1.expand(bsz_dec, -1)
+                    cond = torch.cat([x_t, e_anc.to(dtype=x_t.dtype), c_emb.to(dtype=x_t.dtype)], dim=-1)
+                    s_out = dec.sustain_head(_match_linear_dtype(cond, sustain_first))
+                    hs_out = dec.hitsound_head(_match_linear_dtype(cond, hitsound_first))
+
+                    gate_cfg = blend_cfg_logits(
+                        s_out[0, :N_LANES], s_out[1, :N_LANES] if use_cfg else None, req.cfg_scale
+                    ).float()
+                    dur_pos = torch.clamp(
+                        LN_DUR_MIN_BEATS + F.softplus(s_out[0, N_LANES:].float()),
+                        min=LN_DUR_MIN_BEATS,
+                        max=LN_DUR_MAX_BEATS,
+                    )
+                    hs_cfg = blend_cfg_logits(
+                        hs_out[0, :8], hs_out[1, :8] if use_cfg else None, req.cfg_scale
+                    ).float()
+                    vol_cfg = blend_cfg_logits(
+                        hs_out[0, 8:], hs_out[1, 8:] if use_cfg else None, req.cfg_scale
+                    ).float()
+                    head_vec = torch.cat([gate_cfg, dur_pos, hs_cfg, vol_cfg], dim=0).cpu().numpy()
+
+                gate_logits_np = head_vec[0:4]
+                dur_pred_np = head_vec[4:8]
+                hs_logits_np = head_vec[8:16]
+                vol_logits_np = head_vec[16:21]
+
+                hs_cls = _sample_categorical_np(hs_logits_np, req.temperature, req.top_p, rng)
+                vol_cls = _sample_categorical_np(vol_logits_np, req.temperature, req.top_p, rng)
+                hs_val = int(decode_hitsound_class(hs_cls))
+                vol_val = int(VOLUME_BUCKET_VALUES[vol_cls])
+
+                active_lanes_np = _CHORD_CLASS_TO_LANES_NP[chord_cls]
+                # Unscaled debiased Bernoulli sampling for DECO_LN sustain gate
+                debiased_logits_np = gate_logits_np - float(log_pos_weight)
+                probs_s = 1.0 / (1.0 + np.exp(-np.clip(debiased_logits_np.astype(np.float64), -40.0, 40.0)))
+                sampled_sustain_np = (rng.random(N_LANES) < probs_s) & active_lanes_np
+
+                final_sustain_np, final_end_ms_np, final_dur_np = enforce_deco_ln_inference_constraints(
+                    rc_ln_mode=req.rc_ln_mode,
+                    active_lanes=active_lanes_np,
+                    currently_blocked=blocked_np,
+                    sampled_sustain=sampled_sustain_np,
+                    debiased_logits=debiased_logits_np,
+                    dur_beats_pred=dur_pred_np,
+                    t_cur_ms=t_cur,
+                    b_cur=b_cur,
+                    t_song_ms=t_song_ms,
+                    beat_grid=req.beat_grid,
+                )
+
+                # Update lane_hold_end_b & record emitted notes (sorted ascending by lane 0..3)
+                for lane in range(N_LANES):
+                    if not bool(active_lanes_np[lane]):
+                        continue
+                    end_ms_l = float(final_end_ms_np[lane])
+                    note_starts.append(t_cur)
+                    note_ends.append(end_ms_l)
+                    note_lanes.append(lane)
+                    note_hs.append(hs_val)
+                    note_vols.append(vol_val)
+                    if bool(final_sustain_np[lane]):
+                        end_b_l = float(req.beat_grid.ms_to_beat(end_ms_l))
+                        if end_b_l > lane_hold_end_b[lane]:
+                            lane_hold_end_b[lane] = end_b_l
+
+                # Build post-cap, post-clamp emit_emb_cur (144) & Readout Fold
+                if use_graph_step:
+                    assert cuda_graphs is not None
+                    h_prev, emit_emb_cur, emit_single_0, q_pos_1d = cuda_graphs.run_fold(
+                        x_t, chord_cls, final_sustain_np, final_dur_np
+                    )
+                else:
+                    c_tok_1 = torch.tensor([chord_cls], dtype=torch.long, device=device)
+                    s_g_t = torch.from_numpy(final_sustain_np.astype(np.float32)).to(device=device).unsqueeze(0)
+                    s_d_t = torch.from_numpy(final_dur_np.astype(np.float32)).to(device=device).unsqueeze(0)
+                    emit_single = dec.build_emit_embedding(c_tok_1, s_g_t, s_d_t).to(dtype=act_dtype)
+                    emit_single_0 = emit_single[0]
+                    emit_emb_cur = emit_single.expand(bsz_dec, -1)
+                    h_prev = dec.fold_readout(x_t, emit_emb_cur)
+                    q_pos_1d = dec.project_pointer_query(h_prev[0:1])[0]
+
+                # Cache <= 64 note kv_src vectors per bar for future K=1 SSM recall
+                bar_list = bar_note_kv_src.setdefault(cur_bar, [])
+                if len(bar_list) < SSM_MAX_NOTES_PER_CHUNK:
+                    bib_val = float(req.beat_grid.beat_in_bar(t_cur))
+                    meter_val = float(req.beat_grid.meter_at(t_cur))
+                    kv_src_1 = dec.ssm_recall.build_kv_source(
+                        emit_single_0.clone() if use_graph_step else emit_single_0,
+                        torch.tensor(bib_val, device=device, dtype=torch.float32),
+                        torch.tensor(meter_val, device=device, dtype=torch.float32),
+                    )
+                    bar_list.append(kv_src_1)
+            else:
+                emit_emb_cur = skip_emit_emb
+                h_prev = dec.fold_readout(x_t, emit_emb_cur)
+                q_pos_1d = dec.project_pointer_query(h_prev[0:1])[0]
+
+            emit_emb_prev = emit_emb_cur
+            prev_bar = cur_bar
+            steps_executed += 1
+
+        return V4GeneratedChart(
+            note_start_ms=np.asarray(note_starts, dtype=np.float64),
+            note_end_ms=np.asarray(note_ends, dtype=np.float64),
+            lanes=np.asarray(note_lanes, dtype=np.uint8),
+            hitsound=np.asarray(note_hs, dtype=np.uint8),
+            volume=np.asarray(note_vols, dtype=np.uint8),
+            metadata={
+                "steps_executed": steps_executed,
+                "skip_steps": skip_steps,
+                "eos_reason": eos_reason,
+                "cfg_two_pass": use_cfg,
+                "cfg_scale": float(req.cfg_scale),
+                "temperature": float(req.temperature),
+                "top_p": float(req.top_p),
+                "duration_ms": t_song_ms,
+                "n_encoder_events": n_enc,
+                "trigger_variant": self.config.trigger_variant,
+                "demucs_variant": self.config.demucs_variant,
+                "rc_ln_mode": req.rc_ln_mode,
+                "diff_token": req.diff_token,
+                "style_tags": list(req.style_tags),
+                "negative_style_tags": list(req.negative_style_tags),
+            },
+        )
+
+    # -----------------------------------------------------------------------
+    # weights_only=True Safe Checkpoint I/O (§3.5)
+    # -----------------------------------------------------------------------
+
+    def save_checkpoint(
+        self,
+        path: Path | str,
+        ema_state: dict[str, Any] | None = None,
+        ablation_meta: dict[str, Any] | None = None,
+    ) -> None:
+        """Save plain JSON-safe checkpoint compatible with ``torch.load(..., weights_only=True)``."""
+        dst = Path(path)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        weights = {k: v.detach().cpu() for k, v in _strip_orig_mod_prefix(self.state_dict()).items()}
+        payload: dict[str, Any] = {
+            "schema_version": CHECKPOINT_SCHEMA_VERSION,
+            "model_config": asdict(self.config),
+            "prefix_vocab": self.prefix_vocab.to_list(),
+            "weights": weights,
+            "ema_weights": _extract_ema_weights(ema_state),
+            "ablation_meta": dict(ablation_meta) if ablation_meta is not None else {},
+        }
+        tmp_path = dst.with_name(f".{dst.name}.tmp.{os.getpid()}")
+        try:
+            torch.save(payload, tmp_path)
+            os.replace(tmp_path, dst)
+        finally:
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+
+    @classmethod
+    def from_checkpoint(
+        cls,
+        path: Path | str,
+        device: str | torch.device = "cpu",
+        use_ema: bool = True,
+    ) -> LiquidManiaV4Net:
+        """Load checkpoint strictly via ``torch.load(..., weights_only=True)`` (EMA fallback safe)."""
+        ckpt = torch.load(Path(path), map_location="cpu", weights_only=True)
+        if not isinstance(ckpt, dict):
+            raise ValueError(f"Invalid checkpoint object type: {type(ckpt).__name__}")
+        schema_ver = ckpt.get("schema_version")
+        if schema_ver != CHECKPOINT_SCHEMA_VERSION:
+            raise ValueError(
+                f"Unsupported checkpoint schema_version={schema_ver!r}; expected {CHECKPOINT_SCHEMA_VERSION!r}"
+            )
+        config = V4ModelConfig(**ckpt["model_config"])
+        model = cls(config)
+
+        ckpt_vocab = ckpt.get("prefix_vocab")
+        if ckpt_vocab is not None and list(ckpt_vocab) != model.prefix_vocab.to_list():
+            raise ValueError("Checkpoint prefix_vocab does not match canonical PrefixVocab")
+
+        ema_weights = ckpt.get("ema_weights")
+        raw_state = ema_weights if (use_ema and ema_weights is not None) else ckpt["weights"]
+        model.load_state_dict(_strip_orig_mod_prefix(raw_state), strict=True)
+        model.to(device=device)
+        return model
+
+
+__all__ = [
+    "CHECKPOINT_SCHEMA_VERSION",
+    "LiquidManiaV4Net",
+    "V4GeneratedChart",
+    "V4GenerationRequest",
+    "V4ModelConfig",
+    "sanitize_deco_ln_targets",
+]

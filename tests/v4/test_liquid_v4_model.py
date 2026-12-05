@@ -5,6 +5,8 @@ complex Gammatone ERB + n_fft=8192 semitone chroma + A1/A2/A3 asynchronous
 event trigger frontend (`src/liquid_mania/v4/model/cochlear_async.py`).
 Phase 2 (Test Group 2): Stage-2 portable fp32 parallel ContinuousLiquidScan,
 RMSNorm/SwiGLU layers, and Unconditional 6-layer 3-timescale Bi-Liquid Encoder.
+Phase 3 (Test Groups 3-7): Stage-3/4 Prefix Conditioning, Two-Phase Causal
+Liquid Decoder, K=1 SSM Recall, LiquidManiaV4Net, and RTX 4080 CUDA SLA.
 """
 
 from __future__ import annotations
@@ -1238,3 +1240,1489 @@ class TestGroup2LiquidScanAndEncoder:
             scan_no_z.step(torch.randn(1, 16), torch.ones(1), torch.ones(1), None, is_first_step=False)
         with pytest.raises(ValueError):
             compute_time_and_beat_deltas(torch.zeros(2, 4, dtype=torch.float64), torch.zeros(2, 5))
+
+
+# ===========================================================================
+# Shared Phase-3 Synthetic Fixture Helpers
+# ===========================================================================
+
+
+def _make_small_v4_config(**overrides: object):
+    from liquid_mania.v4.model.liquid_v4_net import V4ModelConfig
+
+    defaults: dict[str, object] = {
+        "d_model": 64,
+        "enc_layers": 2,
+        "dec_layers": 3,
+        "d_ff": 128,
+        "n_heads": 4,
+        "d_ptr": 32,
+        "q_chunk_size": 8,
+        "d_z": 16,
+    }
+    defaults.update(overrides)
+    return V4ModelConfig(**defaults)  # type: ignore[arg-type]
+
+
+def _make_synthetic_batch(
+    *,
+    enc_lens: list[int],
+    note_times_list: list[list[float]],
+    bpm: float = 120.0,
+    acoustic_dim: int = 216,
+    seed: int = 101,
+    ssm_override: dict[str, torch.Tensor] | None = None,
+    sustain_override: list[tuple[np.ndarray, np.ndarray]] | None = None,
+    chord_override: list[np.ndarray] | None = None,
+    ssm_disabled: list[bool] | None = None,
+    meter: int = 4,
+) -> dict[str, torch.Tensor]:
+    from liquid_mania.v4.audio_ssm import AudioSSMResult
+    from liquid_mania.v4.model.liquid_decoder import build_decoder_step_targets
+    from liquid_mania.v4.model.prefix_cond import PrefixVocab
+    from liquid_mania.v4.timing.interface import BeatGrid, RedLine
+
+    rng = np.random.default_rng(seed)
+    bg = BeatGrid.from_red_lines([RedLine(time_ms=0.0, bpm=bpm, meter=meter)])
+    vocab = PrefixVocab()
+
+    bsz = len(enc_lens)
+    max_l = max(enc_lens)
+    acoustic_u = torch.zeros((bsz, max_l, acoustic_dim), dtype=torch.float32)
+    times_ms = torch.zeros((bsz, max_l), dtype=torch.float64)
+    beats = torch.zeros((bsz, max_l), dtype=torch.float32)
+
+    built_items: list[dict[str, np.ndarray]] = []
+    max_bars = 1
+    for b in range(bsz):
+        l_b = enc_lens[b]
+        n_notes = len(note_times_list[b])
+        t_max_note = max(note_times_list[b]) if n_notes > 0 else 1000.0
+        t_end = max(t_max_note + 250.0, float(l_b - 1) * 40.0 + 1.0)
+        ts = np.linspace(0.0, t_end, l_b, dtype=np.float64)
+        bs_arr = bg.ms_to_beat(ts).astype(np.float32)
+
+        acoustic_u[b, :l_b] = torch.from_numpy(rng.standard_normal((l_b, acoustic_dim)).astype(np.float32))
+        times_ms[b, :l_b] = torch.from_numpy(ts)
+        if l_b < max_l:
+            times_ms[b, l_b:] = float(ts[-1])
+            beats[b, l_b:] = float(bs_arr[-1])
+        beats[b, :l_b] = torch.from_numpy(bs_arr)
+
+        row_ts = np.asarray(note_times_list[b], dtype=np.float64)
+        if chord_override is not None:
+            chords = chord_override[b].astype(np.int64)
+        else:
+            chords = rng.integers(0, 15, size=n_notes, dtype=np.int64)
+        if sustain_override is not None:
+            sg, db = sustain_override[b]
+        else:
+            sg = np.zeros((n_notes, 4), dtype=bool)
+            db = np.zeros((n_notes, 4), dtype=np.float32)
+
+        item = build_decoder_step_targets(
+            row_times_ms=row_ts,
+            chord_classes=chords,
+            sustain_gate=sg,
+            dur_beats=db,
+            times_ms=ts,
+            beat_grid=bg,
+        )
+        built_items.append(item)
+        max_bars = max(max_bars, int(bg.num_bars(t_end)) + 1)
+
+    max_n = max(item["step_type"].size for item in built_items)
+    step_type = torch.zeros((bsz, max_n), dtype=torch.long)
+    dec_lengths = torch.zeros((bsz,), dtype=torch.long)
+    target_k = torch.zeros((bsz, max_n), dtype=torch.long)
+    k_anchor = torch.zeros((bsz, max_n), dtype=torch.long)
+    t_before_ms = torch.full((bsz, max_n), -1.0, dtype=torch.float64)
+    b_before = torch.zeros((bsz, max_n), dtype=torch.float64)
+    t_after_ms = torch.zeros((bsz, max_n), dtype=torch.float64)
+    b_after = torch.zeros((bsz, max_n), dtype=torch.float64)
+    chord_class = torch.zeros((bsz, max_n), dtype=torch.long)
+    sustain_gate = torch.zeros((bsz, max_n, 4), dtype=torch.bool)
+    dur_beats = torch.zeros((bsz, max_n, 4), dtype=torch.float32)
+    step_bars = torch.zeros((bsz, max_n), dtype=torch.long)
+    step_beat_in_bar = torch.zeros((bsz, max_n), dtype=torch.float32)
+    step_meter = torch.full((bsz, max_n), float(meter), dtype=torch.float32)
+
+    for b, item in enumerate(built_items):
+        n_b = item["step_type"].size
+        dec_lengths[b] = n_b
+        step_type[b, :n_b] = torch.from_numpy(item["step_type"])
+        target_k[b, :n_b] = torch.from_numpy(item["target_k"])
+        k_anchor[b, :n_b] = torch.from_numpy(item["k_anchor"])
+        t_before_ms[b, :n_b] = torch.from_numpy(item["t_before_ms"])
+        b_before[b, :n_b] = torch.from_numpy(item["b_before"])
+        t_after_ms[b, :n_b] = torch.from_numpy(item["t_after_ms"])
+        b_after[b, :n_b] = torch.from_numpy(item["b_after"])
+        chord_class[b, :n_b] = torch.from_numpy(item["chord_class"])
+        sustain_gate[b, :n_b] = torch.from_numpy(item["sustain_gate"])
+        dur_beats[b, :n_b] = torch.from_numpy(item["dur_beats"])
+        step_bars[b, :n_b] = torch.from_numpy(item["step_bars"])
+        step_beat_in_bar[b, :n_b] = torch.from_numpy(item["step_beat_in_bar"])
+        step_meter[b, :n_b] = torch.from_numpy(item["step_meter"])
+        if n_b < max_n:
+            k_anchor[b, n_b:] = int(item["k_anchor"][-1])
+            t_after_ms[b, n_b:] = float(item["t_after_ms"][-1])
+            b_after[b, n_b:] = float(item["b_after"][-1])
+            t_before_ms[b, n_b:] = float(item["t_after_ms"][-1])
+            b_before[b, n_b:] = float(item["b_after"][-1])
+            step_bars[b, n_b:] = int(item["step_bars"][-1])
+
+    p_seqs = [
+        vocab.encode_tokens(
+            vocab.build_prefix_tokens("dan:gamma", "deco_ln_only", "pr_pol:pos", ("tech",))
+        )
+        for _ in range(bsz)
+    ]
+    prefix_ids, prefix_mask = vocab.pad_prefix_batch(p_seqs)
+
+    ssm_matched_prior_bar = torch.full((bsz, max_bars), -1, dtype=torch.long)
+    ssm_matched_prior_sim = torch.zeros((bsz, max_bars), dtype=torch.float32)
+    ssm_novelty = torch.zeros((bsz, max_bars), dtype=torch.float32)
+    ssm_n_bars = torch.full((bsz,), max_bars, dtype=torch.long)
+    ssm_dis = (
+        torch.tensor(ssm_disabled, dtype=torch.bool)
+        if ssm_disabled is not None
+        else torch.zeros((bsz,), dtype=torch.bool)
+    )
+
+    batch: dict[str, torch.Tensor] = {
+        "acoustic_u": acoustic_u,
+        "times_ms": times_ms,
+        "beats": beats,
+        "enc_lengths": torch.tensor(enc_lens, dtype=torch.long),
+        "prefix_ids": prefix_ids,
+        "prefix_mask": prefix_mask,
+        "step_type": step_type,
+        "dec_lengths": dec_lengths,
+        "target_k": target_k,
+        "k_anchor": k_anchor,
+        "t_before_ms": t_before_ms,
+        "b_before": b_before,
+        "t_after_ms": t_after_ms,
+        "b_after": b_after,
+        "chord_class": chord_class,
+        "sustain_gate": sustain_gate,
+        "dur_beats": dur_beats,
+        "step_bars": step_bars,
+        "step_beat_in_bar": step_beat_in_bar,
+        "step_meter": step_meter,
+        "ssm_matched_prior_bar": ssm_matched_prior_bar,
+        "ssm_matched_prior_sim": ssm_matched_prior_sim,
+        "ssm_novelty": ssm_novelty,
+        "ssm_n_bars": ssm_n_bars,
+        "ssm_disabled": ssm_dis,
+    }
+    if ssm_override is not None:
+        batch.update(ssm_override)
+    _ = AudioSSMResult  # verify import available
+    return batch
+
+
+# ===========================================================================
+# Test Group 3: Phase-A Causality, Chunked 1D-Bias Pointer & float64 Bijection
+# ===========================================================================
+
+
+class TestGroup3PhaseAPointerAndBijectiveMonotonicity:
+    def test_phase_a_strict_causality_and_padded_tail_masking(self) -> None:
+        from liquid_mania.v4.model.liquid_v4_net import LiquidManiaV4Net
+
+        torch.manual_seed(301)
+        cfg = _make_small_v4_config()
+        model = LiquidManiaV4Net(cfg).eval()
+
+        batch = _make_synthetic_batch(
+            enc_lens=[42, 26],
+            note_times_list=[
+                [120.0, 260.0, 410.0, 620.0, 880.0, 1100.0],
+                [80.0, 240.0, 500.0, 740.0],
+            ],
+            seed=301,
+        )
+
+        # 1) score_pointer_step(..., lengths=...) strictly masks padded tails k >= L_b - 1
+        with torch.no_grad():
+            enc_out = model.encode(
+                batch["acoustic_u"], batch["times_ms"], batch["beats"], batch["enc_lengths"]
+            )
+            enc_k = model.decoder.project_encoder_keys(enc_out)
+            q_step = torch.randn(2, cfg.d_ptr)
+            t_cur = torch.tensor([100.0, 100.0], dtype=torch.float64)
+            b_cur = (t_cur / 500.0).float()
+
+            logits_f32 = model.score_pointer_step(
+                q_step, enc_k, batch["times_ms"], batch["beats"], t_cur, b_cur, lengths=batch["enc_lengths"]
+            )
+            assert logits_f32.shape == (2, 42 + 1)
+            # Item 1 has L_1 = 26 -> valid intervals are 0..24; columns 25..40 MUST be masked (-1e9)!
+            assert torch.all(logits_f32[1, 25:41] <= -1e8), (
+                f"Padded interval tail leaked into W_i: max={logits_f32[1, 25:41].max().item()}"
+            )
+            # Intervals with t_{k+1} <= t_cur + 1.0 are strictly masked out!
+            t_right_0 = batch["times_ms"][0, 1:]
+            past_cols = torch.nonzero(t_right_0 <= 101.0, as_tuple=False).squeeze(-1)
+            assert past_cols.numel() > 0
+            assert torch.all(logits_f32[0, past_cols] <= -1e8)
+            # Non-empty W_i keeps both <SKIP_BREAK> (col L-1=41) and <EOS> (col L=42) unmasked
+            assert float(logits_f32[0, 41]) > -1e4
+            assert float(logits_f32[0, 42]) > -1e4
+
+            # fp16 uses dtype-safe -1e4 (zero overflow to -inf)
+            model_f16 = LiquidManiaV4Net(cfg).half().eval()
+            logits_f16 = model_f16.score_pointer_step(
+                q_step.half(),
+                enc_k.half(),
+                batch["times_ms"],
+                batch["beats"].half(),
+                t_cur,
+                b_cur.half(),
+                lengths=batch["enc_lengths"],
+            )
+            assert logits_f16.dtype == torch.float16
+            assert torch.isfinite(logits_f16).all()
+            assert torch.all(logits_f16[1, 25:41] <= -9e3)
+
+        # 2) Strict Phase-A causality: perturbing step i's GT target changes step i pointer logits by EXACT 0.0!
+        probe_step = 3
+        batch_pert = {k: v.clone() for k, v in batch.items()}
+        batch_pert["t_after_ms"][0, probe_step] += 17.5
+        batch_pert["b_after"][0, probe_step] += 0.035
+        batch_pert["chord_class"][0, probe_step] = (batch_pert["chord_class"][0, probe_step] + 5) % 15
+        batch_pert["sustain_gate"][0, probe_step, 0] = True
+        batch_pert["dur_beats"][0, probe_step, 0] = 3.5
+
+        with torch.no_grad():
+            enc_out = model.encode(
+                batch["acoustic_u"], batch["times_ms"], batch["beats"], batch["enc_lengths"]
+            )
+            enc_k = model.decoder.project_encoder_keys(enc_out)
+            h_prev_base = model.decoder.compute_phase_a_queries(enc_out, batch)
+            h_prev_pert = model.decoder.compute_phase_a_queries(enc_out, batch_pert)
+
+            # Exact 0.0 perturbation on step i (and all earlier steps <= i)
+            assert torch.equal(h_prev_base[:, : probe_step + 1], h_prev_pert[:, : probe_step + 1])
+            q_base = model.decoder.project_pointer_query(h_prev_base[:, probe_step])
+            q_pert = model.decoder.project_pointer_query(h_prev_pert[:, probe_step])
+            p_base = model.score_pointer_step(
+                q_base,
+                enc_k,
+                batch["times_ms"],
+                batch["beats"],
+                batch["t_before_ms"][:, probe_step],
+                batch["b_before"][:, probe_step],
+                lengths=batch["enc_lengths"],
+            )
+            p_pert = model.score_pointer_step(
+                q_pert,
+                enc_k,
+                batch["times_ms"],
+                batch["beats"],
+                batch["t_before_ms"][:, probe_step],
+                batch["b_before"][:, probe_step],
+                lengths=batch["enc_lengths"],
+            )
+            assert float((p_base - p_pert).abs().max().item()) == 0.0
+            # Step i+1 MUST react to step i's perturbation!
+            assert float((h_prev_base[0, probe_step + 1] - h_prev_pert[0, probe_step + 1]).abs().max().item()) > 1e-4
+
+    def test_chunked_1d_additive_bias_pointer_nll_parity_and_empty_window_eos(self) -> None:
+        from liquid_mania.v4.model.liquid_decoder import (
+            STEP_EOS,
+            STEP_NOTE,
+            STEP_SKIP,
+            precompute_pointer_chunk_spans,
+        )
+        from liquid_mania.v4.model.liquid_v4_net import LiquidManiaV4Net
+
+        torch.manual_seed(307)
+        cfg = _make_small_v4_config(q_chunk_size=4)
+        model = LiquidManiaV4Net(cfg).eval()
+        # Non-zero 1D additive relative bias tables to guarantee both tables are exercised!
+        with torch.no_grad():
+            model.decoder.bias_t_table.copy_(torch.linspace(-0.4, 0.7, 64))
+            model.decoder.bias_b_table.copy_(torch.sin(torch.linspace(0.0, 3.14, 64)) * 0.5)
+
+        # Build 2-item batch spanning multiple chunks (N > 12) + push final <EOS> past T_song so W_i = empty!
+        notes_0 = [50.0 + 180.0 * i for i in range(14)]
+        notes_1 = [90.0 + 210.0 * i for i in range(10)]
+        batch = _make_synthetic_batch(enc_lens=[80, 60], note_times_list=[notes_0, notes_1], seed=307)
+        # Force item 0's final <EOS> step to have t_before_ms = times_ms[0, 79] -> W_i strictly empty!
+        eos_idx_0 = int(batch["dec_lengths"][0].item()) - 1
+        assert int(batch["step_type"][0, eos_idx_0].item()) == STEP_EOS
+        batch["t_before_ms"][0, eos_idx_0] = float(batch["times_ms"][0, 79].item())
+        batch["b_before"][0, eos_idx_0] = float(batch["beats"][0, 79].item())
+
+        # Also test explicit precomputed CPU chunk spans (zero .item() GPU->CPU sync path)
+        chunk_k_min, chunk_s_max = precompute_pointer_chunk_spans(
+            batch["times_ms"],
+            batch["enc_lengths"],
+            batch["t_before_ms"],
+            batch["step_type"] != 0,
+            q_chunk_size=cfg.q_chunk_size,
+            w_look_ms=cfg.w_look_sec * 1000.0,
+        )
+        batch["ptr_chunk_k_min"] = chunk_k_min
+        batch["ptr_chunk_s_max"] = chunk_s_max
+
+        out = model(batch)
+        ptr_nll = out["pointer_nll"]
+        assert ptr_nll.shape == batch["step_type"].shape
+        assert ptr_nll.dtype == torch.float32
+        assert torch.isfinite(ptr_nll).all()
+
+        # Unchunked exact dense (B, N, L + 1) reference via score_pointer_step()
+        with torch.no_grad():
+            enc_out = model.encode(
+                batch["acoustic_u"], batch["times_ms"], batch["beats"], batch["enc_lengths"]
+            )
+            enc_k = model.decoder.project_encoder_keys(enc_out)
+            h_prev = model.decoder.compute_phase_a_queries(enc_out, batch)
+            q_all = model.decoder.project_pointer_query(h_prev)
+            bsz, max_n = batch["step_type"].shape
+            max_l = batch["times_ms"].shape[1]
+
+            for step_i in range(max_n):
+                logits_step = model.score_pointer_step(
+                    q_all[:, step_i],
+                    enc_k,
+                    batch["times_ms"],
+                    batch["beats"],
+                    batch["t_before_ms"][:, step_i],
+                    batch["b_before"][:, step_i],
+                    lengths=batch["enc_lengths"],
+                )
+                log_p = F.log_softmax(logits_step.float(), dim=-1)
+                for b in range(bsz):
+                    st = int(batch["step_type"][b, step_i].item())
+                    if st == 0:
+                        assert float(ptr_nll[b, step_i].item()) == 0.0
+                        continue
+                    if st == STEP_NOTE:
+                        tgt = int(batch["target_k"][b, step_i].item())
+                    elif st == STEP_SKIP:
+                        tgt = max_l - 1
+                    else:
+                        tgt = max_l
+                    ref_nll = float(-log_p[b, tgt].item())
+                    assert float(ptr_nll[b, step_i].item()) == pytest.approx(ref_nll, abs=1e-5)
+
+            # Empty W_i check on eos_idx_0: <SKIP_BREAK> (col L-1) MUST ALSO be masked, ONLY <EOS> (col L) legal!
+            empty_logits = model.score_pointer_step(
+                q_all[:, eos_idx_0],
+                enc_k,
+                batch["times_ms"],
+                batch["beats"],
+                batch["t_before_ms"][:, eos_idx_0],
+                batch["b_before"][:, eos_idx_0],
+                lengths=batch["enc_lengths"],
+            )
+            assert torch.all(empty_logits[0, : max_l] <= -1e8), (
+                "Empty W_i must mask all intervals AND <SKIP_BREAK> (col L-1)!"
+            )
+            assert float(empty_logits[0, max_l]) > -1e4
+            assert float(ptr_nll[0, eos_idx_0].item()) == pytest.approx(0.0, abs=1e-6)
+
+        # Gradients flow cleanly into both 1D bias tables
+        loss = ptr_nll.sum()
+        loss.backward()
+        assert model.decoder.bias_t_table.grad is not None
+        assert model.decoder.bias_b_table.grad is not None
+        assert torch.isfinite(model.decoder.bias_t_table.grad).all()
+        assert torch.isfinite(model.decoder.bias_b_table.grad).all()
+        assert float(model.decoder.bias_t_table.grad.abs().sum().item()) > 0.0
+        assert float(model.decoder.bias_b_table.grad.abs().sum().item()) > 0.0
+
+    def test_float64_zero_dead_zone_bijective_monotonicity_edge_timestamps(self) -> None:
+        from liquid_mania.v4.model.liquid_v4_net import LiquidManiaV4Net
+
+        torch.manual_seed(313)
+        cfg = _make_small_v4_config()
+        model = LiquidManiaV4Net(cfg).eval()
+
+        # 1) t_0^{gt} = 0.0 ms cleanly reachable from initial t_cur = -1.0 ms
+        ts_edge = torch.tensor(
+            [[0.0, 60.0, 1000.0, 1060.0, 399_940.0, 400_000.0, 400_060.0]],
+            dtype=torch.float64,
+        )
+        beats_edge = (ts_edge / 500.0).float()
+        enc_out = torch.randn(1, 7, cfg.d_model)
+        enc_k = model.decoder.project_encoder_keys(enc_out)
+        q_step = torch.randn(1, cfg.d_ptr)
+
+        with torch.no_grad():
+            logits_t0 = model.score_pointer_step(
+                q_step,
+                enc_k,
+                ts_edge,
+                beats_edge,
+                torch.tensor([-1.0], dtype=torch.float64),
+                torch.tensor([-1.0 / 500.0], dtype=torch.float32),
+                lengths=torch.tensor([7]),
+            )
+            assert float(logits_t0[0, 0]) > -1e4, "Interval k=0 ([0, 60)) must be legal at t_cur=-1.0 ms!"
+            t_hat_0, t_lo_0, alpha_0 = model.decoder.predict_sub_interval_time(
+                torch.randn(1, cfg.d_model),
+                enc_out[:, 0],
+                enc_out[:, 1],
+                t_k=ts_edge[:, 0],
+                t_k_next=ts_edge[:, 1],
+                t_cur=torch.tensor([-1.0], dtype=torch.float64),
+            )
+            assert t_hat_0.dtype == torch.float64
+            assert float(t_lo_0[0]) == 0.0
+            assert 0.0 < float(alpha_0[0]) < 1.0
+            assert 0.0 < float(t_hat_0[0]) < 60.0
+
+            # 2) Multiple notes inside ONE 60 ms heartbeat gap [1000.0, 1060.0) & at t ≈ 400,000 ms!
+            for k_gap, t_start_cur in ((2, 999.0), (5, 399_999.0)):
+                t_cur_val = t_start_cur
+                emitted: list[float] = []
+                for step_j in range(4):
+                    t_cur_t = torch.tensor([t_cur_val], dtype=torch.float64)
+                    b_cur_t = (t_cur_t / 500.0).float()
+                    lg = model.score_pointer_step(
+                        q_step, enc_k, ts_edge, beats_edge, t_cur_t, b_cur_t, lengths=torch.tensor([7])
+                    )
+                    assert float(lg[0, k_gap]) > -1e4, f"Gap k={k_gap} closed prematurely at step {step_j}"
+                    t_hat, t_lo, _ = model.decoder.predict_sub_interval_time(
+                        torch.randn(1, cfg.d_model),
+                        enc_out[:, k_gap],
+                        enc_out[:, k_gap + 1],
+                        t_k=ts_edge[:, k_gap],
+                        t_k_next=ts_edge[:, k_gap + 1],
+                        t_cur=t_cur_t,
+                    )
+                    t_val = float(t_hat[0])
+                    assert t_hat.dtype == torch.float64
+                    assert t_val >= float(t_lo[0]) >= t_cur_val + 1.0
+                    assert t_val < float(ts_edge[0, k_gap + 1])
+                    if emitted:
+                        assert t_val > emitted[-1] + 1.0 - 1e-9
+                    emitted.append(t_val)
+                    t_cur_val = t_val
+
+
+# ===========================================================================
+# Test Group 4: <SKIP_BREAK>/<EOS> State Machine & Layer-3 z_layer Novelty
+# ===========================================================================
+
+
+class TestGroup4SkipBreakStateMachineAndZLayerNovelty:
+    def test_skip_break_and_eos_state_machine_10s_intro_and_8s_mid_break(self) -> None:
+        from liquid_mania.v4.model.liquid_decoder import (
+            STEP_EOS,
+            STEP_NOTE,
+            STEP_SKIP,
+            build_decoder_step_targets,
+        )
+        from liquid_mania.v4.model.liquid_v4_net import LiquidManiaV4Net
+        from liquid_mania.v4.timing.interface import BeatGrid, RedLine
+
+        torch.manual_seed(401)
+        bg = BeatGrid.from_red_lines([RedLine(time_ms=0.0, bpm=120.0, meter=4)])
+        # 30 s audio with 60 ms spacing (501 events)
+        ts = np.linspace(0.0, 30_001.0, 501, dtype=np.float64)
+        # 10 s silent intro (first note @ 10,500 ms), 3 notes, 8 s break (12,000 -> 20,500 ms), 2 notes
+        note_times = np.array([10_500.0, 11_250.0, 12_000.0, 20_500.0, 21_000.0], dtype=np.float64)
+        chords = np.array([0, 1, 4, 2, 8], dtype=np.int64)
+        sg = np.zeros((5, 4), dtype=bool)
+        db = np.zeros((5, 4), dtype=np.float32)
+
+        built = build_decoder_step_targets(note_times, chords, sg, db, ts, bg)
+        st = built["step_type"]
+        # Intro: -1 -> +2500 -> +5000 -> +7500 (7499 + 3000 = 10499 < 10500) -> +10000 (4 skips!)
+        # Break: 12000 -> 14500 -> 17000 -> 19500 (3 skips!)
+        n_skips = int(np.sum(st == STEP_SKIP))
+        n_notes = int(np.sum(st == STEP_NOTE))
+        n_eos = int(np.sum(st == STEP_EOS))
+        assert n_notes == 5
+        assert n_eos == 1
+        assert int(st[-1]) == STEP_EOS
+        assert n_skips == 7, f"Expected 4 intro + 3 mid-break skips = 7, got {n_skips}"
+
+        # Verify every <SKIP_BREAK> advances t_cur by exactly 2,500 ms
+        skip_pos = np.flatnonzero(st == STEP_SKIP)
+        assert np.allclose(
+            built["t_after_ms"][skip_pos] - built["t_before_ms"][skip_pos], 2500.0, atol=1e-9
+        )
+
+        # Forward + backward verify L_time pointer_ce active on SKIP & EOS while Huber masks to NOTE only!
+        cfg = _make_small_v4_config()
+        model = LiquidManiaV4Net(cfg)
+        batch = _make_synthetic_batch(
+            enc_lens=[501],
+            note_times_list=[note_times.tolist()],
+            seed=401,
+        )
+        out = model(batch)
+        is_valid = out["is_valid_step"]
+        is_note = out["is_note_step"]
+        is_skip_or_eos = is_valid & (~is_note)
+        assert int(is_skip_or_eos.sum().item()) >= 7
+
+        # pointer_nll is active and finite on SKIP & EOS steps
+        assert torch.all(out["pointer_nll"][is_skip_or_eos] > 0.0)
+        # Verify gradients flow from SKIP/EOS pointer_nll ONLY (with NOTE masked out)
+        loss_skip_eos = out["pointer_nll"][is_skip_or_eos].mean()
+        loss_skip_eos.backward()
+        assert model.decoder.ptr_k_skip.grad is not None
+        assert model.decoder.ptr_k_eos.grad is not None
+        assert float(model.decoder.ptr_k_skip.grad.abs().sum().item()) > 0.0
+        assert float(model.decoder.ptr_k_eos.grad.abs().sum().item()) > 0.0
+
+        # Offset loss masked strictly to is_note_step produces zero grad on SKIP/EOS steps
+        model.zero_grad(set_to_none=True)
+        out2 = model(batch)
+        offset_err = (out2["t_hat_ms"] - batch["t_after_ms"]).float()
+        offset_loss = (
+            F.huber_loss(offset_err, torch.zeros_like(offset_err), reduction="none", delta=2.0)
+            * out2["is_note_step"].float()
+        ).sum() / out2["is_note_step"].float().sum().clamp_min(1.0)
+        offset_loss.backward()
+        assert torch.isfinite(offset_loss)
+        assert model.decoder.ptr_k_skip.grad is None
+
+    def test_layer3_z_layer_r_nov_before_a_and_u_zero_intrabars_drop_reset_and_bounds(self) -> None:
+        from liquid_mania.v4.model.liquid_decoder import compute_crossed_bar_novelty
+        from liquid_mania.v4.model.liquid_v4_net import LiquidManiaV4Net
+
+        torch.manual_seed(409)
+        cfg = _make_small_v4_config(d_model=64, d_z=16)
+        model = LiquidManiaV4Net(cfg).eval()
+        layer3 = model.decoder.layers[-1]
+        assert layer3.scan.d_z == 16
+        assert torch.allclose(layer3.w_nov.detach(), torch.ones(16))
+        assert torch.allclose(layer3.b_nov.detach(), torch.full((16,), -2.0))
+        tau_z = torch.exp(layer3.scan.log_tau0_beat.detach()[:16])
+        assert float(tau_z.min()) == pytest.approx(8.0, rel=1e-5)
+        assert float(tau_z.max()) == pytest.approx(64.0, rel=1e-5)
+
+        # 1) Pure helper tests: intra-bar == 0, crossed Drop max, bounds guard bar >= len, octave-relabel 0
+        # Bars sequence: [0, 0, 1, 1, 5, 10, 12] with len(v_nov) = 9 (indices 0..8)
+        step_bars = torch.tensor([[0, 0, 1, 1, 5, 10, 12]], dtype=torch.long)
+        v_nov = torch.tensor([[0.1, 0.2, 0.3, 4.5, 0.4, 0.5, 0.0, 0.0, 2.2]], dtype=torch.float32)
+        n_bars = torch.tensor([9], dtype=torch.long)
+
+        bb, v_crossed = compute_crossed_bar_novelty(step_bars, v_nov, n_bars, ssm_disabled=None)
+        # step 0 (i=0): 0.0
+        # step 1 (0->0 intra-bar): 0.0
+        # step 2 (0->1): bar 1 -> 0.2
+        # step 3 (1->1 intra-bar): 0.0
+        # step 4 (1->5 multi-bar jump): max(v_nov[2..5]) = 4.5!
+        # step 5 (5->10 partially past len=9): max(v_nov[6..8]) = 2.2! (NO IndexError!)
+        # step 6 (10->12 fully past len=9): valid slice empty -> bb=0.0, v_crossed=0.0!
+        assert bb[0].tolist() == [0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0]
+        assert v_crossed[0].tolist() == pytest.approx([0.0, 0.0, 0.2, 0.0, 4.5, 2.2, 0.0], abs=1e-6)
+
+        # 2x octave-relabel (ssm_disabled=True) zeroes BOTH bar_boundary and v_nov_crossed!
+        bb_dis, v_dis = compute_crossed_bar_novelty(
+            step_bars, v_nov, n_bars, ssm_disabled=torch.tensor([True])
+        )
+        assert float(bb_dis.abs().max().item()) == 0.0
+        assert float(v_dis.abs().max().item()) == 0.0
+
+        # 2) Verify r_nov is injected BEFORE BOTH a_i and u_i^{in} on [:d_z] only
+        #    and produces exact 0.0 intra-bar change & strong crossed-bar Drop reset!
+        x = torch.randn(1, 6, 64)
+        dt_s = torch.full((1, 6), 0.1)
+        dt_b = torch.full((1, 6), 0.25)
+        bars_test = torch.tensor([[2, 2, 2, 3, 3, 4]], dtype=torch.long)
+        # Only bar 3 has a Drop peak (v_nov[3] = 6.0); bar 2 intra-bar has huge v_nov[2] = 99.0!
+        nov_base = torch.zeros((1, 6), dtype=torch.float32)
+        nov_intra = torch.tensor([[0.0, 0.0, 99.0, 0.0, 0.0, 0.0]], dtype=torch.float32)
+        nov_drop = torch.tensor([[0.0, 0.0, 0.0, 6.0, 0.0, 0.0]], dtype=torch.float32)
+        nb = torch.tensor([6], dtype=torch.long)
+
+        with torch.no_grad():
+            r_base = layer3.compute_r_nov(bars_test, nov_base, nb)
+            r_intra = layer3.compute_r_nov(bars_test, nov_intra, nb)
+            r_drop = layer3.compute_r_nov(bars_test, nov_drop, nb)
+
+            # Zero intra-bar decay: steps 0, 1, 2, 4 have bar_boundary=0 -> r_nov == 0.0 identically!
+            assert float(r_intra[:, [0, 1, 2, 4]].abs().max().item()) == 0.0
+            assert torch.equal(r_intra, r_base), "Intra-bar novelty must never alter r_nov!"
+
+            # Crossed-bar Drop reset at step 3 (2 -> 3): r_nov[3] = softplus(1.0 * 6.0 - 2.0) = softplus(4.0)
+            expected_drop = float(F.softplus(torch.tensor(4.0)).item())
+            assert torch.allclose(r_drop[0, 3], torch.full((16,), expected_drop), atol=1e-6)
+
+            # Verify ContinuousLiquidScan uses r_drop BEFORE BOTH a_i and u_i^{in}
+            h_base = layer3.scan(x, dt_s, dt_b, extra_rate=r_base)
+            h_drop = layer3.scan(x, dt_s, dt_b, extra_rate=r_drop)
+            # Channels [d_z:] are bit-identical; channels [:d_z] at step 3 reset strongly!
+            assert torch.equal(h_base[:, :, 16:], h_drop[:, :, 16:])
+            assert torch.equal(h_base[:, :3, :16], h_drop[:, :3, :16])
+            assert float((h_drop[0, 3, :16] - h_base[0, 3, :16]).abs().max().item()) > 1e-2
+
+            # Manual exact check of BOTH a_3 = exp(-r_3) and u_3 = (-expm1(-r_3)) * h_tilde_3 at step 3
+            h_tilde, tau_p, tau_b = layer3.scan._project_params(x, torch.float32)
+            r3_manual = dt_s[0, 3] / tau_p[0, 3, :16] + dt_b[0, 3] / tau_b[0, 3, :16] + r_drop[0, 3]
+            h3_manual = torch.exp(-r3_manual) * h_drop[0, 2, :16] + (-torch.expm1(-r3_manual)) * h_tilde[0, 3, :16]
+            assert torch.allclose(h_drop[0, 3, :16], h3_manual, atol=1e-5)
+
+
+# ===========================================================================
+# Test Group 5: DECO_LN Sanitization, Legality, Chord Bitmask & Hitsound
+# ===========================================================================
+
+
+class TestGroup5DecoLNLegalityChordBitmaskAndDecoupledHitsound:
+    def test_deco_ln_overlap_first_pre_and_post_jitter_sanitization_and_zero_log0_nan(self) -> None:
+        from liquid_mania.v4.model.liquid_v4_net import LiquidManiaV4Net, sanitize_deco_ln_targets
+        from liquid_mania.v4.timing.interface import BeatGrid, RedLine
+
+        # 120 BPM -> 1 beat = 500 ms
+        bg_1x = BeatGrid.from_red_lines([RedLine(time_ms=0.0, bpm=120.0, meter=4)])
+        bg_2x = bg_1x.scale_octave(2.0)  # 240 BPM -> 1 beat = 250 ms
+        bg_half = bg_1x.scale_octave(0.5)  # 60 BPM -> 1 beat = 1000 ms
+
+        # Row 0 (t=0): lane 0 has overlapping 750 ms LN (1.5 beats), next lane-0 note at t=350 -> clamped to 349 ms (0.698 beats < 1.0 -> Rice!)
+        #              lane 1 has genuine 300 ms stub LN (0.6 beats < 1.0 -> stripped pre-jitter so 2x octave can't make it 1.2 beats!)
+        #              lane 2 has clean 700 ms LN (1.4 beats >= 1.0 -> survives pre-jitter, then stripped by 0.5x post-jitter to 0.7 beats!)
+        #              lane 3 has clean 1200 ms LN (2.4 beats -> survives BOTH pre-jitter and 0.5x post-jitter as 1.2 beats!)
+        row_ts = np.array([0.0, 350.0, 2000.0], dtype=np.float64)
+        active = np.array(
+            [
+                [True, True, True, True],
+                [True, False, False, False],
+                [False, False, False, True],
+            ],
+            dtype=bool,
+        )
+        raw_gate = np.array(
+            [
+                [True, True, True, True],
+                [False, False, False, False],
+                [False, False, False, False],
+            ],
+            dtype=bool,
+        )
+        raw_end = np.array(
+            [
+                [750.0, 300.0, 700.0, 1200.0],
+                [350.0, 350.0, 350.0, 350.0],
+                [2000.0, 2000.0, 2000.0, 2000.0],
+            ],
+            dtype=np.float64,
+        )
+
+        # Pre-jitter sanitization on 1x grid
+        gate_pre, end_pre, dur_pre = sanitize_deco_ln_targets(row_ts, active, raw_gate, raw_end, bg_1x)
+        assert gate_pre[0].tolist() == [False, False, True, True]
+        assert float(end_pre[0, 0]) == 0.0  # converted to Rice
+        assert float(end_pre[0, 1]) == 0.0  # stub stripped before 2x doubling!
+        assert float(dur_pre[0, 2]) == pytest.approx(1.4, abs=1e-5)
+        assert float(dur_pre[0, 3]) == pytest.approx(2.4, abs=1e-5)
+
+        # Post-jitter 2x octave: lane 1 stays Rice because it was stripped pre-jitter!
+        gate_2x, _, dur_2x = sanitize_deco_ln_targets(row_ts, active, gate_pre, end_pre, bg_2x)
+        assert gate_2x[0].tolist() == [False, False, True, True]
+        assert float(dur_2x[0, 2]) == pytest.approx(2.8, abs=1e-5)
+
+        # Post-jitter 0.5x octave: lane 2 shrinks to 0.7 beats < 1.0 -> converted to Rice; lane 3 stays 1.2 beats!
+        gate_half, _, dur_half = sanitize_deco_ln_targets(row_ts, active, gate_pre, end_pre, bg_half)
+        assert gate_half[0].tolist() == [False, False, False, True]
+        assert float(dur_half[0, 3]) == pytest.approx(1.2, abs=1e-5)
+
+        # Zero log(0) NaN on pure-Rice batch (dur_gt == 0.0 everywhere, mask all False)
+        torch.manual_seed(501)
+        model = LiquidManiaV4Net(_make_small_v4_config())
+        batch = _make_synthetic_batch(enc_lens=[40], note_times_list=[[100.0, 300.0, 500.0]], seed=501)
+        out = model(batch)
+        dur_pred = out["dur_beats_pred"]
+        assert float(dur_pred.min().item()) >= 1.0
+        assert float(dur_pred.max().item()) <= 16.0
+        ln_mask = out["is_note_step"].unsqueeze(-1) & batch["sustain_gate"]
+        assert int(ln_mask.sum().item()) == 0
+        # Exact §5 formula: clamp dur_gt to [1.0, 16.0] inside log AND mask to ln_mask -> zero log(0) NaN!
+        dur_loss = (
+            F.huber_loss(
+                torch.log(dur_pred),
+                torch.log(batch["dur_beats"].clamp(1.0, 16.0)),
+                reduction="none",
+                delta=0.2,
+            )
+            * ln_mask.float()
+        ).sum() / ln_mask.float().sum().clamp_min(1.0)
+        assert float(dur_loss.item()) == 0.0
+        assert torch.isfinite(dur_loss)
+        (dur_loss + out["pointer_nll"].mean()).backward()
+        for p in model.parameters():
+            if p.grad is not None:
+                assert torch.isfinite(p.grad).all()
+
+    def test_causal_remaining_ln_hold_b_cummax_step_parity_and_step0_unblocked(self) -> None:
+        from liquid_mania.v4.model.liquid_decoder import (
+            chord_class_to_lane_mask,
+            compute_causal_lane_hold_end_b,
+            compute_chord_legality_mask,
+            compute_remaining_ln_hold_b,
+        )
+
+        # 6 steps: step 0 LN on lane 0 (b=0 -> 3.0), step 1 SKIP (b=2.0), step 2 LN on lane 1 (b=2.5 -> 5.5),
+        #          step 3 Rice on lane 2 (b=3.5), step 4 LN on lane 0 (b=4.0 -> 14.0), step 5 Rice (b=5.0)
+        step_beats = torch.tensor([[0.0, 2.0, 2.5, 3.5, 4.0, 5.0]], dtype=torch.float64)
+        is_note = torch.tensor([[True, False, True, True, True, True]], dtype=torch.bool)
+        active = torch.tensor(
+            [
+                [
+                    [True, False, False, False],
+                    [False, False, False, False],  # SKIP_BREAK
+                    [False, True, False, False],
+                    [False, False, True, False],
+                    [True, False, False, False],
+                    [False, False, False, True],
+                ]
+            ],
+            dtype=torch.bool,
+        )
+        sustain = torch.tensor(
+            [
+                [
+                    [True, False, False, False],
+                    [True, True, True, True],  # adversarial non-zero on SKIP_BREAK MUST be ignored!
+                    [False, True, False, False],
+                    [False, False, False, False],
+                    [True, False, False, False],
+                    [False, False, False, False],
+                ]
+            ],
+            dtype=torch.bool,
+        )
+        dur = torch.tensor(
+            [
+                [
+                    [3.0, 0.0, 0.0, 0.0],
+                    [9.0, 9.0, 9.0, 9.0],
+                    [0.0, 3.0, 0.0, 0.0],
+                    [0.0, 0.0, 0.0, 0.0],
+                    [10.0, 0.0, 0.0, 0.0],
+                    [0.0, 0.0, 0.0, 0.0],
+                ]
+            ],
+            dtype=torch.float32,
+        )
+
+        hold_end_par = compute_causal_lane_hold_end_b(step_beats, is_note, active, sustain, dur)
+        rem_par = compute_remaining_ln_hold_b(hold_end_par, step_beats)
+
+        # Step 0 must be -inf (unblocked, rem == 0.0, all 15 chord classes legal!)
+        assert torch.isneginf(hold_end_par[0, 0]).all()
+        assert torch.allclose(rem_par[0, 0], torch.zeros(4))
+        legal_0, blocked_0 = compute_chord_legality_mask(hold_end_par[:, 0], step_beats[:, 0], release_buf_b=0.25)
+        assert not blocked_0.any()
+        assert legal_0.all()
+
+        # Zero step-i leakage: perturbing step 4 dur_beats from 10.0 -> 15.0 MUST NOT change step 4's hold_end_par!
+        dur_pert = dur.clone()
+        dur_pert[0, 4, 0] = 15.0
+        hold_end_pert = compute_causal_lane_hold_end_b(step_beats, is_note, active, sustain, dur_pert)
+        assert torch.equal(hold_end_par[:, :5], hold_end_pert[:, :5])
+        assert float(hold_end_pert[0, 5, 0]) == 19.0
+
+        # Exact parity vs sequential step-by-step tracking
+        cur_end = torch.full((1, 4), float("-inf"), dtype=torch.float64)
+        for i in range(6):
+            assert torch.equal(hold_end_par[:, i], cur_end), f"Step {i} cummax mismatch!"
+            rem_step = compute_remaining_ln_hold_b(cur_end, step_beats[:, i])
+            assert torch.allclose(rem_par[:, i], rem_step, atol=1e-7)
+            if bool(is_note[0, i]):
+                emitted_ln = active[:, i] & sustain[:, i]
+                end_i = step_beats[:, i].unsqueeze(-1) + dur[:, i].to(torch.float64)
+                cur_end = torch.where(emitted_ln, torch.maximum(cur_end, end_i), cur_end)
+
+        # Verify chord_class_to_lane_mask LSB-first layout
+        m = chord_class_to_lane_mask(torch.tensor([0, 1, 4, 8, 14]))
+        assert m[0].tolist() == [True, False, False, False]
+        assert m[1].tolist() == [False, True, False, False]
+        assert m[2].tolist() == [True, False, True, False]
+        assert m[3].tolist() == [True, False, False, True]
+        assert m[4].tolist() == [True, True, True, True]
+
+    def test_lsb_first_chord_bitmask_post_cfg_legality_cap3_tsong_clamp_and_pure_rice(self) -> None:
+        from liquid_mania.v4.model.liquid_decoder import (
+            compute_chord_legality_mask,
+            enforce_deco_ln_inference_constraints,
+            lanes_to_chord_class,
+        )
+        from liquid_mania.v4.model.liquid_v4_net import (
+            LiquidManiaV4Net,
+            V4GenerationRequest,
+        )
+        from liquid_mania.v4.model.prefix_cond import apply_legality_mask, blend_cfg_logits
+        from liquid_mania.v4.timing.interface import BeatGrid, RedLine
+
+        # 1) LSB-first bitmask bijective check over all 15 non-empty subsets
+        for mask in range(1, 16):
+            lanes = [l for l in range(4) if (mask >> l) & 1]
+            assert lanes_to_chord_class(lanes) == mask - 1
+
+        # 2) Post-CFG legality mask in fp16 (-1e4), bf16 (-1e9), fp32 (-1e9) -> ZERO NaN!
+        hold_end = torch.tensor([[5.0, 5.0, 5.0, float("-inf")]], dtype=torch.float64)
+        b_cur = torch.tensor([4.0], dtype=torch.float64)
+        legal, blocked = compute_chord_legality_mask(hold_end, b_cur, release_buf_b=0.25)
+        assert blocked[0].tolist() == [True, True, True, False]
+        # Only lane 3 (mask = 1<<3 = 8, class_id = 7) is legal!
+        assert torch.nonzero(legal[0], as_tuple=False).squeeze(-1).tolist() == [7]
+
+        for dtype, expected_fill in ((torch.float16, -1e4), (torch.bfloat16, -1e9), (torch.float32, -1e9)):
+            pos_lg = torch.randn(1, 15, dtype=dtype)
+            neg_lg = torch.randn(1, 15, dtype=dtype)
+            blended = blend_cfg_logits(pos_lg, neg_lg, cfg_scale=1.5)
+            masked = apply_legality_mask(blended, legal)
+            assert torch.isfinite(masked).all(), f"Non-finite post-CFG masked logits for {dtype}"
+            assert float(masked[0, 0]) == pytest.approx(expected_fill, rel=1e-2)
+            probs = F.softmax(masked.float(), dim=-1)
+            assert torch.isfinite(probs).all()
+            assert float(probs[0, 7]) == pytest.approx(1.0, abs=1e-5)
+
+        # 3) Safety fallback when all 4 lanes blocked under release_buf_b=0.25 -> relaxes to 0.0!
+        hold_4 = torch.tensor([[3.9, 3.9, 3.9, 3.9]], dtype=torch.float64)
+        legal_fb, blocked_fb = compute_chord_legality_mask(hold_4, torch.tensor([4.0], dtype=torch.float64), release_buf_b=0.25)
+        assert not blocked_fb.any()
+        assert legal_fb.all()
+
+        # 4) Sequential 3-held + 4th-lane <= 3 cap & T_song LN clamp converting < 1.0 beat to Rice!
+        bg = BeatGrid.from_red_lines([RedLine(time_ms=0.0, bpm=120.0, meter=4)])  # 1 beat = 500 ms
+        # Case A: 3 lanes already blocked -> 4th lane sustain MUST be forced to False (0 new sustains)!
+        s_mask_a, end_a, dur_a = enforce_deco_ln_inference_constraints(
+            rc_ln_mode="deco_ln_only",
+            active_lanes=np.array([False, False, False, True]),
+            currently_blocked=np.array([True, True, True, False]),
+            sampled_sustain=np.array([False, False, False, True]),
+            debiased_logits=np.array([-5.0, -5.0, -5.0, 10.0], dtype=np.float32),
+            dur_beats_pred=np.array([2.0, 2.0, 2.0, 4.0], dtype=np.float32),
+            t_cur_ms=2000.0,
+            b_cur=4.0,
+            t_song_ms=10_000.0,
+            beat_grid=bg,
+        )
+        assert s_mask_a.tolist() == [False, False, False, False]
+        assert float(dur_a[3]) == 0.0
+        assert float(end_a[3]) == 2000.0
+
+        # Case B: 1 lane blocked + 3-lane chord all wanting LN -> retain top-2 highest-logit lanes (total=3)!
+        s_mask_b, end_b, dur_b = enforce_deco_ln_inference_constraints(
+            rc_ln_mode="deco_ln_only",
+            active_lanes=np.array([False, True, True, True]),
+            currently_blocked=np.array([True, False, False, False]),
+            sampled_sustain=np.array([False, True, True, True]),
+            debiased_logits=np.array([-9.0, 1.5, 4.2, 2.8], dtype=np.float32),
+            dur_beats_pred=np.array([2.0, 2.0, 2.0, 2.0], dtype=np.float32),
+            t_cur_ms=2000.0,
+            b_cur=4.0,
+            t_song_ms=10_000.0,
+            beat_grid=bg,
+        )
+        assert s_mask_b.tolist() == [False, False, True, True]
+        assert int(np.sum(np.array([True, False, False, False]) | s_mask_b)) == 3
+
+        # Case C: T_song clamp converts < 1.0 beat LN near song end to Rice, keeps >= 1.0 beat clamped!
+        s_mask_c, end_c, dur_c = enforce_deco_ln_inference_constraints(
+            rc_ln_mode="deco_ln_only",
+            active_lanes=np.array([True, True, False, False]),
+            currently_blocked=np.array([False, False, False, False]),
+            sampled_sustain=np.array([True, True, False, False]),
+            debiased_logits=np.array([5.0, 5.0, -5.0, -5.0], dtype=np.float32),
+            dur_beats_pred=np.array([3.0, 3.0, 1.0, 1.0], dtype=np.float32),
+            t_cur_ms=9700.0,  # only 300 ms = 0.6 beats left before T_song=10,000 ms!
+            b_cur=bg.ms_to_beat(9700.0),
+            t_song_ms=10_000.0,
+            beat_grid=bg,
+        )
+        assert s_mask_c.tolist() == [False, False, False, False]
+        assert np.allclose(end_c, 9700.0)
+        assert np.allclose(dur_c, 0.0)
+
+        # Case D: pure_rice forces 0 LN unconditionally + end-to-end generate() PURE_RICE & DECO_LN invariants!
+        torch.manual_seed(509)
+        model = LiquidManiaV4Net(_make_small_v4_config()).eval()
+        # Bias sustain gate strongly positive to stress-test pure_rice hard 0-LN & deco_ln legality!
+        with torch.no_grad():
+            model.decoder.sustain_head[-1].bias[:4].fill_(8.0)
+            model.decoder.ptr_k_eos.zero_()
+            model.decoder.bias_t_table.fill_(8.0)
+        wav = _synth_broadband_clicks([200.0, 500.0, 900.0, 1300.0, 1700.0], duration_sec=2.5, sr=SR)
+        req_rice = V4GenerationRequest(
+            waveform=wav,
+            beat_grid=bg,
+            diff_token="dan:gamma",
+            rc_ln_mode="pure_rice",
+            style_tags=("tech",),
+            cfg_scale=1.5,
+            seed=42,
+        )
+        chart_rice = model.generate(req_rice, max_steps=60)
+        assert np.array_equal(chart_rice.note_end_ms, chart_rice.note_start_ms)
+
+        req_ln = V4GenerationRequest(
+            waveform=wav,
+            beat_grid=bg,
+            diff_token="dan:gamma",
+            rc_ln_mode="deco_ln_only",
+            style_tags=("tech",),
+            cfg_scale=1.5,
+            seed=42,
+        )
+        chart_ln = model.generate(req_ln, max_steps=60)
+        for idx in range(chart_ln.note_start_ms.size):
+            st_ms = float(chart_ln.note_start_ms[idx])
+            en_ms = float(chart_ln.note_end_ms[idx])
+            assert en_ms >= st_ms
+            if en_ms > st_ms:
+                assert en_ms <= 2500.0 + 1e-6
+                assert bg.ms_to_beat(en_ms) - bg.ms_to_beat(st_ms) >= 1.0 - 1e-6
+        # Check zero same-lane LN overlaps
+        for lane in range(4):
+            sel = np.flatnonzero(chart_ln.lanes == lane)
+            for j in range(sel.size - 1):
+                assert float(chart_ln.note_end_ms[sel[j]]) < float(chart_ln.note_start_ms[sel[j + 1]])
+
+    def test_hitsound_volume_encoding_and_strict_emit_emb_decoupling(self) -> None:
+        from liquid_mania.v4.model.liquid_decoder import (
+            VOLUME_BUCKET_VALUES,
+            decode_hitsound_class,
+            decode_volume_bucket,
+            encode_hitsound_class,
+            encode_volume_bucket,
+        )
+        from liquid_mania.v4.model.liquid_v4_net import LiquidManiaV4Net
+
+        assert VOLUME_BUCKET_VALUES == (15, 35, 55, 75, 95)
+        for cls_i in range(8):
+            hs = decode_hitsound_class(cls_i)
+            assert hs == (cls_i << 1)
+            assert encode_hitsound_class(hs) == cls_i
+        assert encode_volume_bucket(0) == 0
+        assert encode_volume_bucket(1) == 0
+        assert encode_volume_bucket(20) == 0
+        assert encode_volume_bucket(21) == 1
+        assert encode_volume_bucket(40) == 1
+        assert encode_volume_bucket(60) == 2
+        assert encode_volume_bucket(80) == 3
+        assert encode_volume_bucket(100) == 4
+        assert [decode_volume_bucket(b) for b in range(5)] == [15, 35, 55, 75, 95]
+
+        # Strict emit_emb decoupling: altering hitsound_head weights MUST change pointer/chord/sustain by EXACT 0.0!
+        torch.manual_seed(521)
+        model = LiquidManiaV4Net(_make_small_v4_config()).eval()
+        batch = _make_synthetic_batch(enc_lens=[36], note_times_list=[[100.0, 300.0, 520.0, 800.0]], seed=521)
+        with torch.no_grad():
+            out1 = model(batch)
+            for p in model.decoder.hitsound_head.parameters():
+                p.add_(1.5)
+            out2 = model(batch)
+            assert torch.equal(out1["pointer_nll"], out2["pointer_nll"])
+            assert torch.equal(out1["alpha_pred"], out2["alpha_pred"])
+            assert torch.equal(out1["logits_chord"], out2["logits_chord"])
+            assert torch.equal(out1["logits_sustain_gate"], out2["logits_sustain_gate"])
+            assert torch.equal(out1["dur_beats_pred"], out2["dur_beats_pred"])
+            # Hitsound/volume logits themselves DID change!
+            assert float((out1["logits_hitsound"] - out2["logits_hitsound"]).abs().max().item()) > 0.1
+            assert float((out1["logits_volume"] - out2["logits_volume"]).abs().max().item()) > 0.1
+
+
+# ===========================================================================
+# Test Group 6: CFG, Prefix Dropout/Polarity, K=1 SSM Recall, D1 Guard & Ckpt
+# ===========================================================================
+
+
+class TestGroup6CFGPrefixSSMRecallD1GuardCheckpointAndBudget:
+    def test_unconditional_encoder_1x_pass_under_cfg_prefix_dropout_and_pr_polarity(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from liquid_mania.v4.model.liquid_v4_net import LiquidManiaV4Net, V4GenerationRequest
+        from liquid_mania.v4.model.prefix_cond import PrefixVocab
+        from liquid_mania.v4.timing.interface import BeatGrid, RedLine
+
+        vocab = PrefixVocab()
+        assert vocab.pad_id == 0
+        assert vocab.id_to_token(0) == "<PAD>"
+        assert vocab.format_sunny_token(7.49) == "sunny:7.50"
+        assert vocab.format_sunny_token(1.0) == "sunny:2.00"
+        assert vocab.format_sunny_token(15.0) == "sunny:12.00"
+        assert vocab.flip_pr_polarity("pr_pol:pos") == "pr_pol:neg"
+        assert vocab.flip_pr_polarity("pr_pol:neg") == "pr_pol:pos"
+
+        # Disjoint style_tags vs negative_style_tags validation
+        with pytest.raises(ValueError):
+            vocab.build_cfg_prefix_pair(
+                "dan:gamma", "pure_rice", style_tags=("tech", "stream"), negative_style_tags=("stream",)
+            )
+
+        # Identical pos/neg (empty style_tags & negative_style_tags) holds diff/rc/pr identical and short-circuits
+        pair_same = vocab.build_cfg_prefix_pair("dan:gamma", "pure_rice", style_tags=(), negative_style_tags=())
+        assert pair_same.is_identical
+        assert pair_same.pos_tokens == ["dan:gamma", "rc_mode:pure_rice", "pr_pol:pos", "style:unk"]
+        assert pair_same.neg_tokens == pair_same.pos_tokens
+
+        pair_diff = vocab.build_cfg_prefix_pair(
+            "dan:gamma", "deco_ln_only", style_tags=("tech",), negative_style_tags=("chordjack",)
+        )
+        assert not pair_diff.is_identical
+        assert pair_diff.pos_tokens[:3] == pair_diff.neg_tokens[:3]
+        assert pair_diff.pos_tokens[3:] == ["style:tech"]
+        assert pair_diff.neg_tokens[3:] == ["style:chordjack"]
+
+        # Training dropout: rc_mode and pr_pol NEVER dropped; diff drops ~15%; styles drop all ~20% else per-tag ~25%
+        rng = np.random.default_rng(601)
+        n_trials = 4000
+        diff_dropped = 0
+        all_style_dropped = 0
+        partial_drop = 0
+        for _ in range(n_trials):
+            toks = vocab.apply_training_dropout(
+                diff_token="dan:gamma",
+                rc_ln_mode="deco_ln_only",
+                pr_polarity="pr_pol:neg",
+                style_tags=("tech", "stream", "broken"),
+                rng=rng,
+            )
+            assert toks[1] == "rc_mode:deco_ln_only"
+            assert toks[2] == "pr_pol:neg"
+            if toks[0] == "diff:unk":
+                diff_dropped += 1
+            if toks[3:] == ["style:unk"]:
+                all_style_dropped += 1
+            elif len(toks[3:]) < 3:
+                partial_drop += 1
+        assert 0.12 <= diff_dropped / n_trials <= 0.18
+        assert 0.18 <= all_style_dropped / n_trials <= 0.25
+        assert partial_drop > 1000
+
+        # 1x Encoder pass under CFG + short-circuit at cfg_scale==1.0 or identical prefix + pos-only pointer
+        torch.manual_seed(601)
+        model = LiquidManiaV4Net(_make_small_v4_config()).eval()
+        with torch.no_grad():
+            model.decoder.ptr_k_eos.zero_()
+            model.decoder.bias_t_table.fill_(8.0)
+        bg = BeatGrid.from_red_lines([RedLine(time_ms=0.0, bpm=120.0, meter=4)])
+        wav = _synth_broadband_clicks([250.0, 600.0, 1000.0, 1400.0], duration_sec=2.0, sr=SR)
+
+        encode_calls = 0
+        orig_encode = model.encode
+
+        def _spy_encode(*args, **kwargs):
+            nonlocal encode_calls
+            encode_calls += 1
+            return orig_encode(*args, **kwargs)
+
+        monkeypatch.setattr(model, "encode", _spy_encode)
+
+        req_cfg = V4GenerationRequest(
+            waveform=wav,
+            beat_grid=bg,
+            diff_token="dan:gamma",
+            rc_ln_mode="pure_rice",
+            style_tags=("tech",),
+            negative_style_tags=("chordjack",),
+            cfg_scale=1.5,
+            temperature=0.85,
+            seed=7,
+        )
+        chart_cfg = model.generate(req_cfg, max_steps=25)
+        assert encode_calls == 1, f"Encoder MUST run exactly 1x under CFG, ran {encode_calls}x!"
+        assert chart_cfg.metadata["cfg_two_pass"] is True
+
+        # Short-circuit when cfg_scale == 1.0 or pos_tokens == neg_tokens
+        req_sc1 = V4GenerationRequest(
+            waveform=wav,
+            beat_grid=bg,
+            diff_token="dan:gamma",
+            rc_ln_mode="pure_rice",
+            style_tags=("tech",),
+            negative_style_tags=("chordjack",),
+            cfg_scale=1.0,
+            seed=7,
+        )
+        chart_sc1 = model.generate(req_sc1, max_steps=25)
+        assert chart_sc1.metadata["cfg_two_pass"] is False
+
+        req_sc2 = V4GenerationRequest(
+            waveform=wav,
+            beat_grid=bg,
+            diff_token="dan:gamma",
+            rc_ln_mode="pure_rice",
+            style_tags=(),
+            negative_style_tags=(),
+            cfg_scale=1.5,
+            seed=7,
+        )
+        chart_sc2 = model.generate(req_sc2, max_steps=25)
+        assert chart_sc2.metadata["cfg_two_pass"] is False
+
+        # Pointer logits come strictly from pos branch (w_cfg = 1.0): greedy step-0 timestamp is invariant to negative_style_tags!
+        req_pos_a = V4GenerationRequest(
+            waveform=wav,
+            beat_grid=bg,
+            diff_token="dan:gamma",
+            rc_ln_mode="pure_rice",
+            style_tags=("tech",),
+            negative_style_tags=("chordjack",),
+            cfg_scale=2.5,
+            temperature=0.0,
+            seed=11,
+        )
+        req_pos_b = V4GenerationRequest(
+            waveform=wav,
+            beat_grid=bg,
+            diff_token="dan:gamma",
+            rc_ln_mode="pure_rice",
+            style_tags=("tech",),
+            negative_style_tags=("stream",),
+            cfg_scale=2.5,
+            temperature=0.0,
+            seed=11,
+        )
+        ca = model.generate(req_pos_a, max_steps=1)
+        cb = model.generate(req_pos_b, max_steps=1)
+        if ca.note_start_ms.size > 0 and cb.note_start_ms.size > 0:
+            assert float(ca.note_start_ms[0]) == float(cb.note_start_ms[0])
+
+    def test_k1_subchunked_bar_grouped_ssm_recall_causality_edge_cases_and_parity(self) -> None:
+        from liquid_mania.v4.model.liquid_decoder import BarGroupedSSMRecall
+
+        torch.manual_seed(613)
+        d_model = 64
+        recall = BarGroupedSSMRecall(d_model=d_model, n_heads=4, emit_dim=144, dropout_p=0.0).eval()
+
+        # Construct a 1-item sequence with:
+        # - bar 0: 70 note steps + 2 interleaved SKIP_BREAK steps (prior bar; only first 64 NOTE steps used!)
+        # - bar 2: 0 note steps (empty prior bar!)
+        # - bar 6: 80 note steps + 1 SKIP_BREAK step matching prior bar 0 (splits into 64 + 16 sub-chunks!)
+        # - bar 7: 3 note steps matching empty prior bar 2 -> 0 residual!
+        # - bar 8: 3 note steps with matched_prior_bar == -1 -> 0 residual!
+        # - bar 12: 3 note steps with b >= len(matched_prior_bar) (= 10) -> 0 residual!
+        bars_list: list[int] = []
+        is_note_list: list[bool] = []
+        # bar 0: 2 skips + 70 notes
+        bars_list.extend([0, 0])
+        is_note_list.extend([False, False])
+        bars_list.extend([0] * 70)
+        is_note_list.extend([True] * 70)
+        # bar 6: 80 notes + 1 skip
+        bars_list.extend([6] * 80)
+        is_note_list.extend([True] * 80)
+        bars_list.append(6)
+        is_note_list.append(False)
+        # bar 7 (matches empty bar 2), bar 8 (matches -1), bar 12 (>= n_bars=10)
+        for b_id in (7, 8, 12):
+            bars_list.extend([b_id] * 3)
+            is_note_list.extend([True] * 3)
+
+        n_steps = len(bars_list)
+        h_pre = torch.randn(1, n_steps, d_model)
+        emit_emb = torch.randn(1, n_steps, 144)
+        step_bars = torch.tensor([bars_list], dtype=torch.long)
+        is_note = torch.tensor([is_note_list], dtype=torch.bool)
+        beat_in_bar = torch.rand(1, n_steps) * 4.0
+        meter = torch.full((1, n_steps), 4.0)
+
+        matched_prior = torch.full((1, 10), -1, dtype=torch.long)
+        matched_prior[0, 6] = 0
+        matched_prior[0, 7] = 2  # empty bar 2!
+        matched_sim = torch.zeros((1, 10), dtype=torch.float32)
+        matched_sim[0, 6] = 0.85
+        matched_sim[0, 7] = 0.90
+        n_bars = torch.tensor([10], dtype=torch.long)
+
+        with torch.no_grad():
+            out_par = recall(
+                h_pre, emit_emb, is_note, step_bars, beat_in_bar, meter, matched_prior, matched_sim, n_bars
+            )
+            delta = out_par - h_pre
+
+            # Edge cases MUST yield exact 0.0 residual:
+            skip_bar6_idx = 72 + 80
+            bar7_slice = slice(skip_bar6_idx + 1, skip_bar6_idx + 4)
+            bar8_slice = slice(skip_bar6_idx + 4, skip_bar6_idx + 7)
+            bar12_slice = slice(skip_bar6_idx + 7, skip_bar6_idx + 10)
+            assert float(delta[0, :72].abs().max().item()) == 0.0  # bar 0 (-1)
+            assert float(delta[0, skip_bar6_idx].abs().max().item()) == 0.0  # SKIP_BREAK in matched bar 6
+            assert float(delta[0, bar7_slice].abs().max().item()) == 0.0  # 0-note prior bar 2
+            assert float(delta[0, bar8_slice].abs().max().item()) == 0.0  # sentinel -1
+            assert float(delta[0, bar12_slice].abs().max().item()) == 0.0  # b >= len(matched_prior_bar)
+
+            # Bar 6 (> 64 notes!) MUST have non-zero recall residual
+            bar6_notes = slice(72, 72 + 80)
+            assert float(delta[0, bar6_notes].abs().max().item()) > 1e-3
+
+            # Verify ONLY first 64 NOTE steps of bar 0 (excluding its 2 SKIPs and notes 65..70) affect bar 6!
+            emit_pert_tail = emit_emb.clone()
+            emit_pert_tail[0, :2] += 50.0  # bar 0's 2 SKIP_BREAK steps
+            emit_pert_tail[0, 2 + 64 : 72] += 50.0  # bar 0's 65th..70th notes
+            emit_pert_tail[0, 72:] += 50.0  # bar 6+ future/current steps (strict causality!)
+            out_pert_tail = recall(
+                h_pre, emit_pert_tail, is_note, step_bars, beat_in_bar, meter, matched_prior, matched_sim, n_bars
+            )
+            assert torch.equal(out_par, out_pert_tail)
+
+            # SFT sub-chunked (>64 notes) vs single-step incremental inference exact parity!
+            kv_src_bar0 = recall.build_kv_source(
+                emit_emb[0, 2 : 2 + 64], beat_in_bar[0, 2 : 2 + 64], meter[0, 2 : 2 + 64]
+            )
+            cached_kv_bar0 = recall.project_kv(kv_src_bar0.unsqueeze(0))
+            for q_idx in range(72, 72 + 80):
+                out_step = recall.recall_step(h_pre[:, q_idx], cached_kv_bar0, sim_weight=0.85)
+                assert torch.allclose(out_step, out_par[:, q_idx], atol=1e-5), (
+                    f"Sub-chunk vs step parity mismatch at note {q_idx - 72}"
+                )
+
+            # ssm_disabled=True zeroes residual identically
+            out_dis = recall(
+                h_pre,
+                emit_emb,
+                is_note,
+                step_bars,
+                beat_in_bar,
+                meter,
+                matched_prior,
+                matched_sim,
+                n_bars,
+                ssm_disabled=torch.tensor([True]),
+            )
+            assert torch.equal(out_dis, h_pre)
+
+    def test_d1_5ch_waveform_mix_slice_before_compute_audio_ssm(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from liquid_mania.v4.model import liquid_v4_net
+        from liquid_mania.v4.model.liquid_v4_net import LiquidManiaV4Net, V4GenerationRequest
+        from liquid_mania.v4.timing.interface import BeatGrid, RedLine
+
+        torch.manual_seed(619)
+        bg = BeatGrid.from_red_lines([RedLine(time_ms=0.0, bpm=120.0, meter=4)])
+        drums = _synth_broadband_clicks([300.0, 800.0, 1300.0], duration_sec=2.0, sr=SR)
+        bass = _synth_tone(90.0, duration_sec=2.0, sr=SR, amp=0.2)
+        zeros = np.zeros_like(drums)
+        mix = (drums + bass).astype(np.float32)
+        wav_5ch = np.stack([mix, drums, bass, zeros, zeros], axis=0)
+
+        model_d1 = LiquidManiaV4Net(_make_small_v4_config(demucs_variant="D1")).eval()
+        model_d0 = LiquidManiaV4Net(_make_small_v4_config(demucs_variant="D0")).eval()
+
+        # Shape validation guards
+        with pytest.raises(ValueError):
+            model_d1.generate(
+                V4GenerationRequest(waveform=mix, beat_grid=bg, diff_token="dan:gamma", rc_ln_mode="pure_rice"),
+                max_steps=5,
+            )
+        with pytest.raises(ValueError):
+            model_d0.generate(
+                V4GenerationRequest(waveform=wav_5ch, beat_grid=bg, diff_token="dan:gamma", rc_ln_mode="pure_rice"),
+                max_steps=5,
+            )
+
+        seen_shapes: list[tuple[int, ...]] = []
+        orig_compute_ssm = liquid_v4_net.compute_audio_ssm
+
+        def _spy_ssm(waveform, beat_grid, sample_rate=48000, **kwargs):
+            seen_shapes.append(tuple(np.asarray(waveform).shape))
+            assert np.array_equal(waveform, mix)
+            return orig_compute_ssm(waveform, beat_grid, sample_rate=sample_rate, **kwargs)
+
+        monkeypatch.setattr(liquid_v4_net, "compute_audio_ssm", _spy_ssm)
+
+        req_d1 = V4GenerationRequest(
+            waveform=wav_5ch,
+            beat_grid=bg,
+            diff_token="dan:gamma",
+            rc_ln_mode="pure_rice",
+            cfg_scale=1.0,
+            seed=19,
+            audio_ssm=None,
+        )
+        _ = model_d1.generate(req_d1, max_steps=10)
+        assert seen_shapes == [(mix.size,)], f"compute_audio_ssm MUST receive 1D mix (S,), got {seen_shapes}"
+
+    def test_checkpoint_weights_only_roundtrip_use_ema_fallback_and_19m_param_budget(
+        self, tmp_path: Path
+    ) -> None:
+        from liquid_mania.v4.model.liquid_v4_net import LiquidManiaV4Net, V4ModelConfig
+
+        # 1) Full default ~19.0M parameter budget (Encoder ~10.7M + Decoder ~8.3M-8.8M)
+        full_model = LiquidManiaV4Net(V4ModelConfig())
+        enc_params = sum(p.numel() for p in full_model.encoder.parameters())
+        dec_params = sum(p.numel() for p in full_model.decoder.parameters())
+        total_params = sum(p.numel() for p in full_model.parameters())
+        assert 9_500_000 <= enc_params <= 11_800_000, f"Encoder params={enc_params:,}"
+        assert 7_500_000 <= dec_params <= 9_500_000, f"Decoder params={dec_params:,}"
+        assert 18_000_000 <= total_params <= 21_000_000, f"Total params={total_params:,} outside ~19M budget!"
+
+        # 2) weights_only=True checkpoint save + from_checkpoint(use_ema=True/False) + None EMA fallback
+        torch.manual_seed(631)
+        small = LiquidManiaV4Net(_make_small_v4_config(trigger_variant="A1", theta_trig=0.28)).eval()
+        base_sd = {k: v.detach().clone() for k, v in small.state_dict().items()}
+        ema_sd = {k: (v.detach().clone() * 0.5) for k, v in small.state_dict().items()}
+
+        ckpt_path = tmp_path / "v4_model_ema.pt"
+        small.save_checkpoint(ckpt_path, ema_state=ema_sd, ablation_meta={"variant": "A1_D0", "step": 4000})
+
+        raw_loaded = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+        assert set(raw_loaded.keys()) == {
+            "schema_version",
+            "model_config",
+            "prefix_vocab",
+            "weights",
+            "ema_weights",
+            "ablation_meta",
+        }
+        assert raw_loaded["schema_version"] == "v4.0"
+        assert raw_loaded["ablation_meta"]["variant"] == "A1_D0"
+
+        restored_ema = LiquidManiaV4Net.from_checkpoint(ckpt_path, device="cpu", use_ema=True)
+        assert restored_ema.config == small.config
+        for k, v in restored_ema.state_dict().items():
+            assert torch.equal(v, ema_sd[k]), f"EMA weight mismatch on {k}"
+
+        restored_base = LiquidManiaV4Net.from_checkpoint(ckpt_path, device="cpu", use_ema=False)
+        for k, v in restored_base.state_dict().items():
+            assert torch.equal(v, base_sd[k]), f"Base weight mismatch on {k}"
+
+        # Fallback to weights when ema_weights is None
+        ckpt_no_ema = tmp_path / "v4_model_no_ema.pt"
+        small.save_checkpoint(ckpt_no_ema, ema_state=None, ablation_meta={"step": 100})
+        restored_fb = LiquidManiaV4Net.from_checkpoint(ckpt_no_ema, device="cpu", use_ema=True)
+        for k, v in restored_fb.state_dict().items():
+            assert torch.equal(v, base_sd[k])
+
+    def test_prefix_vocab_roundtrip_50_50_diff_sampling_and_validation_guards(self) -> None:
+        from liquid_mania.v4.model.liquid_v4_net import V4ModelConfig
+        from liquid_mania.v4.model.prefix_cond import PrefixVocab
+
+        vocab = PrefixVocab()
+        rebuilt = PrefixVocab.from_tokens(vocab.to_list())
+        assert rebuilt.vocab_size == vocab.vocab_size == 77
+        ids = vocab.encode_tokens(["dan:alpha", "rc_mode:pure_rice", "pr_pol:pos", "style:tech"])
+        assert vocab.decode_ids(ids) == ["dan:alpha", "rc_mode:pure_rice", "pr_pol:pos", "style:tech"]
+        assert vocab.format_diff_token(None) == "diff:unk"
+        assert vocab.format_diff_token("sunny:7.4") == "sunny:7.50"
+
+        # 50/50 dan vs sunny sampling when both exist + single-source fallbacks
+        rng = np.random.default_rng(641)
+        dan_cnt = sum(vocab.sample_diff_token("gamma", 7.25, rng=rng).startswith("dan:") for _ in range(1000))
+        assert 420 <= dan_cnt <= 580
+        assert vocab.sample_diff_token("beta", None, rng=rng) == "dan:beta"
+        assert vocab.sample_diff_token(None, 6.1, rng=rng) == "sunny:6.00"
+        assert vocab.sample_diff_token(None, None, rng=rng) == "diff:unk"
+
+        # Validation error guards
+        with pytest.raises(ValueError):
+            PrefixVocab(["not_pad"])
+        with pytest.raises(ValueError):
+            PrefixVocab(["<PAD>", "a", "a"])
+        with pytest.raises(KeyError):
+            vocab.token_to_id("style:nonexistent")
+        with pytest.raises(IndexError):
+            vocab.id_to_token(999)
+        with pytest.raises(ValueError):
+            vocab.format_dan_token("unknown_tier")
+        with pytest.raises(ValueError):
+            vocab.format_diff_token("nps:20")
+        with pytest.raises(ValueError):
+            vocab.format_rc_mode_token("full_ln")
+        with pytest.raises(ValueError):
+            vocab.format_pr_polarity_token("neutral")
+        with pytest.raises(ValueError):
+            vocab.normalize_style_tags(["invalid_tag"])
+        with pytest.raises(ValueError):
+            V4ModelConfig(sample_rate=44100)
+        with pytest.raises(ValueError):
+            V4ModelConfig(d_model=63, n_heads=3)
+        with pytest.raises(ValueError):
+            V4ModelConfig(sustain_pos_weight=0.0)
+
+
+# ===========================================================================
+# Test Group 7: RTX 4080 CUDA SLA Benchmark (< 4.0 GB VRAM, < 15 s Latency)
+# ===========================================================================
+
+
+class TestGroup7CudaSLABenchmark:
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+    def test_cuda_2500_step_decode_vram_under_4gb_and_latency_under_15s(self) -> None:
+        from liquid_mania.v4.model.liquid_v4_net import (
+            LiquidManiaV4Net,
+            V4GenerationRequest,
+            V4ModelConfig,
+        )
+        from liquid_mania.v4.timing.interface import BeatGrid, RedLine
+
+        device = torch.device("cuda")
+        amp_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+
+        torch.manual_seed(701)
+        model = LiquidManiaV4Net(V4ModelConfig()).to(device=device, dtype=amp_dtype).eval()
+        # Ensure random untrained model executes a genuine full 2,500-step decode across the 3.5-min song
+        # (suppressing premature random <EOS> / runaway <SKIP_BREAK> jumps, keeping full CFG + SSM + LN active!)
+        with torch.no_grad():
+            model.decoder.ptr_k_eos.zero_()
+            model.decoder.ptr_k_skip.zero_()
+            # Bias pointer towards small forward delta (~30-70 ms/step -> ~100-180 s over 2,500 steps)
+            model.decoder.bias_t_table.copy_(torch.linspace(16.0, 0.0, 64, device=device, dtype=amp_dtype))
+
+        # 3.5-minute (210 s) rhythmic 48 kHz track @ 160 BPM
+        dur_sec = 210.0
+        n_samples = int(dur_sec * SR)
+        bg = BeatGrid.from_red_lines([RedLine(time_ms=0.0, bpm=160.0, meter=4)])
+        rng = np.random.default_rng(701)
+        wav = (0.05 * rng.standard_normal(n_samples)).astype(np.float32)
+        # Rhythmic pulses every 93.75 ms (1/4 beat @ 160 BPM)
+        step_samp = int(round(0.09375 * SR))
+        burst_len = 96
+        for start in range(0, n_samples - burst_len, step_samp):
+            wav[start : start + burst_len] += 0.45
+
+        req_warm = V4GenerationRequest(
+            waveform=wav[: 4 * SR],
+            beat_grid=bg,
+            diff_token="dan:gamma",
+            rc_ln_mode="deco_ln_only",
+            style_tags=("tech",),
+            negative_style_tags=("chordjack",),
+            cfg_scale=1.5,
+            temperature=0.85,
+            top_p=0.92,
+            seed=700,
+        )
+        _ = model.generate(req_warm, max_steps=16)
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats(device)
+
+        req_full = V4GenerationRequest(
+            waveform=wav,
+            beat_grid=bg,
+            diff_token="dan:gamma",
+            rc_ln_mode="deco_ln_only",
+            style_tags=("tech",),
+            negative_style_tags=("chordjack",),
+            cfg_scale=1.5,
+            temperature=0.85,
+            top_p=0.92,
+            seed=701,
+        )
+        t0 = time.perf_counter()
+        chart = model.generate(req_full, max_steps=2500)
+        torch.cuda.synchronize()
+        elapsed_sec = time.perf_counter() - t0
+        peak_vram_gb = torch.cuda.max_memory_allocated(device) / (1024.0 ** 3)
+
+        assert chart.metadata["cfg_two_pass"] is True
+        assert chart.metadata["steps_executed"] == 2500, (
+            f"Expected full 2,500-step decode, executed {chart.metadata['steps_executed']} "
+            f"(eos_reason={chart.metadata.get('eos_reason')})"
+        )
+        assert peak_vram_gb < 4.0, f"Peak VRAM {peak_vram_gb:.3f} GB >= 4.0 GB SLA!"
+        assert elapsed_sec < 15.0, f"2,500-step latency {elapsed_sec:.3f} s >= 15.0 s SLA!"
+        # Structural integrity on full 2,500-step CUDA rollout
+        assert chart.note_start_ms.size >= 2000
+        assert np.all(np.diff(chart.note_start_ms) >= 0.0)
+        ln_idx = np.flatnonzero(chart.note_end_ms > chart.note_start_ms)
+        if ln_idx.size > 0:
+            dur_b = bg.ms_to_beat(chart.note_end_ms[ln_idx]) - bg.ms_to_beat(chart.note_start_ms[ln_idx])
+            assert float(np.min(dur_b)) >= 1.0 - 1e-6
