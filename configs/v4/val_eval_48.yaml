@@ -1,0 +1,345 @@
+# Curated 48-song <=epsilon tournament-rich val evaluation benchmark (approved 2026-12-05)
+# Composition: 33 shadiaojunshi 4K Contest + 5 JHC2024/2026 + 6 Ranked/Loved/Tech + 4 clean delta/epsilon
+# Policy: strictly <= epsilon (0 zeta/eta/tachyon), 0 charts from the 6 excluded Dan/practice packs
+schema_version: v4.0
+max_dan_tier: epsilon
+count: 48
+charts:
+- chart_id: 913d81ad02440ac886387a41b40dd4cb5619018511effbe37694c0b617250fe6
+  source_tier: tournament
+  sunny_sr: 3.29
+  dan_tier: 3rd
+  chart_mode_v4: DECO_LN
+  label: Various Artists - 4K Contest Jumpstream Pack 2 [(NMWC 2025 RO16 RC1) PIKASONIC
+    - Today is not tomorrow [[GB]LumiereLP] (Today is the day [1.2x Rate](edit))]
+    (by shadiaojunshi)
+- chart_id: e787775f3c83fc1f5abe4f19d3261027a5820a4c30647c7e482b0dc6da11b634
+  source_tier: ranked
+  sunny_sr: 3.48
+  dan_tier: 3rd
+  chart_mode_v4: PURE_RC
+  label: ReeK - The Everlasting Calamity That Shifts The Time - Space Continuum...
+    [Light Insane] (by Eclipse-)
+- chart_id: c268205805799c5cdd9570531766e34bccd8fb21b8c86ed3418407658b1b7e7d
+  source_tier: tech_pack
+  sunny_sr: 3.97
+  dan_tier: 4th
+  chart_mode_v4: DECO_LN
+  label: Various Artists - 4K Contest Tech Pack 2 [(GBC 2025 Spring A&B A4 RC2) Knife
+    Party & Tom Morello - Battle Sirens (RIOT Remix) (Cut Ver.) [Revv-] (Catastrophe)]
+    (by shadiaojunshi)
+- chart_id: 62c7e6d3ee67f1eb29e56037f36912fb023cda30cfbfb51a46d100748422d7a9
+  source_tier: ranked
+  sunny_sr: 4.02
+  dan_tier: 4th
+  chart_mode_v4: DECO_LN
+  label: Camellia - Exit This Earth's Atomosphere [1.023 km/s] (by Protastic101)
+- chart_id: bf449df58378acd15c576a548acb7d021aee6db05e5a6358f9cc9db2f7a6566d
+  source_tier: tech_pack
+  sunny_sr: 4.13
+  dan_tier: 5th
+  chart_mode_v4: PURE_RC
+  label: Various Artists - 4K Contest Tech Pack 1 [(GBC 2024 Autumn R1-1 RC5) The
+    Flashbulb - Terra Firma [Shoegazer] (Esfera 1.1x (143bpm))] (by shadiaojunshi)
+- chart_id: ea5c6370b3a2c1566b25a13313237e817653bb088feefa78ea95dec8b845b205
+  source_tier: tournament
+  sunny_sr: 4.25
+  dan_tier: 4th
+  chart_mode_v4: PURE_RC
+  label: Various Artists - 4K Contest Dump Pack 2 [(NMWC 2025 GF RC5) SHarK/Rapeter
+    - SHUFFLE THE CARD [sliverbell] (We rise(NMWC.ver))] (by shadiaojunshi)
+- chart_id: 90dc2c10b65893e7ca2a93da3cbaadd1e47a99271168276618ebc4bc7d141581
+  source_tier: tournament
+  sunny_sr: 4.5
+  dan_tier: 5th
+  chart_mode_v4: PURE_RC
+  label: Various Artists - 4K Contest Jumpstream Pack 1 [(GBC 2024 Spring A-2 RC1)
+    SHIKI - Endless Dream [hna] (Euphoria 1.05x (191bpm))] (by shadiaojunshi)
+- chart_id: b17bf5d995c6d91754c184c66ceae02138dc56bd5a3a2b215a4288feca246209
+  source_tier: tournament
+  sunny_sr: 4.83
+  dan_tier: 6th
+  chart_mode_v4: PURE_RC
+  label: Various Artists - JHC2026 Speed Jack [[RO16 MN] The Audacity (feat. Anomalie)
+    1.1x // HoshiMiya_] (by ieFaH)
+- chart_id: 74eb36fff27fac7d50754e5a4ab48f8ffabb459315c1d58c7b17424e75122c1a
+  source_tier: tournament
+  sunny_sr: 4.84
+  dan_tier: 5th
+  chart_mode_v4: PURE_RC
+  label: Various Artists - 4K Contest Stamina Pack 1 [(GBC 2024 Spring A-4 RC3) NayutalieN
+    x Chinozo - Newton Dance [[GB]V1do] (Graviton)] (by shadiaojunshi)
+- chart_id: 91ec567ee82a163efc5736671be10ff6c96665109b754f24f086bd00d6b39ec8
+  source_tier: ranked
+  sunny_sr: 4.85
+  dan_tier: 5th
+  chart_mode_v4: PURE_RC
+  label: HyuN - Encounter [Rendezvous Point] (by FAMoss)
+- chart_id: 3fa5e079f46b90177d0dc85314f75a0007e7d5a5e60dc9bab28552dbc239c6ca
+  source_tier: tournament
+  sunny_sr: 5.09
+  dan_tier: 6th
+  chart_mode_v4: DECO_LN
+  label: Various Artists - 4K Contest Rcmix Pack 1 [(WOGS 2025 SF RC7) Blotted Science
+    - Synaptic Plasticity [Davvy] (Memory)] (by shadiaojunshi)
+- chart_id: 53fe7c3c23c077f64e3d01c4b9cb472f45fe584cab3a2d2e0a269c7f2376b78b
+  source_tier: tournament
+  sunny_sr: 5.16
+  dan_tier: 7th
+  chart_mode_v4: DECO_LN
+  label: 'Various Artists - 4K Contest Dump Pack 1 [(PTCT6 Qual RC3) AL-1S - BIBBIDIBA
+    w/ UZQueen [[ Kloc ]] (Stage 6: :dancer:)] (by shadiaojunshi)'
+- chart_id: d397163f84caceeb1da804b45d9ad18b3a18ab420a4e97c720b43c870f51d4d7
+  source_tier: ranked
+  sunny_sr: 5.2
+  dan_tier: 6th
+  chart_mode_v4: DECO_LN
+  label: xi - ANiMA [Ichi's 4K Lv.30] (by Kuo Kyoka)
+- chart_id: b0da4dce16e2712524881a162f153c133dfa7645eb5e93f1eeea8bab0b5d2268
+  source_tier: tournament
+  sunny_sr: 5.42
+  dan_tier: 7th
+  chart_mode_v4: DECO_LN
+  label: 'Various Artists - 4K Contest Stamina Pack 2 [(CUC 2026 Qual ST5) Kenshi
+    Yonezu - KICK BACK [sliverbell] (Stage 5: Shogayaki)] (by shadiaojunshi)'
+- chart_id: 454bbad2eb66acb11cd5b9f750d4e5f6fb88cbefe76d5237ca6523bc851fad9b
+  source_tier: tech_pack
+  sunny_sr: 5.49
+  dan_tier: 8th
+  chart_mode_v4: PURE_RC
+  label: Various Artists - 4K Contest Tech Pack 1 [(PTCT6 QF RC4) Camellia feat. Nana
+    Takahashi - Mushi no Sumu Tokoro [Koyori Chan] (Another)] (by shadiaojunshi)
+- chart_id: 0506c7a7b32457682f9902784f204da5cd4bb91ce7e608f9ab37ff06139ab643
+  source_tier: tournament
+  sunny_sr: 5.64
+  dan_tier: 9th
+  chart_mode_v4: DECO_LN
+  label: Various Artists - 4K Contest Jumpstream Pack 2 [(RDC 2025 F-B RC1) DECO*27
+    - Telepathy feat. Hatsune Miku [V1do-] (Nice Try)] (by shadiaojunshi)
+- chart_id: 351b1fff37fb6c0a40e5525331688a00fc4c4c2525cc92f42796943338cd95ba
+  source_tier: tech_pack
+  sunny_sr: 5.72
+  dan_tier: 9th
+  chart_mode_v4: DECO_LN
+  label: Various Artists - Technical Complexes Vol. 1 [Future Nyan Bass [SaltedFISSH]]
+    (by [Crz]hinako1804)
+- chart_id: 28db483aed64ac67ebcde61446182b1e1f400937ca70c6da9863185880f168d8
+  source_tier: tournament
+  sunny_sr: 5.72
+  dan_tier: 9th
+  chart_mode_v4: PURE_RC
+  label: Various Artists - JHC2026 Light Jack [[RO16 LT1] La Duena del Swing // Sakisagee]
+    (by ieFaH)
+- chart_id: db6d5e2439378f2038a030ba95609f726630a0c80980793c4aeb55b7c5dc1c1c
+  source_tier: tournament
+  sunny_sr: 5.72
+  dan_tier: 9th
+  chart_mode_v4: DECO_LN
+  label: 'Various Artists - 4K Contest Dump Pack 1 [(GBC 2025 Autumn Qual ST4) Kozakai
+    Yurie, Oomori Nichika, Hasegawa Rena - Hyper Bass(RENKA chan Drop) [[GB]Tyris]
+    (Stage 4: Landmines)] (by shadiaojunshi)'
+- chart_id: 01d4a9008142b13a336f0fc9e1997427346321e51d85bcda539638d95b914d71
+  source_tier: tournament
+  sunny_sr: 5.75
+  dan_tier: 9th
+  chart_mode_v4: PURE_RC
+  label: Various Artists - 4K Contest Jackspeed Pack 1 [(JHC 2025 RO16 MN) Xceon vs.
+    DJ Command (Eurobeat Union) - Fegrix [[GB]Azukisan] (SHISSOUKAN MAX (w/ Blue_Potion)
+    0.97x (170bpm) OD8)] (by shadiaojunshi)
+- chart_id: 05d0378e9668cf3589040ad2846058fe93f2560fb87605ac4fd2a5a5a8620c3c
+  source_tier: tournament
+  sunny_sr: 5.87
+  dan_tier: 10th
+  chart_mode_v4: DECO_LN
+  label: 'Various Artists - 4K Contest Rcmix Pack 1 [(GBC 2024 Autumn Qual RC3) BlackY
+    feat. Risa Yuzuki - Ego Eimi [Oceanus] (Stage 4: Fate)] (by shadiaojunshi)'
+- chart_id: cca2dfef049b481708aeeabc42e218729c1e4cf4ed6f376ca38dfc7c099e8a67
+  source_tier: tournament
+  sunny_sr: 5.97
+  dan_tier: 10th
+  chart_mode_v4: DECO_LN
+  label: Various Artists - 4K Contest Stamina Pack 1 [(JMC3 Group RC4) Chroma - Little
+    Heart no Bouken (Cut Ver.) [omegaY_] (Adventure 1.1x (205bpm))] (by shadiaojunshi)
+- chart_id: a85a41a4cde51bc8a8305de23a8da475e113cae82bfd2a6ca6dcc96949be9f64
+  source_tier: tournament
+  sunny_sr: 6.18
+  dan_tier: 10th
+  chart_mode_v4: PURE_RC
+  label: Various Artists - 4K Contest Minijacktech Pack 1 [(TTI RO32 RC5) powiey -
+    cringe theme [Some1SomeWhere] (i love you lott please teach me how to speedmap
+    1.05x)] (by shadiaojunshi)
+- chart_id: 1c85036136ca147ef86969cc8bc4384cf0bda9462fdd53e85926608b9ab82327
+  source_tier: tournament
+  sunny_sr: 6.18
+  dan_tier: 10th
+  chart_mode_v4: PURE_RC
+  label: Various Artists - 4K Contest Dump Pack 1 [(CUC 2026 GF RC6) Suue & Petboy
+    - Meant To Be (Nightcore Mix) [Blue_Potion] (Be Yourself)] (by shadiaojunshi)
+- chart_id: 35dd1d5a3595ab83b70efa75345960f1bedc6d4570b472de5a8ff1f0036156c1
+  source_tier: tournament
+  sunny_sr: 6.25
+  dan_tier: 10th
+  chart_mode_v4: PURE_RC
+  label: Various Artists - 4K Contest Jackspeed Pack 1 [(JHC 2025 QF LT2) hololive
+    English -Justice- - RENEGADE [[GB]Kita-] (ADVENT 1.05x)] (by shadiaojunshi)
+- chart_id: da6443070f1cdb12350382af5063cf0f786f5e31530283ace79ca6c9e41068e6
+  source_tier: tech_pack
+  sunny_sr: 6.26
+  dan_tier: 10th
+  chart_mode_v4: DECO_LN
+  label: Various Artists - 4K Contest Tech Pack 2 [(RDC 2025 F-A RC4) Yumeji Ayumu
+    - Somnidiscotheque [[GB]nyasun] (Osiris)] (by shadiaojunshi)
+- chart_id: 75a2030aa14c1faa0fe4a10a410d39f9ca989822a980511138c32611b2d3e203
+  source_tier: tech_pack
+  sunny_sr: 6.39
+  dan_tier: alpha
+  chart_mode_v4: PURE_RC
+  label: 'Various Artists - 4K Contest Tech Pack 1 [(TTI Qual ST4) Kozakai Yurie -
+    Hyper Bass(RENKA chan Drop) (Sped up ver.) [Skrubble] (Stage 4: Hyperextensibility)]
+    (by shadiaojunshi)'
+- chart_id: 18997b3349aa7e55695990f920b85866fc369e49b72f4ab50f71eaa38353fe12
+  source_tier: tournament
+  sunny_sr: 6.4
+  dan_tier: alpha
+  chart_mode_v4: DECO_LN
+  label: Various Artists - 4K Contest Stamina Pack 1 [(4DM2023 SF RC1) Spacelectro
+    feat. Shiiki Reku - Rhythmy [Joulez Remix] [LeiN-] (Equinox // 4K 1.35x (232bpm))]
+    (by shadiaojunshi)
+- chart_id: 2b8a0b9d4240fbb10064bb43dd40b408e78915c6f5aa2d9257e9764c0ed61b82
+  source_tier: loved
+  sunny_sr: 6.41
+  dan_tier: alpha
+  chart_mode_v4: DECO_LN
+  label: Camellia - Bring Our Ignition Back (Cut Ver.) [Ignition150] (by [Crz]hinako1804)
+- chart_id: 472f46ec66bb59b7ddc27d323334c11a767a51b559cd730c83e571461cc5043e
+  source_tier: tech_pack
+  sunny_sr: 6.42
+  dan_tier: alpha
+  chart_mode_v4: DECO_LN
+  label: Various Artists - 4K Contest Wild/Ultra Burst tech Pack 1 [(MWC 4K 2024 QF
+    RC6) Frums - gur yvsr (kari) [Vortex-] ((^^))] (by shadiaojunshi)
+- chart_id: d90903d5f50258ae5d0733cc1041a56948fae2f24a5531fbaa9787c29c784d31
+  source_tier: tournament
+  sunny_sr: 6.46
+  dan_tier: alpha
+  chart_mode_v4: DECO_LN
+  label: Various Artists - 4K Contest Stamina Pack 1 [(JMC3 SF RC4) LV.4 feat. Yuu
+    Ikeba - Sentimental Surge [f_ronte] (Eternal 1.2x (228bpm))] (by shadiaojunshi)
+- chart_id: f201bfd84e9753beb28152dadcd493c0bcc51496222a24b794c5eebd7185e0ff
+  source_tier: tournament
+  sunny_sr: 6.59
+  dan_tier: alpha
+  chart_mode_v4: DECO_LN
+  label: Various Artists - 4K Contest Stamina Pack 1 [(GBC 2024 Autumn SF&F RC3) t+pazolite
+    - Cheatreal [remity_] (Extraneous (240bpm))] (by shadiaojunshi)
+- chart_id: 86ff7bc73dd6f8c45dca5ada043d16bf9cab981ebd3d38d0c27f48658c9b1c19
+  source_tier: tournament
+  sunny_sr: 6.73
+  dan_tier: gamma
+  chart_mode_v4: PURE_RC
+  label: Various Artists - JHC2026 Speed Jack [[F MN] Shirayama Hime no Kami 1.025x
+    // yaoliao2764] (by ieFaH)
+- chart_id: 327b24978c6e97e6db9f2d2a5fc6a105843cde47490c7a8c108bf2b8e282d819
+  source_tier: tournament
+  sunny_sr: 6.8
+  dan_tier: beta
+  chart_mode_v4: DECO_LN
+  label: Various Artists - 4K Contest Streamtech Pack 1 [(AC QF RC1) hayve - flow
+    [Guilhermeziat] (with the flow)] (by shadiaojunshi)
+- chart_id: d3bf7ea117dfaf81d70a0e45b32ab2d287709a36c62099fda4eef3519d9f353d
+  source_tier: tournament
+  sunny_sr: 6.84
+  dan_tier: gamma
+  chart_mode_v4: DECO_LN
+  label: Various Artists - 4K Contest Jackspeed Pack 1 [(JHC 2025 SF LT1) Falcom Sound
+    Team jdk - Lift-off! [lemonguy] (Valimar x1.25)] (by shadiaojunshi)
+- chart_id: fd9cbcdbb0abfda7e1df3bba3d16809a2b56bfe01a472a2e6ceb029449fddc52
+  source_tier: tournament
+  sunny_sr: 6.85
+  dan_tier: beta
+  chart_mode_v4: DECO_LN
+  label: Various Artists - JHC2026 Rhythm Jack [[F MX2] [+TTTT] 1.1x // HoshiMiya_]
+    (by ieFaH)
+- chart_id: 836ee720d41db64f388686fbe474de8d9471ce8816445486afb872a68e30d1c3
+  source_tier: tournament
+  sunny_sr: 6.87
+  dan_tier: beta
+  chart_mode_v4: PURE_RC
+  label: Various Artists - 4K Contest Dump Pack 1 [(TTI SF RC3) rusino feat. Hatsune
+    Miku - Looping the Rooms [KoderDeSalmin] (Dumping the Rooms 1.05x (170bpm))] (by
+    shadiaojunshi)
+- chart_id: a131c5f536fa82c15d110018a49879968f774d0ccb6e35a7d6196fcb00f367a3
+  source_tier: tournament
+  sunny_sr: 6.91
+  dan_tier: gamma
+  chart_mode_v4: DECO_LN
+  label: Various Artists - 4K Contest Jackspeed Pack 1 [(JHC 2025 SF MN) seatrus -
+    Shuusetsu [To2] (Winter Roaring x1.05)] (by shadiaojunshi)
+- chart_id: 5b7d813ff0fd6f08404bbcbf18d15cd9f7d7157fed39bd813b48b81cb547edcd
+  source_tier: tournament
+  sunny_sr: 7.3
+  dan_tier: delta
+  chart_mode_v4: DECO_LN
+  label: Various Artists - JHC2026 Light Jack [[F LT2] seatrus - Tabula Rasa 1.025x
+    // [GB]LumiereLP] (by ieFaH)
+- chart_id: ed1566cafc95fffdcf154242f16f5f85b37afa3b89cebeae53264452a67dd8bd
+  source_tier: tournament
+  sunny_sr: 7.31
+  dan_tier: delta
+  chart_mode_v4: DECO_LN
+  label: Various Artists - 4K Contest Jackspeed Pack 1 [(JHC 2025 F MN) DJ Gurl -
+    Shen Hua (Cut Ver.) [yaoliao2764] (Beautiful Myths)] (by shadiaojunshi)
+- chart_id: 2c43c191a8ebb17fcd577613e7247bd8bd46394a5a16d3ec557eb38dcff2bb84
+  source_tier: tournament
+  sunny_sr: 7.4
+  dan_tier: gamma
+  chart_mode_v4: DECO_LN
+  label: Various Artists - 4K Contest Rcmix Pack 1 [(China LAN 2025 mania SF/F RC7)
+    Kurokotei as Lidelle + eili - Sfir'elle ~ la novella ~ [Ska] (Sithellare)] (by
+    shadiaojunshi)
+- chart_id: de692d3c18728e96e6cfc9996d6fecad03bf2d6ee1524ae5f7ebed211e3d3a8f
+  source_tier: tech_pack
+  sunny_sr: 7.55
+  dan_tier: delta
+  chart_mode_v4: DECO_LN
+  label: 'Various Artists - 4K Contest Wild/Ultra Burst tech Pack 1 [(MCNC 4K 2025
+    Qual ST9) Terminal 11 - 44 Edit [0DZ0] (Stage 9: Error Cell)] (by shadiaojunshi)'
+- chart_id: 4b7663cac74d7f25ca30306f3fae760a6c957620347d1b47b0b27c32db65f630
+  source_tier: tech_pack
+  sunny_sr: 7.59
+  dan_tier: delta
+  chart_mode_v4: PURE_RC
+  label: Various Artists - 4K Contest Wild/Ultra Burst tech Pack 1 [(TTI GF RC7) Camellia
+    - POWA OF DA WILDANES [0DZ0] (DZ vs. MIPHA'S HAVOC)] (by shadiaojunshi)
+- chart_id: 4355faa0ececef8b2bcb6ec507051c349bde8a321aa330047e6a834b08e50018
+  source_tier: tournament
+  sunny_sr: 7.65
+  dan_tier: gamma
+  chart_mode_v4: DECO_LN
+  label: Various Artists - 4K Contest Dump Pack 1 [(THMC 4 GF RC7) IOSYS - RE:Usatei
+    [Yuiesta] (Usa / 1.05)] (by shadiaojunshi)
+- chart_id: a2c91b6d5e36486a9581d2713c4b4bd69a628b0d83a9e0533a373f24e954aefb
+  source_tier: loved
+  sunny_sr: 8.24
+  dan_tier: delta
+  chart_mode_v4: DECO_LN
+  label: Various Artists - LTD Pack [Ice - iL] (by LTD)
+- chart_id: 15c0e81e12f0c5097bec76a60196ab53b14d0a310086b18bd04e25a1951947fd
+  source_tier: graveyard
+  sunny_sr: 8.68
+  dan_tier: epsilon
+  chart_mode_v4: DECO_LN
+  label: V.A. - Tamania Fav Tech Practice Pack [Juggernaut. - Valhalla:0 [Einherjar]
+    (Bacon Haniwa)] (by Tamania)
+- chart_id: d0e1899fc0e6f85d2be713baa3c5738fd412278350ea3f692af5bce9dc12ec52
+  source_tier: graveyard
+  sunny_sr: 8.72
+  dan_tier: epsilon
+  chart_mode_v4: DECO_LN
+  label: Camellia - GHOST-NOVA [LTD's Nova] (by HikariNayo)
+- chart_id: 5b101fe585f3d4c4227094b672fa02f97aafbd49218ad4192593571a526ebdf0
+  source_tier: graveyard
+  sunny_sr: 8.76
+  dan_tier: epsilon
+  chart_mode_v4: DECO_LN
+  label: Unlucky Morpheus - Danzai wa Amaneku Ningen no Moto ni [1.25] (by Ska)
