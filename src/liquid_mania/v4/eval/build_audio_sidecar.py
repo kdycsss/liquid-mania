@@ -25,6 +25,8 @@ from liquid_mania.v4.audio_ssm import compute_audio_ssm, extract_shared_100hz_fe
 from liquid_mania.v4.dataset.audio_loader import AudioLoader
 from liquid_mania.v4.eval._corpus_io import (
     ELIGIBLE_RC_MODES,
+    RC_MAX_SUNNY_SR,
+    RC_MIN_SUNNY_SR,
     CorpusChartMetaRow,
     FeatureCache,
     configure_off_c_temp,
@@ -132,7 +134,12 @@ def build_audio_sidecar(
     for r in all_rows:
         if all_modes:
             selected.append(r)
-        elif r.chart_mode_v4 in ELIGIBLE_RC_MODES and not r.is_vibro_spam:
+        elif (
+            r.chart_mode_v4 in ELIGIBLE_RC_MODES
+            and not r.is_vibro_spam
+            and RC_MIN_SUNNY_SR <= float(r.sunny_sr) <= RC_MAX_SUNNY_SR
+            and r.dan_tier != "tachyon"
+        ):
             selected.append(r)
 
     needed_ids = {r.chart_id for r in selected}

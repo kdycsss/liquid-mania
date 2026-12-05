@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
+import math
 import os
 from pathlib import Path
 import sys
@@ -47,6 +48,21 @@ ELIGIBLE_RC_TIERS: frozenset[str] = frozenset(
     }
 )
 ELIGIBLE_RC_MODES: frozenset[str] = frozenset({"PURE_RC", "DECO_LN"})
+CORE_RC_TIERS: frozenset[str] = frozenset(
+    {"dan_single", "tech_pack", "tournament", "ranked", "loved", "approved", "qualified"}
+)
+RC_MIN_SUNNY_SR: float = 3.0   # 3* lower bound (excludes beginner 1-2* charts)
+RC_MAX_SUNNY_SR: float = 9.5   # ~Theta- upper bound (excludes >Theta- meme/shitmap outliers)
+# Inverted-U SR target weights spanning 3*..Theta- (peaking at 6-8* ~ Alpha-Gamma!)
+RC_INVERTED_U_SR_BINS: tuple[tuple[str, float, float, float], ...] = (
+    ("sr_3_4", 3.0, 4.0, 0.07),
+    ("sr_4_5", 4.0, 5.0, 0.11),
+    ("sr_5_6", 5.0, 6.0, 0.16),
+    ("sr_6_7", 6.0, 7.0, 0.21),
+    ("sr_7_8", 7.0, 8.0, 0.21),
+    ("sr_8_9", 8.0, 9.0, 0.16),
+    ("sr_9_95", 9.0, 9.5001, 0.08),
+)
 TIER_RANK: dict[str, int] = {t: idx for idx, t in enumerate(SOURCE_TIER_PRIORITY)}
 
 
@@ -56,14 +72,85 @@ def is_eligible_rc_row(
     chart_mode_v4: str,
     is_vibro_spam: bool,
     note_count: int,
+    sunny_sr: float | None = None,
+    dan_tier: str | None = None,
+    enforce_sr_window: bool = True,
 ) -> bool:
     """Shared RC eligibility predicate used identically across critic, train calibration, and val Gate."""
-    return (
+    if not (
         str(source_tier) in ELIGIBLE_RC_TIERS
         and str(chart_mode_v4) in ELIGIBLE_RC_MODES
         and (not bool(is_vibro_spam))
         and int(note_count) >= 100
-    )
+    ):
+        return False
+    if enforce_sr_window:
+        if dan_tier == "tachyon":
+            return False
+        if sunny_sr is not None:
+            sr_f = float(sunny_sr)
+            if (not math.isfinite(sr_f)) or sr_f < RC_MIN_SUNNY_SR or sr_f > RC_MAX_SUNNY_SR:
+                return False
+    return True
+
+
+def compute_rc_inverted_u_weights(
+    rows: Sequence[CorpusChartMetaRow],
+    *,
+    core_multiplier: float = 2.0,
+    max_oversample_cap: float = 3.5,
+) -> np.ndarray:
+    """Compute capped inverted-U (3*..Theta-) x Core-tier sampling probabilities summing to 1.0."""
+    n = len(rows)
+    if n == 0:
+        return np.zeros(0, dtype=np.float64)
+    if n == 1:
+        return np.ones(1, dtype=np.float64)
+
+    bin_members: dict[int, list[int]] = {}
+    qual_w = np.ones(n, dtype=np.float64)
+    for i, r in enumerate(rows):
+        sr = float(r.sunny_sr)
+        b_idx = len(RC_INVERTED_U_SR_BINS) - 1
+        for k, (_, lo, hi, _) in enumerate(RC_INVERTED_U_SR_BINS):
+            if lo <= sr < hi:
+                b_idx = k
+                break
+        if sr < RC_INVERTED_U_SR_BINS[0][1]:
+            b_idx = 0
+        bin_members.setdefault(b_idx, []).append(i)
+        qual_w[i] = float(core_multiplier) if str(r.source_tier) in CORE_RC_TIERS else 1.0
+
+    present = [(k, RC_INVERTED_U_SR_BINS[k][3]) for k in sorted(bin_members)]
+    w_sum = sum(w for _, w in present)
+    raw = np.zeros(n, dtype=np.float64)
+    for k, bw in present:
+        idxs = bin_members[k]
+        q_sub = qual_w[idxs]
+        q_tot = float(np.sum(q_sub))
+        target_p = bw / max(w_sum, 1e-12)
+        if q_tot > 0.0:
+            raw[idxs] = target_p * (q_sub / q_tot)
+        else:
+            raw[idxs] = target_p / float(len(idxs))
+
+    raw /= max(float(np.sum(raw)), 1e-12)
+    cap_p = float(max_oversample_cap) / float(n)
+    if cap_p < 1.0:
+        # Iterative water-filling redistribution so no chart exceeds max_oversample_cap * (1/n)
+        for _ in range(12):
+            over = raw > cap_p
+            if not np.any(over):
+                break
+            excess = float(np.sum(raw[over] - cap_p))
+            raw[over] = cap_p
+            under = ~over
+            u_sum = float(np.sum(raw[under]))
+            if u_sum <= 1e-12 or excess <= 1e-12:
+                break
+            raw[under] += excess * (raw[under] / u_sum)
+        raw /= max(float(np.sum(raw)), 1e-12)
+    return raw
 
 
 def compute_chart_beat_lag_ms(chart: EvalChart, salience: AudioSalience) -> float | None:
@@ -504,6 +591,8 @@ def load_corpus_metadata(
             chart_mode_v4=mode,
             is_vibro_spam=vibro,
             note_count=nc_i,
+            sunny_sr=sr,
+            dan_tier=dan,
         ):
             continue
         pr_info = audio_sc_map.get(cid_s)

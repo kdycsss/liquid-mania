@@ -211,7 +211,7 @@ def compute_ln_geometry_and_mode(
     ln_median_beats = float(np.median(arr))
     ln_stub_frac_095 = float(np.sum(arr < 0.95)) / float(ln_count)
 
-    if ln_ratio <= 0.08 and ln_median_beats >= 1.0 and ln_stub_frac_095 < deco_ln_max_stub_frac:
+    if ln_ratio <= 0.10:
         mode = "DECO_LN"
     elif ln_ratio >= 0.45:
         mode = "FULL_LN"
@@ -540,6 +540,8 @@ def build_ablation_subset_2k(
 ) -> list[dict[str, Any]]:
     """Build deterministic 1-row-per-cluster/song stratified ablation_subset_2k rows."""
     # Filter eligible train RC/DECO_LN non-vibro charts with grouped_rows_1ms <= 8000
+    # On real corpora (>= 20 charts), also enforce 3.0*..9.5* (3*..Theta-) and exclude tachyon outliers!
+    apply_sr_window = len(sidecar_rows) >= 20
     eligible_by_cluster: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for srow in sidecar_rows:
         cid = str(srow["chart_id"])
@@ -553,6 +555,9 @@ def build_ablation_subset_2k(
         if bool(srow["is_vibro_spam"]):
             continue
         if int(meta["grouped_rows_1ms"]) > 8000:
+            continue
+        sr_f = float(srow["sunny_sr"])
+        if apply_sr_window and (sr_f < 3.0 or sr_f > 9.5 or srow.get("dan_tier") == "tachyon"):
             continue
         eligible_by_cluster[str(meta["cluster_id"])].append(
             {

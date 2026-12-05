@@ -1855,6 +1855,39 @@ class TestWave2LatencyAndIsolation:
         assert diag.note_count == n
         assert elapsed < 2.0, f"3-min shared-spectral pipeline took {elapsed:.3f}s >= 2.0s"
 
+    def test_rc_sr_window_and_inverted_u_weights(self) -> None:
+        from liquid_mania.v4.eval._corpus_io import (
+            CorpusChartMetaRow,
+            compute_rc_inverted_u_weights,
+            is_eligible_rc_row,
+        )
+
+        # 3.0*..9.5* & non-tachyon RC gate
+        assert is_eligible_rc_row(source_tier="ranked", chart_mode_v4="DECO_LN", is_vibro_spam=False, note_count=500, sunny_sr=6.5, dan_tier="alpha")
+        assert not is_eligible_rc_row(source_tier="ranked", chart_mode_v4="PURE_RC", is_vibro_spam=False, note_count=500, sunny_sr=2.1, dan_tier="2nd")
+        assert not is_eligible_rc_row(source_tier="graveyard", chart_mode_v4="PURE_RC", is_vibro_spam=False, note_count=500, sunny_sr=11.2, dan_tier="eta")
+        assert not is_eligible_rc_row(source_tier="dan_single", chart_mode_v4="PURE_RC", is_vibro_spam=False, note_count=500, sunny_sr=9.2, dan_tier="tachyon")
+
+        # Inverted-U weights: Core 2x over graveyard within same SR bin + capped <= 3.5x oversample
+        def _mk(cid: str, tier: str, sr: float) -> CorpusChartMetaRow:
+            return CorpusChartMetaRow(
+                chart_id=cid, audio_sha256="a" * 64, cluster_id=cid, split="train", source_tier=tier,
+                note_count=500, duration_sec=120.0, audio_filename="a.mp3", has_nontrivial_hitsounds=False,
+                chart_mode_v4="PURE_RC", is_vibro_spam=False, sunny_sr=sr, dan_tier=None, tags=("tech",),
+            )
+
+        rows = (
+            [_mk(f"lo_{i}", "ranked", 3.5) for i in range(4)]
+            + [_mk(f"mid_c_{i}", "tournament", 7.2) for i in range(4)]
+            + [_mk(f"mid_g_{i}", "graveyard", 7.2) for i in range(4)]
+            + [_mk(f"hi_{i}", "graveyard", 9.2) for i in range(2)]
+        )
+        w = compute_rc_inverted_u_weights(rows, core_multiplier=2.0, max_oversample_cap=3.5)
+        assert float(np.sum(w)) == pytest.approx(1.0, abs=1e-6)
+        assert float(np.max(w)) <= (3.5 / len(rows)) + 1e-6
+        # Core tournament chart in 7-8* gets 2.0x weight of graveyard chart in same bin
+        assert float(w[4] / w[8]) == pytest.approx(2.0, abs=1e-4)
+
     def test_static_ast_isolation_zero_ncps_beat_this_v4_model_and_legacy_eval(self) -> None:
         files = [Path("src/liquid_mania/v4/audio_ssm.py")] + sorted(Path("src/liquid_mania/v4/eval").glob("*.py"))
         assert len(files) >= 9

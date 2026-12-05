@@ -33,6 +33,7 @@ from liquid_mania.v4.dataset.schema import STYLE_TAGS
 from liquid_mania.v4.eval._corpus_io import (
     CorpusChartMetaRow,
     FeatureCache,
+    compute_rc_inverted_u_weights,
     configure_off_c_temp,
     is_chart_sync_healthy,
     load_beat_grids_for_charts,
@@ -2565,7 +2566,7 @@ def train_craft_critic(
             tag_counts[t] += 1
     tag_frequencies = {t: float(tag_counts.get(t, 0)) for t in STYLE_TAGS}
 
-    # Fine length bucketing (up to 16 quantiles) to minimize padding waste & CUDA allocator fragmentation
+    # Fine length bucketing (up to 16 quantiles) + exact inverted-U (3*..Theta-) x Core 2.0x weighting
     use_buckets = bool(cfg.get("length_bucket", True))
     fit_sorted = sorted(fit_entries, key=lambda e: e.n_frames)
     if use_buckets and len(fit_sorted) >= 128:
@@ -2574,8 +2575,23 @@ def train_craft_critic(
         n_buckets = 4
     else:
         n_buckets = 1
-    buckets: list[list[_LoadedEntry]] = [list(b) for b in np.array_split(fit_sorted, n_buckets) if len(b) > 0]
-    bucket_probs = np.array([len(b) for b in buckets], dtype=np.float64)
+    fit_weights = compute_rc_inverted_u_weights(
+        [e.meta for e in fit_sorted], core_multiplier=2.0, max_oversample_cap=3.5
+    )
+    bucket_indices: list[np.ndarray] = [
+        idx for idx in np.array_split(np.arange(len(fit_sorted)), n_buckets) if idx.size > 0
+    ]
+    buckets: list[list[_LoadedEntry]] = [[fit_sorted[int(i)] for i in idxs] for idxs in bucket_indices]
+    bucket_item_probs: list[np.ndarray] = []
+    bucket_w_sums: list[float] = []
+    for idxs in bucket_indices:
+        bw = fit_weights[idxs]
+        s_bw = float(np.sum(bw))
+        bucket_w_sums.append(s_bw)
+        bucket_item_probs.append(
+            (bw / s_bw) if s_bw > 0.0 else np.full(idxs.size, 1.0 / float(idxs.size), dtype=np.float64)
+        )
+    bucket_probs = np.array(bucket_w_sums, dtype=np.float64)
     bucket_probs /= float(np.sum(bucket_probs))
 
     fit_wrong_pool = [
@@ -2648,6 +2664,7 @@ def train_craft_critic(
     def _build_step_batch_cpu() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         b_idx = int(rng.choice(len(buckets), p=bucket_probs))
         bucket = buckets[b_idx]
+        b_probs = bucket_item_probs[b_idx]
         # Balanced family assignment: 35% extra slot to 5-submode composite broken_flow + 15% extra slot to time_shift
         # (for strong +/-20ms OOD drift headroom), borrowed uniformly from the 4 saturated >=0.98 AUC families.
         fam_order = list(CORRUPTION_FAMILIES)
@@ -2661,7 +2678,7 @@ def train_craft_critic(
 
         batch_items: list[tuple[np.ndarray, int, int, list[int]]] = []
         for p_i in range(n_pairs):
-            entry = bucket[int(rng.integers(0, len(bucket)))]
+            entry = bucket[int(rng.choice(len(bucket), p=b_probs))]
             fam = fam_order[p_i % len(fam_order)]
 
             pos_c = entry.chart

@@ -1377,11 +1377,16 @@ def test_sidecar_dan_override_grid_tags_ablation_and_mma_fallbacks(tmp_path: Pat
     med_b, stub_f, mode_d = bs.compute_ln_geometry_and_mode(deco_notes, bs._RedlineGrid([tps[0]]))
     assert med_b == pytest.approx(1.5) and stub_f == 0.0 and mode_d == "DECO_LN"
 
-    # Stubby LNs (< 0.95 beats >= 20%) -> HYBRID instead of DECO_LN
+    # <= 10% LNs (even short decorative holds) -> DECO_LN; 10% < ln_ratio < 45% -> HYBRID
     stub_notes = [LosslessNote(i * 300.0, i * 300.0, i % 4, False, 0, 1, 1, 0, 100) for i in range(95)]
     stub_notes += [LosslessNote(30000.0 + i * 600.0, 30000.0 + i * 600.0 + 150.0, i % 4, True, 0, 1, 1, 0, 100) for i in range(5)]
-    _, stub_f2, mode_h = bs.compute_ln_geometry_and_mode(stub_notes, bs._RedlineGrid([tps[0]]))
-    assert stub_f2 == 1.0 and mode_h == "HYBRID"
+    _, stub_f2, mode_d2 = bs.compute_ln_geometry_and_mode(stub_notes, bs._RedlineGrid([tps[0]]))
+    assert stub_f2 == 1.0 and mode_d2 == "DECO_LN"
+
+    hyb_notes = [LosslessNote(i * 300.0, i * 300.0, i % 4, False, 0, 1, 1, 0, 100) for i in range(85)]
+    hyb_notes += [LosslessNote(30000.0 + i * 600.0, 30000.0 + i * 600.0 + 450.0, i % 4, True, 0, 1, 1, 0, 100) for i in range(15)]
+    _, _, mode_h = bs.compute_ln_geometry_and_mode(hyb_notes, bs._RedlineGrid([tps[0]]))
+    assert mode_h == "HYBRID"
 
     full_ln_notes = [LosslessNote(i * 400.0, i * 400.0 + 300.0, i % 4, True, 0, 1, 1, 0, 100) for i in range(60)]
     assert bs.compute_ln_geometry_and_mode(full_ln_notes, bs._RedlineGrid([tps[0]]))[2] == "FULL_LN"
