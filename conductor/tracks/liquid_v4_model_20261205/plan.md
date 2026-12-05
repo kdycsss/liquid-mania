@@ -42,18 +42,18 @@
 
 ---
 
-## Phase 4: Wave-3 Training Pipeline, Discrete Tri-Modal Alignment, 3-Loss SFT & Unified Bridged Eval
+## Phase 4: Wave-3 Training Pipeline, Discrete Tri-Modal Alignment, 3-Loss SFT & Unified Bridged Eval [checkpoint: 38468bb]
 
-- [ ] Task: Implement `src/liquid_mania/v4/training/{__init__,dataset,losses,trainer_sft}.py` and self-contained run configs `configs/v4/{ablation_phase1,train_v4_rc_ultra}.yaml` via TDD
-  - [ ] Red: Write failing training-pipeline tests in `tests/v4/test_liquid_v4_model.py` covering:
+- [x] Task: Implement `src/liquid_mania/v4/training/{__init__,dataset,losses,trainer_sft}.py` and self-contained run configs `configs/v4/{ablation_phase1,train_v4_rc_ultra}.yaml` via TDD `38468bb`
+  - [x] Red: Write failing training-pipeline tests in `tests/v4/test_liquid_v4_model.py` covering:
     - Corpus eligibility (`rc_only=False` + Wave-3 RC filter including `unsubmitted` at `1.0×`, `note_count >= 100`, `grouped_rows_1ms <= 8,000`, 7-tier `CORE_RC_TIERS`) and non-contradictory dual sampling caps (`cluster_id` `<= 2.5 * max_chart_weight_in_cluster` BEFORE `<= 3.5×` per-chart water-filling via `RC_INVERTED_U_SR_BINS`)
     - Discrete Tri-Modal LAME `0 ms` lag estimator (`.ogg`/`.wav` locked to `0×`; `.mp3` narrow `0×`/`1×`/`2×` windows + contrast floor `>= 3.0`, zero `1/4`-beat aliasing at `240 BPM`), lazy `<cache_dir>/sync_index_v4.parquet` write/reload (zero mutation to Wave-2 `audio_sidecar_v4.parquet`), early `[0, 15) ms` clamp `>= 0.0 ms`, and `raw_grid` SSM/z_layer/phase lookup at `t_note * rate - shift_ms`
     - 6-anchor `SUNNY_RATE_ANCHORS` cacheable varispeed (`dan:*` -> exact anchor `sunny:<bin>`), lock-free write-once NVMe cache keyed by `(sha, rate_pct, frontend_cfg_hash)`, `AudioLoader` reuse, and dual-budget `V4WindowedLengthBucketBatchSampler` + runtime micro-splitting stepping strictly every `eff_batch_size` charts
     - 3-Loss native `.osu` SFT (`1.0*L_time + 1.0*L_note + 0.3*L_hitsound`, clamped masked denominators, zero `log(0)` `NaN`)
     - Self-contained `ModelEMA` persisting `num_updates` across `--resume` and stripping `_orig_mod.`, PyTorch `2.2.x` `GradScaler` fallback, thin Phase-4 Critic Zero-Point Offset Bridge (`delta = -(train_ref_lag_ms - 3.0)`, `ssm_beat_grid=orig_grid, ssm_crop_offset_ms=-delta`, `resolve_target_sunny_sr`), `V4GeneratedChart -> EvalChart` adapter, deterministic 48-song `val` selection, advisory split-jump/4K-quad log scalars, and synthetic end-to-end 2-step train + `--resume` + `--eval-val-metrics` smoke test
-  - [ ] Green: Implement `src/liquid_mania/v4/training/__init__.py`, `dataset.py`, `losses.py`, `trainer_sft.py`, and `configs/v4/{ablation_phase1,train_v4_rc_ultra}.yaml`
-  - [ ] Refactor & verify full `tests/v4/` regression (Wave 1A + 1B + 2 + 3) passes under `.venv`, Group 7 passes under `_venv_cuda`, and AST isolation holds (zero `ncps`, `beat_this`, `torchaudio`, or legacy `protocol`/`data`/`training` imports); commit code + attach Git Note + record commit SHA
-- [ ] Task: Phase Verification & Checkpoint (Refer to workflow.md)
+  - [x] Green: Implement `src/liquid_mania/v4/training/__init__.py`, `dataset.py`, `losses.py`, `trainer_sft.py`, and `configs/v4/{ablation_phase1,train_v4_rc_ultra}.yaml`
+  - [x] Refactor & verify full `tests/v4/` regression (Wave 1A + 1B + 2 + 3) passes under `.venv`, Group 7 passes under `_venv_cuda`, and AST isolation holds (zero `ncps`, `beat_this`, `torchaudio`, or legacy `protocol`/`data`/`training` imports); commit code + attach Git Note + record commit SHA
+- [x] Task: Phase Verification & Checkpoint (111 passed / 2 skipped full CPU `tests/v4/` regression [48 passed / 1 skipped `test_liquid_v4_model.py`, 9/9 new Phase-4 + AST isolation]; 10 passed / 0 skipped RTX 4080 `_venv_cuda` [Group 7 CUDA SLA non-skipped + all 9 Phase-4 tests]; `92.1%` Phase-4 line coverage [`1429/1552`: `__init__` `100.0%`, `dataset` `92.1%`, `losses` `94.4%`, `trainer_sft` `91.7%`]; verified 240 BPM Tri-Modal anti-aliasing, `ModelEMA` resume `num_updates`, Critic Zero-Point Offset Bridge, and zero forbidden imports)
 
 ---
 
