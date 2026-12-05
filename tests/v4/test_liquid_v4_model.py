@@ -3,11 +3,14 @@
 Phase 1 (Test Group 1 + AST isolation): Stage-1 chunked strictly causal
 complex Gammatone ERB + n_fft=8192 semitone chroma + A1/A2/A3 asynchronous
 event trigger frontend (`src/liquid_mania/v4/model/cochlear_async.py`).
+Phase 2 (Test Group 2): Stage-2 portable fp32 parallel ContinuousLiquidScan,
+RMSNorm/SwiGLU layers, and Unconditional 6-layer 3-timescale Bi-Liquid Encoder.
 """
 
 from __future__ import annotations
 
 import ast
+import inspect
 import math
 from pathlib import Path
 import time
@@ -15,6 +18,8 @@ import tracemalloc
 
 import numpy as np
 import pytest
+import torch
+import torch.nn.functional as F
 
 SR = 48000
 
@@ -554,6 +559,682 @@ def test_static_ast_isolation_v4_model_zero_forbidden_imports() -> None:
                 for sub in forbidden_substrings:
                     assert sub not in mod, f"{fpath} imports from forbidden {mod}"
                 for alias in node.names:
-                    assert alias.name not in ("ncps", "beat_this", "torchaudio", "grpo_v3"), (
-                        f"{fpath} imports forbidden {alias.name} from {mod}"
-                    )
+                    assert alias.name not in (
+                        "ncps",
+                        "beat_this",
+                        "torchaudio",
+                        "grpo_v3",
+                        "flex_attention",
+                    ), f"{fpath} imports forbidden {alias.name} from {mod}"
+            elif isinstance(node, ast.Attribute):
+                assert node.attr != "flex_attention", f"{fpath} references forbidden flex_attention"
+
+
+# ===========================================================================
+# Test Group 2: Stage-2 Portable fp32 Parallel ContinuousLiquidScan & Encoder
+# ===========================================================================
+
+
+def _naive_linear_scan_ref(
+    a: torch.Tensor,
+    u: torch.Tensor,
+    h_init: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Reference O(L) sequential PyTorch autograd recurrence: h_k = a_k * h_{k-1} + u_k."""
+    bsz, seq_len, dim = a.shape
+    if seq_len == 0:
+        return u.clone()
+    h_prev = torch.zeros((bsz, dim), dtype=a.dtype, device=a.device) if h_init is None else h_init
+    outs: list[torch.Tensor] = []
+    for k in range(seq_len):
+        h_prev = a[:, k] * h_prev + u[:, k]
+        outs.append(h_prev)
+    return torch.stack(outs, dim=1)
+
+
+def _naive_continuous_liquid_scan_ref(
+    scan: torch.nn.Module,
+    x: torch.Tensor,
+    dt_sec: torch.Tensor,
+    dt_beat: torch.Tensor,
+    lengths: torch.Tensor | None = None,
+    *,
+    reverse: bool = False,
+    extra_rate: torch.Tensor | None = None,
+    h_init: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Naive O(L) sequential reference matching SPEC-liquid-v4-model.md §3.2 & §3.4."""
+    bsz, seq_len, _ = x.shape
+    work_dtype = torch.float64 if x.dtype == torch.float64 else torch.float32
+    proj = scan.in_proj(x).to(work_dtype)
+    h_raw, tau_phys_raw, tau_beat_raw = proj.chunk(3, dim=-1)
+    h_tilde = F.silu(h_raw + scan.h_bias.to(work_dtype))
+    log_tau_phys = torch.clamp(
+        scan.log_tau0_phys.to(work_dtype) + tau_phys_raw,
+        min=math.log(1e-3),
+        max=math.log(1e2),
+    )
+    log_tau_beat = torch.clamp(
+        scan.log_tau0_beat.to(work_dtype) + tau_beat_raw,
+        min=math.log(1e-2),
+        max=math.log(512.0),
+    )
+    tau_phys = torch.exp(log_tau_phys)
+    tau_beat = torch.exp(log_tau_beat)
+
+    dt_s = dt_sec.to(work_dtype).clamp_min(0.0)
+    dt_b = dt_beat.to(work_dtype).clamp_min(0.0)
+    if dt_s.ndim == 2:
+        dt_s = dt_s.unsqueeze(-1)
+    if dt_b.ndim == 2:
+        dt_b = dt_b.unsqueeze(-1)
+    r = dt_s / tau_phys + dt_b / tau_beat
+    if extra_rate is not None:
+        d_z = extra_rate.shape[-1]
+        r = torch.cat([r[..., :d_z] + extra_rate.to(work_dtype), r[..., d_z:]], dim=-1)
+
+    a = torch.exp(-r)
+    u = (-torch.expm1(-r)) * h_tilde
+
+    pos = torch.arange(seq_len, device=x.device).unsqueeze(0)
+    if h_init is None:
+        if lengths is None:
+            first_mask = pos == (seq_len - 1 if reverse else 0)
+        elif reverse:
+            last_idx = (lengths - 1).clamp_min(0).unsqueeze(1)
+            first_mask = (pos == last_idx) & (lengths.unsqueeze(1) > 0)
+        else:
+            first_mask = (pos == 0) & (lengths.unsqueeze(1) > 0)
+        first_3d = first_mask.unsqueeze(-1)
+        a = torch.where(first_3d, torch.zeros_like(a), a)
+        u = torch.where(first_3d, h_tilde, u)
+
+    if lengths is not None:
+        valid_3d = (pos < lengths.unsqueeze(1)).unsqueeze(-1)
+        a = torch.where(valid_3d, a, torch.ones_like(a))
+        u = torch.where(valid_3d, u, torch.zeros_like(u))
+
+    if reverse:
+        a = torch.flip(a, dims=[1])
+        u = torch.flip(u, dims=[1])
+        h = _naive_linear_scan_ref(a, u, h_init=h_init)
+        return torch.flip(h, dims=[1])
+    return _naive_linear_scan_ref(a, u, h_init=h_init)
+
+
+class TestGroup2LiquidScanAndEncoder:
+    def test_rmsnorm_fp32_variance_fp16_fallback_parity_and_overflow_safety(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from liquid_mania.v4.model import layers
+        from liquid_mania.v4.model.layers import RMSNorm, rms_norm_fallback
+
+        torch.manual_seed(11)
+        norm = RMSNorm(dim=64, eps=1e-6)
+        with torch.no_grad():
+            norm.weight.uniform_(0.5, 1.5)
+
+        # 1) fp16 large-magnitude input (400.0^2 = 160,000 > fp16 max 65504) must NOT overflow!
+        x_large_f16 = (torch.randn(2, 16, 64) * 150.0 + 350.0).to(torch.float16)
+        y_f16 = norm(x_large_f16)
+        assert y_f16.dtype == torch.float16
+        assert torch.isfinite(y_f16).all(), "RMSNorm overflowed under fp16!"
+
+        ref_f32 = rms_norm_fallback(x_large_f16.float(), norm.weight.float(), norm.eps).to(torch.float16)
+        assert torch.allclose(y_f16, ref_f32, atol=1e-2, rtol=1e-2)
+
+        # 2) Fallback path parity vs F.rms_norm fast path on fp32 and bf16 (forward & backward)
+        for dtype, atol, rtol in ((torch.float32, 1e-6, 1e-5), (torch.bfloat16, 2e-2, 2e-2)):
+            x1 = torch.randn(2, 12, 64, dtype=dtype, requires_grad=True)
+            x2 = x1.detach().clone().requires_grad_(True)
+            norm_fb = RMSNorm(dim=64, eps=1e-6, force_fallback=True)
+            norm_fb.load_state_dict(norm.state_dict())
+
+            y_fast = norm(x1)
+            y_fb = norm_fb(x2)
+            assert y_fast.dtype == dtype
+            assert y_fb.dtype == dtype
+            assert torch.allclose(y_fast.float(), y_fb.float(), atol=atol, rtol=rtol)
+
+            grad_out = torch.randn_like(y_fast)
+            y_fast.backward(grad_out)
+            y_fb.backward(grad_out)
+            assert x1.grad is not None and x2.grad is not None
+            assert torch.allclose(x1.grad.float(), x2.grad.float(), atol=atol, rtol=rtol)
+            assert norm.weight.grad is not None and norm_fb.weight.grad is not None
+            assert torch.allclose(norm.weight.grad.float(), norm_fb.weight.grad.float(), atol=atol, rtol=rtol)
+            norm.zero_grad(set_to_none=True)
+
+        # 3) Monkeypatching _HAS_F_RMS_NORM=False exercises the PyTorch 2.2/2.3 fallback seamlessly
+        monkeypatch.setattr(layers, "_HAS_F_RMS_NORM", False)
+        x_f32 = torch.randn(2, 8, 64, dtype=torch.float32)
+        y_patched = norm(x_f32)
+        y_direct = rms_norm_fallback(x_f32, norm.weight, norm.eps)
+        assert torch.allclose(y_patched, y_direct, atol=1e-7)
+
+    def test_swiglu_384_1024_bias_false_exact_math_and_param_count(self) -> None:
+        from liquid_mania.v4.model.layers import SwiGLU
+
+        torch.manual_seed(17)
+        ffn = SwiGLU(d_model=384, d_ff=1024, bias=False)
+        assert sum(p.numel() for p in ffn.parameters()) == 3 * 384 * 1024
+        for lin in (ffn.w_gate, ffn.w_up, ffn.w_down):
+            assert lin.bias is None
+
+        x = torch.randn(2, 9, 384, requires_grad=True)
+        y = ffn(x)
+        expected = ffn.w_down(F.silu(ffn.w_gate(x)) * ffn.w_up(x))
+        assert y.shape == (2, 9, 384)
+        assert torch.allclose(y, expected, atol=1e-6)
+        y.sum().backward()
+        assert x.grad is not None and torch.isfinite(x.grad).all()
+
+    def test_parallel_linear_scan_fwd_bwd_parity_and_gradcheck(self) -> None:
+        from liquid_mania.v4.model.liquid_scan import parallel_linear_scan
+
+        torch.manual_seed(23)
+        for seq_len in (1, 2, 3, 7, 8, 15, 16, 17, 63, 129):
+            a1 = torch.rand(2, seq_len, 16, dtype=torch.float32) * 0.95
+            u1 = torch.randn(2, seq_len, 16, dtype=torch.float32)
+            h0_1 = torch.randn(2, 16, dtype=torch.float32)
+
+            for use_init in (False, True):
+                a_p = a1.clone().requires_grad_(True)
+                u_p = u1.clone().requires_grad_(True)
+                h0_p = h0_1.clone().requires_grad_(True) if use_init else None
+
+                a_r = a1.clone().requires_grad_(True)
+                u_r = u1.clone().requires_grad_(True)
+                h0_r = h0_1.clone().requires_grad_(True) if use_init else None
+
+                y_par = parallel_linear_scan(a_p, u_p, h_init=h0_p)
+                y_ref = _naive_linear_scan_ref(a_r, u_r, h_init=h0_r)
+                assert torch.allclose(y_par, y_ref, atol=1e-5), (
+                    f"L={seq_len}, init={use_init}: fwd max diff={(y_par - y_ref).abs().max().item():.3e}"
+                )
+
+                grad_out = torch.randn_like(y_par)
+                y_par.backward(grad_out)
+                y_ref.backward(grad_out)
+                assert a_p.grad is not None and a_r.grad is not None
+                assert u_p.grad is not None and u_r.grad is not None
+                assert torch.allclose(a_p.grad, a_r.grad, atol=1e-5), (
+                    f"L={seq_len}, init={use_init}: grad_a max diff={(a_p.grad - a_r.grad).abs().max().item():.3e}"
+                )
+                assert torch.allclose(u_p.grad, u_r.grad, atol=1e-5), (
+                    f"L={seq_len}, init={use_init}: grad_u max diff={(u_p.grad - u_r.grad).abs().max().item():.3e}"
+                )
+                if use_init:
+                    assert h0_p is not None and h0_r is not None
+                    assert h0_p.grad is not None and h0_r.grad is not None
+                    assert torch.allclose(h0_p.grad, h0_r.grad, atol=1e-5)
+
+        # Finite-difference torch.autograd.gradcheck in float64 (both with and without h_init)
+        a_f64 = (torch.rand(2, 9, 4, dtype=torch.float64) * 0.9 + 0.05).requires_grad_(True)
+        u_f64 = torch.randn(2, 9, 4, dtype=torch.float64, requires_grad=True)
+        h0_f64 = torch.randn(2, 4, dtype=torch.float64, requires_grad=True)
+        assert torch.autograd.gradcheck(parallel_linear_scan, (a_f64, u_f64), eps=1e-6, atol=1e-5)
+        assert torch.autograd.gradcheck(
+            parallel_linear_scan, (a_f64, u_f64, h0_f64), eps=1e-6, atol=1e-5
+        )
+
+    def test_continuous_liquid_scan_parallel_vs_sequential_and_extra_rate_contract(self) -> None:
+        from liquid_mania.v4.model.liquid_scan import ContinuousLiquidScan
+
+        torch.manual_seed(31)
+        for reverse in (False, True):
+            scan_p = ContinuousLiquidScan(
+                d_in=32,
+                d_state=24,
+                tau_phys_range=(0.01, 1.5),
+                tau_beat_range=(0.05, 8.0),
+                d_z=8,
+                tau_beat_z_range=(8.0, 64.0),
+            )
+            scan_r = ContinuousLiquidScan(
+                d_in=32,
+                d_state=24,
+                tau_phys_range=(0.01, 1.5),
+                tau_beat_range=(0.05, 8.0),
+                d_z=8,
+                tau_beat_z_range=(8.0, 64.0),
+            )
+            scan_r.load_state_dict(scan_p.state_dict())
+
+            bsz, seq_len = 2, 37
+            lengths = torch.tensor([37, 25], dtype=torch.long)
+            x_base = torch.randn(bsz, seq_len, 32)
+            dt_sec_base = torch.rand(bsz, seq_len) * 0.06 + 0.002
+            dt_beat_base = torch.rand(bsz, seq_len) * 0.25 + 0.005
+            extra_base = F.softplus(torch.randn(bsz, seq_len, 8)) * 0.5
+
+            x_p = x_base.clone().requires_grad_(True)
+            dt_s_p = dt_sec_base.clone().requires_grad_(True)
+            dt_b_p = dt_beat_base.clone().requires_grad_(True)
+            ex_p = extra_base.clone().requires_grad_(True)
+
+            x_r = x_base.clone().requires_grad_(True)
+            dt_s_r = dt_sec_base.clone().requires_grad_(True)
+            dt_b_r = dt_beat_base.clone().requires_grad_(True)
+            ex_r = extra_base.clone().requires_grad_(True)
+
+            y_par = scan_p(x_p, dt_s_p, dt_b_p, lengths=lengths, reverse=reverse, extra_rate=ex_p)
+            y_ref = _naive_continuous_liquid_scan_ref(
+                scan_r, x_r, dt_s_r, dt_b_r, lengths=lengths, reverse=reverse, extra_rate=ex_r
+            )
+            assert y_par.dtype == torch.float32
+            assert torch.allclose(y_par, y_ref, atol=1e-5), (
+                f"reverse={reverse}: fwd max diff={(y_par - y_ref).abs().max().item():.3e}"
+            )
+
+            grad_out = torch.randn_like(y_par)
+            y_par.backward(grad_out)
+            y_ref.backward(grad_out)
+
+            assert x_p.grad is not None and x_r.grad is not None
+            assert dt_s_p.grad is not None and dt_s_r.grad is not None
+            assert dt_b_p.grad is not None and dt_b_r.grad is not None
+            assert ex_p.grad is not None and ex_r.grad is not None
+            assert torch.allclose(x_p.grad, x_r.grad, atol=1e-5)
+            assert torch.allclose(dt_s_p.grad, dt_s_r.grad, atol=1e-5)
+            assert torch.allclose(dt_b_p.grad, dt_b_r.grad, atol=1e-5)
+            assert torch.allclose(ex_p.grad, ex_r.grad, atol=1e-5)
+            for (n1, p1), (n2, p2) in zip(scan_p.named_parameters(), scan_r.named_parameters()):
+                assert n1 == n2 and p1.grad is not None and p2.grad is not None
+                assert torch.allclose(p1.grad, p2.grad, atol=1e-5), (
+                    f"reverse={reverse} param {n1}: max diff={(p1.grad - p2.grad).abs().max().item():.3e}"
+                )
+
+            # Verify extra_rate only alters [:d_z] subspace while [d_z:] is bit-identical to extra_rate=None
+            with torch.no_grad():
+                y_no_ex = scan_p(x_base, dt_sec_base, dt_beat_base, lengths=lengths, reverse=reverse)
+                y_with_ex = scan_p(
+                    x_base, dt_sec_base, dt_beat_base, lengths=lengths, reverse=reverse, extra_rate=extra_base
+                )
+                assert torch.equal(y_with_ex[:, :, 8:], y_no_ex[:, :, 8:])
+                assert float((y_with_ex[:, :, :8] - y_no_ex[:, :, :8]).abs().max().item()) > 1e-3
+
+            # Verify Decoder Layer-3 tau_beat_z_range initialization on [:d_z]
+            tau_b_init = torch.exp(scan_p.log_tau0_beat.detach())
+            assert float(tau_b_init[:8].min()) == pytest.approx(8.0, rel=1e-5)
+            assert float(tau_b_init[:8].max()) == pytest.approx(64.0, rel=1e-5)
+
+    def test_continuous_liquid_scan_single_step_parity_vs_parallel(self) -> None:
+        from liquid_mania.v4.model.liquid_scan import ContinuousLiquidScan
+
+        torch.manual_seed(41)
+        scan = ContinuousLiquidScan(
+            d_in=48,
+            d_state=32,
+            tau_phys_range=(0.01, 20.0),
+            tau_beat_range=(0.05, 32.0),
+            d_z=8,
+            tau_beat_z_range=(8.0, 64.0),
+        )
+        bsz, seq_len = 2, 45
+        x = torch.randn(bsz, seq_len, 48)
+        dt_sec = torch.rand(bsz, seq_len) * 0.08 + 0.001
+        dt_beat = torch.rand(bsz, seq_len) * 0.5 + 0.002
+        extra = torch.zeros(bsz, seq_len, 8)
+        extra[:, 10, :] = 1.75
+        extra[:, 27, :] = 3.20
+
+        with torch.no_grad():
+            h_par = scan(x, dt_sec, dt_beat, extra_rate=extra)
+
+            state: torch.Tensor | None = None
+            step_outs: list[torch.Tensor] = []
+            for k in range(seq_len):
+                h_t, state = scan.step(
+                    x[:, k],
+                    dt_sec[:, k],
+                    dt_beat[:, k],
+                    state,
+                    is_first_step=(k == 0),
+                    extra_rate_t=extra[:, k],
+                )
+                assert h_t.dtype == torch.float32
+                assert state.dtype == torch.float32
+                step_outs.append(h_t)
+            h_step = torch.stack(step_outs, dim=1)
+            assert torch.allclose(h_step, h_par, atol=1e-5), (
+                f"step vs parallel max diff={(h_step - h_par).abs().max().item():.3e}"
+            )
+
+            # Under bf16 AMP, step() must still keep state strictly fp32!
+            with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16):
+                h0, st0 = scan.step(x[:, 0], dt_sec[:, 0], dt_beat[:, 0], None, is_first_step=True)
+                h1, st1 = scan.step(x[:, 1], dt_sec[:, 1], dt_beat[:, 1], st0, is_first_step=False)
+                assert h0.dtype == torch.float32 and st0.dtype == torch.float32
+                assert h1.dtype == torch.float32 and st1.dtype == torch.float32
+
+    def test_exp_clamp_overflow_free_backward(self) -> None:
+        from liquid_mania.v4.model.liquid_scan import ContinuousLiquidScan
+
+        torch.manual_seed(53)
+        scan = ContinuousLiquidScan(
+            d_in=32,
+            d_state=16,
+            tau_phys_range=(2e-3, 30.0),
+            tau_beat_range=(0.01, 256.0),
+        )
+        # Extreme inputs that would overflow exp(x) > fp32 max (~88.7) if clamped outside exp!
+        x = (torch.randn(2, 16, 32) * 500.0).requires_grad_(True)
+        dt_sec = (torch.rand(2, 16) * 50.0 + 1e-4).requires_grad_(True)
+        dt_beat = (torch.rand(2, 16) * 100.0 + 1e-4).requires_grad_(True)
+
+        y = scan(x, dt_sec, dt_beat)
+        assert torch.isfinite(y).all(), "Forward produced non-finite values on extreme inputs!"
+        y.pow(2).mean().backward()
+
+        assert x.grad is not None and torch.isfinite(x.grad).all()
+        assert dt_sec.grad is not None and torch.isfinite(dt_sec.grad).all()
+        assert dt_beat.grad is not None and torch.isfinite(dt_beat.grad).all()
+        for name, param in scan.named_parameters():
+            assert param.grad is not None and torch.isfinite(param.grad).all(), (
+                f"Non-finite gradient in {name} under extreme exp(clamp) saturation!"
+            )
+
+    def test_separate_dt_sec_and_dt_beat_gradient_flow_slow_tier_bf16_amp(self) -> None:
+        from liquid_mania.v4.model.liquid_scan import ContinuousLiquidScan
+
+        torch.manual_seed(61)
+        # Slow tier: tau_phys in [2.0, 30.0] s, tau_beat in [8.0, 256.0] beats
+        scan = ContinuousLiquidScan(
+            d_in=32,
+            d_state=32,
+            tau_phys_range=(2.0, 30.0),
+            tau_beat_range=(8.0, 256.0),
+        )
+        bsz, seq_len = 2, 48
+        x = torch.randn(bsz, seq_len, 32)
+        dt_sec = torch.full((bsz, seq_len), 0.010, dtype=torch.float32, requires_grad=True)
+        dt_beat = torch.full((bsz, seq_len), 0.025, dtype=torch.float32, requires_grad=True)
+
+        # Sensitivity to dt_sec alone and dt_beat alone
+        with torch.no_grad():
+            y_base = scan(x, dt_sec, dt_beat)
+            y_dt_s = scan(x, dt_sec * 5.0, dt_beat)
+            y_dt_b = scan(x, dt_sec, dt_beat * 5.0)
+            assert float((y_dt_s - y_base).abs().max().item()) > 1e-4
+            assert float((y_dt_b - y_base).abs().max().item()) > 1e-4
+
+        # Under bf16 AMP, Slow tier (tau=30s, tau_beat=256) must retain strictly non-zero finite grads!
+        with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16):
+            y_amp = scan(x, dt_sec, dt_beat)
+            assert y_amp.dtype == torch.float32
+            loss = y_amp.pow(2).mean()
+        loss.backward()
+
+        assert dt_sec.grad is not None and torch.isfinite(dt_sec.grad).all()
+        assert dt_beat.grad is not None and torch.isfinite(dt_beat.grad).all()
+        assert float(dt_sec.grad.abs().max().item()) > 1e-7, "Slow-tier dt_sec grad underflowed!"
+        assert float(dt_beat.grad.abs().max().item()) > 1e-7, "Slow-tier dt_beat grad underflowed!"
+        assert scan.log_tau0_phys.grad is not None
+        assert scan.log_tau0_beat.grad is not None
+        assert torch.isfinite(scan.log_tau0_phys.grad).all()
+        assert torch.isfinite(scan.log_tau0_beat.grad).all()
+        # Check specifically the slowest channels (tau_phys ~ 30 s, tau_beat ~ 256 beats)!
+        assert float(scan.log_tau0_phys.grad[-1].abs().item()) > 0.0
+        assert float(scan.log_tau0_beat.grad[-1].abs().item()) > 0.0
+
+    def test_padded_batch_vs_single_item_equivalence_scan_and_encoder(self) -> None:
+        from liquid_mania.v4.model.liquid_encoder import LiquidEncoder
+
+        torch.manual_seed(71)
+        enc = LiquidEncoder(acoustic_dim=32, d_model=64, n_layers=3, d_ff=128)
+        enc.eval()
+
+        item_lens = [13, 31, 20]
+        max_len = 36
+        bsz = len(item_lens)
+
+        # Deliberately fill padded slots with adversarial finite garbage & 0.0 timestamps!
+        u_pad = torch.randn(bsz, max_len, 32) * 5.0
+        t_pad = torch.zeros(bsz, max_len, dtype=torch.float64)
+        b_pad = torch.zeros(bsz, max_len, dtype=torch.float32)
+
+        singles: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
+        for idx, length in enumerate(item_lens):
+            u_i = torch.randn(1, length, 32)
+            dt_ms = torch.rand(length, dtype=torch.float64) * 40.0 + 2.0
+            dt_ms[0] = 0.0
+            t_i = torch.cumsum(dt_ms, dim=0).unsqueeze(0)
+            b_i = (t_i / 500.0).to(torch.float32)  # 120 BPM
+            singles.append((u_i, t_i, b_i))
+            u_pad[idx, :length] = u_i[0]
+            t_pad[idx, :length] = t_i[0]
+            b_pad[idx, :length] = b_i[0]
+
+        lengths = torch.tensor(item_lens, dtype=torch.long)
+
+        # Forward + backward equivalence between padded batch and individual items
+        u_pad_req = u_pad.clone().requires_grad_(True)
+        e_batch = enc(u_pad_req, t_pad, b_pad, lengths)
+        assert e_batch.shape == (bsz, max_len, 64)
+
+        grad_weights = torch.randn_like(e_batch)
+        mask_2d = torch.arange(max_len).unsqueeze(0) < lengths.unsqueeze(1)
+        # Padded encoder outputs must be exact zeros
+        assert float(e_batch[~mask_2d].abs().max().item()) == 0.0
+        (e_batch * grad_weights).sum().backward()
+        assert u_pad_req.grad is not None
+        # Zero gradient leakage into padded inputs!
+        assert float(u_pad_req.grad[~mask_2d].abs().max().item()) == 0.0
+
+        max_fwd_diff = 0.0
+        max_bwd_diff = 0.0
+        for idx, (u_i, t_i, b_i) in enumerate(singles):
+            length = item_lens[idx]
+            u_i_req = u_i.clone().requires_grad_(True)
+            len_i = torch.tensor([length], dtype=torch.long)
+            e_single = enc(u_i_req, t_i, b_i, len_i)
+            diff = float((e_batch[idx, :length] - e_single[0]).abs().max().item())
+            max_fwd_diff = max(max_fwd_diff, diff)
+            assert diff < 1e-4, f"Item {idx} padded vs single fwd diff={diff:.3e} >= 1e-4"
+
+            (e_single * grad_weights[idx : idx + 1, :length]).sum().backward()
+            assert u_i_req.grad is not None
+            g_diff = float((u_pad_req.grad[idx, :length] - u_i_req.grad[0]).abs().max().item())
+            max_bwd_diff = max(max_bwd_diff, g_diff)
+            assert g_diff < 1e-4, f"Item {idx} padded vs single bwd diff={g_diff:.3e} >= 1e-4"
+
+    def test_beat_phase_features_float64_times_ms_and_dynamic_encode(self) -> None:
+        from liquid_mania.v4.model.liquid_encoder import (
+            LiquidEncoder,
+            compute_beat_phase_features,
+            compute_time_and_beat_deltas,
+        )
+
+        # 1) Exact 8-dim beat_phase_sin_cos formula and large-beat periodicity
+        beats = torch.tensor([[0.0, 0.25, 0.5, 1.0, 2.0, 4.0, 2000.25]], dtype=torch.float32)
+        feat = compute_beat_phase_features(beats)
+        assert feat.shape == (1, 7, 8)
+        assert torch.allclose(feat[0, 0], feat[0, 5], atol=1e-6)  # b=0.0 vs b=4.0
+        assert torch.allclose(feat[0, 1], feat[0, 6], atol=1e-5)  # b=0.25 vs b=2000.25
+        # Check exact values at b = 0.25:
+        # P=0.25 -> 2*pi*1 -> (0, 1); P=0.5 -> pi -> (0, -1); P=1.0 -> pi/2 -> (1, 0); P=4.0 -> pi/8
+        expected_q = torch.tensor(
+            [
+                0.0,
+                1.0,
+                0.0,
+                -1.0,
+                1.0,
+                0.0,
+                math.sin(2.0 * math.pi * 0.25 / 4.0),
+                math.cos(2.0 * math.pi * 0.25 / 4.0),
+            ],
+            dtype=torch.float32,
+        )
+        assert torch.allclose(feat[0, 1], expected_q, atol=1e-6)
+
+        # 2) float64 times_ms subtraction preserves sub-ULP-fp32 deltas at t ≈ 400,000 ms!
+        t_f64 = torch.tensor([[400_000.00, 400_000.01, 400_000.02]], dtype=torch.float64)
+        b_f32 = torch.tensor([[800.0, 800.00002, 800.00004]], dtype=torch.float32)
+        _, _, dt_fwd, _, dt_rev, _, _ = compute_time_and_beat_deltas(t_f64, b_f32, lengths=None)
+        assert dt_fwd.dtype == torch.float32
+        assert float(dt_fwd[0, 1]) == pytest.approx(1e-5, rel=1e-4)
+        assert float(dt_rev[0, 0]) == pytest.approx(1e-5, rel=1e-4)
+
+        # 3) Dynamic beat_phase inside LiquidEncoder.forward reacts to BeatGrid phase shift
+        torch.manual_seed(79)
+        enc = LiquidEncoder(acoustic_dim=32, d_model=64, n_layers=2, d_ff=128)
+        enc.eval()
+        u = torch.randn(1, 16, 32)
+        t = torch.arange(16, dtype=torch.float64).unsqueeze(0) * 20.0
+        b1 = (t / 500.0).float()
+        b2 = b1 + 0.125  # phase shift only (same Δb, different beat phase!)
+        with torch.no_grad():
+            e1 = enc(u, t, b1, torch.tensor([16]))
+            e2 = enc(u, t, b2, torch.tensor([16]))
+        assert float((e1 - e2).abs().max().item()) > 1e-3
+
+    def test_unconditional_encoder_budget_timescales_and_grad_checkpoint_non_reentrant(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from liquid_mania.v4.model.liquid_encoder import LiquidEncoder
+
+        # 1) Strictly unconditional API signature (zero style/difficulty/mode/prefix args!)
+        forbidden_arg_tokens = ("style", "diff", "mode", "prefix", "cond", "polarity")
+        for fn in (LiquidEncoder.__init__, LiquidEncoder.forward):
+            params = list(inspect.signature(fn).parameters.keys())
+            for pname in params:
+                parts = pname.lower().split("_")
+                for tok in forbidden_arg_tokens:
+                    assert tok not in parts, f"Encoder exposes conditional arg {pname!r}!"
+
+        # 2) Full 6-layer D0 Encoder parameter budget (~10.7M, within [9.5M, 11.8M]) & tier init
+        enc_full = LiquidEncoder(acoustic_dim=216, d_model=384, n_layers=6, d_ff=1024)
+        n_params = sum(p.numel() for p in enc_full.parameters())
+        assert 9_500_000 <= n_params <= 11_800_000, f"Encoder param count {n_params:,} out of 9.5M-11.8M!"
+
+        expected_tiers = [
+            ((2e-3, 50e-3), (0.01, 0.25)),
+            ((2e-3, 50e-3), (0.01, 0.25)),
+            ((0.1, 1.5), (0.5, 4.0)),
+            ((0.1, 1.5), (0.5, 4.0)),
+            ((2.0, 30.0), (8.0, 256.0)),
+            ((2.0, 30.0), (8.0, 256.0)),
+        ]
+        for layer_idx, ((p_lo, p_hi), (b_lo, b_hi)) in enumerate(expected_tiers):
+            blk = enc_full.layers[layer_idx]
+            for scan in (blk.fwd_scan, blk.rev_scan):
+                tp = torch.exp(scan.log_tau0_phys.detach())
+                tb = torch.exp(scan.log_tau0_beat.detach())
+                assert float(tp.min()) == pytest.approx(p_lo, rel=1e-5)
+                assert float(tp.max()) == pytest.approx(p_hi, rel=1e-5)
+                assert float(tb.min()) == pytest.approx(b_lo, rel=1e-5)
+                assert float(tb.max()) == pytest.approx(b_hi, rel=1e-5)
+
+        # Verify D1 acoustic_dim=344 constructs cleanly too
+        enc_d1 = LiquidEncoder(acoustic_dim=344, d_model=384, n_layers=6, d_ff=1024)
+        assert enc_d1.in_proj.in_features == 352
+
+        # 3) grad_checkpoint=True uses torch.utils.checkpoint.checkpoint(..., use_reentrant=False)
+        #    and produces identical forward outputs & parameter gradients!
+        torch.manual_seed(89)
+        enc_no_ckpt = LiquidEncoder(acoustic_dim=32, d_model=64, n_layers=3, d_ff=128, grad_checkpoint=False)
+        enc_ckpt = LiquidEncoder(acoustic_dim=32, d_model=64, n_layers=3, d_ff=128, grad_checkpoint=True)
+        enc_ckpt.load_state_dict(enc_no_ckpt.state_dict())
+        enc_no_ckpt.train()
+        enc_ckpt.train()
+
+        ckpt_calls: list[bool] = []
+        orig_checkpoint = torch.utils.checkpoint.checkpoint
+
+        def _spy_checkpoint(function, *args, **kwargs):
+            ckpt_calls.append(kwargs.get("use_reentrant", True))
+            return orig_checkpoint(function, *args, **kwargs)
+
+        monkeypatch.setattr(torch.utils.checkpoint, "checkpoint", _spy_checkpoint)
+
+        u = torch.randn(2, 24, 32)
+        t = torch.arange(24, dtype=torch.float64).unsqueeze(0).expand(2, -1) * 15.0
+        b = (t / 500.0).float()
+        lengths = torch.tensor([24, 18], dtype=torch.long)
+
+        y1 = enc_no_ckpt(u, t, b, lengths)
+        y2 = enc_ckpt(u, t, b, lengths)
+        assert len(ckpt_calls) == 3, f"Expected 3 checkpointed layers, got {len(ckpt_calls)}"
+        assert all(flag is False for flag in ckpt_calls), f"use_reentrant must be False: {ckpt_calls}"
+        assert torch.allclose(y1, y2, atol=1e-6)
+
+        grad_out = torch.randn_like(y1)
+        y1.backward(grad_out)
+        y2.backward(grad_out)
+        for (n1, p1), (n2, p2) in zip(enc_no_ckpt.named_parameters(), enc_ckpt.named_parameters()):
+            assert n1 == n2 and p1.grad is not None and p2.grad is not None
+            assert torch.allclose(p1.grad, p2.grad, atol=1e-5), (
+                f"grad_checkpoint mismatch on {n1}: max diff={(p1.grad - p2.grad).abs().max().item():.3e}"
+            )
+
+    def test_edge_cases_empty_single_len_validation_and_manual_fp16(self) -> None:
+        from liquid_mania.v4.model.layers import RMSNorm, SwiGLU
+        from liquid_mania.v4.model.liquid_encoder import (
+            LiquidEncoder,
+            LiquidEncoderBlock,
+            compute_time_and_beat_deltas,
+        )
+        from liquid_mania.v4.model.liquid_scan import ContinuousLiquidScan, parallel_linear_scan
+
+        # L=0 and L=1 edge cases for scan, deltas, and encoder
+        a0 = torch.empty(2, 0, 8, requires_grad=True)
+        u0 = torch.empty(2, 0, 8, requires_grad=True)
+        h0 = torch.zeros(2, 8, requires_grad=True)
+        y0 = parallel_linear_scan(a0, u0, h0)
+        assert y0.shape == (2, 0, 8)
+        y0.sum().backward()
+        assert a0.grad is not None and u0.grad is not None and h0.grad is not None
+
+        enc = LiquidEncoder(acoustic_dim=16, d_model=32, n_layers=2, d_ff=64).eval()
+        with torch.no_grad():
+            e_empty = enc(
+                torch.empty(2, 0, 16),
+                torch.empty(2, 0, dtype=torch.float64),
+                torch.empty(2, 0),
+                torch.tensor([0, 0]),
+            )
+            assert e_empty.shape == (2, 0, 32)
+
+            e_one = enc(
+                torch.randn(2, 1, 16),
+                torch.zeros(2, 1, dtype=torch.float64),
+                torch.zeros(2, 1),
+                torch.tensor([1, 0]),
+            )
+            assert e_one.shape == (2, 1, 32)
+            assert torch.isfinite(e_one).all()
+            assert float(e_one[1].abs().max().item()) == 0.0
+
+            # Manual fp16 (no autocast) must keep internal scan fp32 and produce finite fp16 output
+            enc_f16 = LiquidEncoder(acoustic_dim=16, d_model=32, n_layers=2, d_ff=64).half().eval()
+            u16 = torch.randn(1, 12, 16, dtype=torch.float16)
+            t64 = torch.arange(12, dtype=torch.float64).unsqueeze(0) * 20.0
+            b32 = (t64 / 500.0).float()
+            e16 = enc_f16(u16, t64, b32, torch.tensor([12]))
+            assert e16.dtype == torch.float16
+            assert torch.isfinite(e16).all()
+
+        # Validation guards
+        with pytest.raises(ValueError):
+            RMSNorm(0)
+        with pytest.raises(ValueError):
+            RMSNorm(16, eps=0.0)
+        with pytest.raises(ValueError):
+            SwiGLU(0, 64)
+        with pytest.raises(ValueError):
+            LiquidEncoderBlock(d_model=31)
+        with pytest.raises(ValueError):
+            LiquidEncoder(acoustic_dim=0)
+        with pytest.raises(ValueError):
+            ContinuousLiquidScan(16, 8, (1.0, 0.5), (0.1, 1.0))
+        with pytest.raises(ValueError):
+            ContinuousLiquidScan(16, 8, (0.1, 1.0), (0.1, 1.0), d_z=0, tau_beat_z_range=(1.0, 2.0))
+        scan_no_z = ContinuousLiquidScan(16, 8, (0.1, 1.0), (0.1, 1.0), d_z=0)
+        with pytest.raises(ValueError):
+            scan_no_z(torch.randn(1, 4, 16), torch.ones(1, 4), torch.ones(1, 4), extra_rate=torch.ones(1, 4, 2))
+        with pytest.raises(ValueError):
+            scan_no_z.step(torch.randn(1, 16), torch.ones(1), torch.ones(1), None, is_first_step=False)
+        with pytest.raises(ValueError):
+            compute_time_and_beat_deltas(torch.zeros(2, 4, dtype=torch.float64), torch.zeros(2, 5))
