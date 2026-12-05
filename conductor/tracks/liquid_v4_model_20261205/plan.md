@@ -17,13 +17,13 @@
 
 ---
 
-## Phase 2: Stage-2 Portable `fp32` Parallel `ContinuousLiquidScan` & Unconditional Bi-Liquid Encoder
+## Phase 2: Stage-2 Portable `fp32` Parallel `ContinuousLiquidScan` & Unconditional Bi-Liquid Encoder [checkpoint: 62872e7]
 
-- [ ] Task: Implement `src/liquid_mania/v4/model/layers.py`, `src/liquid_mania/v4/model/liquid_scan.py`, and `src/liquid_mania/v4/model/liquid_encoder.py` via TDD
-  - [ ] Red: Write failing Test Group 2 in `tests/v4/test_liquid_v4_model.py` covering `RMSNorm` `fp32`-variance `fp16` fallback parity, `SwiGLU(384, 1024, bias=False)`, unified `ContinuousLiquidScan` parallel-scan vs naive-sequential forward/backward equivalence (`atol=1e-5`), single-step `step(..., state_prev, is_first_step)` parity vs parallel scan, `exp(clamp(...))` overflow-free backward, separate `Δt_sec` & `Δb` gradient flow (including Slow tier `τ = 30 s` under `bf16` AMP), padded-batch vs single-item equivalence (`atol=1e-4`), dynamic 8-dim `beat_phase_sin_cos` inside `encode()`, unconditional Encoder parameter budget (`~10.7M`), and `grad_checkpoint_encoder` with `use_reentrant=False`
-  - [ ] Green: Implement `src/liquid_mania/v4/model/layers.py`, `src/liquid_mania/v4/model/liquid_scan.py`, and `src/liquid_mania/v4/model/liquid_encoder.py`
-  - [ ] Refactor & verify `PyTorch >= 2.2.0` compatibility, zero `ncps`/`flex_attention` usage, and all Group 1–2 tests pass; commit code + attach Git Note + record commit SHA
-- [ ] Task: Phase Verification & Checkpoint (Refer to workflow.md)
+- [x] Task: Implement `src/liquid_mania/v4/model/layers.py`, `src/liquid_mania/v4/model/liquid_scan.py`, and `src/liquid_mania/v4/model/liquid_encoder.py` via TDD `62872e7`
+  - [x] Red: Write failing Test Group 2 in `tests/v4/test_liquid_v4_model.py` covering `RMSNorm` `fp32`-variance `fp16` fallback parity, `SwiGLU(384, 1024, bias=False)`, unified `ContinuousLiquidScan` parallel-scan vs naive-sequential forward/backward equivalence (`atol=1e-5`), single-step `step(..., state_prev, is_first_step)` parity vs parallel scan, `exp(clamp(...))` overflow-free backward, separate `Δt_sec` & `Δb` gradient flow (including Slow tier `τ = 30 s` under `bf16` AMP), padded-batch vs single-item equivalence (`atol=1e-4`), dynamic 8-dim `beat_phase_sin_cos` inside `encode()`, unconditional Encoder parameter budget (`~10.7M`), and `grad_checkpoint_encoder` with `use_reentrant=False`
+  - [x] Green: Implement `src/liquid_mania/v4/model/layers.py`, `src/liquid_mania/v4/model/liquid_scan.py`, and `src/liquid_mania/v4/model/liquid_encoder.py`
+  - [x] Refactor & verify `PyTorch >= 2.2.0` compatibility, zero `ncps`/`flex_attention` usage, and all Group 1–2 tests pass; commit code + attach Git Note + record commit SHA
+- [x] Task: Phase Verification & Checkpoint (25/25 `test_liquid_v4_model.py` [11/11 Group 2], 88 passed / 1 skipped full `tests/v4/` regression, 91.9% Phase-2 line coverage; D0 Encoder `10,715,520` params [`10.72M`]; par-vs-seq max abs diff `1.192e-7` fwd / `7.629e-6` bwd; step-vs-par `3.576e-7`; padded-batch diff `7.153e-7`; RTX 4080 `bf16` 18k-event Encoder `65.6 ms` / `348.7 MB` peak VRAM + Slow-tier `τ=30s/256` non-zero `fp32` grads)
 
 ---
 
