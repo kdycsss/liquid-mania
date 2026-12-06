@@ -89,6 +89,7 @@ from liquid_mania.v4.model.liquid_v4_net import (
     V4GeneratedChart,
     V4GenerationRequest,
     V4ModelConfig,
+    V4RolloutTrajectory,
 )
 from liquid_mania.v4.model.prefix_cond import (
     DIFF_UNK_TOKEN,
@@ -166,6 +167,7 @@ __all__ = [
     "V4GeneratedChart",
     "V4GenerationRequest",
     "V4ModelConfig",
+    "V4RolloutTrajectory",
     "apply_legality_mask",
     "blend_cfg_logits",
     "build_decoder_step_targets",

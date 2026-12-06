@@ -14,6 +14,7 @@ Zero ``ncps``, ``beat_this``, ``torchaudio``, ``v4.eval``, ``flex_attention``, o
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 import math
 import os
@@ -47,6 +48,9 @@ from liquid_mania.v4.model.liquid_decoder import (
     PTR_BIAS_B_MAX,
     PTR_BIAS_T_MAX,
     SSM_MAX_NOTES_PER_CHUNK,
+    STEP_EOS,
+    STEP_NOTE,
+    STEP_SKIP,
     VOLUME_BUCKET_VALUES,
     LiquidDecoder,
     _CHORD_CLASS_TO_LANES_NP,
@@ -159,6 +163,64 @@ class V4GeneratedChart:
     hitsound: np.ndarray  # (N_notes,) uint8 bitmask (0, 2, 4, 8 combinations)
     volume: np.ndarray  # (N_notes,) uint8 in [15, 35, 55, 75, 95]
     metadata: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class V4RolloutTrajectory:
+    """Complete on-policy discrete rollout trajectory & behavior log-probs for Phase-5 GRPO."""
+
+    chart: V4GeneratedChart
+    step_type: np.ndarray  # (N,) int64 in {STEP_NOTE, STEP_SKIP, STEP_EOS}
+    target_k: np.ndarray  # (N,) int64 chosen interval k* on note steps (0 otherwise)
+    anchor_k: np.ndarray  # (N,) int64 encoder anchor k fed into Phase B
+    t_before_ms: np.ndarray  # (N,) float64
+    b_before: np.ndarray  # (N,) float64
+    t_after_ms: np.ndarray  # (N,) float64
+    b_after: np.ndarray  # (N,) float64
+    chord_class: np.ndarray  # (N,) int64 in 0..14
+    sampled_sustain_gate: np.ndarray  # (N, 4) bool (raw Bernoulli sample before post-cap clamp)
+    final_sustain_gate: np.ndarray  # (N, 4) bool (post-cap/clamp state fed to Phase B)
+    final_dur_beats: np.ndarray  # (N, 4) float32
+    final_end_beats: np.ndarray  # (N, 4) float64
+    target_hitsound: np.ndarray  # (N,) int64 in 0..7
+    target_volume: np.ndarray  # (N,) int64 in 0..4
+    old_logp_ptr: np.ndarray  # (N,) float32
+    old_logp_chord: np.ndarray  # (N,) float32
+    old_logp_sg: np.ndarray  # (N, 4) float32
+    old_logp_hs: np.ndarray  # (N,) float32
+    old_logp_vol: np.ndarray  # (N,) float32
+
+
+def _sample_categorical_with_logp_np(
+    logits: np.ndarray,
+    temperature: float,
+    rng: np.random.Generator,
+) -> tuple[int, float]:
+    """Sample from full categorical distribution at ``temperature`` and return exact ``(idx, log_prob)``."""
+    arr = np.asarray(logits, dtype=np.float64)
+    if arr.size == 0:
+        raise ValueError("Cannot sample from empty logits")
+    temp = float(temperature)
+    if temp <= 0.0:
+        idx = int(np.argmax(arr))
+        return idx, 0.0
+    scaled = arr / temp
+    max_v = float(np.max(scaled))
+    if not math.isfinite(max_v):
+        idx = int(np.argmax(arr))
+        return idx, 0.0
+    shifted = scaled - max_v
+    lse = max_v + math.log(float(np.sum(np.exp(shifted))))
+    log_probs = scaled - lse
+    probs = np.exp(log_probs)
+    total = float(np.sum(probs))
+    if not math.isfinite(total) or total <= 0.0:
+        idx = int(np.argmax(arr))
+        return idx, float(log_probs[idx]) if math.isfinite(float(log_probs[idx])) else 0.0
+    probs /= total
+    u = float(rng.random())
+    pick = min(int(np.searchsorted(np.cumsum(probs), u, side="right")), probs.size - 1)
+    return pick, float(log_probs[pick])
 
 
 # ---------------------------------------------------------------------------
@@ -1078,6 +1140,547 @@ class LiquidManiaV4Net(nn.Module):
             },
         )
 
+    @torch.no_grad()
+    def rollout_from_encoded(
+        self,
+        *,
+        enc_out: Tensor,
+        times_ms_np: np.ndarray,
+        beats_np: np.ndarray,
+        t_song_ms: float,
+        beat_grid: BeatGrid,
+        audio_ssm: AudioSSMResult,
+        diff_token: str,
+        rc_ln_mode: Literal["pure_rice", "deco_ln_only"],
+        style_tags: tuple[str, ...] = (),
+        num_rollouts: int = 6,
+        temperature: float = 0.9,
+        seeds: Sequence[int] | None = None,
+        max_steps: int = 8000,
+        use_cuda_graphs: bool = True,
+    ) -> list[V4RolloutTrajectory]:
+        """Generate ``num_rollouts`` on-policy trajectories (strictly ``cfg_scale=1.0, top_p=1.0``) reusing 1x ``enc_out``."""
+        if int(num_rollouts) <= 0:
+            raise ValueError(f"num_rollouts must be positive, got {num_rollouts}")
+        if int(max_steps) <= 0:
+            raise ValueError(f"max_steps must be positive, got {max_steps}")
+        if float(temperature) <= 0.0:
+            raise ValueError(f"GRPO rollout temperature must be > 0, got {temperature}")
+
+        times_ms_np = np.asarray(times_ms_np, dtype=np.float64)
+        beats_np = np.asarray(beats_np, dtype=np.float64)
+        n_enc = int(times_ms_np.size)
+
+        cfg_pair = self.prefix_vocab.build_cfg_prefix_pair(
+            diff_token,
+            rc_ln_mode,
+            style_tags,
+            negative_style_tags=(),
+            pr_polarity=PR_POL_POS,
+        )
+        device = enc_out.device
+        dec = self.decoder
+        enc_seq = enc_out[0]
+        act_dtype = enc_seq.dtype
+        enc_k_2d = dec.project_encoder_keys(enc_out)[0].contiguous()
+
+        prefix_ids, prefix_mask = self.prefix_vocab.pad_prefix_batch([cfg_pair.pos_ids], device=device)
+        prefix_emb = dec.embed_prefix(prefix_ids)
+        cached_prefix_kv = dec.precompute_prefix_kv(prefix_emb)
+        h_init = dec.init_hidden(prefix_ids, prefix_mask, prefix_emb=prefix_emb)
+
+        bos_emit_emb = dec.build_special_emit_embedding(CHORD_BOS_ID, 1, device).to(dtype=act_dtype)
+        skip_emit_emb = dec.build_special_emit_embedding(CHORD_SKIP_ID, 1, device).to(dtype=act_dtype)
+
+        matched_prior_bar_np = np.asarray(audio_ssm.matched_prior_bar, dtype=np.int64)
+        matched_prior_sim_np = np.asarray(audio_ssm.matched_prior_sim, dtype=np.float32)
+        novelty_np = np.asarray(audio_ssm.novelty, dtype=np.float32)
+        n_bars = int(matched_prior_bar_np.size)
+
+        w_look_ms = self.config.w_look_sec * 1000.0
+        w_stride_ms = self.config.w_stride_sec * 1000.0
+        log_pos_weight = math.log(float(self.config.sustain_pos_weight))
+        ptr_scale = dec._ptr_scale
+        ptr_mask_val = -1e4 if act_dtype == torch.float16 else -1e9
+
+        bias_t_np = dec.bias_t_table.detach().float().cpu().numpy()
+        bias_b_np = dec.bias_b_table.detach().float().cpu().numpy()
+        k_special = torch.stack(
+            [
+                dec.ptr_k_skip.to(device=device, dtype=enc_k_2d.dtype),
+                dec.ptr_k_eos.to(device=device, dtype=enc_k_2d.dtype),
+            ],
+            dim=0,
+        )
+
+        t_enc_left = times_ms_np[:-1]
+        t_enc_right = times_ms_np[1:]
+        b_enc_left = beats_np[:-1]
+        mlp_alpha_first = dec.mlp_alpha[0]
+        sustain_first = dec.sustain_head[0]
+        hitsound_first = dec.hitsound_head[0]
+        assert isinstance(mlp_alpha_first, nn.Linear)
+        assert isinstance(sustain_first, nn.Linear)
+        assert isinstance(hitsound_first, nn.Linear)
+
+        cuda_graphs: _CudaDecodeStepGraphs | None = None
+        if use_cuda_graphs and device.type == "cuda" and int(max_steps) >= 32:
+            cuda_graphs = _CudaDecodeStepGraphs(
+                dec=dec,
+                bsz_dec=1,
+                cached_prefix_kv=cached_prefix_kv,
+                prefix_mask=prefix_mask,
+                cfg_scale=1.0,
+                use_cfg=False,
+                device=device,
+                act_dtype=act_dtype,
+            )
+
+        q_init_1d = dec.project_pointer_query(h_init[0:1])[0]
+        seed_list = (
+            [int(s) for s in seeds]
+            if seeds is not None
+            else [int(i) for i in range(int(num_rollouts))]
+        )
+        if len(seed_list) != int(num_rollouts):
+            raise ValueError(f"Expected {num_rollouts} seeds, got {len(seed_list)}")
+
+        trajectories: list[V4RolloutTrajectory] = []
+        temp_f = float(temperature)
+
+        for r_idx in range(int(num_rollouts)):
+            rng = np.random.default_rng(seed_list[r_idx])
+            h_prev = h_init
+            q_pos_1d = q_init_1d
+            emit_emb_prev = bos_emit_emb
+            scan_states: list[Tensor | None] = [None] * dec.n_layers
+            bar_note_kv_src: dict[int, list[Tensor]] = {}
+            bar_kv_proj_cache: dict[int, tuple[Tensor, Tensor]] = {}
+            lane_hold_end_b = np.full(N_LANES, -math.inf, dtype=np.float64)
+
+            t_cur = -EPS_MIN_MS
+            b_cur = float(beat_grid.ms_to_beat(t_cur))
+            prev_bar = 0
+
+            note_starts: list[float] = []
+            note_ends: list[float] = []
+            note_lanes: list[int] = []
+            note_hs: list[int] = []
+            note_vols: list[int] = []
+
+            tr_step_type: list[int] = []
+            tr_target_k: list[int] = []
+            tr_anchor_k: list[int] = []
+            tr_t_before: list[float] = []
+            tr_b_before: list[float] = []
+            tr_t_after: list[float] = []
+            tr_b_after: list[float] = []
+            tr_chord: list[int] = []
+            tr_samp_sg: list[np.ndarray] = []
+            tr_final_sg: list[np.ndarray] = []
+            tr_final_dur: list[np.ndarray] = []
+            tr_final_end_b: list[np.ndarray] = []
+            tr_hs: list[int] = []
+            tr_vol: list[int] = []
+            tr_lp_ptr: list[float] = []
+            tr_lp_chord: list[float] = []
+            tr_lp_sg: list[np.ndarray] = []
+            tr_lp_hs: list[float] = []
+            tr_lp_vol: list[float] = []
+
+            steps_executed = 0
+            skip_steps = 0
+            eos_reason = "max_steps"
+
+            for step_idx in range(int(max_steps)):
+                if t_cur >= float(t_song_ms):
+                    eos_reason = "t_song_reached"
+                    break
+
+                k_lo = int(np.searchsorted(t_enc_right, t_cur + EPS_MIN_MS, side="right"))
+                k_hi = int(np.searchsorted(t_enc_left, t_cur + w_look_ms, side="right"))
+                if k_lo >= k_hi or k_lo >= (n_enc - 1):
+                    eos_reason = "empty_window"
+                    break
+
+                s_win = k_hi - k_lo
+                q_d = q_pos_1d.to(dtype=enc_k_2d.dtype)
+                dot_win = torch.mv(enc_k_2d[k_lo:k_hi], q_d)
+                dot_spec = torch.mv(k_special, q_d)
+                dots_np = (torch.cat([dot_win, dot_spec], dim=0).float() * ptr_scale).cpu().numpy()
+
+                t_l_win = t_enc_left[k_lo:k_hi]
+                t_r_win = t_enc_right[k_lo:k_hi]
+                b_l_win = b_enc_left[k_lo:k_hi]
+                dt_win = np.maximum(0.0, t_l_win - t_cur).astype(np.float32)
+                db_win = np.maximum(0.0, b_l_win - b_cur).astype(np.float32)
+                scores_win = (
+                    dots_np[:s_win]
+                    + _interp_1d_table_np(bias_t_np, np.log1p(dt_win), PTR_BIAS_T_MAX)
+                    + _interp_1d_table_np(bias_b_np, db_win, PTR_BIAS_B_MAX)
+                )
+                in_win = (
+                    (t_r_win > t_l_win)
+                    & (t_r_win > (t_cur + EPS_MIN_MS))
+                    & (t_l_win <= (t_cur + w_look_ms))
+                )
+                scores_win = np.where(in_win, scores_win, ptr_mask_val)
+                s_skip_val = float(dots_np[s_win]) if bool(np.any(in_win)) else ptr_mask_val
+                s_eos_val = float(dots_np[s_win + 1])
+
+                ptr_logits_np = np.empty(s_win + 2, dtype=np.float32)
+                ptr_logits_np[:s_win] = scores_win
+                ptr_logits_np[s_win] = s_skip_val
+                ptr_logits_np[s_win + 1] = s_eos_val
+
+                action, lp_ptr = _sample_categorical_with_logp_np(ptr_logits_np, temp_f, rng)
+
+                if action == s_win + 1:
+                    eos_reason = "eos_sampled"
+                    tr_step_type.append(STEP_EOS)
+                    tr_target_k.append(0)
+                    tr_anchor_k.append(0)
+                    tr_t_before.append(t_cur)
+                    tr_b_before.append(b_cur)
+                    tr_t_after.append(t_cur)
+                    tr_b_after.append(b_cur)
+                    tr_chord.append(0)
+                    tr_samp_sg.append(np.zeros(N_LANES, dtype=bool))
+                    tr_final_sg.append(np.zeros(N_LANES, dtype=bool))
+                    tr_final_dur.append(np.zeros(N_LANES, dtype=np.float32))
+                    tr_final_end_b.append(np.full(N_LANES, b_cur, dtype=np.float64))
+                    tr_hs.append(0)
+                    tr_vol.append(0)
+                    tr_lp_ptr.append(lp_ptr)
+                    tr_lp_chord.append(0.0)
+                    tr_lp_sg.append(np.zeros(N_LANES, dtype=np.float32))
+                    tr_lp_hs.append(0.0)
+                    tr_lp_vol.append(0.0)
+                    break
+
+                t_prev = t_cur
+                b_prev = b_cur
+                if action == s_win:
+                    t_cur = t_cur + w_stride_ms
+                    b_cur = float(beat_grid.ms_to_beat(t_cur))
+                    k_anchor = max(0, min(n_enc - 1, int(np.searchsorted(times_ms_np, t_cur, side="right")) - 1))
+                    k_target = 0
+                    is_note = False
+                    skip_steps += 1
+                else:
+                    k_star = k_lo + action
+                    t_k_val = float(times_ms_np[k_star])
+                    t_kn_val = float(times_ms_np[k_star + 1])
+                    t_lo_val = max(t_k_val, t_cur + EPS_MIN_MS)
+                    dw_val = max(t_kn_val - t_lo_val, 1e-3)
+
+                    log_dw_t = torch.tensor([[math.log1p(dw_val)]], device=device, dtype=h_prev.dtype)
+                    alpha_in = torch.cat(
+                        [
+                            h_prev[0:1],
+                            enc_seq[k_star : k_star + 1].to(dtype=h_prev.dtype),
+                            enc_seq[k_star + 1 : k_star + 2].to(dtype=h_prev.dtype),
+                            log_dw_t,
+                        ],
+                        dim=-1,
+                    )
+                    raw_alpha = dec.mlp_alpha(_match_linear_dtype(alpha_in, mlp_alpha_first)).squeeze()
+                    alpha_val = float(torch.sigmoid(raw_alpha.float()).item())
+                    t_cur = t_lo_val + alpha_val * (t_kn_val - t_lo_val)
+                    b_cur = float(beat_grid.ms_to_beat(t_cur))
+                    k_anchor = k_star
+                    k_target = k_star
+                    is_note = True
+
+                dt_sec_val = max(0.0, (t_cur - t_prev) / 1000.0)
+                dt_beat_val = max(0.0, b_cur - b_prev)
+                finite_hold = np.isfinite(lane_hold_end_b)
+                rem_np = np.clip(np.where(finite_hold, lane_hold_end_b - b_cur, 0.0), 0.0, 8.0) / 8.0
+
+                cur_bar = int(beat_grid.bar_index(t_cur))
+                if step_idx > 0 and cur_bar > prev_bar and n_bars > 0:
+                    lo_b = max(0, prev_bar + 1)
+                    hi_b = min(cur_bar, n_bars - 1)
+                    if lo_b <= hi_b:
+                        bb_val = 1.0
+                        v_nov_val = float(np.max(novelty_np[lo_b : hi_b + 1]))
+                    else:
+                        bb_val = 0.0
+                        v_nov_val = 0.0
+                else:
+                    bb_val = 0.0
+                    v_nov_val = 0.0
+
+                e_anc_1 = enc_seq[k_anchor : k_anchor + 1]
+                use_graph_step = cuda_graphs is not None and step_idx > 0
+
+                if use_graph_step:
+                    assert cuda_graphs is not None
+                    x_t, chord_raw_no_ssm = cuda_graphs.run_blocks(
+                        e_anc_1, emit_emb_prev, dt_sec_val, dt_beat_val, rem_np, bb_val, v_nov_val
+                    )
+                else:
+                    step_scalars = torch.tensor(
+                        [dt_sec_val, dt_beat_val, rem_np[0], rem_np[1], rem_np[2], rem_np[3]],
+                        device=device,
+                        dtype=torch.float32,
+                    )
+                    dt_sec_t = step_scalars[0]
+                    dt_beat_t = step_scalars[1]
+                    rem_t = step_scalars[2:].to(dtype=act_dtype).unsqueeze(0)
+                    dec_in = torch.cat([e_anc_1, emit_emb_prev.to(dtype=act_dtype), rem_t], dim=-1)
+                    x_t = dec.in_proj(_match_linear_dtype(dec_in, dec.in_proj))
+
+                    is_first = step_idx == 0
+                    for l_idx, blk in enumerate(dec.layers):
+                        extra_rate_t = (
+                            blk.compute_r_nov_step(bb_val, v_nov_val, 1, device)
+                            if (l_idx == dec.n_layers - 1 and blk.d_z > 0)
+                            else None
+                        )
+                        x_t, scan_states[l_idx] = blk.step(
+                            x_t,
+                            dt_sec_t,
+                            dt_beat_t,
+                            scan_states[l_idx],
+                            cached_prefix_kv[l_idx],
+                            prefix_mask,
+                            is_first_step=is_first,
+                            extra_rate_t=extra_rate_t,
+                        )
+                    if cuda_graphs is not None and step_idx == 0:
+                        cuda_graphs.sync_states_from(scan_states)
+                    chord_raw_no_ssm = None
+
+                if is_note:
+                    did_ssm = False
+                    if 0 <= cur_bar < n_bars:
+                        p_bar = int(matched_prior_bar_np[cur_bar])
+                        sim_w = float(matched_prior_sim_np[cur_bar])
+                        if 0 <= p_bar < cur_bar and sim_w > 0.0 and p_bar in bar_note_kv_src:
+                            if p_bar not in bar_kv_proj_cache:
+                                kv_stack = torch.stack(bar_note_kv_src[p_bar], dim=0).unsqueeze(0)
+                                bar_kv_proj_cache[p_bar] = dec.ssm_recall.project_kv(kv_stack)
+                            x_t = dec.ssm_recall.recall_step(x_t, bar_kv_proj_cache[p_bar], sim_w)
+                            did_ssm = True
+
+                    blocked_np, legal_15_np = _compute_blocked_and_legal_np(
+                        lane_hold_end_b, b_cur, INFERENCE_RELEASE_BUF_BEATS
+                    )
+                    chord_raw = (
+                        chord_raw_no_ssm
+                        if (chord_raw_no_ssm is not None and not did_ssm)
+                        else dec.chord_head(dec.head_norm(x_t))
+                    )
+                    chord_raw_np = chord_raw[0].float().cpu().numpy()
+                    chord_masked_np = np.where(legal_15_np, chord_raw_np, ptr_mask_val)
+                    chord_cls, lp_chord = _sample_categorical_with_logp_np(chord_masked_np, temp_f, rng)
+
+                    if use_graph_step:
+                        assert cuda_graphs is not None
+                        head_vec = cuda_graphs.run_heads(x_t, chord_cls).cpu().numpy()
+                    else:
+                        c_tok_t = torch.tensor([chord_cls], dtype=torch.long, device=device)
+                        c_emb = dec.chord_emb(c_tok_t)
+                        cond = torch.cat([x_t, e_anc_1.to(dtype=x_t.dtype), c_emb.to(dtype=x_t.dtype)], dim=-1)
+                        s_out = dec.sustain_head(_match_linear_dtype(cond, sustain_first))
+                        hs_out = dec.hitsound_head(_match_linear_dtype(cond, hitsound_first))
+                        gate_pos = s_out[0, :N_LANES].float()
+                        dur_pos = torch.clamp(
+                            LN_DUR_MIN_BEATS + F.softplus(s_out[0, N_LANES:].float()),
+                            min=LN_DUR_MIN_BEATS,
+                            max=LN_DUR_MAX_BEATS,
+                        )
+                        head_vec = torch.cat([gate_pos, dur_pos, hs_out[0, :8].float(), hs_out[0, 8:].float()], dim=0).cpu().numpy()
+
+                    gate_logits_np = head_vec[0:4]
+                    dur_pred_np = head_vec[4:8]
+                    hs_logits_np = head_vec[8:16]
+                    vol_logits_np = head_vec[16:21]
+
+                    hs_cls, lp_hs = _sample_categorical_with_logp_np(hs_logits_np, temp_f, rng)
+                    vol_cls, lp_vol = _sample_categorical_with_logp_np(vol_logits_np, temp_f, rng)
+                    hs_val = int(decode_hitsound_class(hs_cls))
+                    vol_val = int(VOLUME_BUCKET_VALUES[vol_cls])
+
+                    active_lanes_np = _CHORD_CLASS_TO_LANES_NP[chord_cls]
+                    debiased_logits_np = gate_logits_np.astype(np.float64) - float(log_pos_weight)
+                    probs_s = 1.0 / (1.0 + np.exp(-np.clip(debiased_logits_np, -40.0, 40.0)))
+                    sampled_sustain_np = (rng.random(N_LANES) < probs_s) & active_lanes_np
+                    # Exact unscaled debiased Bernoulli log-prob of sampled_sustain_np
+                    lp_sg_1 = -np.logaddexp(0.0, -debiased_logits_np)
+                    lp_sg_0 = -np.logaddexp(0.0, debiased_logits_np)
+                    lp_sg_np = np.where(
+                        active_lanes_np & (rc_ln_mode == "deco_ln_only"),
+                        np.where(sampled_sustain_np, lp_sg_1, lp_sg_0),
+                        0.0,
+                    ).astype(np.float32)
+
+                    final_sustain_np, final_end_ms_np, final_dur_np = enforce_deco_ln_inference_constraints(
+                        rc_ln_mode=rc_ln_mode,
+                        active_lanes=active_lanes_np,
+                        currently_blocked=blocked_np,
+                        sampled_sustain=sampled_sustain_np,
+                        debiased_logits=debiased_logits_np,
+                        dur_beats_pred=dur_pred_np,
+                        t_cur_ms=t_cur,
+                        b_cur=b_cur,
+                        t_song_ms=float(t_song_ms),
+                        beat_grid=beat_grid,
+                    )
+
+                    end_b_row = np.full(N_LANES, b_cur, dtype=np.float64)
+                    for lane in range(N_LANES):
+                        if not bool(active_lanes_np[lane]):
+                            continue
+                        end_ms_l = float(final_end_ms_np[lane])
+                        note_starts.append(t_cur)
+                        note_ends.append(end_ms_l)
+                        note_lanes.append(lane)
+                        note_hs.append(hs_val)
+                        note_vols.append(vol_val)
+                        if bool(final_sustain_np[lane]):
+                            end_b_l = float(beat_grid.ms_to_beat(end_ms_l))
+                            end_b_row[lane] = end_b_l
+                            if end_b_l > lane_hold_end_b[lane]:
+                                lane_hold_end_b[lane] = end_b_l
+
+                    tr_step_type.append(STEP_NOTE)
+                    tr_target_k.append(k_target)
+                    tr_anchor_k.append(k_anchor)
+                    tr_t_before.append(t_prev)
+                    tr_b_before.append(b_prev)
+                    tr_t_after.append(t_cur)
+                    tr_b_after.append(b_cur)
+                    tr_chord.append(chord_cls)
+                    tr_samp_sg.append(sampled_sustain_np.copy())
+                    tr_final_sg.append(final_sustain_np.copy())
+                    tr_final_dur.append(final_dur_np.astype(np.float32, copy=True))
+                    tr_final_end_b.append(end_b_row)
+                    tr_hs.append(hs_cls)
+                    tr_vol.append(vol_cls)
+                    tr_lp_ptr.append(lp_ptr)
+                    tr_lp_chord.append(lp_chord)
+                    tr_lp_sg.append(lp_sg_np)
+                    tr_lp_hs.append(lp_hs)
+                    tr_lp_vol.append(lp_vol)
+
+                    if use_graph_step:
+                        assert cuda_graphs is not None
+                        h_prev, emit_emb_cur, emit_single_0, q_pos_1d = cuda_graphs.run_fold(
+                            x_t, chord_cls, final_sustain_np, final_dur_np
+                        )
+                    else:
+                        c_tok_1 = torch.tensor([chord_cls], dtype=torch.long, device=device)
+                        s_g_t = torch.from_numpy(final_sustain_np.astype(np.float32)).to(device=device).unsqueeze(0)
+                        s_d_t = torch.from_numpy(final_dur_np.astype(np.float32)).to(device=device).unsqueeze(0)
+                        emit_single = dec.build_emit_embedding(c_tok_1, s_g_t, s_d_t).to(dtype=act_dtype)
+                        emit_single_0 = emit_single[0]
+                        emit_emb_cur = emit_single
+                        h_prev = dec.fold_readout(x_t, emit_emb_cur)
+                        q_pos_1d = dec.project_pointer_query(h_prev[0:1])[0]
+
+                    bar_list = bar_note_kv_src.setdefault(cur_bar, [])
+                    if len(bar_list) < SSM_MAX_NOTES_PER_CHUNK:
+                        bib_val = float(beat_grid.beat_in_bar(t_cur))
+                        meter_val = float(beat_grid.meter_at(t_cur))
+                        kv_src_1 = dec.ssm_recall.build_kv_source(
+                            emit_single_0.clone() if use_graph_step else emit_single_0,
+                            torch.tensor(bib_val, device=device, dtype=torch.float32),
+                            torch.tensor(meter_val, device=device, dtype=torch.float32),
+                        )
+                        bar_list.append(kv_src_1)
+                else:
+                    tr_step_type.append(STEP_SKIP)
+                    tr_target_k.append(0)
+                    tr_anchor_k.append(k_anchor)
+                    tr_t_before.append(t_prev)
+                    tr_b_before.append(b_prev)
+                    tr_t_after.append(t_cur)
+                    tr_b_after.append(b_cur)
+                    tr_chord.append(0)
+                    tr_samp_sg.append(np.zeros(N_LANES, dtype=bool))
+                    tr_final_sg.append(np.zeros(N_LANES, dtype=bool))
+                    tr_final_dur.append(np.zeros(N_LANES, dtype=np.float32))
+                    tr_final_end_b.append(np.full(N_LANES, b_cur, dtype=np.float64))
+                    tr_hs.append(0)
+                    tr_vol.append(0)
+                    tr_lp_ptr.append(lp_ptr)
+                    tr_lp_chord.append(0.0)
+                    tr_lp_sg.append(np.zeros(N_LANES, dtype=np.float32))
+                    tr_lp_hs.append(0.0)
+                    tr_lp_vol.append(0.0)
+
+                    emit_emb_cur = skip_emit_emb
+                    h_prev = dec.fold_readout(x_t, emit_emb_cur)
+                    q_pos_1d = dec.project_pointer_query(h_prev[0:1])[0]
+
+                emit_emb_prev = emit_emb_cur
+                prev_bar = cur_bar
+                steps_executed += 1
+
+            n_tr = len(tr_step_type)
+            chart = V4GeneratedChart(
+                note_start_ms=np.asarray(note_starts, dtype=np.float64),
+                note_end_ms=np.asarray(note_ends, dtype=np.float64),
+                lanes=np.asarray(note_lanes, dtype=np.uint8),
+                hitsound=np.asarray(note_hs, dtype=np.uint8),
+                volume=np.asarray(note_vols, dtype=np.uint8),
+                metadata={
+                    "steps_executed": steps_executed,
+                    "skip_steps": skip_steps,
+                    "eos_reason": eos_reason,
+                    "cfg_two_pass": False,
+                    "cfg_scale": 1.0,
+                    "temperature": temp_f,
+                    "top_p": 1.0,
+                    "duration_ms": float(t_song_ms),
+                    "n_encoder_events": n_enc,
+                    "trigger_variant": self.config.trigger_variant,
+                    "demucs_variant": self.config.demucs_variant,
+                    "rc_ln_mode": rc_ln_mode,
+                    "diff_token": diff_token,
+                    "style_tags": list(style_tags),
+                    "negative_style_tags": [],
+                },
+            )
+            trajectories.append(
+                V4RolloutTrajectory(
+                    chart=chart,
+                    step_type=np.asarray(tr_step_type, dtype=np.int64),
+                    target_k=np.asarray(tr_target_k, dtype=np.int64),
+                    anchor_k=np.asarray(tr_anchor_k, dtype=np.int64),
+                    t_before_ms=np.asarray(tr_t_before, dtype=np.float64),
+                    b_before=np.asarray(tr_b_before, dtype=np.float64),
+                    t_after_ms=np.asarray(tr_t_after, dtype=np.float64),
+                    b_after=np.asarray(tr_b_after, dtype=np.float64),
+                    chord_class=np.asarray(tr_chord, dtype=np.int64),
+                    sampled_sustain_gate=(
+                        np.stack(tr_samp_sg, axis=0) if n_tr > 0 else np.zeros((0, N_LANES), dtype=bool)
+                    ),
+                    final_sustain_gate=(
+                        np.stack(tr_final_sg, axis=0) if n_tr > 0 else np.zeros((0, N_LANES), dtype=bool)
+                    ),
+                    final_dur_beats=(
+                        np.stack(tr_final_dur, axis=0) if n_tr > 0 else np.zeros((0, N_LANES), dtype=np.float32)
+                    ),
+                    final_end_beats=(
+                        np.stack(tr_final_end_b, axis=0) if n_tr > 0 else np.zeros((0, N_LANES), dtype=np.float64)
+                    ),
+                    target_hitsound=np.asarray(tr_hs, dtype=np.int64),
+                    target_volume=np.asarray(tr_vol, dtype=np.int64),
+                    old_logp_ptr=np.asarray(tr_lp_ptr, dtype=np.float32),
+                    old_logp_chord=np.asarray(tr_lp_chord, dtype=np.float32),
+                    old_logp_sg=(
+                        np.stack(tr_lp_sg, axis=0) if n_tr > 0 else np.zeros((0, N_LANES), dtype=np.float32)
+                    ),
+                    old_logp_hs=np.asarray(tr_lp_hs, dtype=np.float32),
+                    old_logp_vol=np.asarray(tr_lp_vol, dtype=np.float32),
+                )
+            )
+
+        return trajectories
+
     # -----------------------------------------------------------------------
     # weights_only=True Safe Checkpoint I/O (§3.5)
     # -----------------------------------------------------------------------
@@ -1144,5 +1747,6 @@ __all__ = [
     "V4GeneratedChart",
     "V4GenerationRequest",
     "V4ModelConfig",
+    "V4RolloutTrajectory",
     "sanitize_deco_ln_targets",
 ]

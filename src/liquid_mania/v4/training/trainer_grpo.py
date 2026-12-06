@@ -1,0 +1,1596 @@
+"""Phase-5 On-Demand GRPO v4 Reinforcement Learning Refinement Trainer for Liquid-Mania v4-RC.
+
+Implements ``SPEC-liquid-v4-model.md §5.2`` & ``SPEC-eval-and-grpo.md §4.3``:
+- Startup gate provenance verification via ``GrpoRewardEngine.from_verified_gate`` (NO bypass flag).
+- Freezes Stage-2 Encoder (``1x`` encode reused across all ``G`` rollouts + ref + PPO epochs),
+  continuous sub-interval offset head ``mlp_alpha``, and ``dur_beats`` continuous slice of
+  ``sustain_head`` (bit-exact immutable across AdamW steps).
+- On-policy rollouts strictly at ``cfg_scale = 1.0, top_p = 1.0, temperature = 0.9`` (applying exact
+  ``-log(sustain_pos_weight)`` Bernoulli debiasing) via ``LiquidManiaV4Net.rollout_from_encoded``.
+- Token-level PPO/GRPO clipped surrogate ratio + exact analytical categorical/Bernoulli KL
+  (``beta_KL = 0.05``) vs frozen SFT reference policy ``pi_sft``, strictly masked to actually-sampled
+  discrete heads:
+    * ``pointer`` on ``is_valid_step`` (including ``<SKIP_BREAK>`` and ``<EOS>``)
+    * ``chord, hitsound, volume`` on ``is_note_step`` (``release_buf_b = INFERENCE_RELEASE_BUF_BEATS``)
+    * ``sustain_gate`` on ``is_note_step & is_deco_ln & active_lane`` (raw sampled Bernoulli outcome)
+- Mandatory Critic Zero-Point Offset Bridge (``delta = -(train_ref_lag_ms - target_zero_lag_ms)``)
+  shared identically with Phase-4 ``trainer_sft.py``.
+- Rolling-window Online Layer-A Divergence Kill-Switch guarding against Goodhart reward hacking.
+
+Zero ``ncps``, ``beat_this``, ``torchaudio``, or legacy ``liquid_mania.{protocol,data,training}`` imports.
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections import deque
+from collections.abc import Mapping, Sequence
+import contextlib
+from dataclasses import dataclass
+import json
+import math
+from pathlib import Path
+import time
+from typing import Any, Literal
+
+import numpy as np
+import torch
+from torch import Tensor, nn
+import torch.nn.functional as F
+import yaml
+
+from liquid_mania.v4.audio_ssm import (
+    AudioSSMResult,
+    compute_audio_ssm,
+    extract_shared_100hz_features,
+)
+from liquid_mania.v4.dataset.audio_loader import AudioLoader
+from liquid_mania.v4.eval._corpus_io import FeatureCache, atomic_write_text, configure_off_c_temp
+from liquid_mania.v4.eval.audio_salience import compute_audio_salience
+from liquid_mania.v4.eval.diagnostics import compute_offline_diagnostics
+from liquid_mania.v4.eval.grpo_reward import GrpoRewardEngine, compute_grpo_reward
+from liquid_mania.v4.eval.schema import AudioSalience, CalibrationConfig, GrpoRewardOutput, OfflineDiagnostics
+from liquid_mania.v4.model.liquid_decoder import (
+    INFERENCE_RELEASE_BUF_BEATS,
+    N_CHORD_CLASSES,
+    N_LANES,
+    PTR_BIAS_B_MAX,
+    PTR_BIAS_T_MAX,
+    STEP_NOTE,
+    STEP_PAD,
+    STEP_SKIP,
+    LiquidDecoder,
+    _interp_1d_table,
+    chord_class_to_lane_mask,
+    compute_chord_legality_mask,
+    compute_crossed_bar_novelty,
+    precompute_pointer_chunk_spans,
+    precompute_ssm_recall_plan,
+)
+from liquid_mania.v4.model.liquid_v4_net import LiquidManiaV4Net, V4RolloutTrajectory
+from liquid_mania.v4.model.prefix_cond import PR_POL_POS, PrefixVocab, apply_legality_mask, dtype_mask_value
+from liquid_mania.v4.timing.interface import BeatGrid
+from liquid_mania.v4.training.dataset import (
+    TARGET_ZERO_LAG_MS,
+    V4ChartMeta,
+    V4SFTDataset,
+    build_or_load_sync_index,
+    compute_v4_sampling_weights,
+    load_v4_rc_corpus_metadata,
+)
+from liquid_mania.v4.training.trainer_sft import (
+    _append_jsonl,
+    _cuda_sync,
+    _load_yaml_config,
+    _resolve_device_and_amp,
+    _set_global_seed,
+    compute_cosine_lr,
+    evaluate_val_rollouts,
+    generated_chart_to_eval_chart,
+    load_val_eval_chart_ids,
+    score_rollout_with_critic_bridge,
+)
+
+
+# ---------------------------------------------------------------------------
+# Freeze Contract & Optimizer Helpers
+# ---------------------------------------------------------------------------
+
+
+def freeze_non_grpo_parameters(policy: LiquidManiaV4Net) -> list[nn.Parameter]:
+    """Freeze Stage-2 Encoder, continuous ``mlp_alpha``, and ``sustain_head[0]``; mask ``dur_beats`` grad."""
+    policy.encoder.eval()
+    for p in policy.encoder.parameters():
+        p.requires_grad_(False)
+
+    dec = policy.decoder
+    for p in dec.mlp_alpha.parameters():
+        p.requires_grad_(False)
+
+    # Freeze shared hidden layer of sustain_head so dur_beats continuous readout cannot drift
+    sh_in = dec.sustain_head[0]
+    for p in sh_in.parameters():
+        p.requires_grad_(False)
+
+    # Zero gradients on dur_beats rows [N_LANES:] of sustain_head[2] while keeping gate rows [:N_LANES] trainable
+    sh_out = dec.sustain_head[2]
+    assert isinstance(sh_out, nn.Linear)
+    if not getattr(sh_out, "_grpo_dur_hooks_attached", False):
+        def _mask_w_grad(grad: Tensor) -> Tensor:
+            out = grad.clone()
+            out[N_LANES:].zero_()
+            return out
+
+        def _mask_b_grad(grad: Tensor) -> Tensor:
+            out = grad.clone()
+            out[N_LANES:].zero_()
+            return out
+
+        sh_out.weight.register_hook(_mask_w_grad)
+        if sh_out.bias is not None:
+            sh_out.bias.register_hook(_mask_b_grad)
+        setattr(sh_out, "_grpo_dur_hooks_attached", True)
+
+    trainable = [p for p in policy.parameters() if p.requires_grad]
+    return trainable
+
+
+@torch.no_grad()
+def restore_frozen_dur_beats_slices(policy: LiquidManiaV4Net, ref_decoder: LiquidDecoder) -> None:
+    """Restore bit-exact frozen ``dur_beats`` output rows ``[N_LANES:]`` (defending against AdamW weight decay)."""
+    p_out = policy.decoder.sustain_head[2]
+    r_out = ref_decoder.sustain_head[2]
+    assert isinstance(p_out, nn.Linear) and isinstance(r_out, nn.Linear)
+    p_out.weight[N_LANES:].copy_(r_out.weight[N_LANES:].to(device=p_out.weight.device, dtype=p_out.weight.dtype))
+    if p_out.bias is not None and r_out.bias is not None:
+        p_out.bias[N_LANES:].copy_(r_out.bias[N_LANES:].to(device=p_out.bias.device, dtype=p_out.bias.dtype))
+
+
+def make_grpo_optimizer(
+    policy: LiquidManiaV4Net,
+    *,
+    lr: float = 1.5e-5,
+    weight_decay: float = 0.01,
+    betas: tuple[float, float] = (0.9, 0.95),
+) -> torch.optim.Optimizer:
+    """Create AdamW strictly over trainable GRPO decoder parameters (zero weight decay on norms/biases/sustain_head[2])."""
+    sh_out = policy.decoder.sustain_head[2]
+    sh_out_ids = {id(p) for p in sh_out.parameters()}
+    decay_params: list[nn.Parameter] = []
+    no_decay_params: list[nn.Parameter] = []
+    for name, p in policy.named_parameters():
+        if not p.requires_grad:
+            continue
+        if p.ndim < 2 or "bias" in name or "norm" in name.lower() or id(p) in sh_out_ids:
+            no_decay_params.append(p)
+        else:
+            decay_params.append(p)
+    groups = [
+        {"params": decay_params, "weight_decay": float(weight_decay)},
+        {"params": no_decay_params, "weight_decay": 0.0},
+    ]
+    return torch.optim.AdamW(groups, lr=float(lr), betas=betas)
+
+
+# ---------------------------------------------------------------------------
+# Trajectory Collation & Exact Analytical Log-Prob / KL Evaluation
+# ---------------------------------------------------------------------------
+
+
+def collate_grpo_trajectories(
+    trajectories: Sequence[V4RolloutTrajectory],
+    *,
+    times_ms_np: np.ndarray,
+    beats_np: np.ndarray,
+    beat_grid: BeatGrid,
+    audio_ssm: AudioSSMResult,
+    prefix_vocab: PrefixVocab,
+    diff_token: str,
+    rc_ln_mode: Literal["pure_rice", "deco_ln_only"],
+    style_tags: tuple[str, ...] = (),
+    q_chunk_size: int = 128,
+    w_look_ms: float = 3000.0,
+) -> dict[str, Any]:
+    """Collate ``G`` trajectories of a single song into exact parallel Phase-B + chunked Phase-A tensors."""
+    bsz = len(trajectories)
+    if bsz == 0:
+        raise ValueError("Cannot collate empty GRPO trajectory list")
+
+    t_enc = np.asarray(times_ms_np, dtype=np.float64)
+    b_enc = np.asarray(beats_np, dtype=np.float64)
+    seq_l = int(t_enc.size)
+    max_n = max(int(tr.step_type.size) for tr in trajectories)
+
+    cfg_pair = prefix_vocab.build_cfg_prefix_pair(
+        diff_token, rc_ln_mode, style_tags, negative_style_tags=(), pr_polarity=PR_POL_POS
+    )
+    prefix_ids_1, prefix_mask_1 = prefix_vocab.pad_prefix_batch([cfg_pair.pos_ids], device=torch.device("cpu"))
+    prefix_ids = prefix_ids_1.expand(bsz, -1).contiguous()
+    prefix_mask = prefix_mask_1.expand(bsz, -1).contiguous()
+
+    step_type = torch.full((bsz, max_n), STEP_PAD, dtype=torch.long)
+    target_k = torch.zeros((bsz, max_n), dtype=torch.long)
+    k_anchor = torch.zeros((bsz, max_n), dtype=torch.long)
+    t_before_ms = torch.zeros((bsz, max_n), dtype=torch.float64)
+    b_before = torch.zeros((bsz, max_n), dtype=torch.float64)
+    t_after_ms = torch.zeros((bsz, max_n), dtype=torch.float64)
+    b_after = torch.zeros((bsz, max_n), dtype=torch.float64)
+    chord_class = torch.zeros((bsz, max_n), dtype=torch.long)
+    sustain_gate = torch.zeros((bsz, max_n, N_LANES), dtype=torch.bool)
+    sampled_sustain_gate = torch.zeros((bsz, max_n, N_LANES), dtype=torch.bool)
+    dur_beats = torch.zeros((bsz, max_n, N_LANES), dtype=torch.float32)
+    ln_end_beats = torch.zeros((bsz, max_n, N_LANES), dtype=torch.float64)
+    target_hitsound = torch.zeros((bsz, max_n), dtype=torch.long)
+    target_volume = torch.zeros((bsz, max_n), dtype=torch.long)
+
+    old_logp_ptr = torch.zeros((bsz, max_n), dtype=torch.float32)
+    old_logp_chord = torch.zeros((bsz, max_n), dtype=torch.float32)
+    old_logp_sg = torch.zeros((bsz, max_n, N_LANES), dtype=torch.float32)
+    old_logp_hs = torch.zeros((bsz, max_n), dtype=torch.float32)
+    old_logp_vol = torch.zeros((bsz, max_n), dtype=torch.float32)
+
+    step_bars = torch.zeros((bsz, max_n), dtype=torch.long)
+    step_beat_in_bar = torch.zeros((bsz, max_n), dtype=torch.float32)
+    step_meter = torch.full((bsz, max_n), 4.0, dtype=torch.float32)
+    dec_lengths = torch.zeros((bsz,), dtype=torch.long)
+
+    for i, tr in enumerate(trajectories):
+        n_i = int(tr.step_type.size)
+        dec_lengths[i] = n_i
+        if n_i == 0:
+            continue
+        step_type[i, :n_i] = torch.from_numpy(tr.step_type)
+        target_k[i, :n_i] = torch.from_numpy(tr.target_k)
+        k_anchor[i, :n_i] = torch.from_numpy(tr.anchor_k)
+        t_before_ms[i, :n_i] = torch.from_numpy(tr.t_before_ms)
+        b_before[i, :n_i] = torch.from_numpy(tr.b_before)
+        t_after_ms[i, :n_i] = torch.from_numpy(tr.t_after_ms)
+        b_after[i, :n_i] = torch.from_numpy(tr.b_after)
+        chord_class[i, :n_i] = torch.from_numpy(tr.chord_class)
+        sustain_gate[i, :n_i] = torch.from_numpy(tr.final_sustain_gate)
+        sampled_sustain_gate[i, :n_i] = torch.from_numpy(tr.sampled_sustain_gate)
+        dur_beats[i, :n_i] = torch.from_numpy(tr.final_dur_beats)
+        ln_end_beats[i, :n_i] = torch.from_numpy(tr.final_end_beats)
+        target_hitsound[i, :n_i] = torch.from_numpy(tr.target_hitsound)
+        target_volume[i, :n_i] = torch.from_numpy(tr.target_volume)
+
+        old_logp_ptr[i, :n_i] = torch.from_numpy(tr.old_logp_ptr)
+        old_logp_chord[i, :n_i] = torch.from_numpy(tr.old_logp_chord)
+        old_logp_sg[i, :n_i] = torch.from_numpy(tr.old_logp_sg)
+        old_logp_hs[i, :n_i] = torch.from_numpy(tr.old_logp_hs)
+        old_logp_vol[i, :n_i] = torch.from_numpy(tr.old_logp_vol)
+
+        bars_arr = np.asarray([int(beat_grid.bar_index(float(t))) for t in tr.t_after_ms], dtype=np.int64)
+        bib_arr = np.asarray([float(beat_grid.beat_in_bar(float(t))) for t in tr.t_after_ms], dtype=np.float32)
+        met_arr = np.asarray([float(beat_grid.meter_at(float(t))) for t in tr.t_after_ms], dtype=np.float32)
+        step_bars[i, :n_i] = torch.from_numpy(bars_arr)
+        step_beat_in_bar[i, :n_i] = torch.from_numpy(bib_arr)
+        step_meter[i, :n_i] = torch.from_numpy(met_arr)
+
+    n_bars = int(audio_ssm.novelty.size)
+    ssm_nov_1 = torch.from_numpy(np.asarray(audio_ssm.novelty, dtype=np.float32)).unsqueeze(0)
+    ssm_prior_1 = torch.from_numpy(np.asarray(audio_ssm.matched_prior_bar, dtype=np.int64)).unsqueeze(0)
+    ssm_sim_1 = torch.from_numpy(np.asarray(audio_ssm.matched_prior_sim, dtype=np.float32)).unsqueeze(0)
+    ssm_novelty = ssm_nov_1.expand(bsz, -1).contiguous()
+    ssm_matched_prior_bar = ssm_prior_1.expand(bsz, -1).contiguous()
+    ssm_matched_prior_sim = ssm_sim_1.expand(bsz, -1).contiguous()
+    ssm_n_bars = torch.full((bsz,), n_bars, dtype=torch.long)
+
+    times_ms = torch.from_numpy(t_enc).unsqueeze(0).expand(bsz, -1).contiguous()
+    beats = torch.from_numpy(b_enc).unsqueeze(0).expand(bsz, -1).contiguous()
+    enc_lengths = torch.full((bsz,), seq_l, dtype=torch.long)
+    is_valid_step = step_type != STEP_PAD
+    is_note_step = step_type == STEP_NOTE
+    is_deco_ln = torch.full((bsz,), rc_ln_mode == "deco_ln_only", dtype=torch.bool)
+
+    bar_boundary, v_nov_crossed = compute_crossed_bar_novelty(step_bars, ssm_novelty, ssm_n_bars)
+    ssm_plan = precompute_ssm_recall_plan(
+        is_note_step, step_bars, ssm_matched_prior_bar, ssm_matched_prior_sim, ssm_n_bars
+    )
+    ptr_chunk_k_min, ptr_chunk_s_max = precompute_pointer_chunk_spans(
+        times_ms,
+        enc_lengths,
+        t_before_ms,
+        is_valid_step,
+        q_chunk_size=q_chunk_size,
+        w_look_ms=w_look_ms,
+    )
+
+    return {
+        "times_ms": times_ms,
+        "beats": beats,
+        "enc_lengths": enc_lengths,
+        "prefix_ids": prefix_ids,
+        "prefix_mask": prefix_mask,
+        "step_type": step_type,
+        "dec_lengths": dec_lengths,
+        "target_k": target_k,
+        "k_anchor": k_anchor,
+        "t_before_ms": t_before_ms,
+        "b_before": b_before,
+        "t_after_ms": t_after_ms,
+        "b_after": b_after,
+        "chord_class": chord_class,
+        "sustain_gate": sustain_gate,
+        "sampled_sustain_gate": sampled_sustain_gate,
+        "dur_beats": dur_beats,
+        "ln_end_beats": ln_end_beats,
+        "target_hitsound": target_hitsound,
+        "target_volume": target_volume,
+        "is_deco_ln": is_deco_ln,
+        "step_bars": step_bars,
+        "step_beat_in_bar": step_beat_in_bar,
+        "step_meter": step_meter,
+        "ssm_novelty": ssm_novelty,
+        "ssm_matched_prior_bar": ssm_matched_prior_bar,
+        "ssm_matched_prior_sim": ssm_matched_prior_sim,
+        "ssm_n_bars": ssm_n_bars,
+        "bar_boundary": bar_boundary,
+        "v_nov_crossed": v_nov_crossed,
+        **ssm_plan,
+        "ptr_chunk_k_min": ptr_chunk_k_min,
+        "ptr_chunk_s_max": ptr_chunk_s_max,
+        "old_logp_ptr": old_logp_ptr,
+        "old_logp_chord": old_logp_chord,
+        "old_logp_sg": old_logp_sg,
+        "old_logp_hs": old_logp_hs,
+        "old_logp_vol": old_logp_vol,
+    }
+
+
+def _slice_grpo_batch(batch: Mapping[str, Any], indices: Sequence[int]) -> dict[str, Any]:
+    """Slice a collated GRPO batch cleanly for micro-batching (recomputes SSM recall plan per slice)."""
+    idx_t = torch.tensor(list(indices), dtype=torch.long)
+    out: dict[str, Any] = {}
+    skip_keys = {
+        "ssm_q_idx", "ssm_k_idx", "ssm_q_mask", "ssm_k_mask", "ssm_group_sim", "ssm_chunk_group_id",
+        "ptr_chunk_k_min", "ptr_chunk_s_max",
+    }
+    for k, v in batch.items():
+        if k in skip_keys:
+            continue
+        if isinstance(v, Tensor):
+            out[k] = v[idx_t]
+        else:
+            out[k] = v
+
+    is_valid_step = out["step_type"] != STEP_PAD
+    is_note_step = out["step_type"] == STEP_NOTE
+    ssm_plan = precompute_ssm_recall_plan(
+        is_note_step,
+        out["step_bars"],
+        out["ssm_matched_prior_bar"],
+        out["ssm_matched_prior_sim"],
+        out["ssm_n_bars"],
+    )
+    out.update(ssm_plan)
+    # Trim chunk k_min per slice while preserving valid chunk spans
+    out["ptr_chunk_k_min"] = batch["ptr_chunk_k_min"][:, idx_t]
+    out["ptr_chunk_s_max"] = batch["ptr_chunk_s_max"]
+    return out
+
+
+def _move_grpo_batch(batch: Mapping[str, Any], device: torch.device) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in batch.items():
+        if isinstance(v, Tensor) and k != "ptr_chunk_k_min":
+            out[k] = v.to(device=device, non_blocking=(device.type == "cuda"))
+        else:
+            out[k] = v
+    return out
+
+
+def _categorical_logp_and_kl(
+    logits_pol: Tensor,
+    logits_ref: Tensor,
+    target: Tensor,
+    *,
+    temperature: float,
+    legal_mask: Tensor | None = None,
+) -> tuple[Tensor, Tensor]:
+    """Return exact taken-action ``logp`` and exact analytical ``KL(pi_pol || pi_ref)`` in fp32."""
+    inv_t = 1.0 / float(temperature)
+    lp_pol = F.log_softmax(logits_pol.float() * inv_t, dim=-1)
+    lp_ref = F.log_softmax(logits_ref.float() * inv_t, dim=-1)
+    logp = lp_pol.gather(-1, target.unsqueeze(-1)).squeeze(-1)
+
+    p_pol = lp_pol.exp()
+    diff = lp_pol - lp_ref
+    if legal_mask is not None:
+        kl_terms = torch.where(legal_mask, p_pol * diff, torch.zeros_like(diff))
+    else:
+        kl_terms = p_pol * diff
+    kl = kl_terms.sum(dim=-1).clamp_min(0.0)
+    return logp, kl
+
+
+def _chunked_pointer_logp_and_kl(
+    pol_dec: LiquidDecoder,
+    ref_dec: LiquidDecoder,
+    h_prev_pol: Tensor,
+    enc_k_pol: Tensor,
+    h_prev_ref: Tensor,
+    enc_k_ref: Tensor,
+    batch: Mapping[str, Any],
+    *,
+    temperature: float,
+) -> tuple[Tensor, Tensor]:
+    """Compute exact chunked pointer ``logp (B, N)`` and exact analytical ``KL(pi_pol || pi_ref) (B, N)``."""
+    bsz, n_steps, _ = h_prev_pol.shape
+    device = h_prev_pol.device
+    if n_steps == 0:
+        empty = torch.empty((bsz, 0), dtype=torch.float32, device=device)
+        return empty, empty
+
+    times_ms = batch["times_ms"].to(device=device, dtype=torch.float64)
+    beats = batch["beats"].to(device=device, dtype=torch.float64)
+    enc_lengths = batch["enc_lengths"].to(device=device, dtype=torch.long)
+    t_before_ms = batch["t_before_ms"].to(device=device, dtype=torch.float64)
+    b_before = batch["b_before"].to(device=device, dtype=torch.float64)
+    step_type = batch["step_type"].to(device=device, dtype=torch.long)
+    target_k = batch["target_k"].to(device=device, dtype=torch.long)
+    is_valid = step_type != STEP_PAD
+
+    ptr_chunk_k_min = batch.get("ptr_chunk_k_min")
+    ptr_chunk_s_max = batch.get("ptr_chunk_s_max")
+    if ptr_chunk_k_min is None or ptr_chunk_s_max is None:
+        chunk_k_min_cpu, chunk_s_max_seq = precompute_pointer_chunk_spans(
+            times_ms,
+            enc_lengths,
+            t_before_ms,
+            is_valid,
+            q_chunk_size=pol_dec.q_chunk_size,
+            eps_min_ms=pol_dec.eps_min_ms,
+            w_look_ms=pol_dec.w_look_ms,
+        )
+    else:
+        chunk_k_min_cpu = ptr_chunk_k_min
+        chunk_s_max_seq = ptr_chunk_s_max
+
+    q_pol = pol_dec.project_pointer_query(h_prev_pol)
+    out_dtype = q_pol.dtype
+    mask_val = dtype_mask_value(out_dtype)
+    enc_k_pol_d = enc_k_pol.to(dtype=out_dtype)
+    k_skip_pol = pol_dec.ptr_k_skip.to(device=device, dtype=out_dtype)
+    k_eos_pol = pol_dec.ptr_k_eos.to(device=device, dtype=out_dtype)
+
+    with torch.no_grad():
+        q_ref = ref_dec.project_pointer_query(h_prev_ref).to(dtype=out_dtype)
+        enc_k_ref_d = enc_k_ref.to(dtype=out_dtype)
+        k_skip_ref = ref_dec.ptr_k_skip.to(device=device, dtype=out_dtype)
+        k_eos_ref = ref_dec.ptr_k_eos.to(device=device, dtype=out_dtype)
+
+    seq_l = times_ms.shape[1]
+    n_int = max(0, seq_l - 1)
+    batch_idx = torch.arange(bsz, device=device, dtype=torch.long).unsqueeze(1)
+    chunk_k_min_dev = chunk_k_min_cpu.to(device=device, dtype=torch.long)
+    q_sz = max(1, pol_dec.q_chunk_size)
+
+    logp_chunks: list[Tensor] = []
+    kl_chunks: list[Tensor] = []
+
+    for c_idx, q0 in enumerate(range(0, n_steps, q_sz)):
+        q1 = min(n_steps, q0 + q_sz)
+        qp_c = q_pol[:, q0:q1, :]
+        qr_c = q_ref[:, q0:q1, :]
+        t_cur_c = t_before_ms[:, q0:q1].unsqueeze(-1)
+        b_cur_c = b_before[:, q0:q1].unsqueeze(-1)
+        st_c = step_type[:, q0:q1]
+        tk_c = target_k[:, q0:q1]
+        valid_c = is_valid[:, q0:q1]
+
+        s_skip_p = (qp_c * k_skip_pol).sum(dim=-1, keepdim=True) * pol_dec._ptr_scale
+        s_eos_p = (qp_c * k_eos_pol).sum(dim=-1, keepdim=True) * pol_dec._ptr_scale
+        with torch.no_grad():
+            s_skip_r = (qr_c * k_skip_ref).sum(dim=-1, keepdim=True) * ref_dec._ptr_scale
+            s_eos_r = (qr_c * k_eos_ref).sum(dim=-1, keepdim=True) * ref_dec._ptr_scale
+
+        if n_int == 0:
+            logits_p = torch.cat([torch.full_like(s_skip_p, mask_val), s_eos_p], dim=-1)
+            logits_r = torch.cat([torch.full_like(s_skip_r, mask_val), s_eos_r], dim=-1)
+            local_tgt = torch.where(st_c == STEP_SKIP, 0, 1).to(dtype=torch.long)
+            legal_c = torch.zeros_like(logits_p, dtype=torch.bool)
+            legal_c[..., 1] = True
+        else:
+            s_max = int(chunk_s_max_seq[c_idx])
+            k_min_b = chunk_k_min_dev[c_idx]
+            offsets = torch.arange(s_max, device=device, dtype=torch.long)
+            k_unclamped = k_min_b.unsqueeze(1) + offsets.unsqueeze(0)
+            k_clamped = k_unclamped.clamp(0, n_int - 1)
+
+            t_left = times_ms[batch_idx, k_clamped].unsqueeze(1)
+            t_right = times_ms[batch_idx, k_clamped + 1].unsqueeze(1)
+            b_left = beats[batch_idx, k_clamped].unsqueeze(1)
+            dt_ms = (t_left - t_cur_c).clamp_min(0.0).to(dtype=torch.float32)
+            db = (b_left - b_cur_c).clamp_min(0.0).to(dtype=torch.float32)
+            log_dt = torch.log1p(dt_ms)
+
+            valid_k = (k_unclamped < (enc_lengths.unsqueeze(1) - 1)).unsqueeze(1) & (t_right > t_left)
+            in_window = (
+                valid_k
+                & (t_right > (t_cur_c + pol_dec.eps_min_ms))
+                & (t_left <= (t_cur_c + pol_dec.w_look_ms))
+            )
+            has_any = in_window.any(dim=-1, keepdim=True)
+
+            k_span_p = enc_k_pol_d[batch_idx, k_clamped]
+            dot_p = torch.bmm(qp_c, k_span_p.transpose(1, 2)) * pol_dec._ptr_scale
+            bias_tp = _interp_1d_table(pol_dec.bias_t_table, log_dt, PTR_BIAS_T_MAX).to(dtype=out_dtype)
+            bias_bp = _interp_1d_table(pol_dec.bias_b_table, db, PTR_BIAS_B_MAX).to(dtype=out_dtype)
+            scores_p = (dot_p + bias_tp + bias_bp).masked_fill(~in_window, mask_val)
+            s_skip_pm = torch.where(has_any, s_skip_p, torch.full_like(s_skip_p, mask_val))
+            logits_p = torch.cat([scores_p, s_skip_pm, s_eos_p], dim=-1)
+
+            with torch.no_grad():
+                k_span_r = enc_k_ref_d[batch_idx, k_clamped]
+                dot_r = torch.bmm(qr_c, k_span_r.transpose(1, 2)) * ref_dec._ptr_scale
+                bias_tr = _interp_1d_table(ref_dec.bias_t_table, log_dt, PTR_BIAS_T_MAX).to(dtype=out_dtype)
+                bias_br = _interp_1d_table(ref_dec.bias_b_table, db, PTR_BIAS_B_MAX).to(dtype=out_dtype)
+                scores_r = (dot_r + bias_tr + bias_br).masked_fill(~in_window, mask_val)
+                s_skip_rm = torch.where(has_any, s_skip_r, torch.full_like(s_skip_r, mask_val))
+                logits_r = torch.cat([scores_r, s_skip_rm, s_eos_r], dim=-1)
+
+            eos_legal = torch.ones_like(has_any, dtype=torch.bool)
+            legal_c = torch.cat([in_window, has_any, eos_legal], dim=-1)
+
+            note_local = (tk_c - k_min_b.unsqueeze(1)).clamp(0, s_max - 1)
+            local_tgt = torch.where(
+                st_c == STEP_NOTE,
+                note_local,
+                torch.where(st_c == STEP_SKIP, s_max, s_max + 1),
+            ).to(dtype=torch.long)
+
+        lp_c, kl_c = _categorical_logp_and_kl(
+            logits_p, logits_r, local_tgt, temperature=temperature, legal_mask=legal_c
+        )
+        logp_chunks.append(torch.where(valid_c, lp_c, torch.zeros_like(lp_c)))
+        kl_chunks.append(torch.where(valid_c, kl_c, torch.zeros_like(kl_c)))
+
+    return torch.cat(logp_chunks, dim=1), torch.cat(kl_chunks, dim=1)
+
+
+def evaluate_grpo_policy_and_kl(
+    policy_decoder: LiquidDecoder,
+    ref_decoder: LiquidDecoder,
+    enc_out: Tensor,
+    batch: Mapping[str, Any],
+    *,
+    temperature: float = 0.9,
+    sustain_pos_weight: float = 4.0,
+    release_buf_b: float = INFERENCE_RELEASE_BUF_BEATS,
+) -> dict[str, Tensor]:
+    """Compute exact parallel log-probs & analytical KL across all discrete GRPO heads (dropout OFF)."""
+    was_pol_train = policy_decoder.training
+    was_ref_train = ref_decoder.training
+    policy_decoder.eval()
+    ref_decoder.eval()
+    try:
+        device = enc_out.device
+        batch_d = dict(batch)
+
+        pb_pol = policy_decoder._run_phase_b_parallel(enc_out, batch_d)
+        logits_chord_raw_p, logits_sg_p, _, logits_hs_p, logits_vol_p = policy_decoder.compute_step_heads(
+            pb_pol["h_pre"], pb_pol["e_anchor"], pb_pol["chord_class"]
+        )
+        enc_k_pol = policy_decoder.project_encoder_keys(enc_out)
+
+        with torch.no_grad():
+            pb_ref = ref_decoder._run_phase_b_parallel(enc_out, batch_d)
+            logits_chord_raw_r, logits_sg_r, _, logits_hs_r, logits_vol_r = ref_decoder.compute_step_heads(
+                pb_ref["h_pre"], pb_ref["e_anchor"], pb_ref["chord_class"]
+            )
+            enc_k_ref = ref_decoder.project_encoder_keys(enc_out)
+
+        is_valid = pb_pol["is_valid_step"]
+        is_note = pb_pol["is_note_step"]
+        chord_tgt = pb_pol["chord_class"].clamp(0, N_CHORD_CLASSES - 1)
+
+        # Pointer (all valid steps: note + SKIP_BREAK + EOS)
+        logp_ptr, kl_ptr = _chunked_pointer_logp_and_kl(
+            policy_decoder,
+            ref_decoder,
+            pb_pol["h_prev"],
+            enc_k_pol,
+            pb_ref["h_prev"],
+            enc_k_ref,
+            batch_d,
+            temperature=temperature,
+        )
+
+        # Chord (note steps only, exact inference release_buf_b legality mask!)
+        legal_chord_mask, _ = compute_chord_legality_mask(
+            pb_pol["lane_hold_end_b_prev"], pb_pol["b_after"], release_buf_b=float(release_buf_b)
+        )
+        logits_chord_p = apply_legality_mask(logits_chord_raw_p, legal_chord_mask)
+        logits_chord_r = apply_legality_mask(logits_chord_raw_r, legal_chord_mask)
+        logp_chord, kl_chord = _categorical_logp_and_kl(
+            logits_chord_p, logits_chord_r, chord_tgt, temperature=temperature, legal_mask=legal_chord_mask
+        )
+        logp_chord = torch.where(is_note, logp_chord, torch.zeros_like(logp_chord))
+        kl_chord = torch.where(is_note, kl_chord, torch.zeros_like(kl_chord))
+
+        # Hitsound & Volume (note steps only)
+        tgt_hs = batch_d["target_hitsound"].to(device=device, dtype=torch.long).clamp(0, 7)
+        tgt_vol = batch_d["target_volume"].to(device=device, dtype=torch.long).clamp(0, 4)
+        logp_hs, kl_hs = _categorical_logp_and_kl(logits_hs_p, logits_hs_r, tgt_hs, temperature=temperature)
+        logp_vol, kl_vol = _categorical_logp_and_kl(logits_vol_p, logits_vol_r, tgt_vol, temperature=temperature)
+        logp_hs = torch.where(is_note, logp_hs, torch.zeros_like(logp_hs))
+        kl_hs = torch.where(is_note, kl_hs, torch.zeros_like(kl_hs))
+        logp_vol = torch.where(is_note, logp_vol, torch.zeros_like(logp_vol))
+        kl_vol = torch.where(is_note, kl_vol, torch.zeros_like(kl_vol))
+
+        # Sustain gate (unscaled debiased Bernoulli strictly masked to is_note & is_deco_ln & active_lane!)
+        active_lanes = chord_class_to_lane_mask(chord_tgt) & is_note.unsqueeze(-1)
+        is_deco_ln = batch_d["is_deco_ln"].to(device=device, dtype=torch.bool).view(-1, 1, 1)
+        gate_mask = active_lanes & is_deco_ln
+        samp_sg = batch_d["sampled_sustain_gate"].to(device=device, dtype=torch.bool)
+
+        log_pw = math.log(float(sustain_pos_weight))
+        z_pol = logits_sg_p.float() - log_pw
+        z_ref = logits_sg_r.float() - log_pw
+
+        lp_pol_1 = F.logsigmoid(z_pol)
+        lp_pol_0 = F.logsigmoid(-z_pol)
+        lp_ref_1 = F.logsigmoid(z_ref)
+        lp_ref_0 = F.logsigmoid(-z_ref)
+        logp_sg_raw = torch.where(samp_sg, lp_pol_1, lp_pol_0)
+        p_sg = torch.sigmoid(z_pol)
+        kl_sg_raw = (p_sg * (lp_pol_1 - lp_ref_1) + (1.0 - p_sg) * (lp_pol_0 - lp_ref_0)).clamp_min(0.0)
+
+        logp_sg = torch.where(gate_mask, logp_sg_raw, torch.zeros_like(logp_sg_raw))
+        kl_sg = torch.where(gate_mask, kl_sg_raw, torch.zeros_like(kl_sg_raw))
+
+        return {
+            "logp_ptr": logp_ptr,
+            "kl_ptr": kl_ptr,
+            "logp_chord": logp_chord,
+            "kl_chord": kl_chord,
+            "logp_sg": logp_sg,
+            "kl_sg": kl_sg,
+            "logp_hs": logp_hs,
+            "kl_hs": kl_hs,
+            "logp_vol": logp_vol,
+            "kl_vol": kl_vol,
+            "is_valid_step": is_valid,
+            "is_note_step": is_note,
+            "sustain_gate_mask": gate_mask,
+        }
+    finally:
+        if was_pol_train:
+            policy_decoder.train()
+        if was_ref_train:
+            ref_decoder.train()
+
+
+# ---------------------------------------------------------------------------
+# GRPO Group Advantages, Token-Level Clipped Objective & Online Kill-Switch
+# ---------------------------------------------------------------------------
+
+
+def compute_grpo_group_advantages(
+    rewards: Sequence[float],
+    *,
+    eps: float = 1e-6,
+    clip_adv: float = 5.0,
+) -> np.ndarray:
+    """Compute zero-variance-safe group-normalized advantages ``(R_g - mean) / std``."""
+    arr = np.asarray(rewards, dtype=np.float64)
+    if arr.size == 0:
+        return np.zeros((0,), dtype=np.float32)
+    mean = float(np.mean(arr))
+    std = float(np.std(arr))
+    if (not math.isfinite(std)) or std < float(eps):
+        return np.zeros(arr.shape, dtype=np.float32)
+    adv = np.clip((arr - mean) / (std + float(eps)), -float(clip_adv), float(clip_adv))
+    return adv.astype(np.float32)
+
+
+@dataclass(frozen=True)
+class GrpoLossBreakdown:
+    total: Tensor
+    policy_loss: Tensor
+    kl_loss: Tensor
+    mean_kl: Tensor
+    clip_frac: Tensor
+    active_tokens: Tensor
+
+
+def _head_ppo_kl_sums(
+    logp_new: Tensor,
+    logp_old: Tensor,
+    kl: Tensor,
+    mask: Tensor,
+    adv_b: Tensor,
+    clip_eps: float,
+) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    """Return ``(pg_sum, kl_sum, clipped_count, token_count)`` for one discrete head."""
+    m_f = mask.float()
+    log_ratio = (logp_new - logp_old).clamp(-20.0, 20.0)
+    ratio = torch.exp(log_ratio)
+    ratio_clamped = torch.clamp(ratio, 1.0 - float(clip_eps), 1.0 + float(clip_eps))
+
+    adv_view = adv_b.view(-1, *([1] * (logp_new.ndim - 1)))
+    surr1 = ratio * adv_view
+    surr2 = ratio_clamped * adv_view
+    pg_per = -torch.minimum(surr1, surr2)
+
+    pg_sum = (pg_per * m_f).sum()
+    kl_sum = (kl * m_f).sum()
+    clipped = ((ratio - ratio_clamped).abs() > 1e-6).float() * m_f
+    return pg_sum, kl_sum, clipped.sum(), m_f.sum()
+
+
+def compute_v4_grpo_loss(
+    eval_out: Mapping[str, Tensor],
+    batch: Mapping[str, Any],
+    *,
+    advantages: Tensor,
+    clip_eps: float = 0.2,
+    beta_kl: float = 0.05,
+) -> GrpoLossBreakdown:
+    """Compute exact token-level GRPO clipped surrogate + exact analytical KL over all masked discrete heads."""
+    device = eval_out["logp_ptr"].device
+    adv = advantages.to(device=device, dtype=torch.float32)
+
+    valid_m = eval_out["is_valid_step"]
+    note_m = eval_out["is_note_step"]
+    gate_m = eval_out["sustain_gate_mask"]
+
+    heads = [
+        (eval_out["logp_ptr"], batch["old_logp_ptr"].to(device=device), eval_out["kl_ptr"], valid_m),
+        (eval_out["logp_chord"], batch["old_logp_chord"].to(device=device), eval_out["kl_chord"], note_m),
+        (eval_out["logp_sg"], batch["old_logp_sg"].to(device=device), eval_out["kl_sg"], gate_m),
+        (eval_out["logp_hs"], batch["old_logp_hs"].to(device=device), eval_out["kl_hs"], note_m),
+        (eval_out["logp_vol"], batch["old_logp_vol"].to(device=device), eval_out["kl_vol"], note_m),
+    ]
+
+    pg_tot = torch.zeros((), dtype=torch.float32, device=device)
+    kl_tot = torch.zeros((), dtype=torch.float32, device=device)
+    clip_tot = torch.zeros((), dtype=torch.float32, device=device)
+    tok_tot = torch.zeros((), dtype=torch.float32, device=device)
+
+    for lp_new, lp_old, kl_h, m_h in heads:
+        pg_s, kl_s, cl_s, tk_s = _head_ppo_kl_sums(lp_new, lp_old, kl_h, m_h, adv, clip_eps)
+        pg_tot = pg_tot + pg_s
+        kl_tot = kl_tot + kl_s
+        clip_tot = clip_tot + cl_s
+        tok_tot = tok_tot + tk_s
+
+    denom = tok_tot.clamp_min(1.0)
+    policy_loss = pg_tot / denom
+    mean_kl = kl_tot / denom
+    kl_loss = float(beta_kl) * mean_kl
+    total = policy_loss + kl_loss
+    clip_frac = clip_tot / denom
+    return GrpoLossBreakdown(
+        total=total,
+        policy_loss=policy_loss,
+        kl_loss=kl_loss,
+        mean_kl=mean_kl,
+        clip_frac=clip_frac,
+        active_tokens=tok_tot,
+    )
+
+
+class OnlineLayerAKillSwitch:
+    """Rolling-window Layer-A divergence + KL ceiling kill-switch guarding against Critic Goodharting."""
+
+    def __init__(
+        self,
+        calibration: CalibrationConfig,
+        *,
+        window_size: int = 24,
+        consecutive_patience: int = 3,
+        max_kl_abort: float = 0.50,
+    ) -> None:
+        q = calibration.layer_a_quantiles
+        self.prec_min = float(q.get("prec_no_air", {}).get("p10", 0.08))
+        self.anchor_max = float(q.get("anchor_excess_ratio", {}).get("p90", 0.50))
+        wrist_p90 = float(q.get("wrist_degen_ratio", {}).get("p90", 0.0))
+        wrist_p99 = float(q.get("wrist_degen_ratio", {}).get("p99", 0.01))
+        self.wrist_max = max(wrist_p90, wrist_p99, 0.005)
+        self.gap_max = float(q.get("max_active_gap_beats", {}).get("p90", 12.0))
+        self.max_kl_abort = float(max_kl_abort)
+        self.window_size = max(1, int(window_size))
+        self.patience = max(1, int(consecutive_patience))
+
+        self._prec: deque[float] = deque(maxlen=self.window_size)
+        self._anchor: deque[float] = deque(maxlen=self.window_size)
+        self._wrist: deque[float] = deque(maxlen=self.window_size)
+        self._gap: deque[float] = deque(maxlen=self.window_size)
+        self._kl: deque[float] = deque(maxlen=self.window_size)
+        self._streak = 0
+
+    def record_step(
+        self,
+        diagnostics_list: Sequence[OfflineDiagnostics],
+        *,
+        mean_kl: float,
+    ) -> tuple[bool, str]:
+        """Record one GRPO step's diagnostics & KL; returns ``(tripped, reason)``."""
+        for d in diagnostics_list:
+            self._prec.append(float(d.prec_no_air))
+            self._anchor.append(float(d.anchor_excess_ratio))
+            self._wrist.append(float(d.wrist_degen_ratio))
+            self._gap.append(float(d.max_active_gap_beats))
+        self._kl.append(float(mean_kl))
+
+        if len(self._prec) < self.window_size:
+            return False, ""
+
+        reasons: list[str] = []
+        m_prec = float(np.mean(self._prec))
+        m_anc = float(np.mean(self._anchor))
+        m_wri = float(np.mean(self._wrist))
+        m_gap = float(np.mean(self._gap))
+        m_kl = float(np.mean(self._kl))
+
+        if m_prec < self.prec_min:
+            reasons.append(f"prec_no_air={m_prec:.4f} < P10({self.prec_min:.4f})")
+        if m_anc > self.anchor_max:
+            reasons.append(f"anchor_excess={m_anc:.4f} > P90({self.anchor_max:.4f})")
+        if m_wri > self.wrist_max:
+            reasons.append(f"wrist_degen={m_wri:.4f} > cap({self.wrist_max:.4f})")
+        if m_gap > self.gap_max:
+            reasons.append(f"max_active_gap={m_gap:.2f} > P90({self.gap_max:.2f})")
+        if (not math.isfinite(m_kl)) or m_kl > self.max_kl_abort:
+            reasons.append(f"mean_kl={m_kl:.4f} > max_kl({self.max_kl_abort:.4f})")
+
+        if reasons:
+            self._streak += 1
+            if self._streak >= self.patience:
+                return True, "; ".join(reasons)
+        else:
+            self._streak = 0
+        return False, ""
+
+
+# ---------------------------------------------------------------------------
+# Single-Song GRPO Rollout + Bridged Reward + Update Primitives
+# ---------------------------------------------------------------------------
+
+
+def score_grpo_rollout_bridged(
+    engine: GrpoRewardEngine,
+    eval_chart: Any,
+    salience: AudioSalience,
+    audio_ssm: AudioSSMResult,
+    *,
+    sample_rate: int = 48000,
+    target_zero_lag_ms: float = TARGET_ZERO_LAG_MS,
+) -> GrpoRewardOutput:
+    """Score a 0 ms-aligned GRPO rollout with Wave-2 diagnostics + bridged CraftCriticV4."""
+    diag = compute_offline_diagnostics(
+        eval_chart,
+        waveform=None,
+        sample_rate=sample_rate,
+        audio_ssm=audio_ssm,
+        salience=salience,
+        osu_text=None,
+    )
+    r_craft = score_rollout_with_critic_bridge(
+        engine._critic,  # gate-verified CraftCriticV4 loaded via from_verified_gate
+        eval_chart,
+        salience,
+        audio_ssm,
+        engine.calibration,
+        target_zero_lag_ms=target_zero_lag_ms,
+    )
+    has_active = bool(np.any(salience.active_mask))
+    return compute_grpo_reward(eval_chart, diag, r_craft, engine.calibration, has_active_audio=has_active)
+
+
+def collect_song_grpo_group(
+    *,
+    policy: LiquidManiaV4Net,
+    engine: GrpoRewardEngine,
+    times_ms_np: np.ndarray,
+    acoustic_u_np: np.ndarray,
+    duration_ms: float,
+    beat_grid: BeatGrid,
+    salience: AudioSalience,
+    audio_ssm: AudioSSMResult,
+    diff_token: str,
+    dan_tier: str | None,
+    target_sunny_sr: float | None,
+    rc_ln_mode: Literal["pure_rice", "deco_ln_only"],
+    style_tags: tuple[str, ...],
+    group_size: int = 6,
+    temperature: float = 0.9,
+    max_steps: int = 8000,
+    seed: int = 42,
+    amp_dtype: torch.dtype | None = None,
+    target_zero_lag_ms: float = TARGET_ZERO_LAG_MS,
+    use_cuda_graphs: bool = True,
+) -> dict[str, Any]:
+    """Run 1x frozen encode + ``G`` on-policy rollouts + bridged Critic scoring + collation for one song."""
+    first_p = next(policy.parameters())
+    device = first_p.device
+    model_dtype = first_p.dtype
+    amp_ctx: Any = (
+        torch.amp.autocast(device_type=device.type, dtype=amp_dtype)
+        if (amp_dtype is not None and device.type == "cuda")
+        else contextlib.nullcontext()
+    )
+
+    beats_np = beat_grid.ms_to_beat(times_ms_np).astype(np.float64)
+    u_t = torch.from_numpy(acoustic_u_np).unsqueeze(0).to(device=device, dtype=model_dtype)
+    t_t = torch.from_numpy(times_ms_np).unsqueeze(0).to(device=device, dtype=torch.float64)
+    b_t = torch.from_numpy(beats_np).unsqueeze(0).to(device=device, dtype=torch.float64)
+    len_t = torch.tensor([times_ms_np.size], dtype=torch.long, device=device)
+
+    policy.eval()
+    with torch.no_grad(), amp_ctx:
+        enc_out = policy.encode(u_t, t_t, b_t, len_t)
+        trajs = policy.rollout_from_encoded(
+            enc_out=enc_out,
+            times_ms_np=times_ms_np,
+            beats_np=beats_np,
+            t_song_ms=duration_ms,
+            beat_grid=beat_grid,
+            audio_ssm=audio_ssm,
+            diff_token=diff_token,
+            rc_ln_mode=rc_ln_mode,
+            style_tags=style_tags,
+            num_rollouts=int(group_size),
+            temperature=float(temperature),
+            seeds=[int(seed) + i for i in range(int(group_size))],
+            max_steps=int(max_steps),
+            use_cuda_graphs=use_cuda_graphs,
+        )
+
+    outputs: list[GrpoRewardOutput] = []
+    for tr in trajs:
+        ev_chart = generated_chart_to_eval_chart(
+            tr.chart,
+            beat_grid,
+            rc_ln_mode=rc_ln_mode,
+            dan_tier=dan_tier,
+            target_sunny_sr=(target_sunny_sr if dan_tier is None else None),
+            style_tags=style_tags,
+        )
+        outputs.append(
+            score_grpo_rollout_bridged(
+                engine,
+                ev_chart,
+                salience,
+                audio_ssm,
+                sample_rate=policy.config.sample_rate,
+                target_zero_lag_ms=target_zero_lag_ms,
+            )
+        )
+
+    rewards = [float(o.r_env) for o in outputs]
+    adv_np = compute_grpo_group_advantages(rewards)
+    valid_idxs = [i for i, tr in enumerate(trajs) if tr.step_type.size > 0]
+    full_batch: dict[str, Any] | None = None
+    valid_adv: np.ndarray = np.zeros((0,), dtype=np.float32)
+    if valid_idxs:
+        valid_trajs = [trajs[i] for i in valid_idxs]
+        valid_adv = adv_np[valid_idxs]
+        full_batch = collate_grpo_trajectories(
+            valid_trajs,
+            times_ms_np=times_ms_np,
+            beats_np=beats_np,
+            beat_grid=beat_grid,
+            audio_ssm=audio_ssm,
+            prefix_vocab=policy.prefix_vocab,
+            diff_token=diff_token,
+            rc_ln_mode=rc_ln_mode,
+            style_tags=style_tags,
+            q_chunk_size=policy.config.q_chunk_size,
+            w_look_ms=policy.config.w_look_sec * 1000.0,
+        )
+
+    return {
+        "enc_out": enc_out,
+        "full_batch": full_batch,
+        "valid_adv": valid_adv,
+        "outputs": outputs,
+    }
+
+
+def apply_grpo_ppo_updates(
+    *,
+    policy: LiquidManiaV4Net,
+    ref_decoder: LiquidDecoder,
+    song_groups: Sequence[Mapping[str, Any]],
+    optimizer: torch.optim.Optimizer | None,
+    ppo_epochs: int = 2,
+    temperature: float = 0.9,
+    clip_eps: float = 0.2,
+    beta_kl: float = 0.05,
+    grad_clip: float = 1.0,
+    amp_dtype: torch.dtype | None = None,
+    micro_batch_rollouts: int = 3,
+) -> dict[str, Any]:
+    """Run ``ppo_epochs`` strictly on-policy clipped GRPO + analytical KL updates across collected song groups."""
+    device = next(policy.parameters()).device
+    amp_ctx: Any = (
+        torch.amp.autocast(device_type=device.type, dtype=amp_dtype)
+        if (amp_dtype is not None and device.type == "cuda")
+        else contextlib.nullcontext()
+    )
+    active_groups = [g for g in song_groups if g["full_batch"] is not None and len(g["valid_adv"]) > 0]
+    all_outputs: list[GrpoRewardOutput] = [o for g in song_groups for o in g["outputs"]]
+
+    loss_acc = pg_acc = kl_acc = clip_acc = 0.0
+    n_updates = 0
+    mb = max(1, int(micro_batch_rollouts))
+
+    if active_groups:
+        n_groups = len(active_groups)
+        for _ in range(max(1, int(ppo_epochs))):
+            if optimizer is not None:
+                optimizer.zero_grad(set_to_none=True)
+            ep_loss = ep_pg = ep_kl = ep_clip = 0.0
+            for grp in active_groups:
+                full_batch = grp["full_batch"]
+                valid_adv = grp["valid_adv"]
+                enc_out = grp["enc_out"]
+                n_v = len(valid_adv)
+                slices = [list(range(s, min(n_v, s + mb))) for s in range(0, n_v, mb)]
+                for sl in slices:
+                    sub_b = full_batch if len(sl) == n_v else _slice_grpo_batch(full_batch, sl)
+                    sub_dev = _move_grpo_batch(sub_b, device)
+                    enc_sub = enc_out.expand(len(sl), -1, -1)
+                    adv_sub = torch.from_numpy(valid_adv[sl]).to(device=device, dtype=torch.float32)
+                    w_sl = (float(len(sl)) / float(n_v)) / float(n_groups)
+                    with amp_ctx:
+                        ev = evaluate_grpo_policy_and_kl(
+                            policy.decoder,
+                            ref_decoder,
+                            enc_sub,
+                            sub_dev,
+                            temperature=float(temperature),
+                            sustain_pos_weight=policy.config.sustain_pos_weight,
+                            release_buf_b=INFERENCE_RELEASE_BUF_BEATS,
+                        )
+                        bd = compute_v4_grpo_loss(
+                            ev,
+                            sub_dev,
+                            advantages=adv_sub,
+                            clip_eps=float(clip_eps),
+                            beta_kl=float(beta_kl),
+                        )
+                    if torch.isfinite(bd.total):
+                        (bd.total * w_sl).backward()
+                        ep_loss += float(bd.total.detach().item()) * w_sl
+                        ep_pg += float(bd.policy_loss.detach().item()) * w_sl
+                        ep_kl += float(bd.mean_kl.detach().item()) * w_sl
+                        ep_clip += float(bd.clip_frac.detach().item()) * w_sl
+            if optimizer is not None:
+                if float(grad_clip) > 0.0:
+                    torch.nn.utils.clip_grad_norm_(
+                        [p for p in policy.parameters() if p.requires_grad], float(grad_clip)
+                    )
+                optimizer.step()
+                restore_frozen_dur_beats_slices(policy, ref_decoder)
+            loss_acc += ep_loss
+            pg_acc += ep_pg
+            kl_acc += ep_kl
+            clip_acc += ep_clip
+            n_updates += 1
+
+    inv_u = 1.0 / float(max(1, n_updates))
+    return {
+        "loss_total": loss_acc * inv_u,
+        "policy_loss": pg_acc * inv_u,
+        "mean_kl": kl_acc * inv_u,
+        "clip_frac": clip_acc * inv_u,
+        "mean_r_env": float(np.mean([o.r_env for o in all_outputs])),
+        "std_r_env": float(np.std([o.r_env for o in all_outputs])),
+        "mean_r_craft": float(np.mean([o.r_craft for o in all_outputs])),
+        "mean_r_diff": float(np.mean([o.r_diff for o in all_outputs])),
+        "mean_p_floor": float(np.mean([o.p_floor for o in all_outputs])),
+        "mean_notes": float(np.mean([o.diagnostics.note_count for o in all_outputs])),
+        "mean_prec_no_air": float(np.mean([o.diagnostics.prec_no_air for o in all_outputs])),
+        "mean_recall_skeleton": float(np.mean([o.diagnostics.recall_skeleton for o in all_outputs])),
+        "diagnostics": [o.diagnostics for o in all_outputs],
+    }
+
+
+def run_grpo_step_on_song(
+    *,
+    policy: LiquidManiaV4Net,
+    ref_decoder: LiquidDecoder,
+    engine: GrpoRewardEngine,
+    times_ms_np: np.ndarray,
+    acoustic_u_np: np.ndarray,
+    duration_ms: float,
+    beat_grid: BeatGrid,
+    salience: AudioSalience,
+    audio_ssm: AudioSSMResult,
+    diff_token: str,
+    dan_tier: str | None,
+    target_sunny_sr: float | None,
+    rc_ln_mode: Literal["pure_rice", "deco_ln_only"],
+    style_tags: tuple[str, ...],
+    group_size: int = 6,
+    temperature: float = 0.9,
+    ppo_epochs: int = 2,
+    clip_eps: float = 0.2,
+    beta_kl: float = 0.05,
+    max_steps: int = 8000,
+    seed: int = 42,
+    optimizer: torch.optim.Optimizer | None = None,
+    grad_clip: float = 1.0,
+    amp_dtype: torch.dtype | None = None,
+    micro_batch_rollouts: int = 3,
+    target_zero_lag_ms: float = TARGET_ZERO_LAG_MS,
+    use_cuda_graphs: bool = True,
+) -> dict[str, Any]:
+    """Run ``G`` on-policy rollouts on 1 song, score via bridged Critic, and execute ``ppo_epochs`` GRPO updates."""
+    grp = collect_song_grpo_group(
+        policy=policy,
+        engine=engine,
+        times_ms_np=times_ms_np,
+        acoustic_u_np=acoustic_u_np,
+        duration_ms=duration_ms,
+        beat_grid=beat_grid,
+        salience=salience,
+        audio_ssm=audio_ssm,
+        diff_token=diff_token,
+        dan_tier=dan_tier,
+        target_sunny_sr=target_sunny_sr,
+        rc_ln_mode=rc_ln_mode,
+        style_tags=style_tags,
+        group_size=group_size,
+        temperature=temperature,
+        max_steps=max_steps,
+        seed=seed,
+        amp_dtype=amp_dtype,
+        target_zero_lag_ms=target_zero_lag_ms,
+        use_cuda_graphs=use_cuda_graphs,
+    )
+    return apply_grpo_ppo_updates(
+        policy=policy,
+        ref_decoder=ref_decoder,
+        song_groups=[grp],
+        optimizer=optimizer,
+        ppo_epochs=ppo_epochs,
+        temperature=temperature,
+        clip_eps=clip_eps,
+        beta_kl=beta_kl,
+        grad_clip=grad_clip,
+        amp_dtype=amp_dtype,
+        micro_batch_rollouts=micro_batch_rollouts,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Full Phase-5 GRPO Orchestrator & CLI
+# ---------------------------------------------------------------------------
+
+
+def run_grpo_trainer(args: argparse.Namespace) -> dict[str, Any]:
+    """Run gate-verified Phase-5 GRPO refinement starting from a converged SFT champion checkpoint."""
+    cfg = _load_yaml_config(Path(args.config))
+    gcfg = dict(cfg.get("grpo", {}))
+    dcfg = dict(cfg.get("data", {}))
+
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cache_dir = Path(args.cache_dir) if args.cache_dir else (out_dir / "cache_v4_stage1")
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    cache_max_gb = float(args.cache_max_gb) if args.cache_max_gb is not None else float(dcfg.get("cache_max_gb", 165.0))
+
+    canonical_dir = Path(args.canonical_dir)
+    configure_off_c_temp(canonical_dir=canonical_dir, temp_dir=cache_dir / "_tmp")
+
+    seed = int(gcfg.get("seed", 42))
+    _set_global_seed(seed)
+    device, amp_dtype, _ = _resolve_device_and_amp(str(args.device), str(gcfg.get("amp_dtype", "bf16")))
+
+    # 1) Mandatory Startup Real-Chart Gate Verification (NO bypass flag!)
+    engine = GrpoRewardEngine.from_verified_gate(
+        Path(args.gate_report),
+        Path(args.critic_ckpt),
+        Path(args.calibration_path),
+        device=str(device),
+    )
+    print(
+        f"[grpo] Verified Wave-2 gate report {args.gate_report} "
+        f"(train_ref_lag_ms={engine.calibration.train_ref_lag_ms:.2f} ms)",
+        flush=True,
+    )
+
+    # 2) Load SFT champion policy + frozen reference decoder
+    sft_ckpt = Path(args.sft_ckpt)
+    policy = LiquidManiaV4Net.from_checkpoint(sft_ckpt, device=device, use_ema=True)
+    ref_model = LiquidManiaV4Net.from_checkpoint(sft_ckpt, device=device, use_ema=True)
+    ref_decoder = ref_model.decoder.eval()
+    for p in ref_decoder.parameters():
+        p.requires_grad_(False)
+    del ref_model.encoder  # free unused duplicate encoder VRAM immediately
+
+    trainable = freeze_non_grpo_parameters(policy)
+    n_train_params = sum(p.numel() for p in trainable)
+    print(
+        f"[grpo] Loaded SFT champion {sft_ckpt.name} ({policy.config.trigger_variant}_{policy.config.demucs_variant}) "
+        f"| trainable discrete decoder params={n_train_params:,}",
+        flush=True,
+    )
+
+    # 3) Load train + val corpus metadata & Stage-1/Salience/SSM caches
+    audio_loader = AudioLoader(
+        mode=args.audio_mode,
+        canonical_dir=canonical_dir if args.audio_mode == "local_ref" else None,
+        lazer_dir=Path(args.lazer_dir) if args.lazer_dir else None,
+        webdataset_dir=Path(args.webdataset_dir) if args.webdataset_dir else None,
+        demucs_dir=Path(args.demucs_dir) if args.demucs_dir else None,
+    )
+    all_meta = load_v4_rc_corpus_metadata(
+        canonical_dir,
+        splits=("train", "val"),
+        min_sunny_sr=float(dcfg.get("min_sunny_sr", 3.0)),
+        max_sunny_sr=float(dcfg.get("max_sunny_sr", 9.5)),
+        min_note_count=int(dcfg.get("min_note_count", 100)),
+        max_grouped_rows=int(dcfg.get("max_grouped_rows", 8000)),
+        drop_packs_all=dcfg.get("drop_packs_all"),
+        drop_packs_le_epsilon=dcfg.get("drop_packs_le_epsilon"),
+        drop_packs_lt_epsilon=dcfg.get("drop_packs_lt_epsilon"),
+    )
+    sync_index = build_or_load_sync_index(
+        all_meta,
+        canonical_dir=canonical_dir,
+        salience_cache_dir=Path(args.salience_cache_dir) if args.salience_cache_dir else None,
+        cache_dir=cache_dir,
+        audio_loader=audio_loader,
+        target_zero_lag_ms=float(dcfg.get("target_zero_lag_ms", TARGET_ZERO_LAG_MS)),
+        min_coverage=float(dcfg.get("min_coverage", 0.50)),
+        max_offgrid_ratio=float(dcfg.get("max_offgrid_ratio", 0.50)),
+        min_contrast=float(dcfg.get("min_sync_contrast", 3.0)),
+    )
+    train_meta = [m for m in all_meta if m.split == "train"]
+    val_meta = [m for m in all_meta if m.split == "val"]
+
+    train_ds = V4SFTDataset(
+        train_meta,
+        sync_index=sync_index,
+        canonical_dir=canonical_dir,
+        audio_loader=audio_loader,
+        salience_cache_dir=Path(args.salience_cache_dir) if args.salience_cache_dir else None,
+        cache_dir=cache_dir,
+        model_config=policy.config,
+        is_train=True,
+        cache_max_gb=cache_max_gb,
+        cache_storage_mode=str(dcfg.get("cache_storage_mode", "u8z")),  # type: ignore[arg-type]
+        p_varispeed=0.0,
+        p_mirror=0.0,
+        p_grid_jitter=0.0,
+        p_octave_relabel=0.0,
+        seed=seed,
+    )
+    val_ds = V4SFTDataset(
+        val_meta,
+        sync_index=sync_index,
+        canonical_dir=canonical_dir,
+        audio_loader=audio_loader,
+        salience_cache_dir=Path(args.salience_cache_dir) if args.salience_cache_dir else None,
+        cache_dir=cache_dir,
+        model_config=policy.config,
+        is_train=False,
+        cache_max_gb=cache_max_gb,
+        seed=seed + 1000,
+    )
+
+    # Filter GRPO prompt pool to <= max_prompt_duration_sec (default 240s) for fast high-diversity rollouts
+    max_prompt_dur = float(gcfg.get("max_prompt_duration_sec", 260.0))
+    prompt_rows: list[V4ChartMeta] = [
+        m for m in train_ds.meta_rows if float(m.duration_sec) <= max_prompt_dur
+    ]
+    if not prompt_rows:
+        prompt_rows = list(train_ds.meta_rows)
+
+    weights = compute_v4_sampling_weights(
+        prompt_rows,
+        core_multiplier=float(dcfg.get("core_multiplier", 2.0)),
+        max_cluster_mult=float(dcfg.get("max_cluster_mult", 2.5)),
+        max_oversample_cap=float(dcfg.get("max_oversample_cap", 3.5)),
+    )
+    probs = weights / float(np.sum(weights))
+
+    val_eval_ids_raw = args.val_eval_ids or gcfg.get("val_eval_ids")
+    val_eval_chart_ids = load_val_eval_chart_ids(Path(str(val_eval_ids_raw))) if val_eval_ids_raw else None
+
+    total_steps = int(gcfg.get("total_steps", 200))
+    warmup_steps = int(gcfg.get("warmup_steps", 15))
+    prompts_per_step = max(1, int(gcfg.get("prompts_per_step", 2)))
+    group_size = max(2, int(gcfg.get("group_size", 6)))
+    ppo_epochs = max(1, int(gcfg.get("ppo_epochs", 2)))
+    micro_batch_rollouts = max(1, int(gcfg.get("micro_batch_rollouts", 3)))
+    temperature = float(gcfg.get("temperature", 0.9))
+    clip_eps = float(gcfg.get("clip_eps", 0.2))
+    beta_kl = float(gcfg.get("beta_kl", 0.05))
+    lr = float(gcfg.get("lr", 1.5e-5))
+    min_lr = float(gcfg.get("min_lr", 3.0e-6))
+    weight_decay = float(gcfg.get("weight_decay", 0.01))
+    grad_clip = float(gcfg.get("grad_clip", 1.0))
+    max_steps = int(gcfg.get("max_steps", 6000))
+    eval_every = max(1, int(gcfg.get("eval_every", 40)))
+    eval_temp = float(gcfg.get("eval_temperature", 0.85))
+    eval_top_p = float(gcfg.get("eval_top_p", 0.92))
+    target_zero_lag_ms = float(dcfg.get("target_zero_lag_ms", TARGET_ZERO_LAG_MS))
+
+    optimizer = make_grpo_optimizer(policy, lr=lr, weight_decay=weight_decay)
+    kill_switch = OnlineLayerAKillSwitch(
+        engine.calibration,
+        window_size=int(gcfg.get("kill_switch_window", 24)),
+        consecutive_patience=int(gcfg.get("kill_switch_patience", 3)),
+        max_kl_abort=float(gcfg.get("max_kl_abort", 0.45)),
+    )
+
+    aligned_ssm_cache = FeatureCache(cache_dir / "aligned_ssm")
+    rng = np.random.default_rng(seed)
+    log_path = out_dir / "grpo_log.jsonl"
+
+    # Baseline val_eval_48.yaml evaluation at step 0 (exact SFT champion anchor!)
+    print("[grpo] Running step-0 baseline eval on val_eval_48.yaml...", flush=True)
+    eval0 = evaluate_val_rollouts(
+        policy,
+        val_ds=val_ds,
+        eval_val_limit=int(gcfg.get("eval_val_limit", 48)),
+        seed=seed,
+        cfg_scale=1.0,
+        temperature=eval_temp,
+        top_p=eval_top_p,
+        max_steps=8000,
+        critic=engine._critic,
+        calibration=engine.calibration,
+        target_zero_lag_ms=target_zero_lag_ms,
+        amp_dtype=amp_dtype,
+        val_eval_chart_ids=val_eval_chart_ids,
+    )
+    best_s_val = float(eval0.get("S_val", -1.0))
+    best_r_env = float(eval0.get("r_env", -99.0))
+    best_step = 0
+    atomic_write_text(out_dir / "eval_step_0000.json", json.dumps(eval0, indent=2, sort_keys=True) + "\n")
+    policy.save_checkpoint(
+        out_dir / "grpo_best.pt",
+        ablation_meta={"stage": "grpo", "step": 0, "S_val": best_s_val, "r_env": best_r_env},
+    )
+    print(
+        f"[grpo] step=0 baseline | S_val={best_s_val:.4f} R_craft={eval0.get('r_craft', 0.0):.4f} "
+        f"R_env={best_r_env:.4f} LayerA_t={eval0.get('LayerA_timing', 0.0):.4f} "
+        f"p_floor={eval0.get('p_floor', 0.0):.4f} quads={eval0.get('quad_4k_ratio', 0.0):.4f}",
+        flush=True,
+    )
+
+    t_start = time.perf_counter()
+    aborted = False
+    abort_reason = ""
+    milestones: dict[str, Any] = {
+        "step_0": {k: eval0[k] for k in ("S_val", "r_craft", "r_env", "r_diff", "p_floor", "LayerA_timing", "LayerA_composite", "quad_4k_ratio", "veto_active_hole_mean", "veto_mechanical_loop_mean") if k in eval0}
+    }
+
+    for step in range(1, total_steps + 1):
+        cur_lr = compute_cosine_lr(step - 1, total_steps=total_steps, warmup_steps=warmup_steps, lr=lr, min_lr=min_lr)
+        for pg in optimizer.param_groups:
+            pg["lr"] = cur_lr
+
+        t_step0 = time.perf_counter()
+        song_groups: list[dict[str, Any]] = []
+
+        # Collect prompts_per_step distinct songs (12 trajectories) strictly on-policy before PPO updates
+        chosen_idxs = rng.choice(len(prompt_rows), size=min(prompts_per_step, len(prompt_rows)), replace=False, p=probs)
+        for p_ord, row_idx in enumerate(chosen_idxs):
+            meta = prompt_rows[int(row_idx)]
+            sha = meta.audio_sha256.lower()
+            sync_entry = train_ds.sync_index[meta.chart_id]
+            raw_grid = train_ds.get_raw_grid(meta.chart_id)
+            aligned_grid = raw_grid.shift_offset(sync_entry.shift_ms)
+
+            # Fast 100%-cached Stage-1 load (zero ffmpeg/cochlear DSP!)
+            times_ms_np, acoustic_u_np, duration_ms = train_ds._get_or_compute_stage1(sha, 1.0)
+
+            # Cached salience & aligned Audio-SSM (computed once per song across all G=6 rollouts!)
+            aligned_hash = aligned_grid.base_beat_grid_hash()
+            sal = train_ds.feature_cache.load_salience(sha) or aligned_ssm_cache.load_salience(sha)
+            ssm = train_ds.feature_cache.load_ssm(sha, aligned_hash) or aligned_ssm_cache.load_ssm(sha, aligned_hash)
+            if sal is None or ssm is None:
+                mix = audio_loader.load_mono_48k(sha)
+                spec = extract_shared_100hz_features(mix, sample_rate=policy.config.sample_rate)
+                if sal is None:
+                    sal = compute_audio_salience(None, sample_rate=policy.config.sample_rate, spectral=spec)
+                    aligned_ssm_cache.save_salience(sha, sal)
+                if ssm is None:
+                    ssm = compute_audio_ssm(mix, aligned_grid, sample_rate=policy.config.sample_rate, spectral=spec)
+                    aligned_ssm_cache.save_ssm(sha, aligned_hash, ssm)
+
+            diff_tok = (
+                policy.prefix_vocab.format_dan_token(meta.dan_tier)
+                if meta.dan_tier is not None
+                else policy.prefix_vocab.format_sunny_token(meta.sunny_sr)
+            )
+            song_groups.append(
+                collect_song_grpo_group(
+                    policy=policy,
+                    engine=engine,
+                    times_ms_np=times_ms_np,
+                    acoustic_u_np=acoustic_u_np,
+                    duration_ms=duration_ms,
+                    beat_grid=aligned_grid,
+                    salience=sal,
+                    audio_ssm=ssm,
+                    diff_token=diff_tok,
+                    dan_tier=meta.dan_tier,
+                    target_sunny_sr=(meta.sunny_sr if meta.dan_tier is None else None),
+                    rc_ln_mode=meta.rc_ln_mode,
+                    style_tags=meta.merged_style_tags,
+                    group_size=group_size,
+                    temperature=temperature,
+                    max_steps=max_steps,
+                    seed=seed + step * 1009 + p_ord * 37,
+                    amp_dtype=amp_dtype,
+                    target_zero_lag_ms=target_zero_lag_ms,
+                    use_cuda_graphs=(device.type == "cuda"),
+                )
+            )
+
+        step_m = apply_grpo_ppo_updates(
+            policy=policy,
+            ref_decoder=ref_decoder,
+            song_groups=song_groups,
+            optimizer=optimizer,
+            ppo_epochs=ppo_epochs,
+            temperature=temperature,
+            clip_eps=clip_eps,
+            beta_kl=beta_kl,
+            grad_clip=grad_clip,
+            amp_dtype=amp_dtype,
+            micro_batch_rollouts=micro_batch_rollouts,
+        )
+        step_diags = step_m["diagnostics"]
+
+        _cuda_sync(device)
+        dt_step = time.perf_counter() - t_step0
+        rec = {
+            "step": step,
+            "lr": cur_lr,
+            "step_sec": round(dt_step, 2),
+            "elapsed_sec": round(time.perf_counter() - t_start, 1),
+            "loss_total": float(step_m["loss_total"]),
+            "policy_loss": float(step_m["policy_loss"]),
+            "mean_kl": float(step_m["mean_kl"]),
+            "clip_frac": float(step_m["clip_frac"]),
+            "mean_r_env": float(step_m["mean_r_env"]),
+            "std_r_env": float(step_m["std_r_env"]),
+            "mean_r_craft": float(step_m["mean_r_craft"]),
+            "mean_r_diff": float(step_m["mean_r_diff"]),
+            "mean_p_floor": float(step_m["mean_p_floor"]),
+            "mean_notes": float(step_m["mean_notes"]),
+            "mean_prec_no_air": float(step_m["mean_prec_no_air"]),
+            "mean_recall_skeleton": float(step_m["mean_recall_skeleton"]),
+        }
+        _append_jsonl(log_path, rec)
+        if step % int(gcfg.get("log_every", 5)) == 0 or step == 1:
+            print(
+                f"[grpo] step={step}/{total_steps} lr={cur_lr:.2e} R_env={rec['mean_r_env']:.4f}(±{rec['std_r_env']:.3f}) "
+                f"R_craft={rec['mean_r_craft']:.4f} R_diff={rec['mean_r_diff']:.4f} p_fl={rec['mean_p_floor']:.3f} "
+                f"kl={rec['mean_kl']:.4f} clip={rec['clip_frac']:.3f} prec={rec['mean_prec_no_air']:.3f} "
+                f"sec={dt_step:.1f}s",
+                flush=True,
+            )
+
+        # Online Layer-A Divergence Kill-Switch
+        tripped, reason = kill_switch.record_step(step_diags, mean_kl=rec["mean_kl"])
+        if tripped:
+            aborted = True
+            abort_reason = reason
+            print(f"[grpo] KILL-SWITCH TRIPPED at step={step}: {reason} -> halting cleanly (grpo_best.pt preserved!)", flush=True)
+            break
+
+        # Periodic val_eval_48.yaml evaluation & checkpointing
+        if step % eval_every == 0 or step == total_steps:
+            ck_p = out_dir / f"grpo_step_{step:04d}.pt"
+            policy.save_checkpoint(ck_p, ablation_meta={"stage": "grpo", "step": step, **rec})
+            ev_rep = evaluate_val_rollouts(
+                policy,
+                val_ds=val_ds,
+                eval_val_limit=int(gcfg.get("eval_val_limit", 48)),
+                seed=seed,
+                cfg_scale=1.0,
+                temperature=eval_temp,
+                top_p=eval_top_p,
+                max_steps=8000,
+                critic=engine._critic,
+                calibration=engine.calibration,
+                target_zero_lag_ms=target_zero_lag_ms,
+                amp_dtype=amp_dtype,
+                val_eval_chart_ids=val_eval_chart_ids,
+            )
+            atomic_write_text(out_dir / f"eval_step_{step:04d}.json", json.dumps(ev_rep, indent=2, sort_keys=True) + "\n")
+            s_val = float(ev_rep.get("S_val", -1.0))
+            r_env_v = float(ev_rep.get("r_env", -99.0))
+            milestones[f"step_{step}"] = {
+                k: ev_rep[k]
+                for k in ("S_val", "r_craft", "r_env", "r_diff", "p_floor", "LayerA_timing", "LayerA_composite", "quad_4k_ratio", "veto_active_hole_mean", "veto_mechanical_loop_mean")
+                if k in ev_rep
+            }
+            print(
+                f"[grpo-eval] step={step} | S_val={s_val:.4f} (best={best_s_val:.4f}) "
+                f"R_craft={ev_rep.get('r_craft', 0.0):.4f} R_env={r_env_v:.4f} "
+                f"LayerA_t={ev_rep.get('LayerA_timing', 0.0):.4f} p_floor={ev_rep.get('p_floor', 0.0):.4f} "
+                f"quads={ev_rep.get('quad_4k_ratio', 0.0):.4f}",
+                flush=True,
+            )
+            # Composite champion check: strictly higher S_val OR equal S_val (+-0.002) with strictly better R_env
+            if (s_val > best_s_val) or (abs(s_val - best_s_val) <= 0.002 and r_env_v > best_r_env):
+                best_s_val = s_val
+                best_r_env = r_env_v
+                best_step = step
+                policy.save_checkpoint(
+                    out_dir / "grpo_best.pt",
+                    ablation_meta={"stage": "grpo", "step": step, "S_val": best_s_val, "r_env": best_r_env},
+                )
+
+    policy.save_checkpoint(
+        out_dir / "grpo_final.pt",
+        ablation_meta={"stage": "grpo", "step": step if total_steps > 0 else 0, "aborted": aborted},
+    )
+    summary = {
+        "schema_version": "v4.0",
+        "sft_ckpt": str(sft_ckpt),
+        "best_step": best_step,
+        "best_S_val": best_s_val,
+        "best_r_env": best_r_env,
+        "aborted": aborted,
+        "abort_reason": abort_reason,
+        "wall_sec": round(time.perf_counter() - t_start, 1),
+        "milestones": milestones,
+    }
+    atomic_write_text(out_dir / "grpo_summary.json", json.dumps(summary, indent=2, sort_keys=True) + "\n")
+    return summary
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Liquid-Mania v4-RC Phase-5 GRPO Refinement Trainer")
+    parser.add_argument("--config", type=str, required=True, help="Path to GRPO YAML config")
+    parser.add_argument("--sft-ckpt", type=str, required=True, help="Converged SFT champion checkpoint path")
+    parser.add_argument("--gate-report", type=str, required=True, help="Verified Wave-2 eval_real_chart_gate.json")
+    parser.add_argument("--critic-ckpt", type=str, required=True, help="Frozen Wave-2 CraftCriticV4 checkpoint")
+    parser.add_argument("--calibration-path", type=str, required=True, help="Frozen Wave-2 calibration_v4.json")
+    parser.add_argument("--audio-mode", type=str, choices=("webdataset", "local_ref"), default="webdataset")
+    parser.add_argument("--lazer-dir", type=str, default=None)
+    parser.add_argument("--canonical-dir", type=str, required=True)
+    parser.add_argument("--webdataset-dir", type=str, default=None)
+    parser.add_argument("--demucs-dir", type=str, default=None)
+    parser.add_argument("--salience-cache-dir", type=str, default=None)
+    parser.add_argument("--cache-dir", type=str, default=None)
+    parser.add_argument("--cache-max-gb", type=float, default=None)
+    parser.add_argument("--val-eval-ids", type=str, default=None)
+    parser.add_argument("--out-dir", type=str, required=True)
+    parser.add_argument("--device", type=str, default="auto")
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_arg_parser()
+    args = parser.parse_args(list(argv) if argv is not None else None)
+    run_grpo_trainer(args)
+    return 0
+
+
+__all__ = [
+    "GrpoLossBreakdown",
+    "OnlineLayerAKillSwitch",
+    "apply_grpo_ppo_updates",
+    "build_arg_parser",
+    "collect_song_grpo_group",
+    "collate_grpo_trajectories",
+    "compute_grpo_group_advantages",
+    "compute_v4_grpo_loss",
+    "evaluate_grpo_policy_and_kl",
+    "freeze_non_grpo_parameters",
+    "main",
+    "make_grpo_optimizer",
+    "restore_frozen_dur_beats_slices",
+    "run_grpo_step_on_song",
+    "run_grpo_trainer",
+    "score_grpo_rollout_bridged",
+]
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())

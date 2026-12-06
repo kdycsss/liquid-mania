@@ -1,0 +1,53 @@
+# Liquid-Mania v4-RC Phase-5 On-Demand GRPO Refinement Config (Colab Blackwell G4)
+# Starts from converged A3_D1 SFT champion; freezes Stage-2 Encoder, mlp_alpha & dur_beats slice.
+
+grpo:
+  seed: 42
+  total_steps: 200               # 200 optimizer steps * 2 songs/step * G=6 = 2,400 full-song on-policy rollouts (~2.5-3.0h on G4)
+  warmup_steps: 15
+  prompts_per_step: 2            # 2 distinct songs (12 trajectories) per optimizer step
+  group_size: 6                  # Spec §5.2: G = 6 on-policy rollouts per song
+  ppo_epochs: 2                  # 2 clipped-ratio inner epochs per group
+  micro_batch_rollouts: 3        # Split G=6 into 2 micro-batches of 3 for safe <18 GiB VRAM
+  temperature: 0.9               # Spec §5.2: on-policy rollout temperature = 0.9, cfg_scale = 1.0, top_p = 1.0
+  clip_eps: 0.2
+  beta_kl: 0.05                  # Spec §5.2: exact analytical token-level categorical/Bernoulli KL weight
+  lr: 1.5e-5
+  min_lr: 3.0e-6
+  weight_decay: 0.01
+  grad_clip: 1.0
+  amp_dtype: "bf16"
+  max_steps: 6000
+  max_prompt_duration_sec: 260.0
+  log_every: 5
+  eval_every: 40                 # Full val_eval_48.yaml evaluation every 40 steps (40, 80, 120, 160, 200)
+  val_eval_ids: "configs/v4/val_eval_48.yaml"
+  eval_val_limit: 48
+  eval_temperature: 0.85
+  eval_top_p: 0.92
+  kill_switch_window: 24         # 24-rollout rolling window Layer-A divergence guard
+  kill_switch_patience: 3
+  max_kl_abort: 0.45
+
+data:
+  min_sunny_sr: 3.0
+  max_sunny_sr: 9.5
+  min_note_count: 100
+  max_grouped_rows: 8000
+  core_multiplier: 2.0
+  max_cluster_mult: 2.5
+  max_oversample_cap: 3.5
+  target_zero_lag_ms: 3.0
+  min_coverage: 0.50
+  max_offgrid_ratio: 0.50
+  min_sync_contrast: 3.0
+  cache_max_gb: 165
+  cache_storage_mode: "u8z"
+  drop_packs_all:
+    - "million master 2024 jack entrance test"
+    - "anto's neutral pack - dense chordjack edition"
+  drop_packs_lt_epsilon:
+    - "wds0 dan"
+    - "epsilon fragmented nexus"
+    - "epsilon eternal sonic eclipse"
+    - "beajek's epsilon speed practice pack"
