@@ -93,6 +93,25 @@ from liquid_mania.v4.timing.interface import BeatGrid
 
 TARGET_ZERO_LAG_MS: float = 3.0
 STAGE1_CACHE_VERSION: str = "v4.0"
+STAGE1_CACHE_VERSION_U8: str = "v4.0-u8"
+STAGE1_CACHE_VERSION_U8Z: str = "v4.0-u8z"
+_VALID_STAGE1_STORAGE_MODES: frozenset[str] = frozenset({"fp16", "u8", "u8z"})
+_ZSTD_TLS = threading.local()
+
+
+def _get_zstd_codec() -> tuple[Any, Any] | None:
+    """Return thread-local ``(ZstdCompressor(level=1), ZstdDecompressor())`` or ``None`` if unavailable."""
+    pair = getattr(_ZSTD_TLS, "pair", False)
+    if pair is not False:
+        return pair
+    try:
+        import zstandard as zstd  # type: ignore[import-untyped]
+
+        pair = (zstd.ZstdCompressor(level=1), zstd.ZstdDecompressor())
+    except Exception:
+        pair = None
+    _ZSTD_TLS.pair = pair
+    return pair
 
 # Discrete LAME 26.122 ms Tri-Modal windows around target_zero_lag_ms = 3.0 ms:
 #   0x: [-9, +15] ms (gapless / lazer / .ogg / .wav)
@@ -870,7 +889,13 @@ class Stage1FeatureCache:
         max_gb: float = 30.0,
         min_free_gb: float = 0.5,
         check_interval_writes: int = 32,
+        storage_mode: Literal["fp16", "u8", "u8z"] = "fp16",
     ) -> None:
+        if storage_mode not in _VALID_STAGE1_STORAGE_MODES:
+            raise ValueError(
+                f"Unsupported storage_mode={storage_mode!r}; expected one of {sorted(_VALID_STAGE1_STORAGE_MODES)}"
+            )
+        self.storage_mode: Literal["fp16", "u8", "u8z"] = storage_mode
         self.cache_dir = Path(cache_dir) if cache_dir is not None else None
         self.stage1_dir = (self.cache_dir / "stage1") if self.cache_dir is not None else None
         if self.stage1_dir is not None:
@@ -927,12 +952,33 @@ class Stage1FeatureCache:
             return None
         try:
             with np.load(path, allow_pickle=False) as data:
-                if "cache_version" not in data or str(data["cache_version"].item()) != STAGE1_CACHE_VERSION:
+                if "cache_version" not in data:
                     return None
+                ver = str(data["cache_version"].item())
                 times_ms = np.asarray(data["times_ms"], dtype=np.float64)
-                acoustic_u = np.asarray(data["acoustic_u"], dtype=np.float32)
                 duration_ms = float(data["duration_ms"].item())
-                return times_ms, acoustic_u, duration_ms
+                if ver == STAGE1_CACHE_VERSION:
+                    acoustic_u = np.asarray(data["acoustic_u"], dtype=np.float32)
+                    return times_ms, acoustic_u, duration_ms
+                if ver == STAGE1_CACHE_VERSION_U8:
+                    u_q = np.asarray(data["u_q"], dtype=np.uint8)
+                    u_min = np.asarray(data["u_min"], dtype=np.float32)
+                    u_scale = np.asarray(data["u_scale"], dtype=np.float32)
+                    acoustic_u = u_q.astype(np.float32) * u_scale + u_min
+                    return times_ms, acoustic_u, duration_ms
+                if ver == STAGE1_CACHE_VERSION_U8Z:
+                    codec = _get_zstd_codec()
+                    if codec is None:
+                        return None
+                    _, dctx = codec
+                    raw_q = dctx.decompress(data["u_q_zstd"].tobytes())
+                    u_shape = tuple(int(x) for x in data["u_shape"])
+                    u_q = np.frombuffer(raw_q, dtype=np.uint8).reshape(u_shape)
+                    u_min = np.asarray(data["u_min"], dtype=np.float32)
+                    u_scale = np.asarray(data["u_scale"], dtype=np.float32)
+                    acoustic_u = u_q.astype(np.float32) * u_scale + u_min
+                    return times_ms, acoustic_u, duration_ms
+                return None
         except Exception:
             return None
 
@@ -944,36 +990,88 @@ class Stage1FeatureCache:
         times_ms: np.ndarray,
         acoustic_u: np.ndarray,
         duration_ms: float,
+        *,
+        overwrite: bool = False,
     ) -> bool:
-        """Write-once atomic uncompressed ``.npz`` save (returns True if written, False if skipped)."""
-        if self.stage1_dir is None or self._cap_reached:
+        """Write-once atomic ``.npz`` save (supports ``fp16``, ``u8``, and ``u8z``; returns True if written)."""
+        if self.stage1_dir is None or (self._cap_reached and not overwrite):
             return False
         dest = self._entry_path(audio_sha256, rate_pct, cfg_hash)
-        if dest.is_file():
+        if (not overwrite) and dest.is_file():
             return False
 
-        if self._writes_since_check == 0 or (self._writes_since_check % self.check_interval == 0):
-            self._refresh_cap_state()
-            if self._cap_reached:
+        if not overwrite:
+            if self._writes_since_check == 0 or (self._writes_since_check % self.check_interval == 0):
+                self._refresh_cap_state()
+                if self._cap_reached:
+                    return False
+
+            if self._est_bytes >= self.max_bytes:
+                self._cap_reached = True
                 return False
 
-        if self._est_bytes >= self.max_bytes:
-            self._cap_reached = True
-            return False
+        u32 = np.clip(
+            np.nan_to_num(
+                np.asarray(acoustic_u, dtype=np.float32),
+                nan=0.0,
+                posinf=65000.0,
+                neginf=-65000.0,
+            ),
+            -65000.0,
+            65000.0,
+        )
+        t64 = np.asarray(times_ms, dtype=np.float64)
+        dur64 = np.asarray(float(duration_ms), dtype=np.float64)
 
         tmp_path = dest.parent / f".{dest.stem}.{os.getpid()}.{threading.get_ident()}.tmp"
         written = 0
         try:
             with open(tmp_path, "wb") as fh:
-                np.savez(
-                    fh,
-                    cache_version=np.asarray(STAGE1_CACHE_VERSION),
-                    times_ms=np.asarray(times_ms, dtype=np.float64),
-                    acoustic_u=np.clip(
-                        np.asarray(acoustic_u, dtype=np.float32), -65000.0, 65000.0
-                    ).astype(np.float16),
-                    duration_ms=np.asarray(float(duration_ms), dtype=np.float64),
-                )
+                if self.storage_mode == "fp16":
+                    np.savez(
+                        fh,
+                        cache_version=np.asarray(STAGE1_CACHE_VERSION),
+                        times_ms=t64,
+                        acoustic_u=u32.astype(np.float16),
+                        duration_ms=dur64,
+                    )
+                else:
+                    if u32.ndim == 2 and u32.shape[0] > 0:
+                        u_min = u32.min(axis=0).astype(np.float32)
+                        u_max = u32.max(axis=0).astype(np.float32)
+                        span = u_max - u_min
+                        u_scale = np.where(span > 1e-8, span / 255.0, 1.0).astype(np.float32)
+                        u_q = np.clip(np.rint((u32 - u_min) / u_scale), 0.0, 255.0).astype(np.uint8)
+                    else:
+                        d_dim = int(u32.shape[1]) if u32.ndim == 2 else 0
+                        u_min = np.zeros((d_dim,), dtype=np.float32)
+                        u_scale = np.ones((d_dim,), dtype=np.float32)
+                        u_q = np.zeros(u32.shape, dtype=np.uint8)
+
+                    codec = _get_zstd_codec() if self.storage_mode == "u8z" else None
+                    if codec is not None:
+                        cctx, _ = codec
+                        comp_bytes = cctx.compress(u_q.tobytes())
+                        np.savez(
+                            fh,
+                            cache_version=np.asarray(STAGE1_CACHE_VERSION_U8Z),
+                            times_ms=t64,
+                            duration_ms=dur64,
+                            u_shape=np.asarray(u_q.shape, dtype=np.int64),
+                            u_min=u_min,
+                            u_scale=u_scale,
+                            u_q_zstd=np.frombuffer(comp_bytes, dtype=np.uint8),
+                        )
+                    else:
+                        np.savez(
+                            fh,
+                            cache_version=np.asarray(STAGE1_CACHE_VERSION_U8),
+                            times_ms=t64,
+                            duration_ms=dur64,
+                            u_min=u_min,
+                            u_scale=u_scale,
+                            u_q=u_q,
+                        )
             try:
                 written = tmp_path.stat().st_size
             except OSError:
@@ -988,10 +1086,11 @@ class Stage1FeatureCache:
             if tmp_path.exists():
                 tmp_path.unlink(missing_ok=True)
 
-        self._writes_since_check += 1
-        self._est_bytes += written
-        if self._est_bytes >= self.max_bytes:
-            self._cap_reached = True
+        if not overwrite:
+            self._writes_since_check += 1
+            self._est_bytes += written
+            if self._est_bytes >= self.max_bytes:
+                self._cap_reached = True
         return True
 
 
@@ -1120,6 +1219,7 @@ class V4SFTDataset(Dataset[dict[str, Any]]):
         model_config: V4ModelConfig,
         is_train: bool = True,
         cache_max_gb: float = 30.0,
+        cache_storage_mode: Literal["fp16", "u8", "u8z"] = "fp16",
         p_varispeed: float = 0.30,
         p_mirror: float = 0.50,
         p_grid_jitter: float = 0.30,
@@ -1153,7 +1253,8 @@ class V4SFTDataset(Dataset[dict[str, Any]]):
         self.seed = int(seed)
         self._call_counter = 0
 
-        self.stage1_cache = Stage1FeatureCache(cache_dir, max_gb=cache_max_gb)
+        eff_cache_mode: Literal["fp16", "u8", "u8z"] = cache_storage_mode if self.is_train else "fp16"
+        self.stage1_cache = Stage1FeatureCache(cache_dir, max_gb=cache_max_gb, storage_mode=eff_cache_mode)
         self.feature_cache = FeatureCache(Path(salience_cache_dir) if salience_cache_dir is not None else None)
 
         # Keep strictly synced charts that have audio (+ Demucs stems if D1)

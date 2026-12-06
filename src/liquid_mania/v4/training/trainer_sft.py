@@ -1214,6 +1214,7 @@ def run_sft_trainer(args: argparse.Namespace) -> dict[str, Any]:
         model_config=model_cfg,
         is_train=True,
         cache_max_gb=cache_max_gb,
+        cache_storage_mode=str(data_cfg.get("cache_storage_mode", "fp16")),  # type: ignore[arg-type]
         p_varispeed=float(data_cfg.get("p_varispeed", 0.30)),
         p_mirror=float(data_cfg.get("p_mirror", 0.50)),
         p_grid_jitter=float(data_cfg.get("p_grid_jitter", 0.30)),

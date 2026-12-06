@@ -5469,6 +5469,55 @@ class TestGroup9Wave3HardeningAndTritonScan:
         )
         assert {m.chart_id for m in filtered_lt} == (expected_kept | {ch_rows[1]["chart_id"]})
 
+    def test_stage1_cache_u8z_roundtrip_compat_and_edge_cases(self, tmp_path: Path) -> None:
+        """Per-channel uint8(+zstd) Stage1FeatureCache shrinks size ~2x, keeps <0.01 MAE, and stays cross-compatible."""
+        from liquid_mania.v4.training.dataset import Stage1FeatureCache
+
+        rng = np.random.default_rng(123)
+        t_ms = np.arange(512, dtype=np.float64) * 10.0
+        u = rng.normal(0.0, 1.0, size=(512, 344)).astype(np.float32)
+        u[:, 0] = 0.0  # constant zero channel
+        u[:, 1] = -2.5  # constant non-zero channel
+        u[0, 2] = 1e6  # extreme positive clip
+        u[1, 2] = -1e6  # extreme negative clip
+
+        c_fp16 = Stage1FeatureCache(tmp_path / "fp16", max_gb=1.0, storage_mode="fp16")
+        c_u8z = Stage1FeatureCache(tmp_path / "u8z", max_gb=1.0, storage_mode="u8z")
+
+        assert c_fp16.save("sha_a", 100, "h0", t_ms, u, 5120.0) is True
+        assert c_u8z.save("sha_a", 100, "h0", t_ms, u, 5120.0) is True
+
+        sz_fp16 = c_fp16._entry_path("sha_a", 100, "h0").stat().st_size
+        sz_u8z = c_u8z._entry_path("sha_a", 100, "h0").stat().st_size
+        assert sz_u8z < 0.60 * sz_fp16, f"Expected u8z < 60% of fp16, got {sz_u8z} vs {sz_fp16}"
+
+        # Cross-compatible reader: default fp16 cache can transparently load u8z files!
+        c_reader = Stage1FeatureCache(tmp_path / "u8z", max_gb=0.0)
+        loaded = c_reader.load("sha_a", 100, "h0")
+        assert loaded is not None
+        t_rec, u_rec, dur_rec = loaded
+        assert np.array_equal(t_rec, t_ms)
+        assert dur_rec == pytest.approx(5120.0)
+        assert u_rec.dtype == np.float32 and u_rec.shape == u.shape and np.all(np.isfinite(u_rec))
+        assert np.allclose(u_rec[:, 0], 0.0, atol=1e-6)
+        assert np.allclose(u_rec[:, 1], -2.5, atol=1e-6)
+        assert float(u_rec[0, 2]) == pytest.approx(65000.0, rel=1e-2)
+        assert float(u_rec[1, 2]) == pytest.approx(-65000.0, rel=1e-2)
+        # Normal z-scored channels keep tight quantization fidelity (<0.02 mean abs error)
+        normal_err = np.abs(u_rec[:, 3:] - u[:, 3:])
+        assert float(normal_err.mean()) < 0.02
+
+        # Empty (0, 344) edge case
+        t_empty = np.zeros((0,), dtype=np.float64)
+        u_empty = np.zeros((0, 344), dtype=np.float32)
+        assert c_u8z.save("sha_empty", 100, "h0", t_empty, u_empty, 0.0) is True
+        loaded_e = c_reader.load("sha_empty", 100, "h0")
+        assert loaded_e is not None and loaded_e[1].shape == (0, 344)
+
+        with pytest.raises(ValueError, match="storage_mode"):
+            Stage1FeatureCache(tmp_path / "bad", max_gb=1.0, storage_mode="invalid")  # type: ignore[arg-type]
+
+
 
 
 

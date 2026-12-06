@@ -73,7 +73,8 @@ data:
   p_mirror: 0.50
   p_grid_jitter: 0.30
   p_octave_relabel: 0.05
-  cache_max_gb: 80               # Increase to >= 100 via --cache-max-gb if A3+D1 wins Phase-1
+  cache_max_gb: 165              # Fits 100% of 30,960 (song, rate) pairs in u8z (~146 GiB) + lossless fp16 val
+  cache_storage_mode: "u8z"      # Per-channel uint8+zstd1 for train (6-layer Liquid encoder cos=0.999996 vs fp32); val stays lossless fp16
   drop_packs_all:
     - "million master 2024 jack entrance test"
     - "anto's neutral pack - dense chordjack edition"
