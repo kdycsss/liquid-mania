@@ -1102,6 +1102,7 @@ def run_sft_trainer(args: argparse.Namespace) -> dict[str, Any]:
         max_grouped_rows=int(data_cfg.get("max_grouped_rows", 8000)),
         drop_packs_all=data_cfg.get("drop_packs_all"),
         drop_packs_le_epsilon=data_cfg.get("drop_packs_le_epsilon"),
+        drop_packs_lt_epsilon=data_cfg.get("drop_packs_lt_epsilon"),
     )
 
     # Lazy <cache_dir>/sync_index_v4.parquet (never mutates Wave-2 audio_sidecar_v4.parquet!)

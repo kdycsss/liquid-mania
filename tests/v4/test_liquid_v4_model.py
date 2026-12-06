@@ -3641,8 +3641,10 @@ class TestGroup8Phase4TrainingPipelineAndBridgedEval:
         assert ultra_cfg["training"]["grad_checkpoint_encoder"] is True
         assert ultra_cfg["data"]["p_varispeed"] == pytest.approx(0.50)
         assert ultra_cfg["data"]["cache_max_gb"] == 80
+        assert ultra_cfg["model"]["trigger_variant"] == "A3"
+        assert ultra_cfg["model"]["demucs_variant"] == "D1"
         assert len(ultra_cfg["data"]["drop_packs_all"]) == 2
-        assert len(ultra_cfg["data"]["drop_packs_le_epsilon"]) == 4
+        assert len(ultra_cfg["data"]["drop_packs_lt_epsilon"]) == 4
 
     def test_critic_bridge_val_selector_advisory_scalars_and_e2e_train_resume_eval_smoke(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -5457,6 +5459,15 @@ class TestGroup9Wave3HardeningAndTritonScan:
             ch_rows[8]["chart_id"],
         }
         assert kept_ids == expected_kept, f"Expected {sorted(expected_kept)}, got {sorted(kept_ids)}"
+
+        # With drop_packs_lt_epsilon: train 1 (epsilon) is KEPT while delta/None (2,3) remain dropped!
+        filtered_lt = load_v4_rc_corpus_metadata(
+            cdir,
+            splits=("train", "val"),
+            drop_packs_all=drop_all,
+            drop_packs_lt_epsilon=drop_le_eps,
+        )
+        assert {m.chart_id for m in filtered_lt} == (expected_kept | {ch_rows[1]["chart_id"]})
 
 
 

@@ -3,8 +3,8 @@
 
 model:
   sample_rate: 48000
-  trigger_variant: "A2"          # Update or override via --variant after Phase-1 Ablation 1
-  demucs_variant: "D0"           # Switch to D1 ONLY if Ablation 2 yields D1 - D0 >= +0.03 S_val
+  trigger_variant: "A3"          # Phase-1 Ablation 1 winner (100 Hz uniform + continuous offset)
+  demucs_variant: "D1"           # Phase-1 Ablation 2 winner (D1 - D0 = +0.0787 / +0.0422 S_val >> +0.03 gate)
   d_model: 384
   enc_layers: 6
   dec_layers: 3
@@ -77,7 +77,7 @@ data:
   drop_packs_all:
     - "million master 2024 jack entrance test"
     - "anto's neutral pack - dense chordjack edition"
-  drop_packs_le_epsilon:
+  drop_packs_lt_epsilon:
     - "wds0 dan"
     - "epsilon fragmented nexus"
     - "epsilon eternal sonic eclipse"

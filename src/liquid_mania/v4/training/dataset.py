@@ -208,7 +208,8 @@ def is_v4_rc_eligible(
     return True
 
 
-_ABOVE_EPSILON_DAN_TIERS: frozenset[str] = frozenset({"zeta", "eta"})
+_ABOVE_EPSILON_DAN_TIERS: frozenset[str] = frozenset({"zeta", "eta", "tachyon"})
+_GE_EPSILON_DAN_TIERS: frozenset[str] = frozenset({"epsilon", "zeta", "eta", "tachyon"})
 
 
 def load_v4_rc_corpus_metadata(
@@ -222,6 +223,7 @@ def load_v4_rc_corpus_metadata(
     max_grouped_rows: int = 8000,
     drop_packs_all: Sequence[str] | None = None,
     drop_packs_le_epsilon: Sequence[str] | None = None,
+    drop_packs_lt_epsilon: Sequence[str] | None = None,
 ) -> list[V4ChartMeta]:
     """Load Wave-3 eligible RC metadata (left-joining read-only ``audio_sidecar_v4.parquet``)."""
     cdir = Path(canonical_dir)
@@ -234,7 +236,8 @@ def load_v4_rc_corpus_metadata(
 
     drop_all_pats = tuple(str(p).strip().lower() for p in (drop_packs_all or ()) if str(p).strip())
     drop_le_eps_pats = tuple(str(p).strip().lower() for p in (drop_packs_le_epsilon or ()) if str(p).strip())
-    need_pack_text = bool(drop_all_pats or drop_le_eps_pats)
+    drop_lt_eps_pats = tuple(str(p).strip().lower() for p in (drop_packs_lt_epsilon or ()) if str(p).strip())
+    need_pack_text = bool(drop_all_pats or drop_le_eps_pats or drop_lt_eps_pats)
 
     # Read grouped_rows_1ms (and optional metadata strings for train pack hygiene) from charts.parquet
     ch_cols = ["chart_id", "grouped_rows_1ms"]
@@ -287,6 +290,9 @@ def load_v4_rc_corpus_metadata(
                 continue
             if drop_le_eps_pats and any(pat in haystack for pat in drop_le_eps_pats):
                 if r.dan_tier not in _ABOVE_EPSILON_DAN_TIERS:
+                    continue
+            if drop_lt_eps_pats and any(pat in haystack for pat in drop_lt_eps_pats):
+                if r.dan_tier not in _GE_EPSILON_DAN_TIERS:
                     continue
         gr_1ms = grouped_map.get(r.chart_id, int(r.note_count))
         if not is_v4_rc_eligible(
