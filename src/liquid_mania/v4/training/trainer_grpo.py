@@ -789,7 +789,8 @@ class OnlineLayerAKillSwitch:
         wrist_p90 = float(q.get("wrist_degen_ratio", {}).get("p90", 0.0))
         wrist_p99 = float(q.get("wrist_degen_ratio", {}).get("p99", 0.01))
         self.wrist_max = max(wrist_p90, wrist_p99, 0.005)
-        self.gap_max = float(q.get("max_active_gap_beats", {}).get("p90", 12.0))
+        self.gap_p90_max = float(q.get("max_active_gap_beats", {}).get("p90", 12.0))
+        self.gap_p99_max = float(calibration.active_hole_p99_beats)
         self.max_kl_abort = float(max_kl_abort)
         self.window_size = max(1, int(window_size))
         self.patience = max(1, int(consecutive_patience))
@@ -822,7 +823,8 @@ class OnlineLayerAKillSwitch:
         m_prec = float(np.mean(self._prec))
         m_anc = float(np.mean(self._anchor))
         m_wri = float(np.mean(self._wrist))
-        m_gap = float(np.mean(self._gap))
+        med_gap = float(np.median(self._gap))
+        mean_gap = float(np.mean(self._gap))
         m_kl = float(np.mean(self._kl))
 
         if m_prec < self.prec_min:
@@ -831,8 +833,10 @@ class OnlineLayerAKillSwitch:
             reasons.append(f"anchor_excess={m_anc:.4f} > P90({self.anchor_max:.4f})")
         if m_wri > self.wrist_max:
             reasons.append(f"wrist_degen={m_wri:.4f} > cap({self.wrist_max:.4f})")
-        if m_gap > self.gap_max:
-            reasons.append(f"max_active_gap={m_gap:.2f} > P90({self.gap_max:.2f})")
+        if med_gap > self.gap_p90_max:
+            reasons.append(f"median_active_gap={med_gap:.2f} > P90({self.gap_p90_max:.2f})")
+        if mean_gap > self.gap_p99_max:
+            reasons.append(f"mean_active_gap={mean_gap:.2f} > P99({self.gap_p99_max:.2f})")
         if (not math.isfinite(m_kl)) or m_kl > self.max_kl_abort:
             reasons.append(f"mean_kl={m_kl:.4f} > max_kl({self.max_kl_abort:.4f})")
 

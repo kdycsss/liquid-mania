@@ -382,6 +382,24 @@ class TestPhase5GrpoTrainer:
             tripped, _ = ks.record_step([_mk_diag()], mean_kl=0.03)
             assert not tripped
 
+        # Single outlier break song (40 beats among healthy 2-beat songs) MUST NOT false-trip median/P99 guard!
+        ks_out = OnlineLayerAKillSwitch(cal, window_size=4, consecutive_patience=2, max_kl_abort=0.50)
+        for _ in range(4):
+            tripped_o, _ = ks_out.record_step(
+                [_mk_diag(max_active_gap_beats=2.0), _mk_diag(max_active_gap_beats=2.0), _mk_diag(max_active_gap_beats=2.0), _mk_diag(max_active_gap_beats=40.0)],
+                mean_kl=0.03,
+            )
+            assert not tripped_o
+
+        # Genuine systemic hole collapse (all songs > P90=12.0) MUST trip cleanly
+        tripped_gap = False
+        reason_gap = ""
+        for _ in range(4):
+            tripped_gap, reason_gap = ks_out.record_step([_mk_diag(max_active_gap_beats=18.0)] * 4, mean_kl=0.03)
+            if tripped_gap:
+                break
+        assert tripped_gap and "median_active_gap" in reason_gap
+
         # Feed Goodhart air-spam collapse (prec_no_air=0.02 < P10=0.10) across window + patience
         tripped_any = False
         reason = ""
