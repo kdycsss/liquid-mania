@@ -43,7 +43,12 @@ from liquid_mania.v4.dataset.osu_lossless import (
     serialize_osu_lossless,
 )
 from liquid_mania.v4.eval.audio_salience import compute_audio_salience
-from liquid_mania.v4.eval.diagnostics import compute_offline_diagnostics, is_rosu_pp_available
+from liquid_mania.v4.eval.diagnostics import (
+    _compute_mechanical_loop_bars,
+    _group_rows_2ms,
+    compute_offline_diagnostics,
+    is_rosu_pp_available,
+)
 from liquid_mania.v4.eval.schema import EvalChart
 from liquid_mania.v4.inference.service import configure_runtime_dirs
 from liquid_mania.v4.model.liquid_v4_net import (
@@ -83,6 +88,7 @@ class LongMixConfig:
     seed: int = 8800
     max_fast_jack_streak: int | None = 3
     fast_jack_dt_ms: float = 95.0
+    max_rerolls: int = 2
 
     def __post_init__(self) -> None:
         if self.target_seg_sec < 20.0 or self.target_seg_sec > 300.0:
@@ -104,6 +110,8 @@ class LongMixConfig:
             )
         if float(self.fast_jack_dt_ms) <= 0.0:
             raise ValueError(f"fast_jack_dt_ms must be > 0, got {self.fast_jack_dt_ms}")
+        if int(self.max_rerolls) < 0:
+            raise ValueError(f"max_rerolls must be >= 0, got {self.max_rerolls}")
 
 
 def _query_nvidia_smi() -> tuple[int | None, int | None, int | None]:
@@ -393,9 +401,29 @@ def extract_window_notes_safe(
     return out
 
 
+def _rows_from_notes(notes: Sequence[LosslessNote]) -> list[tuple[float, int]]:
+    """Group sorted notes within 2 ms into (timestamp_ms, 4-bit lane mask) rows."""
+    if not notes:
+        return []
+    ordered = sorted(notes, key=lambda n: (n.start_time_ms, n.lane))
+    rows: list[tuple[float, int]] = []
+    cur_t = float(ordered[0].start_time_ms)
+    cur_mask = 1 << int(ordered[0].lane)
+    for n in ordered[1:]:
+        if float(n.start_time_ms) - cur_t <= 2.0:
+            cur_mask |= 1 << int(n.lane)
+        else:
+            rows.append((cur_t, cur_mask))
+            cur_t = float(n.start_time_ms)
+            cur_mask = 1 << int(n.lane)
+    rows.append((cur_t, cur_mask))
+    return rows
+
+
 def compute_pattern_stats(notes: Sequence[LosslessNote]) -> dict[str, float]:
     """Compute chord-size distribution, consecutive jack ratio, median dt, and max gap."""
-    if not notes:
+    rows = _rows_from_notes(notes)
+    if not rows:
         return {
             "chord_1k_pct": 0.0,
             "chord_2k_pct": 0.0,
@@ -405,18 +433,6 @@ def compute_pattern_stats(notes: Sequence[LosslessNote]) -> dict[str, float]:
             "p50_row_dt_ms": 0.0,
             "max_gap_ms": 0.0,
         }
-    ordered = sorted(notes, key=lambda n: (n.start_time_ms, n.lane))
-    rows: list[tuple[float, int]] = []
-    cur_t = ordered[0].start_time_ms
-    cur_mask = 1 << ordered[0].lane
-    for n in ordered[1:]:
-        if n.start_time_ms - cur_t <= 2.0:
-            cur_mask |= 1 << n.lane
-        else:
-            rows.append((cur_t, cur_mask))
-            cur_t = n.start_time_ms
-            cur_mask = 1 << n.lane
-    rows.append((cur_t, cur_mask))
 
     n_rows = len(rows)
     counts = [0, 0, 0, 0]
@@ -439,6 +455,302 @@ def compute_pattern_stats(notes: Sequence[LosslessNote]) -> dict[str, float]:
         "p50_row_dt_ms": round(float(np.median(dts)), 1) if dts else 0.0,
         "max_gap_ms": round(float(max(dts)), 1) if dts else 0.0,
     }
+
+
+_CANONICAL_DAN_TARGET_SR: dict[str, float] = {
+    "1st": 2.4,
+    "2nd": 2.8,
+    "3rd": 3.2,
+    "4th": 3.6,
+    "5th": 4.0,
+    "6th": 4.4,
+    "7th": 4.8,
+    "8th": 5.2,
+    "9th": 5.5,
+    "10th": 5.9,
+    "alpha": 6.4,
+    "beta": 6.9,
+    "gamma": 7.5,
+    "delta": 8.0,
+    "epsilon": 8.5,
+    "zeta": 9.1,
+    "eta": 9.7,
+    "tachyon": 10.4,
+}
+
+
+def _expected_target_sunny_sr(diff_token: str) -> float | None:
+    tok = str(diff_token).strip().lower()
+    if tok.startswith("sunny:"):
+        try:
+            val = float(tok.split(":", 1)[1])
+            return val if math.isfinite(val) else None
+        except ValueError:
+            return None
+    if tok.startswith("dan:"):
+        return _CANONICAL_DAN_TARGET_SR.get(tok.split(":", 1)[1].strip())
+    return None
+
+
+@dataclass(frozen=True)
+class SegmentQualityResult:
+    """Deterministic segment quality gate verdict driving zero-Demucs adaptive rerolls."""
+
+    penalty: float
+    passed: bool
+    reasons: tuple[str, ...]
+    direction: Literal["ok", "push_harder", "soften_4k", "resample"]
+    sunny_sr: float
+    min_loud_window_nps: float | None
+    max_drumless_4k_pct: float | None
+
+
+def _compute_notes_sunny_sr(notes: Sequence[LosslessNote]) -> float:
+    if not notes:
+        return 0.0
+    from liquid_mania.protocol.schema import ManiaNote
+    from liquid_mania.protocol.sunny_rebirth import analyze_sunny_rebirth
+
+    sunny_notes = [
+        ManiaNote(lane=n.lane, start_time_ms=n.start_time_ms, end_time_ms=n.end_time_ms, is_ln=n.is_ln)
+        for n in notes
+    ]
+    res = analyze_sunny_rebirth(sunny_notes, keycount=4, od=8.0, speed_rate=1.0, with_interlude=False)
+    return round(float(res.star_rating), 2) if math.isfinite(res.star_rating) else 0.0
+
+
+def _compute_fast_loop_bars(
+    notes: Sequence[LosslessNote],
+    beat_grid: BeatGrid,
+    audio_ssm: Any,
+    win_start_ms: float,
+) -> int:
+    if not notes or audio_ssm is None:
+        return 0
+    ordered = sorted(notes, key=lambda n: (n.start_time_ms, n.lane))
+    local_starts = np.array([float(n.start_time_ms) - win_start_ms for n in ordered], dtype=np.float64)
+    local_lanes = np.array([int(n.lane) for n in ordered], dtype=np.uint8)
+    local_hs = np.zeros(local_starts.size, dtype=np.uint8)
+    rows = _group_rows_2ms(local_starts, local_lanes, local_hs)
+    return int(_compute_mechanical_loop_bars(rows, beat_grid, audio_ssm))
+
+
+def evaluate_segment_quality(
+    notes: Sequence[LosslessNote],
+    *,
+    rms_db_10hz: np.ndarray,
+    core_start_ms: float,
+    core_end_ms: float,
+    diff_token: str,
+    style_tags: Sequence[str] = (),
+    drums_db_10hz: np.ndarray | None = None,
+    bass_db_10hz: np.ndarray | None = None,
+    stem_start_ms: float = 0.0,
+    loop_bars: int = 0,
+) -> SegmentQualityResult:
+    """Evaluate a generated segment across SR, loud-window NPS, style drift, drumless 4K spam, and loops."""
+    n_rms = int(rms_db_10hz.size)
+    c0 = max(0, int(math.floor(core_start_ms / 100.0)))
+    c1 = min(n_rms, int(math.ceil(core_end_ms / 100.0)))
+    seg_rms = rms_db_10hz[c0:c1] if c1 > c0 else np.zeros(0, dtype=np.float32)
+    loud_frac = float(np.mean(seg_rms > -18.0)) if seg_rms.size > 0 else 0.0
+    is_loud_seg = loud_frac >= 0.25
+
+    target_sr = _expected_target_sunny_sr(diff_token)
+    pstats = compute_pattern_stats(notes)
+    rows = _rows_from_notes(notes)
+    sunny_sr = _compute_notes_sunny_sr(notes)
+    note_times = np.array([float(n.start_time_ms) for n in notes], dtype=np.float64)
+    if note_times.size > 1:
+        note_times.sort()
+    row_times = np.array([r[0] for r in rows], dtype=np.float64)
+
+    penalty = 0.0
+    push_score = 0.0
+    soften_score = 0.0
+    reasons: list[str] = []
+
+    # 1. Target difficulty under-shoot on loud segments (e.g. 6.3* collapse on dan:zeta)
+    if is_loud_seg and target_sr is not None and sunny_sr < target_sr - 1.6:
+        deficit = (target_sr - 1.6) - sunny_sr
+        w = 2.0 + deficit * 1.5
+        penalty += w
+        push_score += w
+        reasons.append("low_sunny_sr")
+
+    # 2. Sliding 10s loud-window NPS collapse (catches 1/1-beat drops like 9.1 NPS inside -2 dBFS drop)
+    min_loud_nps: float | None = None
+    if target_sr is not None and core_end_ms - core_start_ms >= 10000.0:
+        nps_floor = max(4.0, (target_sr - 2.6) * 1.9)
+        w0 = float(core_start_ms)
+        while w0 + 10000.0 <= core_end_ms + 1.0:
+            w1 = w0 + 10000.0
+            i0 = max(0, int(math.floor(w0 / 100.0)))
+            i1 = min(n_rms, int(math.ceil(w1 / 100.0)))
+            if i1 - i0 >= 50 and float(np.median(rms_db_10hz[i0:i1])) > -12.0:
+                n_lo = int(np.searchsorted(note_times, w0, side="left"))
+                n_hi = int(np.searchsorted(note_times, w1, side="left"))
+                w_nps = float(n_hi - n_lo) / 10.0
+                if min_loud_nps is None or w_nps < min_loud_nps:
+                    min_loud_nps = round(w_nps, 2)
+            w0 += 5000.0
+        if min_loud_nps is not None and min_loud_nps < nps_floor:
+            w = 2.5 + (nps_floor - min_loud_nps) * 0.25
+            penalty += w
+            push_score += w
+            reasons.append("loud_window_nps_collapse")
+
+    # 3. Chordjack style drift (chunk-level & sliding 15s loud sub-windows)
+    tags_lower = {str(t).strip().lower() for t in style_tags}
+    want_chordjack = ("chordjack" in tags_lower) and ("stream" not in tags_lower)
+    if is_loud_seg and want_chordjack and (target_sr is None or target_sr >= 6.0):
+        if pstats["consec_jack_pct"] < 35.0:
+            w = 2.0 + (35.0 - pstats["consec_jack_pct"]) * 0.05
+            penalty += w
+            push_score += w
+            reasons.append("style_drift_low_jack")
+        if pstats["chord_1k_pct"] > 48.0:
+            w = 1.5 + (pstats["chord_1k_pct"] - 48.0) * 0.05
+            penalty += w
+            push_score += w
+            reasons.append("style_drift_high_1k")
+
+        worst_win_jack: float | None = None
+        if core_end_ms - core_start_ms >= 15000.0 and rows:
+            w0 = float(core_start_ms)
+            while w0 + 15000.0 <= core_end_ms + 1.0:
+                w1 = w0 + 15000.0
+                i0 = max(0, int(math.floor(w0 / 100.0)))
+                i1 = min(n_rms, int(math.ceil(w1 / 100.0)))
+                if i1 - i0 >= 75 and float(np.median(rms_db_10hz[i0:i1])) > -12.0:
+                    r_lo = int(np.searchsorted(row_times, w0, side="left"))
+                    r_hi = int(np.searchsorted(row_times, w1, side="left"))
+                    if r_hi - r_lo >= 30:
+                        sub_rows = rows[r_lo:r_hi]
+                        wj = sum(
+                            1
+                            for k in range(len(sub_rows) - 1)
+                            if (sub_rows[k][1] & sub_rows[k + 1][1]) != 0
+                            and (sub_rows[k + 1][0] - sub_rows[k][0]) <= 220.0
+                        )
+                        w_jack_pct = 100.0 * wj / max(len(sub_rows) - 1, 1)
+                        if worst_win_jack is None or w_jack_pct < worst_win_jack:
+                            worst_win_jack = w_jack_pct
+                w0 += 5000.0
+        if worst_win_jack is not None and worst_win_jack < 20.0:
+            w = 1.8 + (20.0 - worst_win_jack) * 0.05
+            penalty += w
+            push_score += w
+            reasons.append("window_style_drift_low_jack")
+
+    # 4. Excessive 4K & Drumless/Bassless Interlude 4K spam (energy-inversion guard)
+    if pstats["chord_4k_pct"] > 34.0:
+        w = 2.0 + (pstats["chord_4k_pct"] - 34.0) * 0.1
+        penalty += w
+        soften_score += w
+        reasons.append("excessive_4k")
+
+    max_drumless_4k: float | None = None
+    if (
+        drums_db_10hz is not None
+        and bass_db_10hz is not None
+        and drums_db_10hz.size > 0
+        and bass_db_10hz.size > 0
+        and core_end_ms - core_start_ms >= 10000.0
+        and rows
+    ):
+        n_st = min(int(drums_db_10hz.size), int(bass_db_10hz.size))
+        w0 = float(core_start_ms)
+        while w0 + 10000.0 <= core_end_ms + 1.0:
+            w1 = w0 + 10000.0
+            i0 = max(0, int(math.floor(w0 / 100.0)))
+            i1 = min(n_rms, int(math.ceil(w1 / 100.0)))
+            s0 = max(0, int(math.floor((w0 - stem_start_ms) / 100.0)))
+            s1 = min(n_st, int(math.ceil((w1 - stem_start_ms) / 100.0)))
+            if i1 - i0 >= 50 and s1 - s0 >= 50:
+                mix_p50 = float(np.median(rms_db_10hz[i0:i1]))
+                dr_p50 = float(np.median(drums_db_10hz[s0:s1]))
+                ba_p50 = float(np.median(bass_db_10hz[s0:s1]))
+                if mix_p50 > -16.0 and dr_p50 < -18.0 and ba_p50 < -22.0 and (dr_p50 - mix_p50) < -12.0:
+                    r_lo = int(np.searchsorted(row_times, w0, side="left"))
+                    r_hi = int(np.searchsorted(row_times, w1, side="left"))
+                    if r_hi - r_lo >= 15:
+                        n_4k = sum(1 for _, m in rows[r_lo:r_hi] if m == 0b1111)
+                        w_4k_pct = round(100.0 * n_4k / float(r_hi - r_lo), 1)
+                        if max_drumless_4k is None or w_4k_pct > max_drumless_4k:
+                            max_drumless_4k = w_4k_pct
+            w0 += 5000.0
+        if max_drumless_4k is not None and max_drumless_4k > 22.0:
+            w = 3.0 + (max_drumless_4k - 22.0) * 0.1
+            penalty += w
+            soften_score += w
+            reasons.append("drumless_interlude_4k_spam")
+
+    # 5. Mechanical loop guard
+    if int(loop_bars) >= 3:
+        w = 2.0 + float(int(loop_bars) - 2) * 0.8
+        penalty += w
+        reasons.append("mechanical_loop")
+
+    if penalty <= 0.0:
+        direction: Literal["ok", "push_harder", "soften_4k", "resample"] = "ok"
+        passed = True
+    else:
+        passed = False
+        if soften_score > push_score and soften_score > 0.0:
+            direction = "soften_4k"
+        elif push_score > 0.0:
+            direction = "push_harder"
+        else:
+            direction = "resample"
+
+    return SegmentQualityResult(
+        penalty=round(penalty, 3),
+        passed=passed,
+        reasons=tuple(reasons),
+        direction=direction,
+        sunny_sr=sunny_sr,
+        min_loud_window_nps=min_loud_nps,
+        max_drumless_4k_pct=max_drumless_4k,
+    )
+
+
+def _adaptive_reroll_params(
+    config: LongMixConfig,
+    direction: Literal["ok", "push_harder", "soften_4k", "resample"],
+    reroll_idx: int,
+) -> tuple[float, tuple[str, ...], float]:
+    """Return (cfg_scale, negative_style_tags, temperature) for reroll attempt >= 1."""
+    if direction == "push_harder":
+        if reroll_idx == 1:
+            return (
+                min(2.2, float(config.cfg_scale) + 0.35),
+                (),
+                max(0.75, float(config.temperature) - 0.05),
+            )
+        return (
+            min(2.4, float(config.cfg_scale) + 0.65),
+            tuple(config.negative_style_tags),
+            max(0.70, float(config.temperature) - 0.10),
+        )
+    if direction == "soften_4k":
+        if reroll_idx == 1:
+            return (
+                max(0.85, float(config.cfg_scale) - 0.25),
+                (),
+                max(0.72, float(config.temperature) - 0.10),
+            )
+        return (
+            max(0.80, float(config.cfg_scale) - 0.40),
+            (),
+            max(0.68, float(config.temperature) - 0.15),
+        )
+    temp_delta = 0.04 if (reroll_idx % 2 == 1) else -0.04
+    return (
+        float(config.cfg_scale),
+        tuple(config.negative_style_tags),
+        min(1.05, max(0.70, float(config.temperature) + temp_delta)),
+    )
 
 
 def _compute_rosu_sr(osu_text: str) -> float | None:
@@ -594,6 +906,7 @@ def generate_long_mix(
     global_peak_smi_mib = base_smi
     global_peak_temp_c = base_temp or 0
     total_heal_passes = 0
+    total_rerolls = 0
     prev_tail_info: tuple[V4GeneratedChart, float, float] | None = None
 
     try:
@@ -668,12 +981,62 @@ def generate_long_mix(
                 model_waveform = mix_win
             t_demucs = time.perf_counter() - t_dm0
 
-            # 3. Primary generation + Unified Active-Gap Healing (leading <SKIP_BREAK> & tail <EOS>)
+            # 3. Primary generation + Quality Gate / Zero-Demucs Adaptive Reroll + Active-Gap Healing
             t_gn0 = time.perf_counter()
             if hasattr(model, "to"):
                 model.to(resolved_dev)
             spectral = extract_shared_100hz_features(mix_win, sample_rate=CANONICAL_SR)
             audio_ssm = compute_audio_ssm(mix_win, win_grid, sample_rate=CANONICAL_SR, spectral=spectral)
+            if model_waveform.ndim == 2 and model_waveform.shape[0] >= 3:
+                seg_drums_db: np.ndarray | None = compute_10hz_rms_db(model_waveform[1], sample_rate=CANONICAL_SR)
+                seg_bass_db: np.ndarray | None = compute_10hz_rms_db(model_waveform[2], sample_rate=CANONICAL_SR)
+            else:
+                seg_drums_db = None
+                seg_bass_db = None
+
+            seg_prev_snapshot = list(prev_lane_end_ms)
+            amp_ctx = _amp_context_for_device(resolved_dev)
+
+            def _extract_with_seam_handoff(cand_chart: V4GeneratedChart) -> list[LosslessNote]:
+                cand_notes = extract_window_notes_safe(
+                    cand_chart,
+                    win_start_ms=actual_pad_start_ms,
+                    keep_start_ms=core_start_ms,
+                    keep_end_ms=core_end_ms,
+                    bl_ms=bl_ms,
+                    prev_lane_end_ms=list(seg_prev_snapshot),
+                    rc_ln_mode=config.rc_ln_mode,
+                    min_lane_gap_ms=config.min_lane_gap_ms,
+                )
+                # Dynamic Seam Handoff: if Segment c_idx cold-started with leading <SKIP_BREAK>
+                # past core_start_ms, smoothly carry Segment c_idx - 1's already-warmed trailing pad
+                # notes right up to Segment c_idx's first emitted note (zero seam gap, zero extra GPU!).
+                if prev_tail_info is not None:
+                    prev_chart, prev_pad_start_ms, prev_bl_ms = prev_tail_info
+                    first_cur_ms = cand_notes[0].start_time_ms if cand_notes else core_end_ms
+                    if first_cur_ms > core_start_ms + 300.0:
+                        handoff_end_ms = min(first_cur_ms, core_start_ms + config.pad_sec * 1000.0, core_end_ms)
+                        seam_next_starts = [math.inf, math.inf, math.inf, math.inf]
+                        for existing in cand_notes:
+                            if existing.start_time_ms >= handoff_end_ms - 5.0:
+                                seam_next_starts[existing.lane] = min(
+                                    seam_next_starts[existing.lane], existing.start_time_ms
+                                )
+                        bridged = extract_window_notes_safe(
+                            prev_chart,
+                            win_start_ms=prev_pad_start_ms,
+                            keep_start_ms=core_start_ms,
+                            keep_end_ms=handoff_end_ms,
+                            bl_ms=prev_bl_ms,
+                            prev_lane_end_ms=list(seg_prev_snapshot),
+                            next_lane_start_ms=seam_next_starts,
+                            rc_ln_mode=config.rc_ln_mode,
+                            min_lane_gap_ms=config.min_lane_gap_ms,
+                        )
+                        if bridged:
+                            cand_notes = bridged + cand_notes
+                            cand_notes.sort(key=lambda n: (n.start_time_ms, n.lane, n.end_time_ms))
+                return cand_notes
 
             gen_req = V4GenerationRequest(
                 waveform=model_waveform,
@@ -690,52 +1053,69 @@ def generate_long_mix(
                 max_fast_jack_streak=config.max_fast_jack_streak,
                 fast_jack_dt_ms=config.fast_jack_dt_ms,
             )
-            amp_ctx = _amp_context_for_device(resolved_dev)
             with torch.inference_mode(), amp_ctx:
                 chart = model.generate(gen_req, max_steps=config.max_steps_per_seg)
+            seg_notes = _extract_with_seam_handoff(chart)
+            seg_rerolls = 0
+            best_quality: SegmentQualityResult | None = None
 
-            seg_prev_snapshot = list(prev_lane_end_ms)
-            seg_notes = extract_window_notes_safe(
-                chart,
-                win_start_ms=actual_pad_start_ms,
-                keep_start_ms=core_start_ms,
-                keep_end_ms=core_end_ms,
-                bl_ms=bl_ms,
-                prev_lane_end_ms=list(seg_prev_snapshot),
-                rc_ln_mode=config.rc_ln_mode,
-                min_lane_gap_ms=config.min_lane_gap_ms,
-            )
-
-            # Dynamic Seam Handoff: if Segment c_idx cold-started with leading <SKIP_BREAK>
-            # past core_start_ms, smoothly carry Segment c_idx - 1's already-warmed trailing pad
-            # notes right up to Segment c_idx's first emitted note (zero seam gap, zero extra GPU!).
-            if prev_tail_info is not None:
-                prev_chart, prev_pad_start_ms, prev_bl_ms = prev_tail_info
-                first_cur_ms = seg_notes[0].start_time_ms if seg_notes else core_end_ms
-                if first_cur_ms > core_start_ms + 300.0:
-                    handoff_end_ms = min(first_cur_ms, core_start_ms + config.pad_sec * 1000.0, core_end_ms)
-                    seam_next_starts = [math.inf, math.inf, math.inf, math.inf]
-                    for existing in seg_notes:
-                        if existing.start_time_ms >= handoff_end_ms - 5.0:
-                            seam_next_starts[existing.lane] = min(
-                                seam_next_starts[existing.lane], existing.start_time_ms
-                            )
-                    bridged = extract_window_notes_safe(
-                        prev_chart,
-                        win_start_ms=prev_pad_start_ms,
-                        keep_start_ms=core_start_ms,
-                        keep_end_ms=handoff_end_ms,
-                        bl_ms=prev_bl_ms,
-                        prev_lane_end_ms=list(seg_prev_snapshot),
-                        next_lane_start_ms=seam_next_starts,
+            if config.max_rerolls > 0:
+                best_loop_bars = _compute_fast_loop_bars(seg_notes, win_grid, audio_ssm, actual_pad_start_ms)
+                best_quality = evaluate_segment_quality(
+                    seg_notes,
+                    rms_db_10hz=rms_db_10hz,
+                    core_start_ms=core_start_ms,
+                    core_end_ms=core_end_ms,
+                    diff_token=config.diff_token,
+                    style_tags=config.style_tags,
+                    drums_db_10hz=seg_drums_db,
+                    bass_db_10hz=seg_bass_db,
+                    stem_start_ms=actual_pad_start_ms,
+                    loop_bars=best_loop_bars,
+                )
+                direction_hint = best_quality.direction
+                while not best_quality.passed and seg_rerolls < config.max_rerolls:
+                    seg_rerolls += 1
+                    total_rerolls += 1
+                    rr_cfg, rr_neg, rr_temp = _adaptive_reroll_params(config, direction_hint, seg_rerolls)
+                    rr_req = V4GenerationRequest(
+                        waveform=model_waveform,
+                        beat_grid=win_grid,
+                        diff_token=config.diff_token,
                         rc_ln_mode=config.rc_ln_mode,
-                        min_lane_gap_ms=config.min_lane_gap_ms,
+                        style_tags=config.style_tags,
+                        negative_style_tags=rr_neg,
+                        cfg_scale=rr_cfg,
+                        temperature=rr_temp,
+                        top_p=config.top_p,
+                        seed=config.seed + c_idx + 7919 * seg_rerolls,
+                        audio_ssm=audio_ssm,
+                        max_fast_jack_streak=config.max_fast_jack_streak,
+                        fast_jack_dt_ms=config.fast_jack_dt_ms,
                     )
-                    if bridged:
-                        seg_notes = bridged + seg_notes
-                        seg_notes.sort(key=lambda n: (n.start_time_ms, n.lane, n.end_time_ms))
+                    with torch.inference_mode(), amp_ctx:
+                        cand_chart = model.generate(rr_req, max_steps=config.max_steps_per_seg)
+                    cand_notes = _extract_with_seam_handoff(cand_chart)
+                    cand_loop_bars = _compute_fast_loop_bars(cand_notes, win_grid, audio_ssm, actual_pad_start_ms)
+                    cand_q = evaluate_segment_quality(
+                        cand_notes,
+                        rms_db_10hz=rms_db_10hz,
+                        core_start_ms=core_start_ms,
+                        core_end_ms=core_end_ms,
+                        diff_token=config.diff_token,
+                        style_tags=config.style_tags,
+                        drums_db_10hz=seg_drums_db,
+                        bass_db_10hz=seg_bass_db,
+                        stem_start_ms=actual_pad_start_ms,
+                        loop_bars=cand_loop_bars,
+                    )
+                    if cand_q.penalty < best_quality.penalty:
+                        chart = cand_chart
+                        seg_notes = cand_notes
+                        best_quality = cand_q
+                        direction_hint = cand_q.direction
 
-            # Stash current segment's raw chart so Segment c_idx + 1 can use its trailing pad
+            # Stash winning segment's raw chart so Segment c_idx + 1 can use its trailing pad
             prev_tail_info = (chart, actual_pad_start_ms, bl_ms)
 
             # Unified gap-healing loop for ANY active music gap >= config.min_heal_gap_ms
@@ -928,6 +1308,9 @@ def generate_long_mix(
                 "bpm": round(bpm, 2),
                 "conf": round(float(timing_res.confidence), 2),
                 "heal_passes": heal_passes,
+                "rerolls": seg_rerolls,
+                "quality_penalty": round(best_quality.penalty, 2) if best_quality is not None else 0.0,
+                "quality_reasons": list(best_quality.reasons) if best_quality is not None else [],
                 "notes": len(seg_notes),
                 "nps": round(seg_nps, 2),
                 "lns": seg_lns,
@@ -1048,7 +1431,9 @@ def generate_long_mix(
                 "rc_ln_mode": config.rc_ln_mode,
                 "trough_segments": n_segs,
                 "total_heal_passes": total_heal_passes,
+                "total_rerolls": total_rerolls,
                 "max_fast_jack_streak": config.max_fast_jack_streak,
+                "max_rerolls": config.max_rerolls,
             },
             "outputs": {
                 "osu_path": str(osu_path),
@@ -1456,6 +1841,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=3,
         help="Anti-vibro fast single-lane streak cap (<=95ms; 0 disables)",
     )
+    parser.add_argument(
+        "--max-rerolls",
+        type=int,
+        default=2,
+        help="Max zero-Demucs adaptive quality-gate rerolls per segment (0 disables)",
+    )
     args = parser.parse_args(argv)
 
     configure_runtime_dirs(args.work_dir, args.torch_home)
@@ -1472,6 +1863,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         rc_ln_mode=args.rc_mode,
         seed=args.seed,
         max_fast_jack_streak=(None if args.max_fast_jack_streak <= 0 else args.max_fast_jack_streak),
+        max_rerolls=max(0, int(args.max_rerolls)),
     )
     if args.heal_osu is not None:
         res = heal_active_gaps_in_osu(

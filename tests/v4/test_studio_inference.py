@@ -2186,6 +2186,7 @@ def test_phase6_long_mix_trough_segmentation_eos_and_leading_skip_healing(
         style_tags=("chordjack",),
         negative_style_tags=("stream",),
         cfg_scale=1.15,
+        max_rerolls=0,
     )
     summary = generate_long_mix(
         audio_path=wav_path,
@@ -2356,6 +2357,7 @@ def test_phase6_long_mix_dynamic_seam_handoff_and_short_loud_gap_healing(
         style_tags=("chordjack",),
         negative_style_tags=("stream",),
         cfg_scale=1.15,
+        max_rerolls=0,
     )
     summary = generate_long_mix(
         audio_path=wav_path,
@@ -2622,6 +2624,275 @@ def test_phase7_anti_vibro_decode_guard_blocks_fast_single_lane_and_quad_spam() 
         grid,
     )
     assert studio_req.max_fast_jack_streak == 3
+
+
+def test_phase7_segment_quality_gate_and_adaptive_reroll(tmp_path: Path) -> None:
+    """TDD Slice 2: quality gate detects light-stream/low-NPS/half-drift/drumless-4K & triggers adaptive reroll."""
+    import wave
+    import numpy as np
+    from liquid_mania.v4.dataset.osu_lossless import LosslessNote
+    from liquid_mania.v4.inference.long_mix import (
+        LongMixConfig,
+        SegmentQualityResult,
+        evaluate_segment_quality,
+        generate_long_mix,
+    )
+    from liquid_mania.v4.model.liquid_v4_net import V4GeneratedChart
+
+    assert LongMixConfig().max_rerolls == 2
+
+    def _make_notes(
+        start_ms: float,
+        end_ms: float,
+        dt_ms: float,
+        masks: list[int],
+    ) -> list[LosslessNote]:
+        out: list[LosslessNote] = []
+        t = start_ms
+        idx = 0
+        while t < end_ms:
+            m = masks[idx % len(masks)]
+            for ln in range(4):
+                if m & (1 << ln):
+                    out.append(LosslessNote(round(t), round(t), ln, False, 0, 1, 1, 0, 80, None))
+            t += dt_ms
+            idx += 1
+        return out
+
+    # Dense Zeta chordjack (200 BPM 1/4 = 75ms, 2K/3K/4K with ~65% jacks, ~12.5% 4K -> Sunny ~9.5-10*)
+    cj_masks = [0b1101, 0b1011, 0b0111, 0b1100, 0b1111, 0b0011, 0b1010, 0b1110]
+    # Light stream collapse (100ms 1K alternating, 0% jacks -> Sunny ~4-5*)
+    ls_masks = [0b0001, 0b0010, 0b0100, 0b1000]
+    # Jumpstream (no jacks: 0b0011 <-> 0b1100 alternating at 75ms -> 0% jacks!)
+    js_masks = [0b0011, 0b1100]
+    # Drumless 4K quad spam (50%+ 4K)
+    quad_spam_masks = [0b1111, 0b1110, 0b1111, 0b0111]
+
+    rms_loud = np.full(400, -6.0, dtype=np.float32)  # 40s loud audio
+
+    # 1a. Healthy Zeta chordjack passes with penalty == 0 and direction == "ok"
+    healthy_notes = _make_notes(0.0, 40000.0, 75.0, cj_masks)
+    q_ok = evaluate_segment_quality(
+        healthy_notes,
+        rms_db_10hz=rms_loud,
+        core_start_ms=0.0,
+        core_end_ms=40000.0,
+        diff_token="dan:zeta",
+        style_tags=("chordjack",),
+    )
+    assert isinstance(q_ok, SegmentQualityResult)
+    assert q_ok.passed is True
+    assert q_ok.penalty == 0.0
+    assert q_ok.direction == "ok"
+    assert q_ok.sunny_sr >= 7.5
+
+    # 1b. Light-stream collapse (#3 14:31, #5 19:05, #8 23:34) -> push_harder
+    ls_notes = _make_notes(0.0, 40000.0, 100.0, ls_masks)
+    q_ls = evaluate_segment_quality(
+        ls_notes,
+        rms_db_10hz=rms_loud,
+        core_start_ms=0.0,
+        core_end_ms=40000.0,
+        diff_token="dan:zeta",
+        style_tags=("chordjack",),
+    )
+    assert q_ls.passed is False
+    assert q_ls.penalty > 0.0
+    assert q_ls.direction == "push_harder"
+    assert "low_sunny_sr" in q_ls.reasons
+    assert "style_drift_low_jack" in q_ls.reasons
+
+    # 1c. Loud-window 1/1-beat collapse (#6 21:08: 8 NPS inside loud -2 dBFS drop) -> push_harder
+    collapse_notes = (
+        _make_notes(0.0, 14000.0, 75.0, cj_masks)
+        + _make_notes(14000.0, 26000.0, 250.0, [0b0011, 0b1100])  # 8 NPS tutorial jumps!
+        + _make_notes(26000.0, 40000.0, 75.0, cj_masks)
+    )
+    q_col = evaluate_segment_quality(
+        collapse_notes,
+        rms_db_10hz=np.full(400, -2.0, dtype=np.float32),
+        core_start_ms=0.0,
+        core_end_ms=40000.0,
+        diff_token="dan:zeta",
+        style_tags=("chordjack",),
+    )
+    assert q_col.passed is False
+    assert q_col.direction == "push_harder"
+    assert "loud_window_nps_collapse" in q_col.reasons
+    assert q_col.min_loud_window_nps is not None and q_col.min_loud_window_nps < 10.0
+
+    # 1d. Half-chunk style drift (#2 10:47->10:56: 0% jack first 20s, chordjack second 20s) -> push_harder
+    drift_notes = (
+        _make_notes(0.0, 20000.0, 75.0, js_masks)
+        + _make_notes(20000.0, 40000.0, 75.0, cj_masks)
+    )
+    q_drift = evaluate_segment_quality(
+        drift_notes,
+        rms_db_10hz=rms_loud,
+        core_start_ms=0.0,
+        core_end_ms=40000.0,
+        diff_token="dan:zeta",
+        style_tags=("chordjack",),
+    )
+    assert q_drift.passed is False
+    assert q_drift.direction == "push_harder"
+    assert "window_style_drift_low_jack" in q_drift.reasons
+
+    # 1e. Drumless/bassless interlude 4K spam (#7 22:05) -> soften_4k
+    interlude_notes = (
+        _make_notes(0.0, 15000.0, 75.0, cj_masks)
+        + _make_notes(15000.0, 28000.0, 75.0, quad_spam_masks)
+        + _make_notes(28000.0, 40000.0, 75.0, cj_masks)
+    )
+    drums_db = np.full(400, -9.0, dtype=np.float32)
+    bass_db = np.full(400, -10.0, dtype=np.float32)
+    drums_db[150:280] = -25.0
+    bass_db[150:280] = -42.0
+    q_4k = evaluate_segment_quality(
+        interlude_notes,
+        rms_db_10hz=rms_loud,
+        core_start_ms=0.0,
+        core_end_ms=40000.0,
+        diff_token="dan:zeta",
+        style_tags=("chordjack",),
+        drums_db_10hz=drums_db,
+        bass_db_10hz=bass_db,
+        stem_start_ms=0.0,
+    )
+    assert q_4k.passed is False
+    assert q_4k.direction == "soften_4k"
+    assert "drumless_interlude_4k_spam" in q_4k.reasons
+    assert q_4k.max_drumless_4k_pct is not None and q_4k.max_drumless_4k_pct >= 45.0
+
+    # 1f. Quiet ambient segment does NOT falsely fail SR or style drift
+    q_quiet = evaluate_segment_quality(
+        ls_notes,
+        rms_db_10hz=np.full(400, -32.0, dtype=np.float32),
+        core_start_ms=0.0,
+        core_end_ms=40000.0,
+        diff_token="dan:zeta",
+        style_tags=("chordjack",),
+    )
+    assert q_quiet.passed is True
+
+    # 2. End-to-end generate_long_mix reroll tests on a continuous loud 35s WAV (1 segment)
+    loud_wav = tmp_path / "loud_35s.wav"
+    sr = 48000
+    t_s = np.arange(sr * 35, dtype=np.float32) / float(sr)
+    pcm = np.clip(np.round(0.45 * np.sin(2.0 * np.pi * 220.0 * t_s) * 32767.0), -32767, 32767).astype(np.int16)
+    with wave.open(str(loud_wav), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(pcm.tobytes())
+
+    def _chart_from_masks(dur_ms: float, dt_ms: float, masks: list[int]) -> V4GeneratedChart:
+        starts: list[float] = []
+        lanes: list[int] = []
+        t = 150.0
+        idx = 0
+        while t < dur_ms - 150.0:
+            m = masks[idx % len(masks)]
+            for ln in range(4):
+                if m & (1 << ln):
+                    starts.append(t)
+                    lanes.append(ln)
+            t += dt_ms
+            idx += 1
+        arr_s = np.array(starts, dtype=np.float64)
+        return V4GeneratedChart(
+            note_start_ms=arr_s,
+            note_end_ms=arr_s.copy(),
+            lanes=np.array(lanes, dtype=np.uint8),
+            hitsound=np.zeros(arr_s.size, dtype=np.uint8),
+            volume=np.full(arr_s.size, 80, dtype=np.uint8),
+            metadata={},
+        )
+
+    # 2a. Healthy Candidate 0 -> 0 rerolls (zero extra GPU cost)
+    calls_ok: list[float] = []
+
+    def _ok_stub(req, max_steps):
+        calls_ok.append(float(req.cfg_scale))
+        dur_ms = (req.waveform.shape[-1] / 48000.0) * 1000.0
+        return _chart_from_masks(dur_ms, 75.0, cj_masks)
+
+    res_ok = generate_long_mix(
+        audio_path=loud_wav,
+        out_dir=tmp_path / "rr_ok",
+        work_dir=tmp_path / "rr_ok_work",
+        torch_home=tmp_path / "th",
+        config=LongMixConfig(target_seg_sec=60.0, pad_sec=2.0, diff_token="dan:zeta", style_tags=("chordjack",)),
+        model=_StubV4Model(demucs_variant="D0", chart_fn=_ok_stub),
+        device="cpu",
+        verbose=False,
+    )
+    assert len(calls_ok) == 1
+    assert res_ok["conditioning"]["total_rerolls"] == 0
+
+    # 2b. Collapsed Candidate 0 (light stream) -> push_harder bumps cfg_scale -> Candidate 1 passes & stops early
+    calls_push: list[tuple[float, tuple[str, ...]]] = []
+
+    def _push_stub(req, max_steps):
+        calls_push.append((float(req.cfg_scale), tuple(req.negative_style_tags)))
+        dur_ms = (req.waveform.shape[-1] / 48000.0) * 1000.0
+        if len(calls_push) == 1:
+            return _chart_from_masks(dur_ms, 100.0, ls_masks)
+        return _chart_from_masks(dur_ms, 75.0, cj_masks)
+
+    res_push = generate_long_mix(
+        audio_path=loud_wav,
+        out_dir=tmp_path / "rr_push",
+        work_dir=tmp_path / "rr_push_work",
+        torch_home=tmp_path / "th",
+        config=LongMixConfig(target_seg_sec=60.0, pad_sec=2.0, cfg_scale=1.15, max_rerolls=2),
+        model=_StubV4Model(demucs_variant="D0", chart_fn=_push_stub),
+        device="cpu",
+        verbose=False,
+    )
+    assert len(calls_push) == 2
+    assert calls_push[1][0] > calls_push[0][0]  # bumped cfg_scale on push_harder reroll
+    assert res_push["conditioning"]["total_rerolls"] == 1
+    assert res_push["global_chart_metrics"]["consec_jack_pct"] >= 40.0
+
+    # 2c. Drumless-interlude 4K spam (D1) -> soften_4k lowers cfg_scale & drops interlude 4K spam (1x Demucs!)
+    calls_soft: list[float] = []
+    demucs_calls = {"n": 0}
+
+    def _drumless_sep(stereo_win, *, target_len_48k, device, torch_home, offload_to_cpu=True):
+        demucs_calls["n"] += 1
+        stems = np.zeros((4, target_len_48k), dtype=np.float32)
+        # drums(0) and bass(1) silent (-45 dB); vocals(2)/other(3) carry the loud interlude
+        stems[0, :] = 0.005
+        stems[1, :] = 0.002
+        stems[2, :] = 0.40
+        stems[3, :] = 0.40
+        return stems
+
+    def _soft_stub(req, max_steps):
+        calls_soft.append(float(req.cfg_scale))
+        dur_ms = (req.waveform.shape[-1] / 48000.0) * 1000.0
+        if len(calls_soft) == 1:
+            return _chart_from_masks(dur_ms, 75.0, quad_spam_masks)
+        return _chart_from_masks(dur_ms, 75.0, cj_masks)
+
+    res_soft = generate_long_mix(
+        audio_path=loud_wav,
+        out_dir=tmp_path / "rr_soft",
+        work_dir=tmp_path / "rr_soft_work",
+        torch_home=tmp_path / "th",
+        config=LongMixConfig(target_seg_sec=60.0, pad_sec=2.0, cfg_scale=1.35, max_rerolls=2),
+        model=_StubV4Model(demucs_variant="D1", chart_fn=_soft_stub),
+        separate_fn=_drumless_sep,
+        device="cpu",
+        verbose=False,
+    )
+    assert demucs_calls["n"] == 1  # ZERO extra Demucs passes during rerolls!
+    assert len(calls_soft) == 2
+    assert calls_soft[1] < calls_soft[0]  # lowered cfg_scale on soften_4k reroll
+    assert res_soft["conditioning"]["total_rerolls"] == 1
+    assert res_soft["global_chart_metrics"]["chord_4k_pct"] <= 20.0
+
 
 
 
