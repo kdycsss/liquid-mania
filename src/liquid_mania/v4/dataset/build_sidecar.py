@@ -263,16 +263,7 @@ def _safe_float_map(mapping: Any, key: str) -> float:
     return f if math.isfinite(f) else 0.0
 
 
-_ETT_ALL_SKILLS: tuple[str, ...] = (
-    "Stream",
-    "Jumpstream",
-    "Handstream",
-    "Stamina",
-    "JackSpeed",
-    "Chordjack",
-    "Technical",
-)
-_ETT_PATTERN_SKILLS: tuple[str, ...] = (
+_ETT_REL_PATTERN_SKILLS: tuple[str, ...] = (
     "Stream",
     "Jumpstream",
     "Handstream",
@@ -280,45 +271,53 @@ _ETT_PATTERN_SKILLS: tuple[str, ...] = (
     "Chordjack",
     "Technical",
 )
-_MMA_CORE_KEYS: tuple[str, ...] = ("Stream", "Chordstream", "Jacks", "Coordination", "Density", "Wildcard")
-_MMA_SUBTYPE_PATTERN_KEYS: tuple[str, ...] = (
-    "Rolls",
-    "Trills",
-    "Minitrills",
-    "Handstream",
-    "Split Trill",
-    "Jumptrill",
-    "Jumpstream",
-    "Longjacks",
-    "Quadstream",
-    "Gluts",
-    "Chordjacks",
-    "Minijacks",
-    "Column Lock",
-    "Release",
-    "Shield",
-)
+# Train-split RC corpus baselines (mean, std) for Etterna relative (skill - Overall) and MMA subtype_20d.
+# Centering by corpus baseline before exponential softmax prevents high-baseline buckets
+# (e.g. Jumpstream mean=0.319) from drowning sharp minority styles (e.g. Minijacks mean=0.084, JackSpeed rel=-10.63).
+_ETT_REL_BASELINE: dict[str, tuple[float, float]] = {
+    "Stream": (-6.539, 4.789),
+    "Jumpstream": (-4.865, 4.015),
+    "Handstream": (-7.640, 4.878),
+    "JackSpeed": (-10.629, 3.329),
+    "Chordjack": (-5.150, 4.179),
+    "Technical": (-4.216, 3.997),
+    "Stamina": (-1.401, 0.897),
+}
+_MMA_SUBTYPE_BASELINE: dict[str, tuple[float, float]] = {
+    "Jumpstream": (0.3189, 0.2987),
+    "Handstream": (0.0662, 0.1298),
+    "Chordjacks": (0.2220, 0.2440),
+    "Minijacks": (0.0840, 0.1057),
+    "Minitrills": (0.0518, 0.1057),
+    "Rolls": (0.0330, 0.0867),
+    "Trills": (0.0099, 0.0240),
+    "Split Trill": (0.0209, 0.0467),
+    "Jumptrill": (0.0447, 0.0799),
+}
+_MMA_SUBTYPE_Z_KEYS: tuple[str, ...] = tuple(_MMA_SUBTYPE_BASELINE.keys())
 
 
-def _exp_softmax_probs(
-    mapping: Mapping[str, Any] | None,
+def _z_exp_softmax(
+    raw: Mapping[str, float],
     keys: Sequence[str],
+    baselines: Mapping[str, tuple[float, float]],
     *,
     tau: float,
-) -> dict[str, float]:
-    """Shift-invariant exponential normalization ``softmax((s - max(s)) / tau)`` over positive skill scores."""
-    if not isinstance(mapping, Mapping):
-        return {}
-    vals = [_safe_float_map(mapping, k) for k in keys]
-    peak = max(vals, default=0.0)
-    if peak <= 0.0:
-        return {k: 0.0 for k in keys}
+) -> tuple[dict[str, float], dict[str, float]]:
+    """Baseline Z-score standardization followed by temperature Softmax ``softmax((z - max(z)) / tau)``."""
+    if not raw:
+        return {}, {}
+    zs: dict[str, float] = {}
+    for k in keys:
+        mu, sd = baselines[k]
+        zs[k] = (float(raw.get(k, 0.0)) - mu) / max(sd, 1e-6)
+    mx = max(zs.values())
     inv_tau = 1.0 / max(float(tau), 1e-6)
-    exps = [math.exp(max(-60.0, (v - peak) * inv_tau)) for v in vals]
-    denom = sum(exps)
+    exps = {k: math.exp(max(-60.0, (zs[k] - mx) * inv_tau)) for k in keys}
+    denom = sum(exps.values())
     if denom <= 0.0 or not math.isfinite(denom):
-        return {k: 0.0 for k in keys}
-    return {k: e / denom for k, e in zip(keys, exps)}
+        return zs, {k: 0.0 for k in keys}
+    return zs, {k: exps[k] / denom for k in keys}
 
 
 def derive_audio_free_style_tags(
@@ -328,76 +327,111 @@ def derive_audio_free_style_tags(
     dominant_bpm: float,
     non_duple_frac: float,
     mma_rec: Mapping[str, Any] | None,
-    tau_ett: float = 1.25,
-    tau_core: float = 0.12,
-    tau_sub: float = 0.08,
+    tau_ett: float = 0.65,
+    tau_sub: float = 0.75,
 ) -> list[str]:
-    """Deterministic exponential-normalized derivation of all 10 audio-free STYLE_TAGS.
+    """Deterministic Z-score + exponential-normalized derivation of all 10 audio-free STYLE_TAGS.
 
-    Uses shift-invariant temperature Softmax across Etterna MSD skillsets and MMA
-    pattern distributions so style labels separate dominant playstyles cleanly across
-    all difficulty tiers (1st Dan through Tachyon) without high-SR saturation.
+    1. Etterna skills are expressed relative to ``Overall`` (strictly shift-invariant across 1st..Tachyon),
+       standardized by train-RC corpus baselines, and sharpened with temperature Softmax.
+    2. MMA ``subtype_20d`` is similarly baseline Z-scored before exponential Softmax so high-baseline
+       buckets (``Jumpstream``) never suppress genuine ``Minijacks``, ``Handstream``, or ``broken`` tech.
     """
     ok = bool(mma_rec and mma_rec.get("ok"))
     core_6d = (mma_rec.get("core_6d") if ok else None) if mma_rec else None
     sub_20d = (mma_rec.get("subtype_20d") if ok else None) if mma_rec else None
     ett_8d = (mma_rec.get("etterna_8d") if ok else None) if mma_rec else None
 
-    p_ett_all = _exp_softmax_probs(ett_8d, _ETT_ALL_SKILLS, tau=tau_ett) if isinstance(ett_8d, Mapping) else {}
-    p_ett_pat = _exp_softmax_probs(ett_8d, _ETT_PATTERN_SKILLS, tau=tau_ett) if isinstance(ett_8d, Mapping) else {}
-    p_core = _exp_softmax_probs(core_6d, _MMA_CORE_KEYS, tau=tau_core) if isinstance(core_6d, Mapping) else {}
-    p_sub = _exp_softmax_probs(sub_20d, _MMA_SUBTYPE_PATTERN_KEYS, tau=tau_sub) if isinstance(sub_20d, Mapping) else {}
+    has_ett = isinstance(ett_8d, Mapping) and _safe_float_map(ett_8d, "Overall") > 0.0
+    ett_rel: dict[str, float] = {}
+    if has_ett and isinstance(ett_8d, Mapping):
+        ov = _safe_float_map(ett_8d, "Overall")
+        ett_rel = {k: _safe_float_map(ett_8d, k) - ov for k in (*_ETT_REL_PATTERN_SKILLS, "Stamina")}
 
-    has_ett = bool(p_ett_pat and max(p_ett_pat.values()) > 0.0)
+    z_ett, p_ett = _z_exp_softmax(ett_rel, _ETT_REL_PATTERN_SKILLS, _ETT_REL_BASELINE, tau=tau_ett) if has_ett else ({}, {})
+
+    has_sub = isinstance(sub_20d, Mapping) and any(_safe_float_map(sub_20d, k) > 0.0 for k in _MMA_SUBTYPE_Z_KEYS)
+    sub_vals = {k: _safe_float_map(sub_20d, k) for k in _MMA_SUBTYPE_Z_KEYS} if has_sub else {}
+    z_sub, p_sub = _z_exp_softmax(sub_vals, _MMA_SUBTYPE_Z_KEYS, _MMA_SUBTYPE_BASELINE, tau=tau_sub) if has_sub else ({}, {})
+
     active: set[str] = set()
 
-    # 1) tech: exponentially dominant Technical skillset (shift-invariant to SR) or tech_pack fallback
-    if p_ett_pat.get("Technical", 0.0) >= 0.25 or (
-        source_tier == "tech_pack" and ((not has_ett) or p_ett_pat.get("Technical", 0.0) >= 0.14)
+    # 1) tech: Etterna Technical at peak (>= Overall - 0.5) OR exponentially dominant OR tech subtypes / tech_pack
+    tech_sub_p = (
+        p_sub.get("Minitrills", 0.0)
+        + p_sub.get("Rolls", 0.0)
+        + p_sub.get("Split Trill", 0.0)
+        + p_sub.get("Trills", 0.0)
+    )
+    z_tech = z_ett.get("Technical", -9.0)
+    if (
+        (has_ett and ett_rel.get("Technical", -99.0) >= -0.50)
+        or (p_ett.get("Technical", 0.0) >= 0.24 and z_tech >= 0.35)
+        or (tech_sub_p >= 0.32 and z_tech >= 0.10)
+        or (source_tier == "tech_pack" and ((not has_ett) or z_tech >= 0.0))
     ):
         active.add("tech")
 
-    # 2) Core 4K pattern families (exponentially sharpened over MMA + Etterna)
-    if p_core.get("Stream", 0.0) >= 0.28 or p_ett_pat.get("Stream", 0.0) >= 0.28:
+    # 2) Core 4K pattern families (Z-score + exponential Softmax sharpened)
+    if (p_ett.get("Stream", 0.0) >= 0.26 and z_ett.get("Stream", -9.0) >= 0.45) or _safe_float_map(core_6d, "Stream") >= 0.40:
         active.add("stream")
-    if p_sub.get("Jumpstream", 0.0) >= 0.24 or p_ett_pat.get("Jumpstream", 0.0) >= 0.28:
+    if (p_ett.get("Jumpstream", 0.0) >= 0.28 and z_ett.get("Jumpstream", -9.0) >= 0.55) or (
+        p_sub.get("Jumpstream", 0.0) >= 0.30 and z_sub.get("Jumpstream", -9.0) >= 0.65
+    ) or ((not has_ett) and _safe_float_map(sub_20d, "Jumpstream") >= 0.25):
         active.add("jumpstream")
-    if p_sub.get("Handstream", 0.0) >= 0.20 or p_ett_pat.get("Handstream", 0.0) >= 0.26:
+    if (p_ett.get("Handstream", 0.0) >= 0.26 and z_ett.get("Handstream", -9.0) >= 0.55) or (
+        p_sub.get("Handstream", 0.0) >= 0.24 and z_sub.get("Handstream", -9.0) >= 0.65
+    ):
         active.add("handstream")
-    if p_sub.get("Chordjacks", 0.0) >= 0.22 or p_ett_pat.get("Chordjack", 0.0) >= 0.28:
+    if (p_ett.get("Chordjack", 0.0) >= 0.28 and z_ett.get("Chordjack", -9.0) >= 0.50) or (
+        p_sub.get("Chordjacks", 0.0) >= 0.28 and z_sub.get("Chordjacks", -9.0) >= 0.60
+    ):
         active.add("chordjack")
 
-    # 3) minijack: exponentially sharpened Minijacks subtype or Minijack+JackSpeed co-dominance
-    if p_sub.get("Minijacks", 0.0) >= 0.14 or (
-        _safe_float_map(sub_20d, "Minijacks") >= 0.12 and p_ett_pat.get("JackSpeed", 0.0) >= 0.15
+    # 3) minijack: baseline-centered Minijacks / JackSpeed (never crushed by Jumpstream!)
+    raw_mj = _safe_float_map(sub_20d, "Minijacks")
+    if (p_sub.get("Minijacks", 0.0) >= 0.20 and z_sub.get("Minijacks", -9.0) >= 0.50) or (
+        raw_mj >= 0.135 and (z_ett.get("JackSpeed", -9.0) >= 0.25 or raw_mj >= 0.18)
     ):
         active.add("minijack")
 
-    # 4) broken: exponentially dominant Coordination / Split Trill / Column Lock / Shield / Jumptrill
-    broken_sub = (
-        p_sub.get("Split Trill", 0.0)
-        + p_sub.get("Column Lock", 0.0)
-        + p_sub.get("Shield", 0.0)
-        + p_sub.get("Jumptrill", 0.0)
-    )
-    if p_core.get("Coordination", 0.0) >= 0.22 or broken_sub >= 0.22:
+    # 4) broken: exponentially dominant Split Trill / Jumptrill coordination
+    if (p_sub.get("Split Trill", 0.0) + p_sub.get("Jumptrill", 0.0) >= 0.32) and (
+        max(z_sub.get("Split Trill", -9.0), z_sub.get("Jumptrill", -9.0)) >= 0.90
+    ):
         active.add("broken")
 
-    # 5) speed: genuinely high BPM (>= 205) AND stream/JS/HS-dominant (not slow chordjack)
-    if dominant_bpm >= 205.0 and (
-        p_ett_pat.get("Stream", 0.0) + p_ett_pat.get("Jumpstream", 0.0) + p_ett_pat.get("Handstream", 0.0) >= 0.45
+    # 5) speed: genuinely fast BPM (>= 205) AND stream/JS/HS-dominant (non-chordjack)
+    if (
+        dominant_bpm >= 205.0
+        and max(z_ett.get("Stream", -9.0), z_ett.get("Jumpstream", -9.0), z_ett.get("Handstream", -9.0)) >= 0.40
+        and "chordjack" not in active
     ):
         active.add("speed")
 
-    # 6) stamina: genuinely long (>= 150s) AND exponentially strong Stamina skillset
-    if duration_sec >= 150.0 and p_ett_all.get("Stamina", 0.0) >= 0.18:
-        active.add("stamina")
+    # 6) stamina: genuinely long endurance charts (>= 180s AND above-average relative stamina)
+    if has_ett and duration_sec >= 180.0:
+        mu_st, sd_st = _ETT_REL_BASELINE["Stamina"]
+        z_stam = (ett_rel["Stamina"] - mu_st) / sd_st
+        if z_stam >= 0.35:
+            active.add("stamina")
 
     # 7) polystream: genuine non-duple (1/3, 1/6, 1/5, 1/12) rhythm prominence
-    if non_duple_frac >= 0.10 and (
-        p_core.get("Chordstream", 0.0) + p_core.get("Stream", 0.0) >= 0.25 or non_duple_frac >= 0.18
-    ):
+    if non_duple_frac >= 0.15:
         active.add("polystream")
+
+    # Fallback: guarantee balanced charts still receive their single strongest Z-score pattern tag
+    if not active and z_ett:
+        best_ett = max(_ETT_REL_PATTERN_SKILLS, key=lambda k: z_ett[k])
+        fallback_map = {
+            "Stream": "stream",
+            "Jumpstream": "jumpstream",
+            "Handstream": "handstream",
+            "JackSpeed": "minijack",
+            "Chordjack": "chordjack",
+            "Technical": "tech",
+        }
+        active.add(fallback_map[best_ett])
 
     return [t for t in STYLE_TAGS if t in active]
 

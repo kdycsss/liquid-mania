@@ -2080,6 +2080,22 @@ def test_derive_audio_free_style_tags_exponential_normalization_shift_invariance
     )
     assert set(tags_fc) >= {"tech", "stream", "speed", "polystream"}
 
+    # 5) Minijacktech chart where Jumpstream=0.517 is high-baseline but Minijacks=0.208 is ~P90 MUST keep 'tech' + 'minijack'!
+    mj_tech_rec = {
+        "ok": True,
+        "core_6d": {"Stream": 0.17, "Chordstream": 0.60, "Jacks": 0.24},
+        "subtype_20d": {"Jumpstream": 0.517, "Minijacks": 0.208, "Chordjacks": 0.071, "Jumptrill": 0.066},
+        "etterna_8d": {
+            "Overall": 24.7, "Stream": 22.2, "Jumpstream": 23.5, "Handstream": 20.5,
+            "Stamina": 24.1, "JackSpeed": 13.5, "Chordjack": 15.9, "Technical": 24.0,
+        },
+    }
+    tags_mjt = derive_audio_free_style_tags(
+        source_tier="tournament", duration_sec=160.0, dominant_bpm=175.0, non_duple_frac=0.04, mma_rec=mj_tech_rec
+    )
+    assert "tech" in tags_mjt and "minijack" in tags_mjt
+    assert "jumpstream" not in tags_mjt  # Background JS must not drown out minijack tech!
+
 
 
 
