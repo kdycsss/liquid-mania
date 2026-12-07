@@ -911,7 +911,7 @@ def evaluate_val_rollouts(
                     if aligned_ssm_cache is not None:
                         aligned_ssm_cache.save_ssm(sha, aligned_hash, eval_ssm)
             if wav.ndim == 2 and wav.shape[0] >= 5 and sal.drums_rms_db_10hz is None:
-                sal = attach_stem_envelopes_to_salience(sal, wav, sample_rate=model.config.sample_rate)
+                sal = attach_stem_envelopes_to_salience(sal, wav[1], wav[2], sample_rate=model.config.sample_rate)
 
             diff_tok = (
                 model.prefix_vocab.format_dan_token(meta.dan_tier)

@@ -79,11 +79,26 @@ def compute_hard_vetoes(
         else 0.0
     )
 
-    return {
+    out: dict[str, float] = {
         "active_hole": float(veto_active_hole),
         "stub_ln": float(veto_stub_ln),
         "mechanical_loop": float(veto_mechanical_loop),
     }
+
+    if getattr(calibration, "reward_version", "v4.0") == "v4.2":
+        thr75 = max(3, int(calibration.fast_vibro_p99_streak_75))
+        thr95 = max(5, int(calibration.fast_vibro_p99_streak_95))
+        v75 = (float(int(diag.fast_vibro_max_streak) - thr75)) / 3.0
+        v95 = (float(int(diag.fast_jack_95_max_streak) - thr95)) / 4.0
+        veto_vibro = float(np.clip(max(v75, v95), 0.0, 1.0))
+
+        tau_4k = max(0.22, float(calibration.drumless_4k_p99))
+        veto_drumless_4k = float(np.clip((float(diag.drumless_4k_ratio) - tau_4k) / 0.25, 0.0, 1.0))
+
+        out["fast_vibro"] = veto_vibro
+        out["drumless_4k"] = veto_drumless_4k
+
+    return out
 
 
 def resolve_target_sunny_sr(chart: EvalChart, calibration: CalibrationConfig) -> float | None:
@@ -108,24 +123,61 @@ def compute_grpo_reward(
     *,
     has_active_audio: bool = True,
 ) -> GrpoRewardOutput:
-    """Single canonical stateless GRPO v4 reward assembly reused by GrpoRewardEngine, Gate & Wave 3."""
+    """Single canonical stateless GRPO v4 / v4.2 reward assembly reused by GrpoRewardEngine, Gate & Wave 3."""
     target_sr = resolve_target_sunny_sr(chart, calibration)
-    if target_sr is None:
-        r_diff = 1.0
-    else:
-        r_diff = float(math.exp(-abs(float(diag.sunny_sr) - target_sr) / 0.65))
-
     r_craft_f = float(r_craft)
     if not math.isfinite(r_craft_f):
         raise ValueError(f"compute_grpo_reward received non-finite r_craft={r_craft!r}")
     r_craft_c = float(np.clip(r_craft_f, 0.0, 1.0))
     veto_flags = compute_hard_vetoes(diag, chart, calibration, has_active_audio=has_active_audio)
     p_floor = float(sum(veto_flags.values()))
-    r_env = float(min_soft(r_craft_c, r_diff) - p_floor)
+
+    if getattr(calibration, "reward_version", "v4.0") != "v4.2":
+        if target_sr is None:
+            r_diff = 1.0
+        else:
+            r_diff = float(math.exp(-abs(float(diag.sunny_sr) - target_sr) / 0.65))
+        r_env = float(min_soft(r_craft_c, r_diff) - p_floor)
+        return GrpoRewardOutput(
+            r_craft=r_craft_c,
+            r_diff=r_diff,
+            p_floor=p_floor,
+            r_env=r_env,
+            veto_flags=veto_flags,
+            diagnostics=diag,
+        )
+
+    # v4.2 Composite Reward (SPEC-v4_2 §2.2.4, zero NPS inputs!)
+    if target_sr is None:
+        r_diff_v42 = 1.0
+    else:
+        r_diff_global = float(math.exp(-abs(float(diag.sunny_sr) - target_sr) / 0.65))
+        win_deficit = max(0.0, (target_sr - 1.35) - float(diag.windowed_sr_p10))
+        r_diff_win = float(math.exp(-win_deficit / 0.85))
+        r_diff_v42 = float(0.65 * r_diff_global + 0.35 * r_diff_win)
+
+    r_energy = float(np.clip(0.5 + 0.5 * float(diag.drum_density_corr), 0.0, 1.0))
+
+    r_style = 1.0
+    if target_sr is not None and target_sr >= 6.0 and chart.style_tags:
+        tags = {str(t).strip().lower() for t in chart.style_tags}
+        if "chordjack" in tags and "stream" not in tags:
+            jack_ok = float(np.clip(float(diag.consec_jack_ratio) / 0.42, 0.0, 1.0))
+            no_light = float(np.clip(1.0 - max(0.0, float(diag.chord_1k_ratio) - 0.45) / 0.35, 0.0, 1.0))
+            r_style = float(0.60 * jack_ok + 0.40 * no_light)
+        elif "stream" in tags and "chordjack" not in tags:
+            low_jack = float(np.clip(1.0 - max(0.0, float(diag.consec_jack_ratio) - 0.20) / 0.35, 0.0, 1.0))
+            light_ch = float(
+                np.clip((float(diag.chord_1k_ratio) + float(diag.chord_2k_ratio)) / 0.70, 0.0, 1.0)
+            )
+            r_style = float(0.50 * low_jack + 0.50 * light_ch)
+
+    r_quality = float(np.clip(0.75 * r_craft_c + 0.15 * r_energy + 0.10 * r_style, 0.0, 1.0))
+    r_env = float(min_soft(r_quality, r_diff_v42) - p_floor)
 
     return GrpoRewardOutput(
         r_craft=r_craft_c,
-        r_diff=r_diff,
+        r_diff=r_diff_v42,
         p_floor=p_floor,
         r_env=r_env,
         veto_flags=veto_flags,

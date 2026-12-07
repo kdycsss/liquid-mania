@@ -42,6 +42,7 @@ from liquid_mania.v4.eval._corpus_io import (
 )
 from liquid_mania.v4.eval.critic import (
     CORRUPTION_FAMILIES,
+    CORRUPTION_FAMILIES_V42,
     CraftCriticV4,
     compute_roc_auc,
     corrupt_chart,
@@ -50,6 +51,7 @@ from liquid_mania.v4.eval.diagnostics import compute_offline_diagnostics
 from liquid_mania.v4.eval.grpo_reward import compute_grpo_reward, compute_hard_vetoes, resolve_target_sunny_sr
 from liquid_mania.v4.eval.schema import (
     LAYER_A_QUANTILE_KEYS,
+    LAYER_A_QUANTILE_KEYS_V42,
     AudioSalience,
     CalibrationConfig,
     EvalChart,
@@ -229,7 +231,9 @@ def run_real_chart_validation_gate(
     audio_mode: Literal["local_ref", "webdataset"] = "local_ref",
     lazer_dir: Path | None = None,
     webdataset_dir: Path | None = None,
+    demucs_dir: Path | None = None,
     salience_cache_dir: Path | None = None,
+    reward_version: Literal["v4.0", "v4.2"] = "v4.0",
     seed: int = 42,
     calibration_limit: int | None = None,
     min_val_positives: int = 80,
@@ -241,6 +245,9 @@ def run_real_chart_validation_gate(
     cdir = Path(canonical_dir)
     configure_off_c_temp(cdir)
     rng = np.random.default_rng(int(seed))
+    is_v42 = str(reward_version) == "v4.2"
+    active_families: tuple[str, ...] = CORRUPTION_FAMILIES_V42 if is_v42 else CORRUPTION_FAMILIES
+    need_stems = is_v42 and demucs_dir is not None
 
     cache = FeatureCache(salience_cache_dir)
     loader = AudioLoader(
@@ -248,6 +255,7 @@ def run_real_chart_validation_gate(
         canonical_dir=cdir if audio_mode == "local_ref" else None,
         lazer_dir=lazer_dir,
         webdataset_dir=webdataset_dir,
+        demucs_dir=demucs_dir,
     )
 
     # ------------------------------------------------------------------
@@ -282,7 +290,7 @@ def run_real_chart_validation_gate(
         chart = cal_charts.get(meta.chart_id)
         if chart is None:
             continue
-        sal, ssm = cache.get_or_compute(meta.audio_sha256, chart.beat_grid, loader)
+        sal, ssm = cache.get_or_compute(meta.audio_sha256, chart.beat_grid, loader, need_stems=need_stems)
         cal_loaded.append((meta, chart, sal, ssm))
 
     # Objective audio-sync & beatmap completeness hygiene fit STRICTLY on train (zero val leakage!)
@@ -321,8 +329,9 @@ def run_real_chart_validation_gate(
     boundary_p99 = float(np.percentile([d.boundary_uncovered_beats for d in train_diags], 99))
     mech_loop_p99 = max(3, int(math.ceil(float(np.percentile([d.mechanical_loop_bars for d in train_diags], 99)))))
 
+    quantile_keys = LAYER_A_QUANTILE_KEYS_V42 if is_v42 else LAYER_A_QUANTILE_KEYS
     layer_a_quantiles: dict[str, dict[str, float]] = {}
-    for key in LAYER_A_QUANTILE_KEYS:
+    for key in quantile_keys:
         vals = np.array([float(getattr(d, key)) for d in train_diags], dtype=np.float64)
         layer_a_quantiles[key] = {
             "p10": float(np.percentile(vals, 10)),
@@ -331,15 +340,33 @@ def run_real_chart_validation_gate(
             "p99": float(np.percentile(vals, 99)),
         }
 
-    calibration = CalibrationConfig(
-        calibration_split="train",
-        active_hole_p99_beats=active_hole_p99,
-        boundary_uncovered_p99_beats=boundary_p99,
-        mechanical_loop_p99_bars=mech_loop_p99,
-        dan_median_sunny_sr=dan_median_sr,
-        layer_a_quantiles=layer_a_quantiles,
-        train_ref_lag_ms=train_ref_lag_ms,
-    )
+    if is_v42:
+        vibro_p99_75 = max(3, int(math.ceil(float(np.percentile([d.fast_vibro_max_streak for d in train_diags], 99)))))
+        vibro_p99_95 = max(5, int(math.ceil(float(np.percentile([d.fast_jack_95_max_streak for d in train_diags], 99)))))
+        drumless_4k_p99 = max(0.22, float(np.percentile([d.drumless_4k_ratio for d in train_diags], 99)))
+        calibration = CalibrationConfig(
+            calibration_split="train",
+            active_hole_p99_beats=active_hole_p99,
+            boundary_uncovered_p99_beats=boundary_p99,
+            mechanical_loop_p99_bars=mech_loop_p99,
+            dan_median_sunny_sr=dan_median_sr,
+            layer_a_quantiles=layer_a_quantiles,
+            train_ref_lag_ms=train_ref_lag_ms,
+            reward_version="v4.2",
+            fast_vibro_p99_streak_75=vibro_p99_75,
+            fast_vibro_p99_streak_95=vibro_p99_95,
+            drumless_4k_p99=drumless_4k_p99,
+        )
+    else:
+        calibration = CalibrationConfig(
+            calibration_split="train",
+            active_hole_p99_beats=active_hole_p99,
+            boundary_uncovered_p99_beats=boundary_p99,
+            mechanical_loop_p99_bars=mech_loop_p99,
+            dan_median_sunny_sr=dan_median_sr,
+            layer_a_quantiles=layer_a_quantiles,
+            train_ref_lag_ms=train_ref_lag_ms,
+        )
     out_cal_path = Path(out_calibration)
     calibration.to_json(out_cal_path)
 
@@ -402,7 +429,7 @@ def run_real_chart_validation_gate(
         chart = val_charts.get(meta.chart_id)
         if chart is None:
             continue
-        sal, ssm = cache.get_or_compute(meta.audio_sha256, chart.beat_grid, loader)
+        sal, ssm = cache.get_or_compute(meta.audio_sha256, chart.beat_grid, loader, need_stems=need_stems)
         if apply_sync_hygiene and len(val_dedup) >= 20:
             ok_v, _ = is_chart_sync_healthy(chart, sal, ref_lag_ms=train_ref_lag_ms)
             if not ok_v:
@@ -412,7 +439,12 @@ def run_real_chart_validation_gate(
         val_diags_all[meta.chart_id] = diag
         vetos = compute_hard_vetoes(diag, chart, calibration, has_active_audio=bool(np.any(sal.active_mask)))
         veto_total += 1
-        if vetos["active_hole"] > 0.0 or vetos["mechanical_loop"] > 0.0:
+        if (
+            vetos["active_hole"] > 0.0
+            or vetos["mechanical_loop"] > 0.0
+            or vetos.get("fast_vibro", 0.0) > 0.0
+            or vetos.get("drumless_4k", 0.0) > 0.0
+        ):
             veto_hits += 1
     veto_union_fpr = float(veto_hits) / float(max(1, veto_total))
 
@@ -440,17 +472,17 @@ def run_real_chart_validation_gate(
         for m in valid_val_dedup
     ]
 
-    # Gates #2 & #3: Score sampled val positives & 8 deterministic corruptions per positive
+    # Gates #2 & #3: Score sampled val positives & deterministic corruptions per positive (8 in v4.0, 11 in v4.2)
     pos_scores: list[float] = []
     cor_neg_scores: list[float] = []
-    fam_wins: dict[str, list[int]] = {f: [] for f in CORRUPTION_FAMILIES}
+    fam_wins: dict[str, list[int]] = {f: [] for f in active_families}
 
     for idx_m, meta in enumerate(sampled_val):
         chart = val_charts[meta.chart_id]
         sal, ssm = val_feats[meta.chart_id]
         r_pos = _score_critic_with_dan_mapping(critic, chart, sal, ssm, calibration)
         pos_scores.append(r_pos)
-        for idx_f, fam in enumerate(CORRUPTION_FAMILIES):
+        for idx_f, fam in enumerate(active_families):
             rng_c = np.random.default_rng(int(seed) * 100_003 + idx_m * 31 + idx_f)
             cor = corrupt_chart(
                 fam,
@@ -498,7 +530,9 @@ def run_real_chart_validation_gate(
                 )
             h_meta = val_meta_by_id[p_cid]
             h_base = val_charts[p_cid]
-            sal_h, ssm_h = val_feats.get(p_cid) or cache.get_or_compute(h_meta.audio_sha256, h_base.beat_grid, loader)
+            sal_h, ssm_h = val_feats.get(p_cid) or cache.get_or_compute(
+                h_meta.audio_sha256, h_base.beat_grid, loader, need_stems=need_stems
+            )
 
             t_dan = entry.get("target_dan_tier")
             t_sr = float(entry["target_sunny_sr"]) if entry.get("target_sunny_sr") is not None else None
@@ -661,6 +695,7 @@ def run_real_chart_validation_gate(
 
     report: dict[str, Any] = {
         "schema_version": "v4.0",
+        "reward_version": str(reward_version),
         "gate_passed": gate_passed,
         "calibration_split": "train",
         "eval_split": "val",
@@ -683,11 +718,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--audio-mode", choices=("local_ref", "webdataset"), default="local_ref")
     parser.add_argument("--lazer-dir", type=Path, default=None)
     parser.add_argument("--webdataset-dir", type=Path, default=None)
+    parser.add_argument("--demucs-dir", type=Path, default=None)
     parser.add_argument("--salience-cache-dir", type=Path, default=None)
+    parser.add_argument("--reward-version", choices=("v4.0", "v4.2"), default="v4.0")
     parser.add_argument("--critic-ckpt", type=Path, required=True)
     parser.add_argument("--v3-manifest", type=Path, default=None)
     parser.add_argument("--out-calibration", type=Path, required=True)
-    parser.add_argument("--out-report", type=Path, required=True)
+    parser.add_argument("--out-report", "--out-gate-report", dest="out_report", type=Path, required=True)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--calibration-limit", type=int, default=None)
     parser.add_argument("--min-val-positives", type=int, default=80)
@@ -705,7 +742,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         audio_mode=args.audio_mode,
         lazer_dir=args.lazer_dir,
         webdataset_dir=args.webdataset_dir,
+        demucs_dir=args.demucs_dir,
         salience_cache_dir=args.salience_cache_dir,
+        reward_version=args.reward_version,
         seed=args.seed,
         calibration_limit=args.calibration_limit,
         min_val_positives=args.min_val_positives,

@@ -46,7 +46,7 @@ from liquid_mania.v4.audio_ssm import (
 )
 from liquid_mania.v4.dataset.audio_loader import AudioLoader
 from liquid_mania.v4.eval._corpus_io import FeatureCache, atomic_write_text, configure_off_c_temp
-from liquid_mania.v4.eval.audio_salience import compute_audio_salience
+from liquid_mania.v4.eval.audio_salience import attach_stem_envelopes_to_salience, compute_audio_salience
 from liquid_mania.v4.eval.diagnostics import compute_offline_diagnostics
 from liquid_mania.v4.eval.grpo_reward import GrpoRewardEngine, compute_grpo_reward
 from liquid_mania.v4.eval.schema import AudioSalience, CalibrationConfig, GrpoRewardOutput, OfflineDiagnostics
@@ -1292,6 +1292,7 @@ def run_grpo_trainer(args: argparse.Namespace) -> dict[str, Any]:
         core_multiplier=float(dcfg.get("core_multiplier", 2.0)),
         max_cluster_mult=float(dcfg.get("max_cluster_mult", 2.5)),
         max_oversample_cap=float(dcfg.get("max_oversample_cap", 3.5)),
+        high_bpm_chordjack_mult=float(dcfg.get("high_bpm_chordjack_mult", 1.0)),
     )
     probs = weights / float(np.sum(weights))
 
@@ -1326,6 +1327,10 @@ def run_grpo_trainer(args: argparse.Namespace) -> dict[str, Any]:
     )
 
     aligned_ssm_cache = FeatureCache(cache_dir / "aligned_ssm")
+    need_stems = (
+        getattr(engine.calibration, "reward_version", "v4.0") == "v4.2"
+        or int(getattr(engine._critic, "in_channels", 23)) >= 25
+    ) and (args.demucs_dir is not None)
     rng = np.random.default_rng(seed)
     log_path = out_dir / "grpo_log.jsonl"
 
@@ -1388,19 +1393,38 @@ def run_grpo_trainer(args: argparse.Namespace) -> dict[str, Any]:
             # Fast 100%-cached Stage-1 load (zero ffmpeg/cochlear DSP!)
             times_ms_np, acoustic_u_np, duration_ms = train_ds._get_or_compute_stage1(sha, 1.0)
 
-            # Cached salience & aligned Audio-SSM (computed once per song across all G=6 rollouts!)
+            # Cached salience & aligned Audio-SSM (computed once per song across all G rollouts; attaches D1 stems in v4.2!)
             aligned_hash = aligned_grid.base_beat_grid_hash()
-            sal = train_ds.feature_cache.load_salience(sha) or aligned_ssm_cache.load_salience(sha)
+            if need_stems:
+                sal = aligned_ssm_cache.load_salience(sha) or train_ds.feature_cache.load_salience(sha)
+            else:
+                sal = train_ds.feature_cache.load_salience(sha) or aligned_ssm_cache.load_salience(sha)
             ssm = train_ds.feature_cache.load_ssm(sha, aligned_hash) or aligned_ssm_cache.load_ssm(sha, aligned_hash)
-            if sal is None or ssm is None:
-                mix = audio_loader.load_mono_48k(sha)
-                spec = extract_shared_100hz_features(mix, sample_rate=policy.config.sample_rate)
-                if sal is None:
-                    sal = compute_audio_salience(None, sample_rate=policy.config.sample_rate, spectral=spec)
+            need_sal_upgrade = need_stems and (sal is not None) and (sal.drums_rms_db_10hz is None)
+            if sal is None or ssm is None or need_sal_upgrade:
+                if need_stems:
+                    wav5 = audio_loader.load_5ch_48k(sha)
+                    mix = np.ascontiguousarray(wav5[0], dtype=np.float32)
+                else:
+                    wav5 = None
+                    mix = audio_loader.load_mono_48k(sha)
+                if sal is None or ssm is None:
+                    spec = extract_shared_100hz_features(mix, sample_rate=policy.config.sample_rate)
+                    if sal is None:
+                        sal = compute_audio_salience(
+                            wav5 if wav5 is not None else None,
+                            sample_rate=policy.config.sample_rate,
+                            spectral=spec,
+                        )
+                        aligned_ssm_cache.save_salience(sha, sal)
+                    if ssm is None:
+                        ssm = compute_audio_ssm(mix, aligned_grid, sample_rate=policy.config.sample_rate, spectral=spec)
+                        aligned_ssm_cache.save_ssm(sha, aligned_hash, ssm)
+                if wav5 is not None and sal.drums_rms_db_10hz is None:
+                    sal = attach_stem_envelopes_to_salience(
+                        sal, wav5[1], wav5[2], sample_rate=policy.config.sample_rate
+                    )
                     aligned_ssm_cache.save_salience(sha, sal)
-                if ssm is None:
-                    ssm = compute_audio_ssm(mix, aligned_grid, sample_rate=policy.config.sample_rate, spectral=spec)
-                    aligned_ssm_cache.save_ssm(sha, aligned_hash, ssm)
 
             diff_tok = (
                 policy.prefix_vocab.format_dan_token(meta.dan_tier)

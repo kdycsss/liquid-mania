@@ -2271,6 +2271,183 @@ def test_phase8_v42_critic_25ch_corruptions_and_warm_start(tmp_path: Path) -> No
     assert trained.in_channels == 25 and trained.global_align_dim == 32
 
 
+def test_phase8_v42_grpo_reward_vetoes_and_real_chart_gate(tmp_path: Path) -> None:
+    """TDD Task 5 (SPEC-v4_2 §2.2.3–2.2.5): v4.2 vetoes, composite reward, and 11-family Real-Chart Gate."""
+    import json
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    import torch
+    import wave as std_wave
+
+    from liquid_mania.v4.dataset.schema import (
+        charts_pa_schema,
+        events_pa_schema,
+        sidecar_pa_schema,
+        songs_pa_schema,
+        timing_points_pa_schema,
+    )
+    from liquid_mania.v4.eval.build_audio_sidecar import build_audio_sidecar
+    from liquid_mania.v4.eval.critic import CORRUPTION_FAMILIES_V42, CraftCriticV4
+    from liquid_mania.v4.eval.grpo_reward import compute_grpo_reward, compute_hard_vetoes
+    from liquid_mania.v4.eval.schema import (
+        LAYER_A_QUANTILE_KEYS,
+        LAYER_A_QUANTILE_KEYS_V42,
+        CalibrationConfig,
+        OfflineDiagnostics,
+    )
+    from liquid_mania.v4.eval.validate_real_charts import run_real_chart_validation_gate
+
+    grid = BeatGrid.from_red_lines([RedLine(0.0, 200.0, 4)])
+    chart_cj = make_eval_chart([(200.0, 200.0, 0, False, 0, 80)], grid, target_sunny_sr=9.0, style_tags=("chordjack",))
+    chart_st = make_eval_chart([(200.0, 200.0, 0, False, 0, 80)], grid, target_sunny_sr=8.5, style_tags=("stream",))
+
+    cal_40 = CalibrationConfig(
+        calibration_split="train",
+        active_hole_p99_beats=8.0,
+        boundary_uncovered_p99_beats=12.0,
+        mechanical_loop_p99_bars=4,
+        dan_median_sunny_sr={"zeta": 9.0},
+        layer_a_quantiles={k: {"p10": 0.1, "p50": 0.5, "p90": 0.9, "p99": 0.99} for k in LAYER_A_QUANTILE_KEYS},
+        reward_version="v4.0",
+    )
+    cal_42 = CalibrationConfig(
+        calibration_split="train",
+        active_hole_p99_beats=8.0,
+        boundary_uncovered_p99_beats=12.0,
+        mechanical_loop_p99_bars=4,
+        dan_median_sunny_sr={"zeta": 9.0},
+        layer_a_quantiles={k: {"p10": 0.1, "p50": 0.5, "p90": 0.9, "p99": 0.99} for k in LAYER_A_QUANTILE_KEYS_V42},
+        reward_version="v4.2",
+        fast_vibro_p99_streak_75=3,
+        fast_vibro_p99_streak_95=5,
+        drumless_4k_p99=0.22,
+    )
+
+    def _mk_diag(**kw: float | int) -> OfflineDiagnostics:
+        base = dict(
+            prec_no_air=0.8, recall_skeleton=0.8, max_active_gap_beats=2.0, boundary_uncovered_beats=2.0,
+            accent_corr=0.4, layer_consistency=0.7, section_consistency=0.6, section_contrast=0.3,
+            sunny_sr=9.0, osu_mania_sr=None, note_count=1000, ln_count=0, stub_ln_count=0,
+            mechanical_loop_bars=1, anchor_excess_ratio=0.05, illegal_snap_flip_rate=0.0, pr_corr=0.0,
+            minijack_spacing_ok=1.0, wrist_degen_ratio=0.0,
+            fast_vibro_max_streak=2, fast_jack_95_max_streak=3, windowed_sr_p10=8.6,
+            drum_density_corr=0.75, drumless_4k_ratio=0.02,
+            consec_jack_ratio=0.65, chord_1k_ratio=0.12, chord_2k_ratio=0.35,
+        )
+        base.update(kw)
+        return OfflineDiagnostics(**base)
+
+    # 1. Clean high-BPM chordjack: v4.0 keeps exact 3 veto keys; v4.2 has 5 keys all 0.0 & high reward
+    d_clean = _mk_diag()
+    v40 = compute_hard_vetoes(d_clean, chart_cj, cal_40)
+    v42 = compute_hard_vetoes(d_clean, chart_cj, cal_42)
+    assert set(v40.keys()) == {"active_hole", "stub_ln", "mechanical_loop"}
+    assert set(v42.keys()) == {"active_hole", "stub_ln", "mechanical_loop", "fast_vibro", "drumless_4k"}
+    assert sum(v42.values()) == 0.0
+
+    r_clean = compute_grpo_reward(chart_cj, d_clean, 0.90, cal_42)
+    assert r_clean.p_floor == 0.0
+    assert r_clean.r_diff > 0.99
+    assert r_clean.r_env > 0.85
+
+    # 2. 07:52 vibro & 22:05 drumless 4K trigger hard vetoes = 1.0 under v4.2
+    d_vibro = _mk_diag(fast_vibro_max_streak=12, fast_jack_95_max_streak=12)
+    r_vibro = compute_grpo_reward(chart_cj, d_vibro, 0.90, cal_42)
+    assert r_vibro.veto_flags["fast_vibro"] == pytest.approx(1.0)
+    assert r_vibro.p_floor >= 1.0
+    assert r_vibro.r_env < 0.0
+
+    d_4k = _mk_diag(drumless_4k_ratio=0.53)
+    r_4k = compute_grpo_reward(chart_cj, d_4k, 0.90, cal_42)
+    assert r_4k.veto_flags["drumless_4k"] == pytest.approx(1.0)
+    assert r_4k.r_env < 0.0
+
+    # 3. 21:08 climax collapse + 15:13 energy inversion + style collapse sharply reduce v4.2 reward
+    d_collapse = _mk_diag(windowed_sr_p10=4.2, drum_density_corr=-0.5, consec_jack_ratio=0.05, chord_1k_ratio=0.80)
+    r_collapse = compute_grpo_reward(chart_cj, d_collapse, 0.90, cal_42)
+    assert r_collapse.r_diff < 0.70
+    assert r_collapse.r_env < r_clean.r_env - 0.20
+
+    # 4. Stream style prompt rewards clean stream and penalizes heavy chordjack
+    d_stream_ok = _mk_diag(sunny_sr=8.5, windowed_sr_p10=8.2, consec_jack_ratio=0.08, chord_1k_ratio=0.55, chord_2k_ratio=0.30)
+    d_stream_bad = _mk_diag(sunny_sr=8.5, windowed_sr_p10=8.2, consec_jack_ratio=0.70, chord_1k_ratio=0.10, chord_2k_ratio=0.20)
+    assert compute_grpo_reward(chart_st, d_stream_ok, 0.85, cal_42).r_env > compute_grpo_reward(chart_st, d_stream_bad, 0.85, cal_42).r_env + 0.05
+
+    # 5. Real-Chart Gate v4.2 calibrates v4.2 thresholds and evaluates all 11 corruption families
+    cdir = tmp_path / "gate_v42"
+    blobs = cdir / "extra_blobs"
+    blobs.mkdir(parents=True)
+    song_rows, chart_rows, sidecar_rows, tp_rows = [], [], [], []
+    ev_by_split: dict[str, list[tuple]] = {"train": [], "val": []}
+    for sp, n_c in (("train", 3), ("val", 2)):
+        for i in range(n_c):
+            idx_g = i if sp == "train" else i + 50
+            sha = f"{idx_g + 200:064x}"
+            bpm = 155.0 + i * 5.0
+            wav_data, _, _, _ = synth_verse_drop_track(bpm=bpm, n_verse_bars=2, n_drop_bars=2, n_reprise_bars=2)
+            wav_path = blobs / f"{sha}.wav"
+            pcm16 = np.clip(np.round(wav_data * 32767.0), -32767, 32767).astype(np.int16)
+            with std_wave.open(str(wav_path), "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(SR)
+                wf.writeframes(pcm16.tobytes())
+            dur = float(wav_data.size) / float(SR)
+            song_rows.append((sha, "extra_blobs", f"extra_blobs/{sha}.wav", dur))
+            cid = f"g42_{sp}_{i}"
+            chart_rows.append(
+                (
+                    cid, sha, f"clg_{idx_g}", f"fpg_{idx_g}", sp, "dan_single", 4, dur, 120, 100, 0.0,
+                    8.0, 8.0, 0, f"g{idx_g}.wav", "Hard", False, f"T{idx_g}", f"T{idx_g}", "A", "A", "C", "V",
+                    idx_g + 1, idx_g + 1, "lazer",
+                )
+            )
+            sidecar_rows.append((cid, 6.5 + 0.3 * i, [6.5] * 6, "8th", False, 0.0, 0.0, "PURE_RC", ["chordjack"]))
+            tp_rows.append((cid, 0, 0.0, 60000.0 / bpm, 4, 1, 0, 80, True, 0))
+            for k in range(120):
+                t_ms = 200.0 + k * 75.0
+                ev_by_split[sp].append((cid, t_ms, t_ms, k % 4, False, 0, 1, 1, 0, 80, None))
+
+    pq.write_table(pa.table(dict(zip(songs_pa_schema().names, zip(*song_rows))), schema=songs_pa_schema()), cdir / "songs.parquet")
+    pq.write_table(pa.table(dict(zip(charts_pa_schema().names, zip(*chart_rows))), schema=charts_pa_schema()), cdir / "charts.parquet")
+    pq.write_table(pa.table(dict(zip(sidecar_pa_schema().names, zip(*sidecar_rows))), schema=sidecar_pa_schema()), cdir / "sidecar_v4.parquet")
+    pq.write_table(pa.table(dict(zip(timing_points_pa_schema().names, zip(*tp_rows))), schema=timing_points_pa_schema()), cdir / "timing_points.parquet")
+    for sp, rows_sp in ev_by_split.items():
+        pq.write_table(pa.table(dict(zip(events_pa_schema().names, zip(*rows_sp))), schema=events_pa_schema()), cdir / f"events_{sp}.parquet")
+
+    build_audio_sidecar(canonical_dir=cdir, audio_mode="local_ref", splits=("train", "val"), salience_cache_dir=tmp_path / "gcache")
+    torch.manual_seed(55)
+    c42 = CraftCriticV4(in_channels=25, global_align_dim=32, d_model=32, d_ff=64, cond_dim=16, dilations=(1, 2), dropout=0.0, grad_checkpoint=False).eval()
+    ckpt_42 = tmp_path / "gate_c42.pt"
+    c42.save_checkpoint(ckpt_42)
+
+    out_cal = tmp_path / "cal_v42.json"
+    out_rep = tmp_path / "gate_v42.json"
+    rep = run_real_chart_validation_gate(
+        canonical_dir=cdir,
+        critic_ckpt=ckpt_42,
+        v3_manifest=None,
+        out_calibration=out_cal,
+        out_report=out_rep,
+        audio_mode="local_ref",
+        salience_cache_dir=tmp_path / "gcache",
+        reward_version="v4.2",
+        seed=42,
+        min_val_positives=2,
+        min_v3_pairs=0,
+        min_ood_pairs=0,
+        device="cpu",
+    )
+    assert rep["schema_version"] == "v4.0"
+    assert rep["reward_version"] == "v4.2"
+    assert set(rep["per_corruption_win_rates"].keys()) == set(CORRUPTION_FAMILIES_V42)
+    cal_loaded = CalibrationConfig.from_json(out_cal)
+    assert cal_loaded.reward_version == "v4.2"
+    assert cal_loaded.fast_vibro_p99_streak_75 >= 3
+    assert cal_loaded.drumless_4k_p99 >= 0.22
+    assert set(LAYER_A_QUANTILE_KEYS_V42).issubset(set(cal_loaded.layer_a_quantiles.keys()))
+
+
 
 
 
