@@ -21,3 +21,8 @@ This file tracks all major tracks for the project. Each track has its own detail
 
 - [x] **Track: Wave 3 — Continuous-Time LNN Model (`liquid-v4-model`: Cochlear Async Frontend, Parallel fp32 ContinuousLiquidScan Encoder, 2-Phase Causal Liquid Decoder, 3-Loss SFT, Phase-1 Ablations, Full 20k A3_D1 SFT & Phase-5 GRPO)**
   *Link: [./tracks/liquid_v4_model_20261205/index.md](./tracks/liquid_v4_model_20261205/index.md)*
+
+---
+
+- [ ] **Track: Wave 4 — Studio Inference & WebUI (`studio-inference`: FastAPI v4.1 A3_D1/D0 Engine, Checkpoint Hot-Switch, .osu Redline Import + MP3 Delay Advisory & Zero-CDN OLED 60fps 4K Playfield WebUI)**
+  *Link: [./tracks/studio_inference_20261207/index.md](./tracks/studio_inference_20261207/index.md)*

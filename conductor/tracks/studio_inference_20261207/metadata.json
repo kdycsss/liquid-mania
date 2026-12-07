@@ -1,0 +1,8 @@
+{
+  "track_id": "studio_inference_20261207",
+  "type": "feature",
+  "status": "new",
+  "created_at": "2026-12-07T14:32:00+08:00",
+  "updated_at": "2026-12-07T14:32:00+08:00",
+  "description": "Wave 4 — Studio Inference & WebUI (FastAPI single-GPU v4.1 A3_D1/D0 inference backend, pure-ASGI localhost security, safe checkpoint hot-switching, .osu redline import with MP3 delay advisory, preview-data endpoint, and Zero-CDN OLED Liquid Synthesizer + 60fps 4K Falling-Note Studio WebUI)"
+}
