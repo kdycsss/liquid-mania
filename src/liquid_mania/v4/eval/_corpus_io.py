@@ -27,7 +27,11 @@ from liquid_mania.v4.audio_ssm import (
 )
 from liquid_mania.v4.dataset.audio_loader import AudioLoader
 from liquid_mania.v4.dataset.schema import SOURCE_TIER_PRIORITY
-from liquid_mania.v4.eval.audio_salience import SALIENCE_BAND_WEIGHTS, compute_audio_salience
+from liquid_mania.v4.eval.audio_salience import (
+    SALIENCE_BAND_WEIGHTS,
+    attach_stem_envelopes_to_salience,
+    compute_audio_salience,
+)
 from liquid_mania.v4.eval.schema import AudioSalience, EvalChart
 from liquid_mania.v4.timing.interface import BeatGrid
 
@@ -447,26 +451,54 @@ class FeatureCache:
         sample_rate: int = 48000,
         waveform: np.ndarray | None = None,
         spectral: SharedSpectralFeatures | None = None,
+        need_stems: bool = False,
     ) -> tuple[AudioSalience, AudioSSMResult]:
         """Load cached AudioSalience & AudioSSMResult, computing SharedSpectralFeatures at most once on miss."""
         sha = audio_sha256.lower()
         grid_hash = beat_grid.base_beat_grid_hash()
         sal = self.load_salience(sha)
         ssm = self.load_ssm(sha, grid_hash)
+        if sal is not None and need_stems and sal.drums_rms_db_10hz is None:
+            wav5 = None
+            if waveform is not None and np.asarray(waveform).ndim == 2 and np.asarray(waveform).shape[0] >= 3:
+                wav5 = np.asarray(waveform, dtype=np.float32)
+            elif audio_loader is not None and getattr(audio_loader, "demucs_dir", None) is not None:
+                try:
+                    wav5 = audio_loader.load_5ch_48k(sha)
+                except Exception:
+                    wav5 = None
+            if wav5 is not None:
+                sal = attach_stem_envelopes_to_salience(sal, wav5[1], wav5[2], sample_rate=sample_rate)
+                self.save_salience(sha, sal)
         if sal is not None and ssm is not None:
             return sal, ssm
 
         spec = spectral
         wav = waveform
+        wav5_for_stems: np.ndarray | None = None
+        if wav is not None and np.asarray(wav).ndim == 2 and np.asarray(wav).shape[0] >= 3:
+            wav5_for_stems = np.asarray(wav, dtype=np.float32)
+            wav = wav5_for_stems[0]
         if spec is None:
             if wav is None:
                 if audio_loader is None:
                     raise RuntimeError(f"Cache miss for {sha}/{grid_hash} and no audio_loader provided")
-                wav = audio_loader.load_mono_48k(sha)
+                if need_stems and getattr(audio_loader, "demucs_dir", None) is not None:
+                    try:
+                        wav5_for_stems = audio_loader.load_5ch_48k(sha)
+                        wav = wav5_for_stems[0]
+                    except Exception:
+                        wav = audio_loader.load_mono_48k(sha)
+                else:
+                    wav = audio_loader.load_mono_48k(sha)
             spec = extract_shared_100hz_features(wav, sample_rate=sample_rate)
 
         if sal is None:
             sal = compute_audio_salience(None, sample_rate=sample_rate, spectral=spec)
+            if wav5_for_stems is not None:
+                sal = attach_stem_envelopes_to_salience(
+                    sal, wav5_for_stems[1], wav5_for_stems[2], sample_rate=sample_rate
+                )
             self.save_salience(sha, sal)
         if ssm is None:
             ssm = compute_audio_ssm(wav, beat_grid, sample_rate=sample_rate, spectral=spec)

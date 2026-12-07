@@ -2087,5 +2087,190 @@ def test_phase8_v42_salience_stems_diagnostics_and_calibration(tmp_path: Path) -
     assert cal_rt.drumless_4k_p99 == pytest.approx(0.22)
 
 
+def test_phase8_v42_critic_25ch_corruptions_and_warm_start(tmp_path: Path) -> None:
+    """TDD Task 3 (SPEC-v4_2 §2.2): 25-ch/32-align CraftCriticV4, 3 new corruptions, warm-start expansion."""
+    import torch
+    from liquid_mania.v4.audio_ssm import compute_audio_ssm
+    from liquid_mania.v4.eval.audio_salience import compute_audio_salience
+    from liquid_mania.v4.eval.critic import (
+        CORRUPTION_FAMILIES,
+        CORRUPTION_FAMILIES_V42,
+        CRITIC_IN_CHANNELS,
+        CRITIC_IN_CHANNELS_V42,
+        CraftCriticV4,
+        _GLOBAL_ALIGN_DIM,
+        _GLOBAL_ALIGN_DIM_V42,
+        build_critic_frame_features,
+        corrupt_chart,
+        expand_critic_v40_to_v42,
+    )
+    from liquid_mania.v4.eval.diagnostics import compute_offline_diagnostics
+
+    assert len(CORRUPTION_FAMILIES) == 8
+    assert len(CORRUPTION_FAMILIES_V42) == 11
+    assert CRITIC_IN_CHANNELS == 23 and CRITIC_IN_CHANNELS_V42 == 25
+    assert _GLOBAL_ALIGN_DIM == 30 and _GLOBAL_ALIGN_DIM_V42 == 32
+
+    # Build 40s D1 5-ch signal: 0..20s loud drums climax, 20..40s drumless vocal interlude
+    n_s = int(40.0 * SR)
+    t = np.arange(n_s, dtype=np.float32) / float(SR)
+    mid = n_s // 2
+    drums = np.zeros(n_s, dtype=np.float32)
+    bass = np.zeros(n_s, dtype=np.float32)
+    vocals = np.zeros(n_s, dtype=np.float32)
+    other = np.zeros(n_s, dtype=np.float32)
+    drums[:mid] = 0.45 * np.sin(2.0 * np.pi * 600.0 * t[:mid])
+    bass[:mid] = 0.45 * np.sin(2.0 * np.pi * 70.0 * t[:mid])
+    drums[mid:] = 0.004 * np.sin(2.0 * np.pi * 600.0 * t[mid:])
+    bass[mid:] = 0.002 * np.sin(2.0 * np.pi * 70.0 * t[mid:])
+    vocals[mid:] = 0.40 * np.sin(2.0 * np.pi * 1200.0 * t[mid:])
+    other[mid:] = 0.35 * np.sin(2.0 * np.pi * 2200.0 * t[mid:])
+    mix = np.clip(drums + bass + vocals + other, -1.0, 1.0)
+    wav5 = np.stack([mix, drums, bass, vocals, other], axis=0).astype(np.float32)
+
+    sal = compute_audio_salience(wav5, sample_rate=SR)
+    grid = BeatGrid.from_red_lines([RedLine(0.0, 200.0, 4)])
+    ssm = compute_audio_ssm(mix, grid, sample_rate=SR)
+
+    cj_masks = [0b1100, 0b1011, 0b0101, 0b0110, 0b1011, 0b1100, 0b0011, 0b0101]
+    notes = []
+    tc = 200.0
+    idx = 0
+    while tc < 39600.0:
+        m = cj_masks[idx % len(cj_masks)] if tc < 20000.0 else (1 << (idx % 4))
+        for ln in range(4):
+            if m & (1 << ln):
+                notes.append((tc, tc, ln, False, 0, 80))
+        tc += 75.0 if tc < 20000.0 else 150.0
+        idx += 1
+    clean_chart = make_eval_chart(notes, grid, style_tags=("chordjack",), target_sunny_sr=9.0)
+
+    # 1. Feature builder supports both 23-ch (v4.0) and 25-ch (v4.2) with stem channels [23..24]
+    f23 = build_critic_frame_features(clean_chart, sal, ssm, in_channels=23)
+    f25 = build_critic_frame_features(clean_chart, sal, ssm, in_channels=25)
+    assert f23.shape[1] == 23 and f25.shape[1] == 25
+    assert np.allclose(f23, f25[:, :23], atol=1e-6)
+    assert float(np.median(f25[200:1800, 24])) > 0.80   # percussive_gate ON in drums half
+    assert float(np.median(f25[2200:3800, 24])) < 0.15  # percussive_gate OFF in drumless half
+
+    # 2. All 3 new v4.2 corruption families produce valid, targeted corruptions
+    rng = np.random.default_rng(123)
+    c_vibro = corrupt_chart("single_lane_vibro", clean_chart, sal, ssm, rng=rng)
+    d_vibro = compute_offline_diagnostics(c_vibro.chart, None, audio_ssm=ssm, salience=sal)
+    assert d_vibro.fast_vibro_max_streak >= 8
+
+    c_4k = corrupt_chart("drumless_interlude_4k", clean_chart, sal, ssm, rng=rng)
+    d_4k = compute_offline_diagnostics(c_4k.chart, None, audio_ssm=ssm, salience=sal)
+    assert d_4k.drumless_4k_ratio >= 0.35
+
+    c_col = corrupt_chart("climax_light_stream_collapse", clean_chart, sal, ssm, rng=rng)
+    d_col = compute_offline_diagnostics(c_col.chart, None, audio_ssm=ssm, salience=sal)
+    assert d_col.note_count < clean_chart.start_ms.size
+
+    # 3. Warm-start v4.0 (23ch/30align) -> v4.2 (25ch/32align) + checkpoint round-trip
+    torch.manual_seed(11)
+    c40 = CraftCriticV4(in_channels=23, global_align_dim=30, d_model=32, d_ff=64, cond_dim=16, dilations=(1, 2), dropout=0.0, grad_checkpoint=False).eval()
+    c42 = CraftCriticV4(in_channels=25, global_align_dim=32, d_model=32, d_ff=64, cond_dim=16, dilations=(1, 2), dropout=0.0, grad_checkpoint=False).eval()
+    exp_sd = expand_critic_v40_to_v42(c40.state_dict())
+    c42.load_state_dict(exp_sd, strict=True)
+    score_v42 = c42.score(clean_chart, sal, ssm)
+    assert 0.0 <= score_v42 <= 1.0
+
+    ckpt_42 = tmp_path / "critic_v42.pt"
+    c42.save_checkpoint(ckpt_42)
+    c42_rt = CraftCriticV4.from_checkpoint(ckpt_42, device="cpu", weights_only=True)
+    assert c42_rt.in_channels == 25 and c42_rt.global_align_dim == 32
+    assert c42_rt.score(clean_chart, sal, ssm) == pytest.approx(score_v42, abs=1e-5)
+
+    # 4. End-to-end 2-step train_craft_critic(critic_version="v4.2", init_ckpt=v4.0) smoke test
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    import wave as std_wave
+    import yaml
+    from liquid_mania.v4.dataset.schema import (
+        charts_pa_schema,
+        events_pa_schema,
+        sidecar_pa_schema,
+        songs_pa_schema,
+        timing_points_pa_schema,
+    )
+    from liquid_mania.v4.eval.build_audio_sidecar import build_audio_sidecar
+    from liquid_mania.v4.eval.critic import train_craft_critic
+
+    cdir = tmp_path / "canonical_v42"
+    blobs = cdir / "extra_blobs"
+    blobs.mkdir(parents=True)
+    song_rows, chart_rows, sidecar_rows, tp_rows, ev_rows = [], [], [], [], []
+    for idx in range(6):
+        sha = f"{idx + 100:064x}"
+        bpm = 150.0 + idx * 5.0
+        wav_data, _, _, _ = synth_verse_drop_track(bpm=bpm, n_verse_bars=2, n_drop_bars=2, n_reprise_bars=2)
+        wav_path = blobs / f"{sha}.wav"
+        pcm16 = np.clip(np.round(wav_data * 32767.0), -32767, 32767).astype(np.int16)
+        with std_wave.open(str(wav_path), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(SR)
+            wf.writeframes(pcm16.tobytes())
+        dur = float(wav_data.size) / float(SR)
+        song_rows.append((sha, "extra_blobs", f"extra_blobs/{sha}.wav", dur))
+        cid = f"v42_tr_{idx:02d}"
+        chart_rows.append(
+            (
+                cid, sha, f"cl42_{idx}", f"fp42_{idx}", "train", "dan_single", 4, dur, 110, 90, 0.0,
+                8.0, 8.0, 0, f"s{idx}.wav", "Hard", False, f"T{idx}", f"T{idx}", "A", "A", "C", "V",
+                idx + 1, idx + 1, "lazer",
+            )
+        )
+        sidecar_rows.append((cid, 6.0 + 0.4 * idx, [6.0] * 6, "8th", False, 0.0, 0.0, "PURE_RC", ["chordjack"]))
+        tp_rows.append((cid, 0, 0.0, 60000.0 / bpm, 4, 1, 0, 80, True, 0))
+        for k in range(110):
+            t_ms = 200.0 + k * 75.0
+            ev_rows.append((cid, t_ms, t_ms, k % 4, False, 0, 1, 1, 0, 80, None))
+
+    pq.write_table(pa.table(dict(zip(songs_pa_schema().names, zip(*song_rows))), schema=songs_pa_schema()), cdir / "songs.parquet")
+    pq.write_table(pa.table(dict(zip(charts_pa_schema().names, zip(*chart_rows))), schema=charts_pa_schema()), cdir / "charts.parquet")
+    pq.write_table(pa.table(dict(zip(sidecar_pa_schema().names, zip(*sidecar_rows))), schema=sidecar_pa_schema()), cdir / "sidecar_v4.parquet")
+    pq.write_table(pa.table(dict(zip(timing_points_pa_schema().names, zip(*tp_rows))), schema=timing_points_pa_schema()), cdir / "timing_points.parquet")
+    pq.write_table(pa.table(dict(zip(events_pa_schema().names, zip(*ev_rows))), schema=events_pa_schema()), cdir / "events_train.parquet")
+    build_audio_sidecar(canonical_dir=cdir, audio_mode="local_ref", splits=("train",), salience_cache_dir=tmp_path / "sal_cache")
+
+    ckpt_v40_init = tmp_path / "init_v40.pt"
+    c40.save_checkpoint(ckpt_v40_init)
+    cfg_v42 = tmp_path / "critic_v42_tiny.yaml"
+    cfg_v42.write_text(
+        yaml.safe_dump(
+            {
+                "critic_version": "v4.2",
+                "seed": 7,
+                "internal_val_frac": 0.25,
+                "d_model": 32,
+                "d_ff": 64,
+                "cond_dim": 16,
+                "dilations": [1, 2],
+                "batch_size": 4,
+                "total_steps": 2,
+                "val_every": 2,
+                "lr": 1e-3,
+                "grad_checkpoint": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+    out_v42 = tmp_path / "trained_v42.pt"
+    train_craft_critic(
+        config_path=cfg_v42,
+        canonical_dir=cdir,
+        out_ckpt=out_v42,
+        audio_mode="local_ref",
+        salience_cache_dir=tmp_path / "sal_cache",
+        init_ckpt=ckpt_v40_init,
+        device_str="cpu",
+    )
+    trained = CraftCriticV4.from_checkpoint(out_v42, device="cpu", weights_only=True)
+    assert trained.in_channels == 25 and trained.global_align_dim == 32
+
+
+
 
 

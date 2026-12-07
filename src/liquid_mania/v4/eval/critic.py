@@ -55,9 +55,17 @@ CORRUPTION_FAMILIES: tuple[str, ...] = (
     "wrong_song",
 )
 
+CORRUPTION_FAMILIES_V42: tuple[str, ...] = CORRUPTION_FAMILIES + (
+    "single_lane_vibro",
+    "drumless_interlude_4k",
+    "climax_light_stream_collapse",
+)
+
 MAX_CRITIC_FRAMES: int = 36_100
 CRITIC_IN_CHANNELS: int = 23
+CRITIC_IN_CHANNELS_V42: int = 25
 _GLOBAL_ALIGN_DIM: int = 30
+_GLOBAL_ALIGN_DIM_V42: int = 32
 _DIFF_MIN_SR: float = 2.0
 _DIFF_MAX_SR: float = 12.0
 _DIFF_STEP_SR: float = 0.25
@@ -124,22 +132,27 @@ def build_critic_frame_features(
     *,
     ssm_beat_grid: BeatGrid | None = None,
     ssm_crop_offset_ms: float = 0.0,
+    in_channels: int = CRITIC_IN_CHANNELS,
 ) -> np.ndarray:
-    """Build 100 Hz aligned (T, 23) float32 Critic input [audio_feat(10), chart_feat(13)].
+    """Build 100 Hz aligned (T, 23|25) float32 Critic input [audio_feat(10), chart_feat(13), optional v4.2 stems(2)].
 
     Lean, zero-redundancy channel layout (no linear combinations or double-angle copies):
       Audio (0..9):  band_flux_4(4), active_mask(1), audio_bar_rms_z(1),
                      log2_pitch_norm(1), pitch_valid(1), audio_adj_bar_sim(1), audio_matched_prior_sim(1)
       Chart (10..22): lane_onset_4(4), lane_hold_4(4), beat_phase_sin_cos_P1(2),
                       chart_adj_bar_sim(1), chart_matched_prior_sim(1), chart_bar_density_z(1)
+      v4.2 Stems (23..24, when in_channels == 25): drums_rms_rel(1), percussive_gate(1).
     Hitsound and volume fields are strictly excluded.
     """
     times_ms = np.asarray(salience.times_ms, dtype=np.float64)
     t_len = int(times_ms.size)
     if t_len == 0 or t_len > MAX_CRITIC_FRAMES:
         raise ValueError(f"CraftCriticV4 requires 1 <= T <= {MAX_CRITIC_FRAMES}, got T={t_len}")
+    n_ch = int(in_channels)
+    if n_ch not in (CRITIC_IN_CHANNELS, CRITIC_IN_CHANNELS_V42):
+        raise ValueError(f"Unsupported Critic in_channels={n_ch}; expected 23 or 25")
 
-    out = np.zeros((t_len, CRITIC_IN_CHANNELS), dtype=np.float32)
+    out = np.zeros((t_len, n_ch), dtype=np.float32)
 
     # --- audio_feat (0..9) ---
     out[:, 0:4] = np.asarray(salience.band_flux, dtype=np.float32)
@@ -289,6 +302,24 @@ def build_critic_frame_features(
     out[:, 21] = c_prior[cbf_clip]
     out[:, 22] = c_dens[cbf_clip]
 
+    if n_ch >= CRITIC_IN_CHANNELS_V42:
+        drums_10 = salience.drums_rms_db_10hz
+        if drums_10 is not None and drums_10.size > 0:
+            dr_arr = np.asarray(drums_10, dtype=np.float64)
+            t_dr = np.arange(dr_arr.size, dtype=np.float64) * 100.0
+            dr_100 = np.interp(times_ms, t_dr, dr_arr)
+            # 1.0 s moving average in linear energy domain for stable percussive_gate
+            lin_dr = np.power(10.0, np.clip(dr_arr, -120.0, 6.0) / 10.0)
+            k_1s = min(10, max(1, dr_arr.size))
+            lin_1s = np.convolve(lin_dr, np.ones(k_1s, dtype=np.float64) / float(k_1s), mode="same")
+            db_1s_10 = 10.0 * np.log10(np.maximum(lin_1s, 1e-12))
+            db_1s_100 = np.interp(times_ms, t_dr, db_1s_10)
+            out[:, 23] = np.clip((dr_100 + 14.0) / 18.0, -2.5, 1.5).astype(np.float32)
+            out[:, 24] = (1.0 / (1.0 + np.exp(-np.clip((db_1s_100 + 18.0) / 3.0, -20.0, 20.0)))).astype(np.float32)
+        else:
+            out[:, 23] = 0.0
+            out[:, 24] = 1.0
+
     return out
 
 
@@ -349,7 +380,12 @@ class _ConvNeXtBlock1D(nn.Module):
         return out * mask_f
 
 
-def _compute_global_align_features(x_feat: torch.Tensor, mask_bool: torch.Tensor) -> torch.Tensor:
+def _compute_global_align_features(
+    x_feat: torch.Tensor,
+    mask_bool: torch.Tensor,
+    *,
+    global_align_dim: int = _GLOBAL_ALIGN_DIM,
+) -> torch.Tensor:
     """Zero-channel, exact pad-invariant 30-dim global audio<->chart alignment & flow summary (float32).
 
     Computes purely from x_feat (B, T, 23) + valid_mask (B, T):
@@ -617,7 +653,51 @@ def _compute_global_align_features(x_feat: torch.Tensor, mask_bool: torch.Tensor
         ],
         dim=-1,
     )
-    return torch.cat([c_norm, c_db_norm, g_struct], dim=-1)  # (B, 30)
+    base_30 = torch.cat([c_norm, c_db_norm, g_struct], dim=-1)  # (B, 30)
+    if int(global_align_dim) <= _GLOBAL_ALIGN_DIM:
+        return base_30
+
+    # v4.2 extra global features [30..31]: fast_vibro_score & drumless_4k_excess
+    with torch.no_grad():
+        on4_b = (x32[:, :, 10:14] > 0.35) & mask_bool.unsqueeze(-1)
+        prev_on4 = F.pad(on4_b[:, :-1, :], (0, 0, 1, 0), value=False)
+        hits4 = on4_b & (~prev_on4)
+        vibro_scores: list[float] = []
+        for b_i in range(bsz):
+            v_len = int(mask_bool[b_i].long().sum().item())
+            worst_st = 0
+            if v_len > 1:
+                for li in range(4):
+                    idx_h = torch.nonzero(hits4[b_i, :v_len, li], as_tuple=False).squeeze(-1)
+                    n_h = int(idx_h.numel())
+                    if n_h < 3:
+                        continue
+                    diffs = (idx_h[1:] - idx_h[:-1]).cpu().numpy()
+                    cur = 1
+                    for df in diffs:
+                        cur = cur + 1 if (0 < int(df) <= 8) else 1  # <= 80 ms @ 100 Hz
+                        if cur > worst_st:
+                            worst_st = cur
+            vibro_scores.append(float(np.clip((float(worst_st) - 2.0) / 5.0, 0.0, 1.0)))
+        g_fast_vibro = torch.tensor(vibro_scores, device=x_feat.device, dtype=torch.float32)
+
+        if x_feat.shape[2] >= CRITIC_IN_CHANNELS_V42:
+            pg = x32[:, :, 24]
+            row_hits = hits4.sum(dim=-1)
+            is_row_h = (row_hits >= 1) & mask_bool
+            is_4k_h = (row_hits >= 4) & mask_bool
+            drumless = (pg < 0.25) & mask_bool
+            dl_rows = (is_row_h & drumless).float().sum(dim=1)
+            dl_4k = (is_4k_h & drumless).float().sum(dim=1)
+            g_drumless_4k = torch.where(
+                dl_rows >= 15.0,
+                (dl_4k / dl_rows.clamp(min=1.0)).clamp(0.0, 1.0),
+                torch.zeros_like(dl_rows),
+            )
+        else:
+            g_drumless_4k = torch.zeros(bsz, device=x_feat.device, dtype=torch.float32)
+
+    return torch.cat([base_30, g_fast_vibro.unsqueeze(-1), g_drumless_4k.unsqueeze(-1)], dim=-1)  # (B, 32)
 
 
 class CraftCriticV4(nn.Module):
@@ -627,6 +707,7 @@ class CraftCriticV4(nn.Module):
         self,
         *,
         in_channels: int = CRITIC_IN_CHANNELS,
+        global_align_dim: int = _GLOBAL_ALIGN_DIM,
         d_model: int = 256,
         d_ff: int = 768,
         cond_dim: int = 128,
@@ -637,6 +718,7 @@ class CraftCriticV4(nn.Module):
     ) -> None:
         super().__init__()
         self.in_channels = int(in_channels)
+        self.global_align_dim = int(global_align_dim)
         self.d_model = int(d_model)
         self.d_ff = int(d_ff)
         self.cond_dim = int(cond_dim)
@@ -671,9 +753,9 @@ class CraftCriticV4(nn.Module):
         self.attn_scorer = nn.Linear(self.d_model, 1)
         # Regularized bottleneck prevents any single g_align scalar from hijacking the ConvNeXt backbone!
         self.g_align_proj = nn.Sequential(
-            nn.LayerNorm(_GLOBAL_ALIGN_DIM),
+            nn.LayerNorm(self.global_align_dim),
             nn.Dropout(0.05),
-            nn.Linear(_GLOBAL_ALIGN_DIM, 32),
+            nn.Linear(self.global_align_dim, 32),
             nn.SiLU(),
         )
         self.head = nn.Sequential(
@@ -685,7 +767,7 @@ class CraftCriticV4(nn.Module):
 
     def config_dict(self) -> dict[str, Any]:
         """Plain JSON-primitive config dict safe for torch.load(..., weights_only=True)."""
-        return {
+        out: dict[str, Any] = {
             "in_channels": self.in_channels,
             "d_model": self.d_model,
             "d_ff": self.d_ff,
@@ -694,6 +776,9 @@ class CraftCriticV4(nn.Module):
             "dropout": self.dropout,
             "grad_checkpoint": self.grad_checkpoint,
         }
+        if self.global_align_dim != _GLOBAL_ALIGN_DIM:
+            out["global_align_dim"] = self.global_align_dim
+        return out
 
     def forward(
         self,
@@ -721,8 +806,8 @@ class CraftCriticV4(nn.Module):
         s_pool = s_emb.sum(dim=1) / s_valid.sum(dim=1, keepdim=True).clamp(min=1.0)
         cond = self.cond_norm(self.diff_emb(diff_ids) + self.mode_emb(mode_ids) + s_pool)
 
-        # Zero-channel differentiable 29-dim global alignment & structural/flow coherence summary
-        g_align = _compute_global_align_features(x_feat, mask_bool)
+        # Zero-channel differentiable global alignment & structural/flow coherence summary
+        g_align = _compute_global_align_features(x_feat, mask_bool, global_align_dim=self.global_align_dim)
 
         # Zero padded input timesteps BEFORE stride-2 stem (exact pad invariance!)
         mask_100_f = mask_bool.unsqueeze(1).to(dtype=x_feat.dtype)
@@ -778,6 +863,7 @@ class CraftCriticV4(nn.Module):
             audio_ssm,
             ssm_beat_grid=ssm_beat_grid,
             ssm_crop_offset_ms=ssm_crop_offset_ms,
+            in_channels=self.in_channels,
         )
         x = torch.from_numpy(feat).unsqueeze(0).to(device=device)
         m = torch.ones((1, feat.shape[0]), dtype=torch.bool, device=device)
@@ -855,6 +941,7 @@ class CraftCriticV4(nn.Module):
         cfg = ckpt["config"]
         model = cls(
             in_channels=int(cfg.get("in_channels", CRITIC_IN_CHANNELS)),
+            global_align_dim=int(cfg.get("global_align_dim", _GLOBAL_ALIGN_DIM)),
             d_model=int(cfg["d_model"]),
             d_ff=int(cfg["d_ff"]),
             cond_dim=int(cfg["cond_dim"]),
@@ -867,6 +954,33 @@ class CraftCriticV4(nn.Module):
         model.to(device)
         model.eval()
         return model
+
+
+def expand_critic_v40_to_v42(
+    src_state: Mapping[str, torch.Tensor],
+) -> dict[str, torch.Tensor]:
+    """Expand a v4.0/v4.1 CraftCriticV4 state_dict (23ch/30align) to v4.2 (25ch/32align) via zero-init."""
+    out = {k: v.detach().clone() for k, v in src_state.items()}
+    if "stem.weight" in out and int(out["stem.weight"].shape[1]) == CRITIC_IN_CHANNELS:
+        w = out["stem.weight"]
+        w_new = w.new_zeros((w.shape[0], CRITIC_IN_CHANNELS_V42, w.shape[2]))
+        w_new[:, :CRITIC_IN_CHANNELS, :] = w
+        out["stem.weight"] = w_new
+    if "g_align_proj.0.weight" in out and int(out["g_align_proj.0.weight"].shape[0]) == _GLOBAL_ALIGN_DIM:
+        ln_w = out["g_align_proj.0.weight"]
+        ln_b = out["g_align_proj.0.bias"]
+        nw = ln_w.new_ones((_GLOBAL_ALIGN_DIM_V42,))
+        nb = ln_b.new_zeros((_GLOBAL_ALIGN_DIM_V42,))
+        nw[:_GLOBAL_ALIGN_DIM] = ln_w
+        nb[:_GLOBAL_ALIGN_DIM] = ln_b
+        out["g_align_proj.0.weight"] = nw
+        out["g_align_proj.0.bias"] = nb
+    if "g_align_proj.2.weight" in out and int(out["g_align_proj.2.weight"].shape[1]) == _GLOBAL_ALIGN_DIM:
+        gw = out["g_align_proj.2.weight"]
+        gw_new = gw.new_zeros((gw.shape[0], _GLOBAL_ALIGN_DIM_V42))
+        gw_new[:, :_GLOBAL_ALIGN_DIM] = gw
+        out["g_align_proj.2.weight"] = gw_new
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -2267,6 +2381,15 @@ def _corrupt_wrong_song(
         neg_bf[0, :] = 0.0
         neg_sal_arr[0] = 0.0
 
+    def _slice_stem_10hz(arr: np.ndarray | None) -> np.ndarray | None:
+        if arr is None or arr.size == 0:
+            return None
+        t_a_10 = max(1, t_a // 10)
+        reps = int(math.ceil(float(t_a_10 + (crop_f // 10) + 1) / float(arr.size)))
+        tiled = np.tile(arr, max(1, reps))
+        c10 = crop_f // 10
+        return tiled[c10 : c10 + t_a_10].astype(np.float32, copy=True)
+
     neg_sal = AudioSalience(
         times_ms=np.arange(t_a, dtype=np.float64) * 10.0,
         band_flux=neg_bf,
@@ -2276,6 +2399,8 @@ def _corrupt_wrong_song(
         peak_times_ms=np.zeros(0, dtype=np.float64),
         skeleton_times_ms=np.zeros(0, dtype=np.float64),
         melody_pitch_hz=pit_tiled[crop_f : crop_f + t_a].copy(),
+        drums_rms_db_10hz=_slice_stem_10hz(sal_b.drums_rms_db_10hz),
+        bass_rms_db_10hz=_slice_stem_10hz(sal_b.bass_rms_db_10hz),
     )
 
     # Project Song B's AudioSSMResult onto BeatGrid_A's bar grid (zero barline-mismatch shortcut!)
@@ -2319,6 +2444,210 @@ def _corrupt_wrong_song(
     )
 
 
+def _corrupt_single_lane_vibro(
+    chart: EvalChart,
+    salience: AudioSalience,
+    audio_ssm: AudioSSMResult,
+    rng: np.random.Generator,
+) -> CorruptedSample:
+    """v4.2 Family #9: inject 65-75ms single-lane rapid vibro collapse (reproduces 07:52 bug)."""
+    s = np.asarray(chart.start_ms, dtype=np.float64)
+    e = np.asarray(chart.end_ms, dtype=np.float64)
+    l = np.asarray(chart.lane, dtype=np.uint8)
+    ln = np.asarray(chart.is_ln, dtype=bool)
+    hs = np.asarray(chart.hitsound, dtype=np.uint8)
+    vol = np.asarray(chart.volume, dtype=np.uint8)
+    if s.size == 0:
+        return CorruptedSample(chart=chart, salience=salience, audio_ssm=audio_ssm, ssm_beat_grid=chart.beat_grid)
+
+    t_min = float(np.min(s))
+    t_max = float(np.max(s))
+    span_ms = max(2000.0, min(4200.0, 0.25 * max(t_max - t_min, 2000.0)))
+    lo = t_min + 0.15 * max(0.0, t_max - t_min - span_ms)
+    hi = max(lo + 1.0, t_max - span_ms)
+    w0 = float(rng.uniform(lo, hi))
+    w1 = w0 + span_ms
+
+    keep = (s < w0) | (s > w1)
+    dt_v = float(rng.uniform(64.0, 73.0))
+    n_v = max(12, int(span_ms // dt_v))
+    lane_a = int(rng.integers(0, 4))
+    lane_b = (lane_a + int(rng.integers(1, 4))) % 4
+    split_k = max(10, n_v // 2)
+    vs = np.array([w0 + k * dt_v for k in range(n_v)], dtype=np.float64)
+    vl = np.array([lane_a if k < split_k else lane_b for k in range(n_v)], dtype=np.uint8)
+    vln = np.zeros(n_v, dtype=bool)
+    vhs = np.zeros(n_v, dtype=np.uint8)
+    vvol = np.full(n_v, 80, dtype=np.uint8)
+
+    ns, ne, nl, nln, nhs, nvol = _cleanup_notes_arrays(
+        np.concatenate([s[keep], vs]),
+        np.concatenate([e[keep], vs]),
+        np.concatenate([l[keep], vl]),
+        np.concatenate([ln[keep], vln]),
+        np.concatenate([hs[keep], vhs]),
+        np.concatenate([vol[keep], vvol]),
+    )
+    cor = replace(chart, start_ms=ns, end_ms=ne, lane=nl, is_ln=nln, hitsound=nhs, volume=nvol)
+    return CorruptedSample(
+        chart=cor,
+        salience=salience,
+        audio_ssm=audio_ssm,
+        ssm_beat_grid=chart.beat_grid,
+        meta={"vibro_dt_ms": dt_v, "vibro_notes": n_v},
+    )
+
+
+def _corrupt_drumless_interlude_4k(
+    chart: EvalChart,
+    salience: AudioSalience,
+    audio_ssm: AudioSSMResult,
+    rng: np.random.Generator,
+) -> CorruptedSample:
+    """v4.2 Family #10: blast 4K quad anchors on the quietest/most-drumless active window (reproduces 22:05)."""
+    s = np.asarray(chart.start_ms, dtype=np.float64)
+    e = np.asarray(chart.end_ms, dtype=np.float64)
+    l = np.asarray(chart.lane, dtype=np.uint8)
+    ln = np.asarray(chart.is_ln, dtype=bool)
+    hs = np.asarray(chart.hitsound, dtype=np.uint8)
+    vol = np.asarray(chart.volume, dtype=np.uint8)
+    if s.size == 0 or salience.times_ms.size < 400:
+        return CorruptedSample(chart=chart, salience=salience, audio_ssm=audio_ssm, ssm_beat_grid=chart.beat_grid)
+
+    dur_ms = float(salience.times_ms[-1])
+    win_ms = min(12000.0, max(6000.0, 0.25 * dur_ms))
+    drums_10 = salience.drums_rms_db_10hz
+    best_w0 = 0.0
+    best_score = 1e9
+    cand_w0 = 0.0
+    while cand_w0 + win_ms <= dur_ms + 1.0:
+        f0 = int(np.searchsorted(salience.times_ms, cand_w0, side="left"))
+        f1 = int(np.searchsorted(salience.times_ms, cand_w0 + win_ms, side="left"))
+        if f1 - f0 >= 200 and float(np.median(salience.frame_rms_db[f0:f1])) > -22.0:
+            if drums_10 is not None and drums_10.size > 0:
+                d0 = max(0, int(cand_w0 // 100.0))
+                d1 = min(int(drums_10.size), int((cand_w0 + win_ms) // 100.0))
+                sc = float(np.median(drums_10[d0:d1])) if d1 > d0 else 0.0
+            else:
+                sc = float(np.mean(salience.band_flux[f0:f1, :2]))
+            if sc < best_score:
+                best_score = sc
+                best_w0 = cand_w0
+        cand_w0 += 2000.0
+    w0, w1 = best_w0, best_w0 + win_ms
+
+    keep = (s < w0) | (s > w1)
+    dt_q = float(rng.uniform(62.5, 95.0))
+    ts_q = np.arange(w0 + 50.0, w1 - 50.0, dt_q, dtype=np.float64)
+    qs: list[float] = []
+    ql: list[int] = []
+    for k_i, t_q in enumerate(ts_q):
+        if k_i % 3 != 2:
+            for lane_i in range(4):
+                qs.append(float(t_q))
+                ql.append(lane_i)
+        else:
+            drop_l = int(rng.integers(0, 4))
+            for lane_i in range(4):
+                if lane_i != drop_l:
+                    qs.append(float(t_q))
+                    ql.append(lane_i)
+    n_q = len(qs)
+    qs_a = np.asarray(qs, dtype=np.float64)
+    ns, ne, nl, nln, nhs, nvol = _cleanup_notes_arrays(
+        np.concatenate([s[keep], qs_a]),
+        np.concatenate([e[keep], qs_a]),
+        np.concatenate([l[keep], np.asarray(ql, dtype=np.uint8)]),
+        np.concatenate([ln[keep], np.zeros(n_q, dtype=bool)]),
+        np.concatenate([hs[keep], np.zeros(n_q, dtype=np.uint8)]),
+        np.concatenate([vol[keep], np.full(n_q, 80, dtype=np.uint8)]),
+    )
+    cor = replace(chart, start_ms=ns, end_ms=ne, lane=nl, is_ln=nln, hitsound=nhs, volume=nvol)
+    return CorruptedSample(
+        chart=cor,
+        salience=salience,
+        audio_ssm=audio_ssm,
+        ssm_beat_grid=chart.beat_grid,
+        meta={"drumless_4k_w0": w0, "drumless_4k_w1": w1},
+    )
+
+
+def _corrupt_climax_light_stream_collapse(
+    chart: EvalChart,
+    salience: AudioSalience,
+    audio_ssm: AudioSSMResult,
+    rng: np.random.Generator,
+) -> CorruptedSample:
+    """v4.2 Family #11: strip chords in loudest drum climax to 1K light stream or 1/1 jumps (14:31/19:05/21:08)."""
+    s = np.asarray(chart.start_ms, dtype=np.float64)
+    e = np.asarray(chart.end_ms, dtype=np.float64)
+    l = np.asarray(chart.lane, dtype=np.uint8)
+    ln = np.asarray(chart.is_ln, dtype=bool)
+    hs = np.asarray(chart.hitsound, dtype=np.uint8)
+    vol = np.asarray(chart.volume, dtype=np.uint8)
+    if s.size == 0 or salience.times_ms.size < 400:
+        return CorruptedSample(chart=chart, salience=salience, audio_ssm=audio_ssm, ssm_beat_grid=chart.beat_grid)
+
+    dur_ms = float(salience.times_ms[-1])
+    win_ms = min(14000.0, max(8000.0, 0.30 * dur_ms))
+    drums_10 = salience.drums_rms_db_10hz
+    best_w0 = 0.0
+    best_score = -1e9
+    cand_w0 = 0.0
+    while cand_w0 + win_ms <= dur_ms + 1.0:
+        f0 = int(np.searchsorted(salience.times_ms, cand_w0, side="left"))
+        f1 = int(np.searchsorted(salience.times_ms, cand_w0 + win_ms, side="left"))
+        if f1 - f0 >= 200:
+            if drums_10 is not None and drums_10.size > 0:
+                d0 = max(0, int(cand_w0 // 100.0))
+                d1 = min(int(drums_10.size), int((cand_w0 + win_ms) // 100.0))
+                sc = float(np.median(drums_10[d0:d1])) if d1 > d0 else -120.0
+            else:
+                sc = float(np.median(salience.frame_rms_db[f0:f1]))
+            if sc > best_score:
+                best_score = sc
+                best_w0 = cand_w0
+        cand_w0 += 2000.0
+    w0, w1 = best_w0, best_w0 + win_ms
+
+    keep = (s < w0) | (s > w1)
+    mode = "whole_beat_jumps" if float(rng.random()) < 0.5 else "light_1k_stream"
+    cs: list[float] = []
+    cl: list[int] = []
+    if mode == "whole_beat_jumps":
+        dt_c = float(rng.uniform(240.0, 320.0))
+        ts_c = np.arange(w0 + 50.0, w1 - 50.0, dt_c, dtype=np.float64)
+        for k_i, t_c in enumerate(ts_c):
+            pair = (0, 1) if (k_i % 2 == 0) else (2, 3)
+            for ln_i in pair:
+                cs.append(float(t_c))
+                cl.append(ln_i)
+    else:
+        dt_c = float(rng.uniform(110.0, 150.0))
+        ts_c = np.arange(w0 + 50.0, w1 - 50.0, dt_c, dtype=np.float64)
+        for k_i, t_c in enumerate(ts_c):
+            cs.append(float(t_c))
+            cl.append(k_i % 4)
+    n_c = len(cs)
+    cs_a = np.asarray(cs, dtype=np.float64)
+    ns, ne, nl, nln, nhs, nvol = _cleanup_notes_arrays(
+        np.concatenate([s[keep], cs_a]),
+        np.concatenate([e[keep], cs_a]),
+        np.concatenate([l[keep], np.asarray(cl, dtype=np.uint8)]),
+        np.concatenate([ln[keep], np.zeros(n_c, dtype=bool)]),
+        np.concatenate([hs[keep], np.zeros(n_c, dtype=np.uint8)]),
+        np.concatenate([vol[keep], np.full(n_c, 80, dtype=np.uint8)]),
+    )
+    cor = replace(chart, start_ms=ns, end_ms=ne, lane=nl, is_ln=nln, hitsound=nhs, volume=nvol)
+    return CorruptedSample(
+        chart=cor,
+        salience=salience,
+        audio_ssm=audio_ssm,
+        ssm_beat_grid=chart.beat_grid,
+        meta={"collapse_mode": mode, "w0": w0, "w1": w1},
+    )
+
+
 def corrupt_chart(
     family: str,
     chart: EvalChart,
@@ -2334,7 +2663,7 @@ def corrupt_chart(
     tag_frequencies: Mapping[str, float] | None = None,
     wrong_song_pool: Sequence[Mapping[str, Any]] | None = None,
 ) -> CorruptedSample:
-    """Apply one of the 8 deterministic Wave-2 corruption families with collision cleanup."""
+    """Apply one of the deterministic Wave-2 (8) or v4.2 (11) corruption families with collision cleanup."""
     if family == "time_shift":
         return _corrupt_time_shift(chart, salience, audio_ssm, rng)
     if family == "chorus_hole":
@@ -2367,7 +2696,13 @@ def corrupt_chart(
             cluster_id=cluster_id,
             wrong_song_pool=wrong_song_pool,
         )
-    raise ValueError(f"Unknown corruption family {family!r}; expected one of {CORRUPTION_FAMILIES}")
+    if family == "single_lane_vibro":
+        return _corrupt_single_lane_vibro(chart, salience, audio_ssm, rng)
+    if family == "drumless_interlude_4k":
+        return _corrupt_drumless_interlude_4k(chart, salience, audio_ssm, rng)
+    if family == "climax_light_stream_collapse":
+        return _corrupt_climax_light_stream_collapse(chart, salience, audio_ssm, rng)
+    raise ValueError(f"Unknown corruption family {family!r}; expected one of {CORRUPTION_FAMILIES_V42}")
 
 
 # ---------------------------------------------------------------------------
@@ -2485,8 +2820,9 @@ def _prebuild_critic_dev_pairs(
     *,
     tag_frequencies: Mapping[str, float],
     eval_seed: int,
+    families: Sequence[str] = CORRUPTION_FAMILIES,
 ) -> list[tuple[int, int, str, EvalChart, AudioSalience, AudioSSMResult, BeatGrid, float]]:
-    """Pre-generate the deterministic fixed-seed critic_dev positive & 8x corrupted suite once."""
+    """Pre-generate the deterministic fixed-seed critic_dev positive & corrupted suite once."""
     wrong_pool = [
         {"cluster_id": e.meta.cluster_id, "salience": e.salience, "audio_ssm": e.audio_ssm, "beat_grid": e.chart.beat_grid}
         for e in dev_entries
@@ -2494,7 +2830,7 @@ def _prebuild_critic_dev_pairs(
     items: list[tuple[int, int, str, EvalChart, AudioSalience, AudioSSMResult, BeatGrid, float]] = []
     for idx_e, entry in enumerate(dev_entries):
         items.append((idx_e, -1, "pos", entry.chart, entry.salience, entry.audio_ssm, entry.chart.beat_grid, 0.0))
-        for idx_f, fam in enumerate(CORRUPTION_FAMILIES):
+        for idx_f, fam in enumerate(families):
             rng = np.random.default_rng(eval_seed * 100_003 + idx_e * 31 + idx_f)
             cor = corrupt_chart(
                 fam,
@@ -2526,13 +2862,16 @@ def _evaluate_critic_dev(
     batch_size: int = 16,
     amp_dtype: torch.dtype = torch.float32,
     use_amp: bool = False,
+    families: Sequence[str] = CORRUPTION_FAMILIES,
 ) -> tuple[float, float, dict[str, float], np.ndarray, np.ndarray]:
     """Evaluate CraftCriticV4 on cluster-disjoint critic_dev via batched GPU/CPU inference (jitter/dropout OFF)."""
     model.eval()
     items = (
         prebuilt_items
         if prebuilt_items is not None
-        else _prebuild_critic_dev_pairs(dev_entries, tag_frequencies=tag_frequencies, eval_seed=eval_seed)
+        else _prebuild_critic_dev_pairs(
+            dev_entries, tag_frequencies=tag_frequencies, eval_seed=eval_seed, families=families
+        )
     )
     # Sort by frame length for minimal batch padding overhead during eval
     order = sorted(range(len(items)), key=lambda i: int(items[i][4].times_ms.size))
@@ -2545,7 +2884,7 @@ def _evaluate_critic_dev(
             for gi in chunk_idx:
                 _, _, _, ch, sal, ssm, ssm_g, crop_off = items[gi]
                 feat = build_critic_frame_features(
-                    ch, sal, ssm, ssm_beat_grid=ssm_g, ssm_crop_offset_ms=crop_off
+                    ch, sal, ssm, ssm_beat_grid=ssm_g, ssm_crop_offset_ms=crop_off, in_channels=model.in_channels
                 )
                 batch_feats.append(
                     (
@@ -2564,7 +2903,7 @@ def _evaluate_critic_dev(
     pos_by_e: dict[int, float] = {}
     pos_logits: list[float] = []
     neg_logits: list[float] = []
-    fam_wins: dict[str, list[int]] = {f: [] for f in CORRUPTION_FAMILIES}
+    fam_wins: dict[str, list[int]] = {f: [] for f in families}
 
     for gi, (idx_e, idx_f, fam, *_rest) in enumerate(items):
         if idx_f < 0:
@@ -2594,7 +2933,9 @@ def train_craft_critic(
     audio_mode: Literal["local_ref", "webdataset"] = "local_ref",
     lazer_dir: Path | None = None,
     webdataset_dir: Path | None = None,
+    demucs_dir: Path | None = None,
     salience_cache_dir: Path | None = None,
+    init_ckpt: Path | None = None,
     device_str: str = "auto",
     max_steps_override: int | None = None,
 ) -> Path:
@@ -2603,6 +2944,12 @@ def train_craft_critic(
     configure_off_c_temp(cdir)
 
     cfg = yaml.safe_load(Path(config_path).read_text(encoding="utf-8"))
+    critic_version = str(cfg.get("critic_version", "v4.0"))
+    is_v42 = critic_version == "v4.2"
+    active_families: tuple[str, ...] = CORRUPTION_FAMILIES_V42 if is_v42 else CORRUPTION_FAMILIES
+    target_in_channels = int(cfg.get("in_channels", CRITIC_IN_CHANNELS_V42 if is_v42 else CRITIC_IN_CHANNELS))
+    target_global_dim = int(cfg.get("global_align_dim", _GLOBAL_ALIGN_DIM_V42 if is_v42 else _GLOBAL_ALIGN_DIM))
+
     seed = int(cfg.get("seed", 42))
     np.random.seed(seed)
     torch.manual_seed(seed)
@@ -2623,12 +2970,14 @@ def train_craft_critic(
         canonical_dir=cdir if audio_mode == "local_ref" else None,
         lazer_dir=lazer_dir,
         webdataset_dir=webdataset_dir,
+        demucs_dir=demucs_dir,
     )
 
     grids = load_beat_grids_for_charts(cdir, {r.chart_id for r in train_meta})
     charts_map = load_eval_charts(cdir, train_meta, grids=grids)
 
-    # Preload (salience, ssm) per unique song/grid from cache (populate-on-miss)
+    # Preload (salience, ssm) per unique song/grid from cache (populate-on-miss; attach stems on v4.2)
+    need_stems = is_v42 and demucs_dir is not None
     sal_mem: dict[str, AudioSalience] = {}
     ssm_mem: dict[tuple[str, str], AudioSSMResult] = {}
     entries: list[_LoadedEntry] = []
@@ -2641,7 +2990,7 @@ def train_craft_critic(
         sal = sal_mem.get(sha)
         ssm = ssm_mem.get((sha, gh))
         if sal is None or ssm is None:
-            sal, ssm = cache.get_or_compute(sha, chart.beat_grid, loader)
+            sal, ssm = cache.get_or_compute(sha, chart.beat_grid, loader, need_stems=need_stems)
             sal_mem[sha] = sal
             ssm_mem[(sha, gh)] = ssm
         t_len = int(sal.times_ms.size)
@@ -2751,7 +3100,8 @@ def train_craft_critic(
 
     base_grad_ckpt = bool(cfg.get("grad_checkpoint", True))
     model = CraftCriticV4(
-        in_channels=CRITIC_IN_CHANNELS,
+        in_channels=target_in_channels,
+        global_align_dim=target_global_dim,
         d_model=int(cfg.get("d_model", 256)),
         d_ff=int(cfg.get("d_ff", 768)),
         cond_dim=int(cfg.get("cond_dim", 128)),
@@ -2760,6 +3110,13 @@ def train_craft_critic(
         grad_checkpoint=base_grad_ckpt,
         temperature=1.0,
     ).to(device)
+    if init_ckpt is not None:
+        raw_init = torch.load(Path(init_ckpt), map_location="cpu", weights_only=True)
+        init_weights = raw_init["weights"] if isinstance(raw_init, dict) and "weights" in raw_init else raw_init
+        if is_v42:
+            init_weights = expand_critic_v40_to_v42(init_weights)
+        model.load_state_dict(init_weights, strict=True)
+        print(f"[critic] Warm-started from {Path(init_ckpt).name} -> in_channels={target_in_channels}, global_align_dim={target_global_dim}")
 
     total_steps = int(max_steps_override) if max_steps_override is not None else int(cfg.get("total_steps", 15000))
     warmup_steps = min(int(cfg.get("warmup_steps", 500)), max(1, total_steps // 10))
@@ -2786,7 +3143,7 @@ def train_craft_critic(
     q_pos_buf: deque[torch.Tensor] = deque(maxlen=8)
     q_neg_buf: deque[torch.Tensor] = deque(maxlen=8)
     dev_suite = _prebuild_critic_dev_pairs(
-        dev_entries, tag_frequencies=tag_frequencies, eval_seed=eval_seed
+        dev_entries, tag_frequencies=tag_frequencies, eval_seed=eval_seed, families=active_families
     )
     t_start = time.perf_counter()
 
@@ -2796,10 +3153,9 @@ def train_craft_critic(
         b_idx = int(rng.choice(len(buckets), p=bucket_probs))
         bucket = buckets[b_idx]
         b_probs = bucket_item_probs[b_idx]
-        # Balanced family assignment: extra slots to composite multi-submode broken_flow (30%), layer_flip (20%),
-        # and time_shift (15%, for +/-20ms OOD drift), borrowed uniformly from the 3 single-mode ~100% saturated families.
-        fam_order = list(CORRUPTION_FAMILIES)
-        if n_pairs >= len(fam_order):
+        # Balanced family assignment across active families
+        fam_order = list(active_families)
+        if (not is_v42) and n_pairs >= len(fam_order):
             slot_roll = float(rng.random())
             if slot_roll < 0.65:
                 sat_fams = ("wrong_song", "air_stuffing", "chorus_hole")
@@ -2874,6 +3230,7 @@ def train_craft_critic(
                 entry.audio_ssm,
                 ssm_beat_grid=base_grid,
                 ssm_crop_offset_ms=pos_ssm_offset,
+                in_channels=target_in_channels,
             )
             f_neg = build_critic_frame_features(
                 neg_used,
@@ -2881,6 +3238,7 @@ def train_craft_critic(
                 cor.audio_ssm,
                 ssm_beat_grid=neg_ssm_grid,
                 ssm_crop_offset_ms=neg_ssm_offset,
+                in_channels=target_in_channels,
             )
 
             # Symmetric condition dropout (share random draw on uncorrupted slots; disabled on corrupted slot!)
@@ -3054,6 +3412,7 @@ def train_craft_critic(
                     batch_size=eval_bsz,
                     amp_dtype=amp_dtype,
                     use_amp=use_amp,
+                    families=active_families,
                 )
                 # Once all 8 families clear >= 0.96 on critic_dev, prioritize pooled ROC-AUC over 1-chart min_wr noise!
                 metric = (1, auc, min_wr) if min_wr >= 0.96 else (0, min_wr, auc)
@@ -3102,6 +3461,7 @@ def train_craft_critic(
             batch_size=eval_bsz,
             amp_dtype=amp_dtype,
             use_amp=use_amp,
+            families=active_families,
         )
         soup_metric = (1, s_auc, s_min_wr) if s_min_wr >= 0.96 else (0, s_min_wr, s_auc)
         print(
@@ -3131,6 +3491,7 @@ def train_craft_critic(
         batch_size=eval_bsz,
         amp_dtype=torch.float32,
         use_amp=False,
+        families=active_families,
     )
     model.temperature = fit_temperature_nll(p_arr_final, n_arr_final)
     print(f"[critic] best critic_dev={best_metric}, fitted T_cal={model.temperature:.4f}")
@@ -3144,7 +3505,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--audio-mode", choices=("local_ref", "webdataset"), default="local_ref")
     parser.add_argument("--lazer-dir", type=Path, default=None)
     parser.add_argument("--webdataset-dir", type=Path, default=None)
+    parser.add_argument("--demucs-dir", type=Path, default=None)
     parser.add_argument("--salience-cache-dir", type=Path, default=None)
+    parser.add_argument("--init-ckpt", type=Path, default=None)
     parser.add_argument("--out-ckpt", type=Path, required=True)
     parser.add_argument("--device", type=str, default="auto")
     parser.add_argument("--max-steps", type=int, default=None)
@@ -3157,7 +3520,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         audio_mode=args.audio_mode,
         lazer_dir=args.lazer_dir,
         webdataset_dir=args.webdataset_dir,
+        demucs_dir=args.demucs_dir,
         salience_cache_dir=args.salience_cache_dir,
+        init_ckpt=args.init_ckpt,
         device_str=args.device,
         max_steps_override=args.max_steps,
     )

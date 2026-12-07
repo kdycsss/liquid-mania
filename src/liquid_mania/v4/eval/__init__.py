@@ -3,7 +3,13 @@
 from __future__ import annotations
 
 from liquid_mania.v4.eval.audio_salience import compute_audio_salience
-from liquid_mania.v4.eval.critic import CORRUPTION_FAMILIES, CraftCriticV4
+from liquid_mania.v4.eval.critic import (
+    CORRUPTION_FAMILIES,
+    CORRUPTION_FAMILIES_V42,
+    CRITIC_IN_CHANNELS_V42,
+    CraftCriticV4,
+    expand_critic_v40_to_v42,
+)
 from liquid_mania.v4.eval.diagnostics import compute_offline_diagnostics, is_rosu_pp_available
 from liquid_mania.v4.eval.grpo_reward import (
     GrpoRewardEngine,
@@ -23,6 +29,8 @@ from liquid_mania.v4.eval.schema import (
 __all__ = [
     "AudioSalience",
     "CORRUPTION_FAMILIES",
+    "CORRUPTION_FAMILIES_V42",
+    "CRITIC_IN_CHANNELS_V42",
     "CalibrationConfig",
     "CraftCriticV4",
     "EvalChart",
@@ -33,6 +41,7 @@ __all__ = [
     "compute_grpo_reward",
     "compute_hard_vetoes",
     "compute_offline_diagnostics",
+    "expand_critic_v40_to_v42",
     "is_rosu_pp_available",
     "min_soft",
     "render_keysound_to_file",
