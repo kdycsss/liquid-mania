@@ -46,9 +46,9 @@ Track 1 (`a3fd43b..787f405`) proved that inference-time guardrails (anti-vibro d
 - `LiquidEncoder` concatenates `8`-dim `beat_phase_sin_cos` at the tail (`D_u = 224` or `352`).
 
 #### New Behavior (`frontend_version = "v4.2"`)
-1. **ITU-R BS.1770-4 K-Weighted Loudness Normalization** (pure SciPy 2-stage biquad pre-filter @ `48,000 Hz`: Stage 1 `+4 dB` high-shelf @ `1681.97 Hz`, Stage 2 2nd-order RLB high-pass @ `38.14 Hz` — exact published BS.1770 `48 kHz` coefficients, zero external dependencies):
-   - `compute_k_weighted_loudness_gain(mix_waveform, target_lufs=-14.0, max_gain_db=24.0)`: measures RMS of K-weighted `mix_waveform` (with BS.1770 relative `-70 dBFS` silence floor) and applies that **single scalar gain** identically to `mix` and all 4 `D1` stems.
-   - Result: A `-1 dBFS` sub-bass (`< 120 Hz`) drop no longer drags down `57/64` Mid/High ERB bands, while quiet masters still normalize cleanly without amplifying silent stems.
+1. **IEC 61672-1 A-Weighted Perceptual Loudness Normalization** (pure SciPy 3-section bilinear SOS @ `48,000 Hz`, normalized to `0.0 dB` @ `1 kHz`, `-30.2 dB` @ `50 Hz`, capped at `+12 dB` over broadband RMS so pure-sub-bass signals never clip — zero external dependencies):
+   - `compute_perceptual_loudness_gain(mix_waveform, target_dbfs=-14.0, max_gain_db=24.0)`: measures RMS of A-weighted `mix_waveform` and applies that **single scalar gain** identically to `mix` and all 4 `D1` stems.
+   - Result: A `-1 dBFS` `55 Hz` sub-bass drop shifts Mid/High norm gain by `< 0.1 dB` (vs `> 9 dB` under broadband RMS), while keeping sub-bass intact in ERB bands `0..6` and `mix_sub_share` / `bass_rms_rel`.
 2. **Explicit Macro-Energy & Stem-Dominance Channels** (computed on the `100 Hz` grid using `100 ms` causal/symmetric local energy windows and linearly interpolated to exact emitted event timestamps $t_k$, **never** per-track z-normalized away so absolute musical intensity survives across dynamic tracks and long mixes):
    - **Mix Macro Channels (`+4` dims, always appended for both `D0` and `D1` -> `ACOUSTIC_DIM_D0_V42 = 220`)**:
      1. `mix_k_lufs_rel`: `clip((L_k_100ms_dbfs + 14.0) / 18.0, -2.5, 1.5)` — local K-weighted perceived loudness relative to `-14 LUFS`.

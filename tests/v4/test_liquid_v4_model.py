@@ -5642,6 +5642,120 @@ class TestGroup9Wave3HardeningAndTritonScan:
         assert dec_delta > 1e-4, "Expected decoder weights to update during warm-start fine-tune!"
 
 
+def test_phase8_v42_perceptual_frontend_and_warm_start() -> None:
+    """TDD Task 1 (SPEC-v4_2 §2.1): A-weighted sub-bass immunity, 10 macro/stem channels, zero-init warm-start."""
+    import numpy as np
+    import torch
+    from liquid_mania.v4.model.cochlear_async import (
+        ACOUSTIC_DIM_D0_V42,
+        ACOUSTIC_DIM_D1_V42,
+        CochlearFrontendConfig,
+        apply_a_weighting_48k,
+        compute_perceptual_loudness_gain,
+        extract_cochlear_events,
+        frontend_cfg_hash,
+    )
+    from liquid_mania.v4.model.liquid_v4_net import (
+        LiquidManiaV4Net,
+        V4ModelConfig,
+        expand_v40_state_dict_to_v42,
+    )
+
+    assert ACOUSTIC_DIM_D0_V42 == 220
+    assert ACOUSTIC_DIM_D1_V42 == 354
+
+    # 1. Backward-compatible config defaults & collision-free v4.2 cache hash
+    cfg_v40 = CochlearFrontendConfig(trigger_variant="A3", demucs_variant="D1")
+    cfg_v42 = CochlearFrontendConfig(trigger_variant="A3", demucs_variant="D1", frontend_version="v4.2")
+    assert cfg_v40.frontend_version == "v4.0"
+    assert cfg_v40.acoustic_dim == 344
+    assert cfg_v42.acoustic_dim == 354
+    assert frontend_cfg_hash(cfg_v40) != frontend_cfg_hash(cfg_v42)
+    assert V4ModelConfig(demucs_variant="D1", frontend_version="v4.2").acoustic_dim == 354
+
+    # 2. A-weighting attenuates 55 Hz sub-bass heavily while preserving 1 kHz (0 dB reference)
+    sr = 48000
+    t = np.arange(sr * 2, dtype=np.float32) / float(sr)
+    sine_1k = (0.3 * np.sin(2.0 * np.pi * 1000.0 * t)).astype(np.float32)
+    sine_55 = (0.85 * np.sin(2.0 * np.pi * 55.0 * t)).astype(np.float32)
+    aw_1k = apply_a_weighting_48k(sine_1k)
+    aw_55 = apply_a_weighting_48k(sine_55)
+    rms_ratio_1k = float(np.sqrt(np.mean(aw_1k[sr // 4 :] ** 2)) / np.sqrt(np.mean(sine_1k[sr // 4 :] ** 2)))
+    rms_ratio_55 = float(np.sqrt(np.mean(aw_55[sr // 4 :] ** 2)) / np.sqrt(np.mean(sine_55[sr // 4 :] ** 2)))
+    assert 0.90 <= rms_ratio_1k <= 1.10
+    assert rms_ratio_55 < 0.08  # > 22 dB attenuation at 55 Hz
+
+    # Sub-bass bomb immunity: adding -1 dBFS 55 Hz sub-bass must NOT crush Mid/High norm gain
+    g_clean = compute_perceptual_loudness_gain(sine_1k)
+    g_sub = compute_perceptual_loudness_gain(np.clip(sine_1k + sine_55, -1.0, 1.0))
+    gain_drift_db = abs(20.0 * np.log10(max(g_sub, 1e-9) / max(g_clean, 1e-9)))
+    assert gain_drift_db < 1.0
+
+    # 3. 4s D1 synthetic signal: [0..2s] sub-bass + drums climax, [2..4s] drumless/bassless vocal interlude
+    t4 = np.arange(sr * 4, dtype=np.float32) / float(sr)
+    n4 = t4.size
+    mid = n4 // 2
+    drums = np.zeros(n4, dtype=np.float32)
+    bass = np.zeros(n4, dtype=np.float32)
+    vocals = np.zeros(n4, dtype=np.float32)
+    other = np.zeros(n4, dtype=np.float32)
+    # First 2s: loud drums (realistic 60ms kick/snare bursts every 125ms) + loud 55Hz sub-bass
+    for k in range(16):
+        i0 = int(k * 0.125 * sr)
+        i1 = min(mid, i0 + int(0.060 * sr))
+        env = np.exp(-np.arange(i1 - i0, dtype=np.float32) / (0.025 * sr))
+        drums[i0:i1] = 0.75 * env * np.sin(2.0 * np.pi * 900.0 * np.arange(i1 - i0) / sr)
+    bass[:mid] = 0.65 * np.sin(2.0 * np.pi * 55.0 * t4[:mid])
+    vocals[:mid] = 0.08 * np.sin(2.0 * np.pi * 1200.0 * t4[:mid])
+    # Second 2s: drumless/bassless loud vocal/synth interlude
+    drums[mid:] = 0.005 * np.sin(2.0 * np.pi * 800.0 * t4[mid:])
+    bass[mid:] = 0.002 * np.sin(2.0 * np.pi * 55.0 * t4[mid:])
+    vocals[mid:] = 0.35 * np.sin(2.0 * np.pi * 1200.0 * t4[mid:])
+    other[mid:] = 0.35 * np.sin(2.0 * np.pi * 2400.0 * t4[mid:])
+    mix = np.clip(drums + bass + vocals + other, -1.0, 1.0)
+    wav5 = np.stack([mix, drums, bass, vocals, other], axis=0).astype(np.float32)
+
+    out_v42 = extract_cochlear_events(wav5, cfg_v42)
+    assert out_v42.acoustic_u.shape[1] == 354
+    assert np.all(np.isfinite(out_v42.acoustic_u))
+
+    # Inspect macro/stem channels: [345]=mix_sub_share, [352]=drums_energy_share, [353]=percussive_gate
+    m_first = (out_v42.times_ms >= 300.0) & (out_v42.times_ms <= 1700.0)
+    m_second = (out_v42.times_ms >= 2300.0) & (out_v42.times_ms <= 3700.0)
+    assert float(np.median(out_v42.acoustic_u[m_first, 345])) > 0.60   # sub-bass dominant in first half
+    assert float(np.median(out_v42.acoustic_u[m_second, 345])) < 0.05  # no sub-bass in interlude
+    assert float(np.median(out_v42.acoustic_u[m_first, 352])) > 0.04   # active drums energy share
+    assert float(np.median(out_v42.acoustic_u[m_second, 352])) < 0.01  # drumless interlude
+    assert float(np.median(out_v42.acoustic_u[m_first, 353])) > 0.80   # percussive_gate ON
+    assert float(np.median(out_v42.acoustic_u[m_second, 353])) < 0.15  # percussive_gate OFF
+
+    # 4. Zero-init warm-start equivalence: v4.0 -> v4.2 with zeroed extra 10 cols produces identical encode()
+    torch.manual_seed(7)
+    mcfg_40 = V4ModelConfig(
+        d_model=64, d_ff=128, d_z=16, enc_layers=1, dec_layers=1, n_heads=2, d_ptr=32,
+        trigger_variant="A3", demucs_variant="D1", frontend_version="v4.0",
+    )
+    mcfg_42 = V4ModelConfig(
+        d_model=64, d_ff=128, d_z=16, enc_layers=1, dec_layers=1, n_heads=2, d_ptr=32,
+        trigger_variant="A3", demucs_variant="D1", frontend_version="v4.2",
+    )
+    net_40 = LiquidManiaV4Net(mcfg_40).eval()
+    net_42 = LiquidManiaV4Net(mcfg_42).eval()
+    expanded_sd = expand_v40_state_dict_to_v42(net_40.state_dict(), mcfg_42)
+    net_42.load_state_dict(expanded_sd, strict=True)
+
+    u_40 = torch.randn(1, 20, 344, dtype=torch.float32)
+    u_42 = torch.cat([u_40, torch.zeros(1, 20, 10, dtype=torch.float32)], dim=-1)
+    t_ms = torch.arange(20, dtype=torch.float64).unsqueeze(0) * 10.0
+    b_t = t_ms / 500.0
+    lens = torch.tensor([20], dtype=torch.long)
+    with torch.no_grad():
+        e40 = net_40.encode(u_40, t_ms, b_t, lens)
+        e42 = net_42.encode(u_42, t_ms, b_t, lens)
+    assert torch.allclose(e40, e42, atol=1e-5)
+
+
+
 
 
 

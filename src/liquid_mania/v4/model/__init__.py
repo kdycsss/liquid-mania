@@ -8,8 +8,11 @@ from __future__ import annotations
 
 from liquid_mania.v4.model.cochlear_async import (
     ACOUSTIC_DIM_D0,
+    ACOUSTIC_DIM_D0_V42,
     ACOUSTIC_DIM_D1,
+    ACOUSTIC_DIM_D1_V42,
     CANONICAL_SAMPLE_RATE,
+    FRONTEND_VERSIONS,
     M_MAX_A3,
     M_MAX_ASYNC,
     N_CHROMA_BANDS,
@@ -18,7 +21,9 @@ from liquid_mania.v4.model.cochlear_async import (
     TAU_MAX_HEARTBEAT_MS,
     CochlearFrontendConfig,
     CochlearFrontendOutput,
+    apply_a_weighting_48k,
     compute_loudness_norm_gain,
+    compute_perceptual_loudness_gain,
     erb_center_frequencies,
     extract_chroma_100hz,
     extract_cochlear_events,
@@ -90,6 +95,7 @@ from liquid_mania.v4.model.liquid_v4_net import (
     V4GenerationRequest,
     V4ModelConfig,
     V4RolloutTrajectory,
+    expand_v40_state_dict_to_v42,
 )
 from liquid_mania.v4.model.prefix_cond import (
     DIFF_UNK_TOKEN,
@@ -109,10 +115,16 @@ from liquid_mania.v4.model.prefix_cond import (
 
 __all__ = [
     "ACOUSTIC_DIM_D0",
+    "ACOUSTIC_DIM_D0_V42",
     "ACOUSTIC_DIM_D1",
+    "ACOUSTIC_DIM_D1_V42",
     "BEAT_PHASE_PERIODS",
     "CANONICAL_SAMPLE_RATE",
     "CHECKPOINT_SCHEMA_VERSION",
+    "FRONTEND_VERSIONS",
+    "apply_a_weighting_48k",
+    "compute_perceptual_loudness_gain",
+    "expand_v40_state_dict_to_v42",
     "CHORD_BOS_ID",
     "CHORD_EMB_DIM",
     "CHORD_SKIP_ID",

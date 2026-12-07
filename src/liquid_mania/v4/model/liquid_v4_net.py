@@ -29,8 +29,11 @@ import torch.nn.functional as F
 from liquid_mania.v4.audio_ssm import AudioSSMResult, compute_audio_ssm
 from liquid_mania.v4.model.cochlear_async import (
     ACOUSTIC_DIM_D0,
+    ACOUSTIC_DIM_D0_V42,
     ACOUSTIC_DIM_D1,
+    ACOUSTIC_DIM_D1_V42,
     CANONICAL_SAMPLE_RATE,
+    FRONTEND_VERSIONS,
     M_MAX_A3,
     M_MAX_ASYNC,
     STEM_CHANNEL_ORDER,
@@ -99,6 +102,7 @@ class V4ModelConfig:
     d_z: int = 64
     sustain_pos_weight: float = 4.0
     residual_dropout: float = 0.0
+    frontend_version: Literal["v4.0", "v4.2"] = "v4.0"
 
     def __post_init__(self) -> None:
         if int(self.sample_rate) != CANONICAL_SAMPLE_RATE:
@@ -107,6 +111,8 @@ class V4ModelConfig:
             raise ValueError(f"Unsupported trigger_variant={self.trigger_variant!r}")
         if self.demucs_variant not in ("D0", "D1"):
             raise ValueError(f"Unsupported demucs_variant={self.demucs_variant!r}")
+        if self.frontend_version not in FRONTEND_VERSIONS:
+            raise ValueError(f"Unsupported frontend_version={self.frontend_version!r}")
         if self.d_model <= 0 or self.d_model % 2 != 0 or self.d_model % self.n_heads != 0:
             raise ValueError(
                 f"d_model ({self.d_model}) must be positive, even, and divisible by n_heads ({self.n_heads})"
@@ -122,6 +128,8 @@ class V4ModelConfig:
 
     @property
     def acoustic_dim(self) -> int:
+        if self.frontend_version == "v4.2":
+            return ACOUSTIC_DIM_D0_V42 if self.demucs_variant == "D0" else ACOUSTIC_DIM_D1_V42
         return ACOUSTIC_DIM_D0 if self.demucs_variant == "D0" else ACOUSTIC_DIM_D1
 
     def to_frontend_config(self) -> CochlearFrontendConfig:
@@ -129,6 +137,7 @@ class V4ModelConfig:
             sample_rate=self.sample_rate,
             trigger_variant=self.trigger_variant,
             demucs_variant=self.demucs_variant,
+            frontend_version=self.frontend_version,
             theta_trig=self.theta_trig,
             theta_pitch=self.theta_pitch,
             m_max=self.m_max,
@@ -573,6 +582,35 @@ def _extract_ema_weights(ema_state: dict[str, Any] | None) -> dict[str, Tensor] 
     raw = ema_state["shadow"] if ("shadow" in ema_state and isinstance(ema_state["shadow"], dict)) else ema_state
     cleaned = _strip_orig_mod_prefix(raw)
     return {k: v.detach().cpu() for k, v in cleaned.items()}
+
+
+def expand_v40_state_dict_to_v42(
+    src_state: Mapping[str, Tensor],
+    target_cfg: V4ModelConfig,
+) -> dict[str, Tensor]:
+    """Expand ``encoder.in_proj.weight`` from v4.0 (224/352) to v4.2 (228/362) via zero-init.
+
+    Preserves exact acoustic slots ``[:old_ac]`` and tail 8-dim ``beat_phase_sin_cos`` slots
+    ``[-8:]``, zero-initializing the newly appended macro-energy / stem-dominance columns.
+    """
+    out = {k: v.detach().clone() for k, v in _strip_orig_mod_prefix(dict(src_state)).items()}
+    w_key = "encoder.in_proj.weight"
+    if w_key not in out:
+        return out
+    w_old = out[w_key]
+    old_du = int(w_old.shape[1])
+    new_du = int(target_cfg.acoustic_dim) + 8
+    if old_du == new_du:
+        return out
+    if new_du < old_du or old_du < 8:
+        raise ValueError(f"Cannot expand encoder.in_proj.weight from D_u={old_du} to {new_du}")
+    old_ac = old_du - 8
+    new_ac = int(target_cfg.acoustic_dim)
+    w_new = w_old.new_zeros((w_old.shape[0], new_du))
+    w_new[:, :old_ac] = w_old[:, :old_ac]
+    w_new[:, new_ac:] = w_old[:, old_ac:]
+    out[w_key] = w_new
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -1847,5 +1885,6 @@ __all__ = [
     "V4GenerationRequest",
     "V4ModelConfig",
     "V4RolloutTrajectory",
+    "expand_v40_state_dict_to_v42",
     "sanitize_deco_ln_targets",
 ]

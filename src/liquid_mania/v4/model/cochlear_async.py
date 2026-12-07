@@ -25,7 +25,7 @@ import numpy as np
 from scipy.fft import fftfreq, ifft, irfft, rfft
 from scipy.interpolate import CubicSpline
 from scipy.ndimage import gaussian_filter1d
-from scipy.signal import find_peaks, lfilter
+from scipy.signal import bilinear_zpk, butter, find_peaks, lfilter, sosfilt, sosfreqz, zpk2sos
 
 from liquid_mania.v4.audio_ssm import build_semitone_filterbank
 from liquid_mania.v4.timing.flux import compute_global_rms
@@ -39,6 +39,9 @@ N_ERB_BANDS: int = 64
 N_CHROMA_BANDS: int = 24
 ACOUSTIC_DIM_D0: int = 216
 ACOUSTIC_DIM_D1: int = 344
+ACOUSTIC_DIM_D0_V42: int = 220
+ACOUSTIC_DIM_D1_V42: int = 354
+FRONTEND_VERSIONS: tuple[str, ...] = ("v4.0", "v4.2")
 M_MAX_ASYNC: int = 24000
 M_MAX_A3: int = 42000
 TAU_MAX_HEARTBEAT_MS: float = 60.0
@@ -106,6 +109,7 @@ class CochlearFrontendConfig:
     tau_chroma_ema_ms: float = 50.0
     refractory_samples_2khz: int = 3
     slope_lag_ms: float = 2.0
+    frontend_version: Literal["v4.0", "v4.2"] = "v4.0"
 
     def __post_init__(self) -> None:
         if int(self.sample_rate) != CANONICAL_SAMPLE_RATE:
@@ -117,6 +121,8 @@ class CochlearFrontendConfig:
             raise ValueError(f"Unsupported trigger_variant={self.trigger_variant!r}")
         if self.demucs_variant not in ("D0", "D1"):
             raise ValueError(f"Unsupported demucs_variant={self.demucs_variant!r}")
+        if self.frontend_version not in FRONTEND_VERSIONS:
+            raise ValueError(f"Unsupported frontend_version={self.frontend_version!r}")
         if self.theta_trig <= 0.0 or self.theta_pitch <= 0.0:
             raise ValueError("theta_trig and theta_pitch must be > 0")
         if self.m_max < 2 or self.m_max_a3 < 2:
@@ -128,6 +134,8 @@ class CochlearFrontendConfig:
 
     @property
     def acoustic_dim(self) -> int:
+        if self.frontend_version == "v4.2":
+            return ACOUSTIC_DIM_D0_V42 if self.demucs_variant == "D0" else ACOUSTIC_DIM_D1_V42
         return ACOUSTIC_DIM_D0 if self.demucs_variant == "D0" else ACOUSTIC_DIM_D1
 
     def cfg_hash(self) -> str:
@@ -178,7 +186,9 @@ def frontend_cfg_hash(
 
     # Validate merged config to guarantee canonical field types and invariants
     cfg = CochlearFrontendConfig(**fields)
-    payload = {"frontend_version": _FRONTEND_VERSION, **asdict(cfg)}
+    payload = asdict(cfg)
+    if cfg.frontend_version == "v4.0":
+        payload["frontend_version"] = _FRONTEND_VERSION
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()[:16]
 
@@ -236,6 +246,177 @@ def compute_loudness_norm_gain(
     target_lin = 10.0 ** (float(target_dbfs) / 20.0)
     max_gain_lin = 10.0 ** (float(max_gain_db) / 20.0)
     return float(min(target_lin / max(rms, float(eps)), max_gain_lin))
+
+
+@lru_cache(maxsize=4)
+def _a_weighting_sos(sample_rate: int) -> np.ndarray:
+    """Exact IEC 61672-1 digital A-weighting SOS filter normalized to 0.0 dB at 1 kHz."""
+    f1, f2, f3, f4 = 20.598997, 107.65265, 737.86223, 12194.217
+    w1, w2, w3, w4 = (2.0 * math.pi * f for f in (f1, f2, f3, f4))
+    z_a = np.array([0.0, 0.0, 0.0, 0.0], dtype=np.float64)
+    p_a = np.array([-w1, -w1, -w2, -w3, -w4, -w4], dtype=np.float64)
+    k_a = w4 * w4
+    z_d, p_d, k_d = bilinear_zpk(z_a, p_a, k_a, fs=float(sample_rate))
+    sos = zpk2sos(z_d, p_d, k_d)
+    _, h_1k = sosfreqz(sos, worN=[1000.0], fs=float(sample_rate))
+    gain_1k = max(float(abs(h_1k[0])), 1e-12)
+    sos[0, :3] /= gain_1k
+    return np.ascontiguousarray(sos, dtype=np.float64)
+
+
+@lru_cache(maxsize=4)
+def _sub_lp_180hz_sos(sample_rate: int) -> np.ndarray:
+    """4th-order Butterworth 180 Hz low-pass SOS filter for sub-bass energy share."""
+    sos = butter(4, 180.0 / (0.5 * float(sample_rate)), btype="low", output="sos")
+    return np.ascontiguousarray(sos, dtype=np.float64)
+
+
+def apply_a_weighting_48k(
+    waveform: np.ndarray,
+    sample_rate: int = CANONICAL_SAMPLE_RATE,
+) -> np.ndarray:
+    """Apply strictly causal IEC 61672-1 A-weighting at ``sample_rate`` (float32 out)."""
+    x = np.asarray(waveform, dtype=np.float64)
+    if x.size == 0:
+        return np.zeros(0, dtype=np.float32)
+    y = sosfilt(_a_weighting_sos(int(sample_rate)), x)
+    return y.astype(np.float32, copy=False)
+
+
+def compute_perceptual_loudness_gain(
+    mix_waveform: np.ndarray,
+    *,
+    sample_rate: int = CANONICAL_SAMPLE_RATE,
+    target_dbfs: float = _TARGET_RMS_DBFS,
+    max_gain_db: float = _MAX_NORM_GAIN_DB,
+    max_boost_over_broadband_db: float = 12.0,
+    eps: float = _RMS_EPS,
+) -> float:
+    """Compute A-weighted loudness gain preventing <180 Hz sub-bass bombs from crushing Mid/High ERB bands."""
+    bb_gain = compute_loudness_norm_gain(
+        mix_waveform,
+        target_dbfs=target_dbfs,
+        max_gain_db=max_gain_db,
+        eps=eps,
+    )
+    if bb_gain <= 0.0:
+        return 0.0
+    aw = apply_a_weighting_48k(mix_waveform, sample_rate=sample_rate)
+    aw_rms = compute_global_rms(aw)
+    if aw_rms <= 0.0:
+        return bb_gain
+    target_lin = 10.0 ** (float(target_dbfs) / 20.0)
+    max_gain_lin = 10.0 ** (float(max_gain_db) / 20.0)
+    bb_cap_lin = bb_gain * (10.0 ** (float(max_boost_over_broadband_db) / 20.0))
+    return float(min(target_lin / max(aw_rms, float(eps)), max_gain_lin, bb_cap_lin))
+
+
+def _local_energy_100hz(
+    sig: np.ndarray,
+    n_frames_100: int,
+    *,
+    hop: int = _CHROMA_HOP,
+    win_frames: int = 10,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return ``(rms_db_100hz, mean_square_100hz)`` smoothed over ``win_frames * 10 ms``."""
+    arr = np.asarray(sig, dtype=np.float32)
+    n_s = int(arr.size)
+    n_full = n_s // hop
+    e_raw = np.zeros(n_frames_100, dtype=np.float64)
+    if n_full > 0:
+        n_use = min(n_full, n_frames_100)
+        blk = arr[: n_use * hop].reshape(n_use, hop).astype(np.float64, copy=False)
+        e_raw[:n_use] = np.mean(blk * blk, axis=1)
+        if n_use < n_frames_100 and n_use * hop < n_s:
+            rem = arr[n_use * hop :].astype(np.float64, copy=False)
+            e_raw[n_use] = float(np.mean(rem * rem))
+            if n_use + 1 < n_frames_100:
+                e_raw[n_use + 1 :] = e_raw[n_use]
+        elif n_use < n_frames_100:
+            e_raw[n_use:] = e_raw[n_use - 1]
+    elif n_s > 0:
+        e_raw[:] = float(np.mean(arr.astype(np.float64) ** 2))
+    k = min(max(1, int(win_frames)), max(1, n_frames_100))
+    if k > 1 and n_frames_100 >= k:
+        kernel = np.ones(k, dtype=np.float64) / float(k)
+        e_sm = np.convolve(e_raw, kernel, mode="same")
+    else:
+        e_sm = e_raw
+    np.maximum(e_sm, 0.0, out=e_sm)
+    rms_db = 10.0 * np.log10(np.maximum(e_sm, 1e-12))
+    return rms_db.astype(np.float32), e_sm.astype(np.float64)
+
+
+def _extract_v42_macro_features_100hz(
+    mix: np.ndarray,
+    stems: tuple[np.ndarray, ...],
+    norm_gain: float,
+    n_frames_100: int,
+    *,
+    sample_rate: int = CANONICAL_SAMPLE_RATE,
+) -> np.ndarray:
+    """Compute v4.2 macro-energy (4 mix dims) + optional D1 stem-dominance (6 stem dims) @ 100 Hz."""
+    need_d1 = len(stems) == 4
+    n_cols = 10 if need_d1 else 4
+    out = np.zeros((n_frames_100, n_cols), dtype=np.float32)
+    g = np.float32(norm_gain)
+
+    mix_s = mix * g
+    mix_a = apply_a_weighting_48k(mix_s, sample_rate=sample_rate)
+    mix_sub = sosfilt(_sub_lp_180hz_sos(sample_rate), mix_s.astype(np.float64)).astype(np.float32)
+
+    mix_a_db, _ = _local_energy_100hz(mix_a, n_frames_100, win_frames=10)
+    _, e_mix_raw = _local_energy_100hz(mix_s, n_frames_100, win_frames=10)
+    _, e_sub = _local_energy_100hz(mix_sub, n_frames_100, win_frames=10)
+
+    e_midhi = np.maximum(e_mix_raw - e_sub, 1e-12)
+    midhi_db = (10.0 * np.log10(e_midhi)).astype(np.float32)
+
+    # 1.0 s rolling punchiness CV of 50 ms RMS envelope
+    _, e_50ms = _local_energy_100hz(mix_s, n_frames_100, win_frames=5)
+    env_50 = np.sqrt(np.maximum(e_50ms, 1e-12))
+    k_cv = min(100, max(1, n_frames_100))
+    if k_cv > 1 and n_frames_100 >= k_cv:
+        ker_cv = np.ones(k_cv, dtype=np.float64) / float(k_cv)
+        mean_1s = np.convolve(env_50, ker_cv, mode="same")
+        mean_sq_1s = np.convolve(env_50 * env_50, ker_cv, mode="same")
+        std_1s = np.sqrt(np.maximum(mean_sq_1s - mean_1s * mean_1s, 0.0))
+        punch_cv = np.clip(std_1s / np.maximum(mean_1s, 1e-6), 0.0, 2.0)
+    else:
+        punch_cv = np.zeros(n_frames_100, dtype=np.float64)
+
+    out[:, 0] = np.clip((mix_a_db + 14.0) / 18.0, -2.5, 1.5)
+    out[:, 1] = np.clip(e_sub / (e_mix_raw + 1e-10), 0.0, 1.0).astype(np.float32)
+    out[:, 2] = np.clip((midhi_db + 14.0) / 18.0, -2.5, 1.5)
+    out[:, 3] = punch_cv.astype(np.float32)
+
+    if need_d1:
+        # stems order: ("drums", "bass", "vocals", "other")
+        dr_s = stems[0] * g
+        ba_s = stems[1] * g
+        vo_s = stems[2] * g
+        ot_s = stems[3] * g
+
+        dr_a_db, _ = _local_energy_100hz(apply_a_weighting_48k(dr_s, sample_rate=sample_rate), n_frames_100, win_frames=10)
+        _, e_dr_a_500 = _local_energy_100hz(apply_a_weighting_48k(dr_s, sample_rate=sample_rate), n_frames_100, win_frames=50)
+        dr_1s_db, _ = _local_energy_100hz(dr_s, n_frames_100, win_frames=100)
+        ba_raw_db, _ = _local_energy_100hz(ba_s, n_frames_100, win_frames=10)
+        _, e_ba_a_500 = _local_energy_100hz(apply_a_weighting_48k(ba_s, sample_rate=sample_rate), n_frames_100, win_frames=50)
+        vo_a_db, _ = _local_energy_100hz(apply_a_weighting_48k(vo_s, sample_rate=sample_rate), n_frames_100, win_frames=10)
+        _, e_vo_a_500 = _local_energy_100hz(apply_a_weighting_48k(vo_s, sample_rate=sample_rate), n_frames_100, win_frames=50)
+        ot_a_db, _ = _local_energy_100hz(apply_a_weighting_48k(ot_s, sample_rate=sample_rate), n_frames_100, win_frames=10)
+        _, e_ot_a_500 = _local_energy_100hz(apply_a_weighting_48k(ot_s, sample_rate=sample_rate), n_frames_100, win_frames=50)
+
+        tot_stem_e_a = e_dr_a_500 + e_ba_a_500 + e_vo_a_500 + e_ot_a_500 + 1e-10
+        out[:, 4] = np.clip((dr_a_db + 14.0) / 18.0, -2.5, 1.5)
+        out[:, 5] = np.clip((ba_raw_db + 14.0) / 18.0, -2.5, 1.5)
+        out[:, 6] = np.clip((vo_a_db + 14.0) / 18.0, -2.5, 1.5)
+        out[:, 7] = np.clip((ot_a_db + 14.0) / 18.0, -2.5, 1.5)
+        out[:, 8] = np.clip(e_dr_a_500 / tot_stem_e_a, 0.0, 1.0).astype(np.float32)
+        out[:, 9] = (1.0 / (1.0 + np.exp(-np.clip((dr_1s_db.astype(np.float64) + 26.0) / 3.0, -20.0, 20.0)))).astype(
+            np.float32
+        )
+    return out
 
 
 @dataclass(frozen=True)
@@ -944,6 +1125,7 @@ def extract_cochlear_events(
     theta_pitch: float | None = None,
     m_max: int | None = None,
     m_max_a3: int | None = None,
+    frontend_version: Literal["v4.0", "v4.2"] | None = None,
     max_workers: int | None = None,
 ) -> CochlearFrontendOutput:
     """Run frozen Stage-1 cochlear frontend producing ``(times_ms, acoustic_u)``.
@@ -974,6 +1156,7 @@ def extract_cochlear_events(
         "theta_pitch": theta_pitch,
         "m_max": m_max,
         "m_max_a3": m_max_a3,
+        "frontend_version": frontend_version,
     }
     if any(v is not None for v in overrides.values()):
         merged = asdict(base)
@@ -1006,7 +1189,10 @@ def extract_cochlear_events(
         raise ValueError("waveform must be non-empty")
 
     duration_ms = float(n_samples) / float(cfg.sample_rate) * 1000.0
-    norm_gain = compute_loudness_norm_gain(mix)
+    if cfg.frontend_version == "v4.2":
+        norm_gain = compute_perceptual_loudness_gain(mix, sample_rate=cfg.sample_rate)
+    else:
+        norm_gain = compute_loudness_norm_gain(mix)
 
     bank = _build_gammatone_bank_cached(cfg.sample_rate, cfg.n_erb_bands, cfg.f_min_hz, cfg.f_max_hz)
     chroma_res = _build_chroma_resources_cached(cfg.sample_rate)
@@ -1274,6 +1460,18 @@ def extract_cochlear_events(
                     ex=ex,
                     n_erb_w=n_erb_w,
                 )
+
+        # Step 6: Optional v4.2 macro-energy (4 mix dims) + D1 stem-dominance (6 stem dims)
+        if cfg.frontend_version == "v4.2":
+            macro_100 = _extract_v42_macro_features_100hz(
+                mix,
+                stems,
+                norm_gain,
+                n_frames_100,
+                sample_rate=cfg.sample_rate,
+            )
+            base_dim = ACOUSTIC_DIM_D1 if need_d1 else ACOUSTIC_DIM_D0
+            acoustic_u[:, base_dim:] = _interp_time_major(macro_100, pos_chroma)
     finally:
         if ex is not None:
             ex.shutdown(wait=True)
@@ -1292,8 +1490,11 @@ def extract_cochlear_events(
 
 __all__ = [
     "ACOUSTIC_DIM_D0",
+    "ACOUSTIC_DIM_D0_V42",
     "ACOUSTIC_DIM_D1",
+    "ACOUSTIC_DIM_D1_V42",
     "CANONICAL_SAMPLE_RATE",
+    "FRONTEND_VERSIONS",
     "M_MAX_A3",
     "M_MAX_ASYNC",
     "N_CHROMA_BANDS",
@@ -1302,7 +1503,9 @@ __all__ = [
     "TAU_MAX_HEARTBEAT_MS",
     "CochlearFrontendConfig",
     "CochlearFrontendOutput",
+    "apply_a_weighting_48k",
     "compute_loudness_norm_gain",
+    "compute_perceptual_loudness_gain",
     "erb_center_frequencies",
     "extract_chroma_100hz",
     "extract_cochlear_events",
