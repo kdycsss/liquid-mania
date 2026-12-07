@@ -1967,6 +1967,121 @@ def test_wave1b_security_hardening_scratch_isolation_zip_bombs_marathons_and_int
     assert charts_tbl["title"].to_pylist() == ["Good Track"]
 
 
+def test_derive_audio_free_style_tags_exponential_normalization_shift_invariance_and_separation() -> None:
+    """Exponential softmax normalization must be shift-invariant to difficulty and separate dominant styles."""
+    from liquid_mania.v4.dataset.build_sidecar import derive_audio_free_style_tags
+
+    # 1) High-SR pure Chordjack (Technical=24.0 >= old 18.0 cutoff!) must NOT get polluted with 'tech'
+    cj_high = {
+        "ok": True,
+        "core_6d": {"Jacks": 0.70, "Chordstream": 0.15, "Stream": 0.05},
+        "subtype_20d": {"Chordjacks": 0.65, "Minijacks": 0.08, "Jumpstream": 0.05},
+        "etterna_8d": {
+            "Overall": 30.2,
+            "Stream": 18.0,
+            "Jumpstream": 22.0,
+            "Handstream": 21.0,
+            "Stamina": 26.0,
+            "JackSpeed": 22.0,
+            "Chordjack": 30.2,
+            "Technical": 24.0,
+        },
+    }
+    tags_cj_high = derive_audio_free_style_tags(
+        source_tier="ranked",
+        duration_sec=110.0,
+        dominant_bpm=140.0,
+        non_duple_frac=0.01,
+        mma_rec=cj_high,
+    )
+    assert "chordjack" in tags_cj_high
+    assert "tech" not in tags_cj_high
+
+    # 2) Strict difficulty shift-invariance: -10 MSD across ALL Etterna skills yields IDENTICAL tags!
+    cj_low = {
+        "ok": True,
+        "core_6d": cj_high["core_6d"],
+        "subtype_20d": cj_high["subtype_20d"],
+        "etterna_8d": {k: v - 10.0 for k, v in cj_high["etterna_8d"].items()},
+    }
+    tags_cj_low = derive_audio_free_style_tags(
+        source_tier="ranked",
+        duration_sec=110.0,
+        dominant_bpm=140.0,
+        non_duple_frac=0.01,
+        mma_rec=cj_low,
+    )
+    assert tags_cj_low == tags_cj_high
+
+    # 3) Low-Dan pure Tech (Technical=16.5 < old 18.0 cutoff!) MUST still get 'tech'
+    tech_low = {
+        "ok": True,
+        "core_6d": {"Stream": 0.35, "Chordstream": 0.30, "Coordination": 0.20},
+        "subtype_20d": {"Jumpstream": 0.45, "Minitrills": 0.25, "Trills": 0.10},
+        "etterna_8d": {
+            "Overall": 16.5,
+            "Stream": 13.5,
+            "Jumpstream": 13.0,
+            "Handstream": 9.0,
+            "Stamina": 15.0,
+            "JackSpeed": 8.0,
+            "Chordjack": 10.0,
+            "Technical": 16.5,
+        },
+    }
+    tags_tech_low = derive_audio_free_style_tags(
+        source_tier="dan_single",
+        duration_sec=100.0,
+        dominant_bpm=145.0,
+        non_duple_frac=0.02,
+        mma_rec=tech_low,
+    )
+    assert "tech" in tags_tech_low
+    tech_high = {
+        "ok": True,
+        "core_6d": tech_low["core_6d"],
+        "subtype_20d": tech_low["subtype_20d"],
+        "etterna_8d": {k: v + 12.0 for k, v in tech_low["etterna_8d"].items()},
+    }
+    assert derive_audio_free_style_tags(
+        source_tier="dan_single",
+        duration_sec=100.0,
+        dominant_bpm=145.0,
+        non_duple_frac=0.02,
+        mma_rec=tech_high,
+    ) == tags_tech_low
+
+    # 4) Genuine broken coordination & 1/6-triplet polystream Fastest Crash-like tech/speed
+    broken_rec = {
+        "ok": True,
+        "core_6d": {"Coordination": 0.55, "Chordstream": 0.20, "Stream": 0.10},
+        "subtype_20d": {"Split Trill": 0.35, "Shield": 0.20, "Jumpstream": 0.15},
+        "etterna_8d": {
+            "Overall": 26.0, "Stream": 20.0, "Jumpstream": 22.0, "Handstream": 20.0,
+            "Stamina": 23.0, "JackSpeed": 15.0, "Chordjack": 18.0, "Technical": 26.0,
+        },
+    }
+    tags_broken = derive_audio_free_style_tags(
+        source_tier="ranked", duration_sec=110.0, dominant_bpm=165.0, non_duple_frac=0.03, mma_rec=broken_rec
+    )
+    assert "broken" in tags_broken and "tech" in tags_broken
+
+    fc_rec = {
+        "ok": True,
+        "core_6d": {"Stream": 0.45, "Chordstream": 0.18, "Jacks": 0.12},
+        "subtype_20d": {"Jumpstream": 0.53, "Minitrills": 0.22, "Chordjacks": 0.13},
+        "etterna_8d": {
+            "Overall": 31.07, "Stream": 30.90, "Jumpstream": 25.14, "Handstream": 20.98,
+            "Stamina": 28.98, "JackSpeed": 15.54, "Chordjack": 19.70, "Technical": 29.67,
+        },
+    }
+    tags_fc = derive_audio_free_style_tags(
+        source_tier="dan_single", duration_sec=104.0, dominant_bpm=210.0, non_duple_frac=0.32, mma_rec=fc_rec
+    )
+    assert set(tags_fc) >= {"tech", "stream", "speed", "polystream"}
+
+
+
 
 
 

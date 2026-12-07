@@ -183,7 +183,14 @@ class ModelEMA:
         self.num_updates += 1
         d = self.effective_decay(self.num_updates)
         src = _strip_orig_mod_prefix(model.state_dict())
+        frozen_names = {
+            k.removeprefix("_orig_mod.")
+            for k, p in getattr(model, "_orig_mod", model).named_parameters()
+            if not p.requires_grad
+        }
         for k, v in src.items():
+            if k in frozen_names and k in self.shadow:
+                continue
             if k not in self.shadow:
                 self.shadow[k] = (
                     v.detach().clone().to(dtype=torch.float32)
@@ -1257,10 +1264,26 @@ def run_sft_trainer(args: argparse.Namespace) -> dict[str, Any]:
     ema_decay = float(train_cfg.get("ema_decay", 0.999))
     ema_warmup_steps = int(train_cfg.get("ema_warmup_steps", 500))
     grad_ckpt_enc = bool(train_cfg.get("grad_checkpoint_encoder", True))
+    freeze_encoder = bool(getattr(args, "freeze_encoder", False) or train_cfg.get("freeze_encoder", False))
+    init_ckpt_arg = getattr(args, "init_ckpt", None) or train_cfg.get("init_ckpt", None)
+    if init_ckpt_arg and args.resume:
+        raise ValueError("--init-ckpt and --resume are mutually exclusive; pick one")
+    if freeze_encoder:
+        grad_ckpt_enc = False
     use_compile = bool(train_cfg.get("torch_compile", False)) and device.type == "cuda" and (not sys.platform.startswith("win"))
     val_max_charts = int(train_cfg.get("val_max_charts", 0))
 
     raw_model = LiquidManiaV4Net(model_cfg, grad_checkpoint_encoder=grad_ckpt_enc).to(device=device)
+    if init_ckpt_arg:
+        init_p = Path(str(init_ckpt_arg))
+        if not init_p.is_file():
+            raise FileNotFoundError(f"Missing --init-ckpt checkpoint: {init_p}")
+        init_src = LiquidManiaV4Net.from_checkpoint(init_p, device="cpu", use_ema=True)
+        raw_model.load_state_dict(_strip_orig_mod_prefix(init_src.state_dict()), strict=True)
+        del init_src
+    if freeze_encoder:
+        raw_model.encoder.requires_grad_(False)
+        raw_model.encoder.eval()
     ema = ModelEMA(raw_model, decay=ema_decay, warmup_steps=ema_warmup_steps)
     optimizer = make_fused_adamw(
         raw_model, lr=lr, weight_decay=weight_decay, betas=betas, device_type=device.type
@@ -1381,6 +1404,8 @@ def run_sft_trainer(args: argparse.Namespace) -> dict[str, Any]:
 
     log_path = out_dir / "train_log.jsonl"
     model.train()
+    if freeze_encoder:
+        raw_model.encoder.eval()
     optimizer.zero_grad(set_to_none=True)
     cur_lr = _set_lr(step)
 
@@ -1572,6 +1597,8 @@ def run_sft_trainer(args: argparse.Namespace) -> dict[str, Any]:
                             flush=True,
                         )
                         model.train()
+                        if freeze_encoder:
+                            raw_model.encoder.eval()
                     else:
                         print(
                             f"[train] step={step}/{total_steps} lr={step_lr:.2e} "
@@ -1725,6 +1752,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional YAML/JSON file listing explicit val chart_ids for rollout eval (overrides training.val_eval_ids)",
     )
+    parser.add_argument("--init-ckpt", type=str, default=None, help="Warm-start EMA weights into fresh schedule (mutually exclusive with --resume)")
+    parser.add_argument("--freeze-encoder", action="store_true", help="Freeze unconditional Stage-2 Encoder during SFT fine-tuning")
     parser.add_argument("--resume", type=str, default=None, help="Resume from atomic trainer_state.pt checkpoint")
     parser.add_argument("--eval-only", action="store_true", help="Skip training and run bridged val rollout eval on --ckpt")
     parser.add_argument("--ckpt", type=str, default=None, help="Checkpoint path for --eval-only")

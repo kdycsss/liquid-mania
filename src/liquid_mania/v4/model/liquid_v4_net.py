@@ -662,12 +662,22 @@ class LiquidManiaV4Net(nn.Module):
 
     def forward(self, batch: dict[str, Tensor]) -> dict[str, Tensor]:
         """Run Stage-2 Encoder + Stage-4 Two-Phase Causal Decoder in parallel SFT mode."""
-        enc_out = self.encode(
-            batch["acoustic_u"],
-            batch["times_ms"],
-            batch["beats"],
-            batch.get("enc_lengths"),
-        )
+        enc_frozen = not any(p.requires_grad for p in self.encoder.parameters())
+        if enc_frozen:
+            with torch.no_grad():
+                enc_out = self.encode(
+                    batch["acoustic_u"],
+                    batch["times_ms"],
+                    batch["beats"],
+                    batch.get("enc_lengths"),
+                )
+        else:
+            enc_out = self.encode(
+                batch["acoustic_u"],
+                batch["times_ms"],
+                batch["beats"],
+                batch.get("enc_lengths"),
+            )
         return self.decoder(enc_out, batch)
 
     def _validate_and_extract_mix(self, waveform: np.ndarray) -> np.ndarray:

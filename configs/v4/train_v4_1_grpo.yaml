@@ -1,0 +1,53 @@
+# Liquid-Mania v4.1 Phase-5 GRPO Refinement Config (Exponential-Normalized Style Tags + v4.1 Critic)
+# Starts from v4.1 SFT style-recalibrated champion; 100 steps = 2,400 full-song on-policy rollouts (~115m on G4).
+
+grpo:
+  seed: 1042
+  total_steps: 100
+  warmup_steps: 12
+  prompts_per_step: 4
+  group_size: 6
+  ppo_epochs: 2
+  micro_batch_rollouts: 3
+  temperature: 0.80
+  clip_eps: 0.2
+  beta_kl: 0.08
+  lr: 8.0e-6
+  min_lr: 2.0e-6
+  weight_decay: 0.01
+  grad_clip: 1.0
+  amp_dtype: "bf16"
+  max_steps: 6000
+  max_prompt_duration_sec: 240.0
+  log_every: 5
+  eval_every: 25
+  val_eval_ids: "configs/v4/val_eval_48.yaml"
+  eval_val_limit: 48
+  eval_temperature: 0.85
+  eval_top_p: 0.92
+  kill_switch_window: 96
+  kill_switch_patience: 3
+  max_kl_abort: 0.45
+
+data:
+  min_sunny_sr: 3.0
+  max_sunny_sr: 9.5
+  min_note_count: 100
+  max_grouped_rows: 8000
+  core_multiplier: 2.0
+  max_cluster_mult: 2.5
+  max_oversample_cap: 3.5
+  target_zero_lag_ms: 3.0
+  min_coverage: 0.50
+  max_offgrid_ratio: 0.50
+  min_sync_contrast: 3.0
+  cache_max_gb: 165
+  cache_storage_mode: "u8z"
+  drop_packs_all:
+    - "million master 2024 jack entrance test"
+    - "anto's neutral pack - dense chordjack edition"
+  drop_packs_lt_epsilon:
+    - "wds0 dan"
+    - "epsilon fragmented nexus"
+    - "epsilon eternal sonic eclipse"
+    - "beajek's epsilon speed practice pack"

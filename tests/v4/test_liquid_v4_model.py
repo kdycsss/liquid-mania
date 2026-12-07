@@ -5517,6 +5517,131 @@ class TestGroup9Wave3HardeningAndTritonScan:
         with pytest.raises(ValueError, match="storage_mode"):
             Stage1FeatureCache(tmp_path / "bad", max_gb=1.0, storage_mode="invalid")  # type: ignore[arg-type]
 
+    def test_sft_init_ckpt_and_freeze_encoder_keeps_encoder_exact_and_updates_decoder(self, tmp_path: Path) -> None:
+        """--init-ckpt warm-starts EMA weights into a fresh schedule and --freeze-encoder keeps Encoder bit-exact."""
+        import yaml
+
+        import liquid_mania.v4.training.trainer_sft as trainer_mod
+        from liquid_mania.v4.model.liquid_v4_net import LiquidManiaV4Net, V4ModelConfig
+
+        fix = _build_synthetic_canonical_corpus(tmp_path / "warm", n_train=4, n_val=2, duration_sec=4.0)
+        cfg_dict = {
+            "model": {
+                "sample_rate": 48000,
+                "trigger_variant": "A2",
+                "demucs_variant": "D0",
+                "d_model": 32,
+                "enc_layers": 1,
+                "dec_layers": 2,
+                "d_ff": 64,
+                "n_heads": 4,
+                "d_ptr": 16,
+                "q_chunk_size": 16,
+                "w_look_sec": 3.0,
+                "w_stride_sec": 2.5,
+                "m_max": 24000,
+                "m_max_a3": 42000,
+                "theta_trig": 0.25,
+                "theta_pitch": 0.35,
+                "d_z": 8,
+                "sustain_pos_weight": 4.0,
+                "residual_dropout": 0.1,
+            },
+            "training": {
+                "seed": 77,
+                "total_steps": 2,
+                "warmup_steps": 1,
+                "log_every": 1,
+                "val_every": 2,
+                "early_stopping_patience": 0,
+                "lr": 1.0e-3,
+                "min_lr": 1.0e-4,
+                "weight_decay": 0.01,
+                "betas": [0.9, 0.95],
+                "grad_clip": 1.0,
+                "eff_batch_size": 2,
+                "bucket_batch_size": 2,
+                "bucket_window_size": 4,
+                "max_n_budget": 18000,
+                "max_l_budget": 96000,
+                "w_time": 1.0,
+                "w_note": 1.0,
+                "w_hs": 0.3,
+                "ema_decay": 0.9,
+                "ema_warmup_steps": 1,
+                "amp_dtype": "fp32",
+                "grad_checkpoint_encoder": True,
+                "torch_compile": False,
+                "num_workers": 0,
+                "val_max_charts": 2,
+            },
+            "data": {"p_varispeed": 0.0, "p_mirror": 0.0, "p_grid_jitter": 0.0, "p_octave_relabel": 0.0},
+        }
+        cfg_path = tmp_path / "warm_cfg.yaml"
+        cfg_path.write_text(yaml.safe_dump(cfg_dict), encoding="utf-8")
+
+        # Save an initial checkpoint with distinct EMA weights
+        torch.manual_seed(999)
+        init_net = LiquidManiaV4Net(V4ModelConfig(**cfg_dict["model"]))
+        ema_sd = {k: (v.detach().clone() * 0.97) for k, v in init_net.state_dict().items()}
+        init_ckpt = tmp_path / "init_sft.pt"
+        init_net.save_checkpoint(
+            init_ckpt,
+            ema_state={"decay": 0.99, "warmup_steps": 1, "num_updates": 100, "shadow": ema_sd},
+            ablation_meta={"step": 14000},
+        )
+
+        # Mutually exclusive with --resume
+        with pytest.raises(ValueError, match="mutually exclusive"):
+            trainer_mod.run_sft_trainer(
+                trainer_mod.build_arg_parser().parse_args(
+                    [
+                        "--config", str(cfg_path),
+                        "--audio-mode", "local_ref",
+                        "--canonical-dir", str(fix["canonical_dir"]),
+                        "--salience-cache-dir", str(fix["salience_cache_dir"]),
+                        "--cache-dir", str(tmp_path / "c0"),
+                        "--init-ckpt", str(init_ckpt),
+                        "--resume", str(init_ckpt),
+                        "--out-dir", str(tmp_path / "o0"),
+                        "--device", "cpu",
+                    ]
+                )
+            )
+
+        out_dir = tmp_path / "warm_out"
+        res = trainer_mod.run_sft_trainer(
+            trainer_mod.build_arg_parser().parse_args(
+                [
+                    "--config", str(cfg_path),
+                    "--audio-mode", "local_ref",
+                    "--canonical-dir", str(fix["canonical_dir"]),
+                    "--salience-cache-dir", str(fix["salience_cache_dir"]),
+                    "--cache-dir", str(tmp_path / "warm_cache"),
+                    "--init-ckpt", str(init_ckpt),
+                    "--freeze-encoder",
+                    "--out-dir", str(out_dir),
+                    "--device", "cpu",
+                ]
+            )
+        )
+        assert res["step"] == 2
+        fin_model = LiquidManiaV4Net.from_checkpoint(out_dir / "final.pt", device="cpu", use_ema=False)
+        fin_ema = LiquidManiaV4Net.from_checkpoint(out_dir / "final.pt", device="cpu", use_ema=True)
+        for name, p in fin_model.named_parameters():
+            if name.startswith("encoder."):
+                assert torch.equal(p.detach(), ema_sd[name]), f"Frozen encoder param {name} drifted!"
+        for name, p in fin_ema.named_parameters():
+            if name.startswith("encoder."):
+                assert torch.equal(p.detach(), ema_sd[name]), f"Frozen encoder EMA param {name} drifted!"
+        dec_delta = sum(
+            float((p.detach() - ema_sd[name]).abs().sum().item())
+            for name, p in fin_model.named_parameters()
+            if name.startswith("decoder.")
+        )
+        assert dec_delta > 1e-4, "Expected decoder weights to update during warm-start fine-tune!"
+
+
 
 
 
