@@ -5755,6 +5755,112 @@ def test_phase8_v42_perceptual_frontend_and_warm_start() -> None:
     assert torch.allclose(e40, e42, atol=1e-5)
 
 
+def test_phase8_v42_high_bpm_sampling_and_sft_warm_start(tmp_path: Path) -> None:
+    """TDD Task 4 (SPEC-v4_2 §2.1 & §3.2): high_bpm_chordjack_mult sampling + v4.0->v4.2 SFT warm-start diff-LR."""
+    import yaml
+    from liquid_mania.v4.model.liquid_v4_net import LiquidManiaV4Net, V4ModelConfig
+    from liquid_mania.v4.training import trainer_sft as trainer_mod
+    from liquid_mania.v4.training.dataset import V4ChartMeta, compute_v4_sampling_weights
+
+    # 1. high_bpm_chordjack_mult=1.0 is bit-identical; 1.5 boosts >=195 BPM chordjack cleanly within cap
+    rows = [
+        V4ChartMeta(
+            chart_id=f"c{i}",
+            audio_sha256=f"{i:064x}",
+            cluster_id=f"cl{i}",
+            split="train",
+            source_tier="dan_single",
+            note_count=500,
+            grouped_rows_1ms=300,
+            duration_sec=120.0,
+            audio_filename="a.wav",
+            has_nontrivial_hitsounds=False,
+            chart_mode_v4="PURE_RC",
+            is_vibro_spam=False,
+            sunny_sr=8.8,
+            sunny_sr_rates=(8.8,) * 6,
+            dan_tier="zeta",
+            tags=("chordjack",) if i < 2 else ("stream",),
+            dominant_bpm=210.0 if i == 0 else 170.0,
+        )
+        for i in range(6)
+    ]
+    w_base = compute_v4_sampling_weights(rows, high_bpm_chordjack_mult=1.0)
+    w_boost = compute_v4_sampling_weights(rows, high_bpm_chordjack_mult=1.5)
+    assert np.allclose(w_base, np.full(6, 1.0 / 6.0), atol=1e-9)
+    assert w_boost[0] > w_boost[1] * 1.45  # >=195 BPM chordjack boosted by ~1.5x vs 170 BPM chordjack
+    assert w_boost[1] == pytest.approx(w_boost[2], rel=1e-6)  # non-high-BPM unchanged
+    assert float(w_boost.max()) <= 3.5 / len(rows) + 1e-9
+
+    # 2. Differential LR param groups in make_fused_adamw (encoder.in_proj at full lr, encoder.layers at encoder_lr)
+    mcfg_42 = V4ModelConfig(
+        sample_rate=48000, trigger_variant="A2", demucs_variant="D0", frontend_version="v4.2",
+        d_model=32, enc_layers=1, dec_layers=2, d_ff=64, n_heads=4, d_ptr=16, q_chunk_size=16,
+        w_look_sec=3.0, w_stride_sec=2.5, m_max=24000, m_max_a3=42000,
+        theta_trig=0.25, theta_pitch=0.35, d_z=8, sustain_pos_weight=4.0, residual_dropout=0.1,
+    )
+    net_diff = LiquidManiaV4Net(mcfg_42)
+    opt_diff = trainer_mod.make_fused_adamw(net_diff, lr=1.0e-4, encoder_lr=3.0e-5, weight_decay=0.05, device_type="cpu")
+    in_proj_id = id(net_diff.encoder.in_proj.weight)
+    enc_layer_id = id(next(net_diff.encoder.layers.parameters()))
+    in_proj_lr = next(pg["lr"] for pg in opt_diff.param_groups if any(id(p) == in_proj_id for p in pg["params"]))
+    enc_layer_lr = next(pg["lr"] for pg in opt_diff.param_groups if any(id(p) == enc_layer_id for p in pg["params"]))
+    assert in_proj_lr == pytest.approx(1.0e-4)
+    assert enc_layer_lr == pytest.approx(3.0e-5)
+
+    # 3. End-to-end 2-step SFT warm-start from v4.0 ckpt into v4.2 model with differential LR
+    fix = _build_synthetic_canonical_corpus(tmp_path / "sft_v42", n_train=4, n_val=2, duration_sec=4.0)
+    mcfg_40_dict = {
+        "sample_rate": 48000, "trigger_variant": "A2", "demucs_variant": "D0", "frontend_version": "v4.0",
+        "d_model": 32, "enc_layers": 1, "dec_layers": 2, "d_ff": 64, "n_heads": 4, "d_ptr": 16,
+        "q_chunk_size": 16, "w_look_sec": 3.0, "w_stride_sec": 2.5, "m_max": 24000, "m_max_a3": 42000,
+        "theta_trig": 0.25, "theta_pitch": 0.35, "d_z": 8, "sustain_pos_weight": 4.0, "residual_dropout": 0.1,
+    }
+    torch.manual_seed(123)
+    init_40 = LiquidManiaV4Net(V4ModelConfig(**mcfg_40_dict))
+    init_ckpt = tmp_path / "v40_init.pt"
+    init_40.save_checkpoint(init_ckpt, ema_state={"decay": 0.99, "warmup_steps": 1, "num_updates": 10, "shadow": init_40.state_dict()})
+
+    cfg_v42_dict = {
+        "model": {**mcfg_40_dict, "frontend_version": "v4.2"},
+        "training": {
+            "seed": 88, "freeze_encoder": False, "total_steps": 2, "warmup_steps": 1,
+            "log_every": 1, "val_every": 2, "early_stopping_patience": 0,
+            "lr": 1.0e-3, "encoder_lr": 3.0e-4, "min_lr": 1.0e-4, "weight_decay": 0.01,
+            "betas": [0.9, 0.95], "grad_clip": 1.0, "eff_batch_size": 2, "bucket_batch_size": 2,
+            "bucket_window_size": 4, "max_n_budget": 18000, "max_l_budget": 96000,
+            "w_time": 1.0, "w_note": 1.0, "w_hs": 0.3, "ema_decay": 0.9, "ema_warmup_steps": 1,
+            "amp_dtype": "fp32", "grad_checkpoint_encoder": False, "torch_compile": False,
+            "num_workers": 0, "val_max_charts": 2,
+        },
+        "data": {
+            "max_sunny_sr": 10.5, "high_bpm_chordjack_mult": 1.5,
+            "p_varispeed": 0.0, "p_mirror": 0.0, "p_grid_jitter": 0.0, "p_octave_relabel": 0.0,
+        },
+    }
+    cfg_p = tmp_path / "v42_sft.yaml"
+    cfg_p.write_text(yaml.safe_dump(cfg_v42_dict), encoding="utf-8")
+    out_dir = tmp_path / "v42_sft_out"
+    res = trainer_mod.run_sft_trainer(
+        trainer_mod.build_arg_parser().parse_args(
+            [
+                "--config", str(cfg_p),
+                "--audio-mode", "local_ref",
+                "--canonical-dir", str(fix["canonical_dir"]),
+                "--salience-cache-dir", str(fix["salience_cache_dir"]),
+                "--cache-dir", str(tmp_path / "v42_sft_cache"),
+                "--init-ckpt", str(init_ckpt),
+                "--out-dir", str(out_dir),
+                "--device", "cpu",
+            ]
+        )
+    )
+    assert res["step"] == 2
+    fin_42 = LiquidManiaV4Net.from_checkpoint(out_dir / "final.pt", device="cpu", use_ema=True)
+    assert fin_42.config.frontend_version == "v4.2"
+    assert fin_42.config.acoustic_dim == 220
+
+
 
 
 

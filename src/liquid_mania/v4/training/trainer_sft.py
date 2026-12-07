@@ -53,7 +53,7 @@ from liquid_mania.v4.eval._corpus_io import (
     atomic_write_text,
     configure_off_c_temp,
 )
-from liquid_mania.v4.eval.audio_salience import compute_audio_salience
+from liquid_mania.v4.eval.audio_salience import attach_stem_envelopes_to_salience, compute_audio_salience
 from liquid_mania.v4.eval.critic import CraftCriticV4
 from liquid_mania.v4.eval.diagnostics import compute_offline_diagnostics
 from liquid_mania.v4.eval.grpo_reward import compute_grpo_reward, resolve_target_sunny_sr
@@ -63,6 +63,7 @@ from liquid_mania.v4.model.liquid_v4_net import (
     V4GeneratedChart,
     V4GenerationRequest,
     V4ModelConfig,
+    expand_v40_state_dict_to_v42,
 )
 from liquid_mania.v4.timing.interface import BeatGrid
 from liquid_mania.v4.training.dataset import (
@@ -270,25 +271,58 @@ def make_fused_adamw(
     model: nn.Module,
     *,
     lr: float = 3e-4,
+    encoder_lr: float | None = None,
     weight_decay: float = 0.02,
     betas: tuple[float, float] = (0.9, 0.95),
     device_type: str = "cuda",
 ) -> torch.optim.AdamW:
-    """Create Fused AdamW on CUDA (standard fallback on CPU), excluding 1D/bias/tau params from decay."""
-    decay_params: list[nn.Parameter] = []
-    no_decay_params: list[nn.Parameter] = []
-    for name, p in model.named_parameters():
-        if not p.requires_grad:
-            continue
-        if p.ndim < 2 or name.endswith(".bias") or "norm" in name or "log_tau0" in name or "table" in name:
-            no_decay_params.append(p)
-        else:
-            decay_params.append(p)
+    """Create Fused AdamW on CUDA (standard fallback on CPU), excluding 1D/bias/tau params from decay.
 
-    groups = [
-        {"params": decay_params, "weight_decay": float(weight_decay)},
-        {"params": no_decay_params, "weight_decay": 0.0},
-    ]
+    When ``encoder_lr`` is set (v4.2 warm-start), ``encoder.*`` backbone layers (excluding
+    ``encoder.in_proj.*`` which adapts the new macro/stem channels at full ``lr``) receive a
+    separate differential LR group scaled by ``encoder_lr / lr``.
+    """
+    if encoder_lr is None:
+        decay_params: list[nn.Parameter] = []
+        no_decay_params: list[nn.Parameter] = []
+        for name, p in model.named_parameters():
+            if not p.requires_grad:
+                continue
+            if p.ndim < 2 or name.endswith(".bias") or "norm" in name or "log_tau0" in name or "table" in name:
+                no_decay_params.append(p)
+            else:
+                decay_params.append(p)
+        groups: list[dict[str, Any]] = [
+            {"params": decay_params, "weight_decay": float(weight_decay), "lr_scale": 1.0},
+            {"params": no_decay_params, "weight_decay": 0.0, "lr_scale": 1.0},
+        ]
+    else:
+        enc_scale = float(encoder_lr) / max(float(lr), 1e-12)
+        main_decay: list[nn.Parameter] = []
+        main_no_decay: list[nn.Parameter] = []
+        enc_decay: list[nn.Parameter] = []
+        enc_no_decay: list[nn.Parameter] = []
+        for name, p in model.named_parameters():
+            if not p.requires_grad:
+                continue
+            is_no_decay = (
+                p.ndim < 2 or name.endswith(".bias") or "norm" in name or "log_tau0" in name or "table" in name
+            )
+            is_enc_backbone = name.startswith("encoder.") and not name.startswith("encoder.in_proj.")
+            if is_enc_backbone:
+                (enc_no_decay if is_no_decay else enc_decay).append(p)
+            else:
+                (main_no_decay if is_no_decay else main_decay).append(p)
+        groups = []
+        for params, wd, lrs, g_lr in (
+            (main_decay, float(weight_decay), 1.0, float(lr)),
+            (main_no_decay, 0.0, 1.0, float(lr)),
+            (enc_decay, float(weight_decay), enc_scale, float(encoder_lr)),
+            (enc_no_decay, 0.0, enc_scale, float(encoder_lr)),
+        ):
+            if params:
+                groups.append({"params": params, "weight_decay": wd, "lr": g_lr, "lr_scale": lrs})
+
     if device_type == "cuda":
         try:
             return torch.optim.AdamW(groups, lr=float(lr), betas=betas, fused=True)
@@ -876,6 +910,8 @@ def evaluate_val_rollouts(
                     )
                     if aligned_ssm_cache is not None:
                         aligned_ssm_cache.save_ssm(sha, aligned_hash, eval_ssm)
+            if wav.ndim == 2 and wav.shape[0] >= 5 and sal.drums_rms_db_10hz is None:
+                sal = attach_stem_envelopes_to_salience(sal, wav, sample_rate=model.config.sample_rate)
 
             diff_tok = (
                 model.prefix_vocab.format_dan_token(meta.dan_tier)
@@ -1237,6 +1273,7 @@ def run_sft_trainer(args: argparse.Namespace) -> dict[str, Any]:
         core_multiplier=float(data_cfg.get("core_multiplier", 2.0)),
         max_cluster_mult=float(data_cfg.get("max_cluster_mult", 2.5)),
         max_oversample_cap=float(data_cfg.get("max_oversample_cap", 3.5)),
+        high_bpm_chordjack_mult=float(data_cfg.get("high_bpm_chordjack_mult", 1.0)),
     )
     length_costs = train_ds.estimate_length_costs()
 
@@ -1246,6 +1283,8 @@ def run_sft_trainer(args: argparse.Namespace) -> dict[str, Any]:
     val_every = max(1, int(train_cfg.get("val_every", 500)))
     early_stopping_patience = int(train_cfg.get("early_stopping_patience", 0))
     lr = float(train_cfg.get("lr", 3.0e-4))
+    encoder_lr_raw = train_cfg.get("encoder_lr", None)
+    encoder_lr: float | None = float(encoder_lr_raw) if encoder_lr_raw is not None else None
     min_lr = float(train_cfg.get("min_lr", 1.0e-5))
     weight_decay = float(train_cfg.get("weight_decay", 0.02))
     betas_raw = train_cfg.get("betas", [0.9, 0.95])
@@ -1279,14 +1318,26 @@ def run_sft_trainer(args: argparse.Namespace) -> dict[str, Any]:
         if not init_p.is_file():
             raise FileNotFoundError(f"Missing --init-ckpt checkpoint: {init_p}")
         init_src = LiquidManiaV4Net.from_checkpoint(init_p, device="cpu", use_ema=True)
-        raw_model.load_state_dict(_strip_orig_mod_prefix(init_src.state_dict()), strict=True)
+        init_sd = _strip_orig_mod_prefix(init_src.state_dict())
+        if (
+            init_src.config.frontend_version == "v4.0"
+            and model_cfg.frontend_version == "v4.2"
+            and init_src.config.demucs_variant == model_cfg.demucs_variant
+        ):
+            init_sd = expand_v40_state_dict_to_v42(init_sd, model_cfg)
+        raw_model.load_state_dict(init_sd, strict=True)
         del init_src
     if freeze_encoder:
         raw_model.encoder.requires_grad_(False)
         raw_model.encoder.eval()
     ema = ModelEMA(raw_model, decay=ema_decay, warmup_steps=ema_warmup_steps)
     optimizer = make_fused_adamw(
-        raw_model, lr=lr, weight_decay=weight_decay, betas=betas, device_type=device.type
+        raw_model,
+        lr=lr,
+        encoder_lr=encoder_lr,
+        weight_decay=weight_decay,
+        betas=betas,
+        device_type=device.type,
     )
     scaler = make_grad_scaler(enabled=use_scaler, device_type=device.type)
 
@@ -1338,7 +1389,7 @@ def run_sft_trainer(args: argparse.Namespace) -> dict[str, Any]:
             cur_step, total_steps=total_steps, warmup_steps=warmup_steps, lr=lr, min_lr=min_lr
         )
         for pg in optimizer.param_groups:
-            pg["lr"] = cur_lr
+            pg["lr"] = cur_lr * float(pg.get("lr_scale", 1.0))
         return cur_lr
 
     def _save_state_and_ckpt(cur_step: int, val_metrics: Mapping[str, float]) -> None:

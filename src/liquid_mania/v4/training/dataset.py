@@ -158,6 +158,7 @@ class V4ChartMeta:
     tags: tuple[str, ...]
     pr_corr: float | None = None
     is_pitch_relevant: bool = False
+    dominant_bpm: float | None = None
 
     @property
     def rc_ln_mode(self) -> Literal["deco_ln_only", "pure_rice"]:
@@ -291,6 +292,23 @@ def load_v4_rc_corpus_metadata(
         if rates is not None and len(rates) == len(SUNNY_RATE_ANCHORS):
             rates_map[str(cid)] = tuple(float(v) for v in rates)
 
+    bpm_map: dict[str, float] = {}
+    tp_path = cdir / "timing_points.parquet"
+    if tp_path.is_file():
+        tp_tbl = pq.read_table(tp_path, columns=["chart_id", "uninherited", "beat_length_ms"])
+        bpm_lists: dict[str, list[float]] = defaultdict(list)
+        for cid, uninh, bl_ms in zip(
+            tp_tbl["chart_id"].to_pylist(),
+            tp_tbl["uninherited"].to_pylist(),
+            tp_tbl["beat_length_ms"].to_pylist(),
+        ):
+            if uninh and bl_ms is not None and float(bl_ms) > 0.0:
+                bpm_val = 60000.0 / float(bl_ms)
+                if 20.0 <= bpm_val <= 1000.0:
+                    bpm_lists[str(cid)].append(bpm_val)
+        for cid, vals in bpm_lists.items():
+            bpm_map[cid] = float(np.median(vals))
+
     subset_ids: set[str] | None = None
     if subset_path is not None:
         sp = Path(subset_path)
@@ -348,6 +366,7 @@ def load_v4_rc_corpus_metadata(
                 tags=r.tags,
                 pr_corr=r.pr_corr,
                 is_pitch_relevant=r.is_pitch_relevant,
+                dominant_bpm=bpm_map.get(r.chart_id),
             )
         )
     return out
@@ -359,6 +378,8 @@ def compute_v4_sampling_weights(
     core_multiplier: float = 2.0,
     max_cluster_mult: float = 2.5,
     max_oversample_cap: float = 3.5,
+    high_bpm_chordjack_mult: float = 1.0,
+    high_bpm_threshold: float = 195.0,
 ) -> np.ndarray:
     """Compute non-contradictory dual-capped sampling probabilities summing to 1.0.
 
@@ -386,7 +407,16 @@ def compute_v4_sampling_weights(
         if sr < RC_INVERTED_U_SR_BINS[0][1]:
             b_idx = 0
         bin_members.setdefault(b_idx, []).append(i)
-        qual_w[i] = float(core_multiplier) if str(r.source_tier) in CORE_RC_TIERS else 1.0
+        w_i = float(core_multiplier) if str(r.source_tier) in CORE_RC_TIERS else 1.0
+        if (
+            float(high_bpm_chordjack_mult) != 1.0
+            and r.dominant_bpm is not None
+            and math.isfinite(float(r.dominant_bpm))
+            and float(r.dominant_bpm) >= float(high_bpm_threshold)
+            and ("chordjack" in r.tags)
+        ):
+            w_i *= float(high_bpm_chordjack_mult)
+        qual_w[i] = w_i
 
     present = [(k, RC_INVERTED_U_SR_BINS[k][3]) for k in sorted(bin_members)]
     w_sum = sum(w for _, w in present)
