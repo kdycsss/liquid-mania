@@ -1,0 +1,39 @@
+# CraftCriticV4 v4.2 training & architecture configuration (SPEC-v4_2 §2.2.5)
+# Warm-started from craft_critic_v4_1.pt via expand_critic_v40_to_v42() -> 25-ch + 32-align, 11 corruption families.
+critic_version: "v4.2"
+in_channels: 25
+global_align_dim: 32
+
+seed: 1042
+internal_val_frac: 0.05
+val_every: 500
+val_max_charts: 200
+eval_seed: 42
+
+# Architecture (25-ch with D1 drums_rms_rel & percussive_gate + 32 global align with fast_vibro & drumless_4k)
+d_model: 256
+d_ff: 768
+cond_dim: 128
+dilations: [1, 2, 4, 8, 16, 32]
+dropout: 0.08
+grad_checkpoint: true
+
+# Optimization (11 matched pos/neg pairs per step = 22 sequences = 1 pair per corruption family!)
+batch_size: 22
+amp_dtype: "bf16"
+length_bucket: true
+lr: 1.5e-4
+min_lr: 1.0e-5
+weight_decay: 0.025
+warmup_steps: 300
+total_steps: 6000
+grad_clip: 1.0
+
+# Label-smoothed BCE + pairwise probability margin loss
+label_smoothing: 0.05
+bce_weight: 0.7
+margin_weight: 0.3
+prob_margin: 0.35
+
+# Cross-OS portable cache path (pass --salience-cache-dir on CLI)
+salience_cache_dir: null

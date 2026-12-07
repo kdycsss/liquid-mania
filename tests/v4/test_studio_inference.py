@@ -3040,6 +3040,88 @@ def test_phase7_tempo_and_phase_drift_segment_splitting(tmp_path: Path) -> None:
     assert summary["global_chart_metrics"]["redline_count"] == 2
 
 
+def test_phase8_v42_studio_hot_switch_and_yaml_configs(tmp_path: Path) -> None:
+    """TDD Task 6 (SPEC-v4_2 §4 & §6): v4.2 YAML configs parse cleanly and Studio hot-switches v4.0 <-> v4.2."""
+    import torch
+    import yaml
+
+    from liquid_mania.v4.eval.schema import LAYER_A_QUANTILE_KEYS_V42, CalibrationConfig
+    from liquid_mania.v4.inference import V4InferenceEngine
+    from liquid_mania.v4.model.liquid_v4_net import LiquidManiaV4Net, V4ModelConfig
+
+    repo_root = Path(__file__).resolve().parents[2]
+    c_cfg = yaml.safe_load((repo_root / "configs" / "v4" / "critic_v4_2.yaml").read_text(encoding="utf-8"))
+    s_cfg = yaml.safe_load((repo_root / "configs" / "v4" / "train_v4_2_sft.yaml").read_text(encoding="utf-8"))
+    g_cfg = yaml.safe_load((repo_root / "configs" / "v4" / "train_v4_2_grpo.yaml").read_text(encoding="utf-8"))
+
+    assert c_cfg["critic_version"] == "v4.2" and c_cfg["in_channels"] == 25 and c_cfg["global_align_dim"] == 32
+    assert s_cfg["model"]["frontend_version"] == "v4.2"
+    assert s_cfg["training"]["freeze_encoder"] is False and s_cfg["training"]["encoder_lr"] == pytest.approx(3.0e-5)
+    assert s_cfg["data"]["max_sunny_sr"] == pytest.approx(10.5)
+    assert s_cfg["data"]["high_bpm_chordjack_mult"] == pytest.approx(1.5)
+    assert g_cfg["grpo"]["total_steps"] == 60
+    assert g_cfg["data"]["max_sunny_sr"] == pytest.approx(10.5)
+    assert g_cfg["data"]["high_bpm_chordjack_mult"] == pytest.approx(1.5)
+    assert V4ModelConfig(**s_cfg["model"]).acoustic_dim == 354
+
+    # Save tiny real v4.0 (216-dim D0) and v4.2 (220-dim D0) checkpoints + calibration_v4_2.json
+    ckpt_dir = tmp_path / "ckpts"
+    ckpt_dir.mkdir(parents=True)
+    torch.manual_seed(42)
+    m40 = LiquidManiaV4Net(
+        V4ModelConfig(
+            d_model=32, enc_layers=1, dec_layers=1, d_ff=64, n_heads=2, d_ptr=16, d_z=8,
+            trigger_variant="A2", demucs_variant="D0", frontend_version="v4.0",
+        )
+    )
+    m42 = LiquidManiaV4Net(
+        V4ModelConfig(
+            d_model=32, enc_layers=1, dec_layers=1, d_ff=64, n_heads=2, d_ptr=16, d_z=8,
+            trigger_variant="A2", demucs_variant="D0", frontend_version="v4.2",
+        )
+    )
+    p40 = ckpt_dir / "v4_1_grpo_best.pt"
+    p42 = ckpt_dir / "v4_2_grpo_best.pt"
+    m40.save_checkpoint(p40)
+    m42.save_checkpoint(p42)
+
+    cal_p = tmp_path / "calibration_v4_2.json"
+    CalibrationConfig(
+        calibration_split="train",
+        active_hole_p99_beats=12.0,
+        boundary_uncovered_p99_beats=24.0,
+        mechanical_loop_p99_bars=4,
+        dan_median_sunny_sr={"zeta": 9.0},
+        layer_a_quantiles={k: {"p10": 0.1, "p50": 0.5, "p90": 0.9, "p99": 0.99} for k in LAYER_A_QUANTILE_KEYS_V42},
+        reward_version="v4.2",
+        fast_vibro_p99_streak_75=3,
+        fast_vibro_p99_streak_95=5,
+        drumless_4k_p99=0.22,
+    ).to_json(cal_p)
+
+    engine = V4InferenceEngine(
+        checkpoint_path=p40,
+        checkpoint_dir=ckpt_dir,
+        calibration_path=cal_p,
+        work_dir=tmp_path / "work",
+        torch_home=tmp_path / "torch_home",
+        device="cpu",
+    )
+    try:
+        assert engine.model.config.frontend_version == "v4.0"
+        assert engine.calibration is not None and engine.calibration.reward_version == "v4.2"
+        info_42 = engine.switch_checkpoint("v4_2_grpo_best.pt")
+        assert info_42.checkpoint_name == "v4_2_grpo_best.pt"
+        assert engine.model.config.frontend_version == "v4.2"
+        assert engine.model.config.acoustic_dim == 220
+        info_40 = engine.switch_checkpoint("v4_1_grpo_best.pt")
+        assert info_40.checkpoint_name == "v4_1_grpo_best.pt"
+        assert engine.model.config.frontend_version == "v4.0"
+        assert engine.model.config.acoustic_dim == 216
+    finally:
+        engine.shutdown()
+
+
 
 
 

@@ -397,15 +397,20 @@ def _extract_v42_macro_features_100hz(
         vo_s = stems[2] * g
         ot_s = stems[3] * g
 
-        dr_a_db, _ = _local_energy_100hz(apply_a_weighting_48k(dr_s, sample_rate=sample_rate), n_frames_100, win_frames=10)
-        _, e_dr_a_500 = _local_energy_100hz(apply_a_weighting_48k(dr_s, sample_rate=sample_rate), n_frames_100, win_frames=50)
+        dr_a = apply_a_weighting_48k(dr_s, sample_rate=sample_rate)
+        ba_a = apply_a_weighting_48k(ba_s, sample_rate=sample_rate)
+        vo_a = apply_a_weighting_48k(vo_s, sample_rate=sample_rate)
+        ot_a = apply_a_weighting_48k(ot_s, sample_rate=sample_rate)
+
+        dr_a_db, _ = _local_energy_100hz(dr_a, n_frames_100, win_frames=10)
+        _, e_dr_a_500 = _local_energy_100hz(dr_a, n_frames_100, win_frames=50)
         dr_1s_db, _ = _local_energy_100hz(dr_s, n_frames_100, win_frames=100)
         ba_raw_db, _ = _local_energy_100hz(ba_s, n_frames_100, win_frames=10)
-        _, e_ba_a_500 = _local_energy_100hz(apply_a_weighting_48k(ba_s, sample_rate=sample_rate), n_frames_100, win_frames=50)
-        vo_a_db, _ = _local_energy_100hz(apply_a_weighting_48k(vo_s, sample_rate=sample_rate), n_frames_100, win_frames=10)
-        _, e_vo_a_500 = _local_energy_100hz(apply_a_weighting_48k(vo_s, sample_rate=sample_rate), n_frames_100, win_frames=50)
-        ot_a_db, _ = _local_energy_100hz(apply_a_weighting_48k(ot_s, sample_rate=sample_rate), n_frames_100, win_frames=10)
-        _, e_ot_a_500 = _local_energy_100hz(apply_a_weighting_48k(ot_s, sample_rate=sample_rate), n_frames_100, win_frames=50)
+        _, e_ba_a_500 = _local_energy_100hz(ba_a, n_frames_100, win_frames=50)
+        vo_a_db, _ = _local_energy_100hz(vo_a, n_frames_100, win_frames=10)
+        _, e_vo_a_500 = _local_energy_100hz(vo_a, n_frames_100, win_frames=50)
+        ot_a_db, _ = _local_energy_100hz(ot_a, n_frames_100, win_frames=10)
+        _, e_ot_a_500 = _local_energy_100hz(ot_a, n_frames_100, win_frames=50)
 
         tot_stem_e_a = e_dr_a_500 + e_ba_a_500 + e_vo_a_500 + e_ot_a_500 + 1e-10
         out[:, 4] = np.clip((dr_a_db + 14.0) / 18.0, -2.5, 1.5)
