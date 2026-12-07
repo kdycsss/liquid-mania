@@ -770,6 +770,13 @@ def compute_offline_diagnostics(
     minijack_spacing_ok = _compute_minijack_spacing_ok(rows, beat_grid)
     wrist_degen_ratio = _compute_wrist_degen_ratio(rows)
 
+    # 10) v4.2 Anti-Collapse, Energy Alignment & Pattern Ratios
+    fast_vibro_75, fast_jack_95 = _compute_fast_single_lane_streaks(start_ms, lane)
+    consec_jack_ratio, chord_1k_ratio, chord_2k_ratio = _compute_chord_and_jack_ratios(rows)
+    windowed_sr_p10 = _compute_windowed_sr_p10(sunny_notes, sal, sunny_sr_fallback=sunny_sr)
+    drum_density_corr = _compute_drum_density_corr(rows, sal)
+    drumless_4k_ratio = _compute_drumless_4k_ratio(rows, sal)
+
     return OfflineDiagnostics(
         prec_no_air=float(prec_no_air),
         recall_skeleton=float(recall_skeleton),
@@ -790,4 +797,183 @@ def compute_offline_diagnostics(
         pr_corr=float(pr_corr),
         minijack_spacing_ok=float(minijack_spacing_ok),
         wrist_degen_ratio=float(wrist_degen_ratio),
+        fast_vibro_max_streak=int(fast_vibro_75),
+        fast_jack_95_max_streak=int(fast_jack_95),
+        windowed_sr_p10=float(windowed_sr_p10),
+        drum_density_corr=float(drum_density_corr),
+        drumless_4k_ratio=float(drumless_4k_ratio),
+        consec_jack_ratio=float(consec_jack_ratio),
+        chord_1k_ratio=float(chord_1k_ratio),
+        chord_2k_ratio=float(chord_2k_ratio),
     )
+
+
+def _compute_fast_single_lane_streaks(start_ms: np.ndarray, lane: np.ndarray) -> tuple[int, int]:
+    """Return ``(max_streak_le_75ms, max_streak_le_95ms)`` consecutive single-lane hits."""
+    if start_ms.size == 0:
+        return 0, 0
+    worst_75 = 0
+    worst_95 = 0
+    for ln in range(4):
+        ts = start_ms[lane == ln]
+        if ts.size == 0:
+            continue
+        cur_75 = 1
+        cur_95 = 1
+        worst_75 = max(worst_75, 1)
+        worst_95 = max(worst_95, 1)
+        prev = float(ts[0])
+        for i in range(1, int(ts.size)):
+            tv = float(ts[i])
+            dt = tv - prev
+            cur_75 = cur_75 + 1 if (0.0 < dt <= 75.0) else 1
+            cur_95 = cur_95 + 1 if (0.0 < dt <= 95.0) else 1
+            if cur_75 > worst_75:
+                worst_75 = cur_75
+            if cur_95 > worst_95:
+                worst_95 = cur_95
+            prev = tv
+    return int(worst_75), int(worst_95)
+
+
+def _compute_chord_and_jack_ratios(rows: _GroupedRows) -> tuple[float, float, float]:
+    """Return ``(consec_jack_ratio, chord_1k_ratio, chord_2k_ratio)`` in [0, 1]."""
+    n_r = int(rows.times_ms.size)
+    if n_r == 0:
+        return 0.0, 0.0, 0.0
+    c1 = float(np.mean(rows.chord_sizes == 1))
+    c2 = float(np.mean(rows.chord_sizes == 2))
+    if n_r < 2:
+        return 0.0, c1, c2
+    dt = np.diff(rows.times_ms)
+    overlap = (rows.lane_masks[:-1] & rows.lane_masks[1:]) != 0
+    jacks = float(np.mean(overlap & (dt <= 220.0)))
+    return jacks, c1, c2
+
+
+def _compute_windowed_sr_p10(
+    sunny_notes: list[Any],
+    sal: AudioSalience,
+    *,
+    sunny_sr_fallback: float,
+) -> float:
+    """10th-percentile Sunny SR over 20 s (15 s stride) drum-active loud windows (0 NPS inputs)."""
+    t_frames = sal.times_ms
+    if not sunny_notes or t_frames.size < 2000:
+        return float(sunny_sr_fallback)
+    dur_ms = float(t_frames[-1])
+    if dur_ms < 20000.0:
+        return float(sunny_sr_fallback)
+
+    note_starts = np.array([float(n.start_time_ms) for n in sunny_notes], dtype=np.float64)
+    drums_10 = sal.drums_rms_db_10hz
+    n_dr = int(drums_10.size) if drums_10 is not None else 0
+
+    win_srs: list[float] = []
+    w0 = 0.0
+    while w0 + 20000.0 <= dur_ms + 1.0:
+        w1 = w0 + 20000.0
+        f0 = int(np.searchsorted(t_frames, w0, side="left"))
+        f1 = int(np.searchsorted(t_frames, w1, side="left"))
+        if f1 - f0 >= 1000 and float(np.median(sal.frame_rms_db[f0:f1])) > -14.0:
+            has_drums = True
+            if drums_10 is not None and n_dr > 0:
+                d0 = max(0, int(math.floor(w0 / 100.0)))
+                d1 = min(n_dr, int(math.ceil(w1 / 100.0)))
+                if d1 - d0 >= 100 and float(np.median(drums_10[d0:d1])) <= -16.0:
+                    has_drums = False
+            if has_drums:
+                lo = int(np.searchsorted(note_starts, w0, side="left"))
+                hi = int(np.searchsorted(note_starts, w1, side="left"))
+                sub_notes = sunny_notes[lo:hi]
+                if len(sub_notes) < 20:
+                    win_srs.append(0.0)
+                else:
+                    sr_res = analyze_sunny_rebirth(
+                        sub_notes, keycount=4, od=8.0, speed_rate=1.0, with_interlude=False
+                    )
+                    win_srs.append(float(sr_res.star_rating) if math.isfinite(sr_res.star_rating) else 0.0)
+        w0 += 15000.0
+
+    if not win_srs:
+        return float(sunny_sr_fallback)
+    return float(np.percentile(win_srs, 10))
+
+
+def _compute_drum_density_corr(rows: _GroupedRows, sal: AudioSalience) -> float:
+    """Spearman correlation in [-1, 1] between 2 s drum energy (or low+mid flux) and chart chord activity."""
+    t_frames = sal.times_ms
+    if t_frames.size < 400 or rows.times_ms.size == 0:
+        return 0.0
+    dur_ms = float(t_frames[-1])
+    n_bins = int(dur_ms // 2000.0)
+    if n_bins < 4:
+        return 0.0
+
+    drums_10 = sal.drums_rms_db_10hz
+    audio_e = np.zeros(n_bins, dtype=np.float64)
+    chart_e = np.zeros(n_bins, dtype=np.float64)
+    active_bin = np.zeros(n_bins, dtype=bool)
+
+    for b in range(n_bins):
+        w0 = b * 2000.0
+        w1 = w0 + 2000.0
+        f0 = int(np.searchsorted(t_frames, w0, side="left"))
+        f1 = int(np.searchsorted(t_frames, w1, side="left"))
+        if f1 > f0:
+            active_bin[b] = float(np.mean(sal.active_mask[f0:f1])) >= 0.5
+            if drums_10 is not None and drums_10.size > 0:
+                d0 = max(0, int(b * 20))
+                d1 = min(int(drums_10.size), d0 + 20)
+                if d1 > d0:
+                    audio_e[b] = float(np.median(drums_10[d0:d1]))
+            else:
+                audio_e[b] = float(np.mean(sal.band_flux[f0:f1, :2]))
+        r0 = int(np.searchsorted(rows.times_ms, w0, side="left"))
+        r1 = int(np.searchsorted(rows.times_ms, w1, side="left"))
+        if r1 > r0:
+            chart_e[b] = float(np.sum(rows.chord_sizes[r0:r1]))
+
+    sel = active_bin
+    if int(np.sum(sel)) < 4:
+        sel = np.ones(n_bins, dtype=bool)
+    return float(_safe_spearman(audio_e[sel], chart_e[sel]))
+
+
+def _compute_drumless_4k_ratio(rows: _GroupedRows, sal: AudioSalience) -> float:
+    """Max 4K row ratio inside verified 10 s drumless/bassless active vocal/synth interludes."""
+    drums_10 = sal.drums_rms_db_10hz
+    bass_10 = sal.bass_rms_db_10hz
+    t_frames = sal.times_ms
+    if (
+        drums_10 is None
+        or bass_10 is None
+        or drums_10.size < 100
+        or bass_10.size < 100
+        or t_frames.size < 1000
+        or rows.times_ms.size == 0
+    ):
+        return 0.0
+    n_st = min(int(drums_10.size), int(bass_10.size))
+    dur_ms = min(float(t_frames[-1]), float(n_st * 100.0))
+    worst_4k = 0.0
+    w0 = 0.0
+    while w0 + 10000.0 <= dur_ms + 1.0:
+        w1 = w0 + 10000.0
+        f0 = int(np.searchsorted(t_frames, w0, side="left"))
+        f1 = int(np.searchsorted(t_frames, w1, side="left"))
+        d0 = max(0, int(math.floor(w0 / 100.0)))
+        d1 = min(n_st, int(math.ceil(w1 / 100.0)))
+        if f1 - f0 >= 500 and d1 - d0 >= 50:
+            mix_p50 = float(np.median(sal.frame_rms_db[f0:f1]))
+            dr_p50 = float(np.median(drums_10[d0:d1]))
+            ba_p50 = float(np.median(bass_10[d0:d1]))
+            if mix_p50 > -16.0 and dr_p50 < -18.0 and ba_p50 < -22.0 and (dr_p50 - mix_p50) < -12.0:
+                r0 = int(np.searchsorted(rows.times_ms, w0, side="left"))
+                r1 = int(np.searchsorted(rows.times_ms, w1, side="left"))
+                if r1 - r0 >= 15:
+                    ratio_4k = float(np.mean(rows.lane_masks[r0:r1] == 0b1111))
+                    if ratio_4k > worst_4k:
+                        worst_4k = ratio_4k
+        w0 += 5000.0
+    return float(worst_4k)

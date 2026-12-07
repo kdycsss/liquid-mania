@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import numpy as np
 from scipy.ndimage import median_filter
 from scipy.signal import find_peaks
@@ -18,17 +20,53 @@ _ACTIVE_MEDIAN_FRAMES: int = 51  # 500 ms odd smoothing kernel at 100 Hz
 _REFRACTORY_MS: float = 30.0
 
 
+def compute_stem_10hz_rms_db(waveform_1d: np.ndarray, sample_rate: int = 48000) -> np.ndarray:
+    """Compute vectorized 10 Hz (100 ms hop) RMS envelope in dBFS (-120 dBFS floor)."""
+    arr = np.asarray(waveform_1d, dtype=np.float32)
+    hop = max(1, int(round(float(sample_rate) / 10.0)))
+    n_frames = int(arr.size) // hop
+    if n_frames <= 0:
+        return np.zeros(0, dtype=np.float32)
+    blk = arr[: n_frames * hop].reshape(n_frames, hop)
+    rms = np.sqrt(np.mean(blk * blk, axis=1, dtype=np.float64) + 1e-12)
+    return (20.0 * np.log10(np.maximum(rms, 1e-6))).astype(np.float32)
+
+
+def attach_stem_envelopes_to_salience(
+    sal: AudioSalience,
+    drums_waveform: np.ndarray,
+    bass_waveform: np.ndarray,
+    sample_rate: int = 48000,
+) -> AudioSalience:
+    """Attach lightweight 10 Hz D1 drums/bass RMS dBFS envelopes to an existing AudioSalience."""
+    return replace(
+        sal,
+        drums_rms_db_10hz=compute_stem_10hz_rms_db(drums_waveform, sample_rate=sample_rate),
+        bass_rms_db_10hz=compute_stem_10hz_rms_db(bass_waveform, sample_rate=sample_rate),
+    )
+
+
 def compute_audio_salience(
     waveform: np.ndarray | None = None,
     sample_rate: int = 48000,
     *,
     spectral: SharedSpectralFeatures | None = None,
 ) -> AudioSalience:
-    """Compute brickwall-safe AudioSalience from waveform or shared 100 Hz spectral bundle."""
+    """Compute brickwall-safe AudioSalience from 1D mix or 5-ch D1 waveform / shared spectral bundle."""
     if waveform is None and spectral is None:
         raise ValueError("compute_audio_salience requires either waveform or precomputed spectral")
 
-    spec = spectral if spectral is not None else extract_shared_100hz_features(waveform, sample_rate=sample_rate)
+    drums_10hz: np.ndarray | None = None
+    bass_10hz: np.ndarray | None = None
+    mix_wav = waveform
+    if waveform is not None:
+        raw = np.asarray(waveform, dtype=np.float32)
+        if raw.ndim == 2 and raw.shape[0] >= 3:
+            mix_wav = raw[0]
+            drums_10hz = compute_stem_10hz_rms_db(raw[1], sample_rate=sample_rate)
+            bass_10hz = compute_stem_10hz_rms_db(raw[2], sample_rate=sample_rate)
+
+    spec = spectral if spectral is not None else extract_shared_100hz_features(mix_wav, sample_rate=sample_rate)
     n_frames = int(spec.times_ms.size)
     if n_frames == 0:
         return AudioSalience(
@@ -118,4 +156,6 @@ def compute_audio_salience(
         peak_times_ms=peak_times_ms,
         skeleton_times_ms=skeleton_times_ms,
         melody_pitch_hz=melody_pitch_hz,
+        drums_rms_db_10hz=drums_10hz,
+        bass_rms_db_10hz=bass_10hz,
     )

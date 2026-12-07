@@ -39,6 +39,14 @@ LAYER_A_QUANTILE_KEYS: tuple[str, ...] = (
     "wrist_degen_ratio",
 )
 
+LAYER_A_QUANTILE_KEYS_V42: tuple[str, ...] = LAYER_A_QUANTILE_KEYS + (
+    "fast_vibro_max_streak",
+    "fast_jack_95_max_streak",
+    "windowed_sr_p10",
+    "drum_density_corr",
+    "drumless_4k_ratio",
+)
+
 
 @dataclass(frozen=True)
 class EvalChart:
@@ -85,6 +93,8 @@ class AudioSalience:
     peak_times_ms: np.ndarray      # (P,) float64 parabolic sub-frame salience peaks
     skeleton_times_ms: np.ndarray  # (P_skel,) float64 top-25% active salience peaks
     melody_pitch_hz: np.ndarray    # (T,) float32 FFT-bin C4-B6 centroid (65.0 Hz floor)
+    drums_rms_db_10hz: np.ndarray | None = None  # optional (T_10hz,) float32 D1 drums 10 Hz RMS dBFS
+    bass_rms_db_10hz: np.ndarray | None = None   # optional (T_10hz,) float32 D1 bass 10 Hz RMS dBFS
 
 
 @dataclass(frozen=True)
@@ -112,6 +122,15 @@ class OfflineDiagnostics:
     pr_corr: float
     minijack_spacing_ok: float
     wrist_degen_ratio: float
+    # --- v4.2 Anti-Collapse & Energy Alignment Diagnostics (defaults preserve v4.0 constructors) ---
+    fast_vibro_max_streak: int = 0
+    fast_jack_95_max_streak: int = 0
+    windowed_sr_p10: float = 0.0
+    drum_density_corr: float = 0.0
+    drumless_4k_ratio: float = 0.0
+    consec_jack_ratio: float = 0.0
+    chord_1k_ratio: float = 0.0
+    chord_2k_ratio: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -125,9 +144,13 @@ class CalibrationConfig:
     dan_median_sunny_sr: dict[str, float]
     layer_a_quantiles: dict[str, dict[str, float]]
     train_ref_lag_ms: float = 0.0
+    reward_version: Literal["v4.0", "v4.2"] = "v4.0"
+    fast_vibro_p99_streak_75: int = 3
+    fast_vibro_p99_streak_95: int = 5
+    drumless_4k_p99: float = 0.22
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "calibration_split": self.calibration_split,
             "active_hole_p99_beats": float(self.active_hole_p99_beats),
             "boundary_uncovered_p99_beats": float(self.boundary_uncovered_p99_beats),
@@ -139,6 +162,12 @@ class CalibrationConfig:
             },
             "train_ref_lag_ms": float(self.train_ref_lag_ms),
         }
+        if self.reward_version != "v4.0":
+            out["reward_version"] = str(self.reward_version)
+            out["fast_vibro_p99_streak_75"] = int(self.fast_vibro_p99_streak_75)
+            out["fast_vibro_p99_streak_95"] = int(self.fast_vibro_p99_streak_95)
+            out["drumless_4k_p99"] = float(self.drumless_4k_p99)
+        return out
 
     def to_json(self, path: Path) -> None:
         """Atomically serialize CalibrationConfig to JSON via same-dir tmp + os.replace."""
@@ -176,6 +205,10 @@ class CalibrationConfig:
                 for k, qmap in raw["layer_a_quantiles"].items()
             },
             train_ref_lag_ms=float(raw.get("train_ref_lag_ms", 0.0)),
+            reward_version=str(raw.get("reward_version", "v4.0")),  # type: ignore[arg-type]
+            fast_vibro_p99_streak_75=int(raw.get("fast_vibro_p99_streak_75", 3)),
+            fast_vibro_p99_streak_95=int(raw.get("fast_vibro_p99_streak_95", 5)),
+            drumless_4k_p99=float(raw.get("drumless_4k_p99", 0.22)),
         )
 
 

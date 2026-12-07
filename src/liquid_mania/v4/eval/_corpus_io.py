@@ -375,6 +375,16 @@ class FeatureCache:
                     peak_times_ms=peak_times_ms,
                     skeleton_times_ms=skeleton_times_ms,
                     melody_pitch_hz=melody_pitch_hz,
+                    drums_rms_db_10hz=(
+                        np.asarray(data["drums_rms_db_10hz"], dtype=np.float32)
+                        if "drums_rms_db_10hz" in data
+                        else None
+                    ),
+                    bass_rms_db_10hz=(
+                        np.asarray(data["bass_rms_db_10hz"], dtype=np.float32)
+                        if "bass_rms_db_10hz" in data
+                        else None
+                    ),
                 )
         except Exception:
             return None
@@ -382,16 +392,20 @@ class FeatureCache:
     def save_salience(self, audio_sha256: str, sal: AudioSalience) -> None:
         if self.cache_dir is None:
             return
-        _atomic_savez_compressed(
-            self._salience_path(audio_sha256),
-            cache_version=np.asarray(CACHE_VERSION),
-            band_flux=np.asarray(sal.band_flux, dtype=np.float32),
-            frame_rms_db=np.asarray(sal.frame_rms_db, dtype=np.float16),
-            melody_pitch_hz=np.asarray(sal.melody_pitch_hz, dtype=np.float16),
-            active_mask=np.asarray(sal.active_mask, dtype=bool),
-            peak_times_ms=np.asarray(sal.peak_times_ms, dtype=np.float64),
-            skeleton_times_ms=np.asarray(sal.skeleton_times_ms, dtype=np.float64),
-        )
+        payload: dict[str, np.ndarray] = {
+            "cache_version": np.asarray(CACHE_VERSION),
+            "band_flux": np.asarray(sal.band_flux, dtype=np.float32),
+            "frame_rms_db": np.asarray(sal.frame_rms_db, dtype=np.float16),
+            "melody_pitch_hz": np.asarray(sal.melody_pitch_hz, dtype=np.float16),
+            "active_mask": np.asarray(sal.active_mask, dtype=bool),
+            "peak_times_ms": np.asarray(sal.peak_times_ms, dtype=np.float64),
+            "skeleton_times_ms": np.asarray(sal.skeleton_times_ms, dtype=np.float64),
+        }
+        if sal.drums_rms_db_10hz is not None and sal.drums_rms_db_10hz.size > 0:
+            payload["drums_rms_db_10hz"] = np.asarray(sal.drums_rms_db_10hz, dtype=np.float16)
+        if sal.bass_rms_db_10hz is not None and sal.bass_rms_db_10hz.size > 0:
+            payload["bass_rms_db_10hz"] = np.asarray(sal.bass_rms_db_10hz, dtype=np.float16)
+        _atomic_savez_compressed(self._salience_path(audio_sha256), **payload)
 
     def load_ssm(self, audio_sha256: str, beat_grid_hash: str) -> AudioSSMResult | None:
         if self.cache_dir is None:

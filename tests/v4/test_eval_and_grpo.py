@@ -1970,4 +1970,122 @@ class TestWave2LatencyAndIsolation:
                         )
 
 
+def test_phase8_v42_salience_stems_diagnostics_and_calibration(tmp_path: Path) -> None:
+    """TDD Task 2 (SPEC-v4_2 §2.2): 10 Hz stem envelopes, 4 new Layer-A diagnostics, v4.2 CalibrationConfig."""
+    from liquid_mania.v4.audio_ssm import compute_audio_ssm
+    from liquid_mania.v4.eval._corpus_io import FeatureCache
+    from liquid_mania.v4.eval.audio_salience import compute_audio_salience
+    from liquid_mania.v4.eval.diagnostics import compute_offline_diagnostics
+    from liquid_mania.v4.eval.schema import CalibrationConfig, LAYER_A_QUANTILE_KEYS, LAYER_A_QUANTILE_KEYS_V42
+
+    assert "fast_vibro_max_streak" in LAYER_A_QUANTILE_KEYS_V42
+    assert "drumless_4k_ratio" in LAYER_A_QUANTILE_KEYS_V42
+    assert len(LAYER_A_QUANTILE_KEYS) == 18
+
+    # 1. compute_audio_salience extracts 10Hz drums/bass on D1 (5, S), returns None on 1D D0
+    dur_s = 60.0
+    n_s = int(dur_s * SR)
+    t = np.arange(n_s, dtype=np.float32) / float(SR)
+    # 0..20s loud drums+bass, 20..40s drumless/bassless vocal interlude, 40..60s loud drums+bass
+    drums = np.zeros(n_s, dtype=np.float32)
+    bass = np.zeros(n_s, dtype=np.float32)
+    vocals = np.zeros(n_s, dtype=np.float32)
+    other = np.zeros(n_s, dtype=np.float32)
+    s20, s40 = int(20.0 * SR), int(40.0 * SR)
+    drums[:s20] = 0.45 * np.sin(2.0 * np.pi * 600.0 * t[:s20])
+    bass[:s20] = 0.45 * np.sin(2.0 * np.pi * 70.0 * t[:s20])
+    drums[s20:s40] = 0.005 * np.sin(2.0 * np.pi * 600.0 * t[s20:s40])
+    bass[s20:s40] = 0.002 * np.sin(2.0 * np.pi * 70.0 * t[s20:s40])
+    vocals[s20:s40] = 0.40 * np.sin(2.0 * np.pi * 1200.0 * t[s20:s40])
+    other[s20:s40] = 0.35 * np.sin(2.0 * np.pi * 2200.0 * t[s20:s40])
+    drums[s40:] = 0.45 * np.sin(2.0 * np.pi * 600.0 * t[s40:])
+    bass[s40:] = 0.45 * np.sin(2.0 * np.pi * 70.0 * t[s40:])
+    mix = np.clip(drums + bass + vocals + other, -1.0, 1.0)
+    wav5 = np.stack([mix, drums, bass, vocals, other], axis=0).astype(np.float32)
+
+    sal_d0 = compute_audio_salience(mix, sample_rate=SR)
+    assert sal_d0.drums_rms_db_10hz is None and sal_d0.bass_rms_db_10hz is None
+
+    sal_d1 = compute_audio_salience(wav5, sample_rate=SR)
+    assert sal_d1.drums_rms_db_10hz is not None and sal_d1.bass_rms_db_10hz is not None
+    assert sal_d1.drums_rms_db_10hz.size == 600
+    assert float(np.median(sal_d1.drums_rms_db_10hz[:180])) > -15.0
+    assert float(np.median(sal_d1.drums_rms_db_10hz[210:390])) < -25.0
+
+    # FeatureCache round-trips optional stem envelopes cleanly
+    fcache = FeatureCache(tmp_path / "fcache")
+    fcache.save_salience("a" * 64, sal_d1)
+    loaded = fcache.load_salience("a" * 64)
+    assert loaded is not None and loaded.drums_rms_db_10hz is not None
+    assert np.allclose(loaded.drums_rms_db_10hz, sal_d1.drums_rms_db_10hz, atol=0.2)
+
+    grid = BeatGrid.from_red_lines([RedLine(0.0, 200.0, 4)])
+    ssm = compute_audio_ssm(mix, grid, sample_rate=SR)
+
+    def _mk_rows(t0: float, t1: float, dt: float, masks: list[int]) -> list[tuple[float, float, int, bool, int, int]]:
+        out = []
+        tc = t0
+        idx = 0
+        while tc < t1:
+            m = masks[idx % len(masks)]
+            for ln in range(4):
+                if m & (1 << ln):
+                    out.append((tc, tc, ln, False, 0, 80))
+            tc += dt
+            idx += 1
+        return out
+
+    cj_masks = [0b1100, 0b1011, 0b0101, 0b0110, 0b1011, 0b1100, 0b0011, 0b0101]
+    light_1k = [0b0001, 0b0010, 0b0100, 0b1000]
+    quad_spam = [0b1111, 0b1110, 0b1111, 0b0111]
+
+    # 2a. Good chart: dense chordjack on drums (0..20, 40..60), light 1K on drumless interlude (20..40)
+    good_notes = (
+        _mk_rows(200.0, 19800.0, 75.0, cj_masks)
+        + _mk_rows(20200.0, 39800.0, 150.0, light_1k)
+        + _mk_rows(40200.0, 59800.0, 75.0, cj_masks)
+    )
+    d_good = compute_offline_diagnostics(make_eval_chart(good_notes, grid), None, audio_ssm=ssm, salience=sal_d1)
+    assert d_good.fast_vibro_max_streak <= 2
+    assert d_good.windowed_sr_p10 >= 7.0
+    assert d_good.drum_density_corr > 0.5
+    assert d_good.drumless_4k_ratio <= 0.05
+    assert d_good.consec_jack_ratio >= 0.5
+
+    # 2b. Energy-inverted + vibro chart: light 1/1 jumps on 0..20s drums, 50% 4K on 20..40s drumless interlude,
+    #     and 12-hit 70ms single-lane vibro on 40..60s!
+    bad_notes = (
+        _mk_rows(200.0, 19800.0, 250.0, [0b0011, 0b1100])
+        + _mk_rows(20200.0, 39800.0, 75.0, quad_spam)
+        + [(41000.0 + k * 70.0, 41000.0 + k * 70.0, 2, False, 0, 80) for k in range(12)]
+        + _mk_rows(42500.0, 59800.0, 75.0, cj_masks)
+    )
+    d_bad = compute_offline_diagnostics(make_eval_chart(bad_notes, grid), None, audio_ssm=ssm, salience=sal_d1)
+    assert d_bad.fast_vibro_max_streak >= 12
+    assert d_bad.windowed_sr_p10 < 4.5
+    assert d_bad.drum_density_corr < 0.0
+    assert d_bad.drumless_4k_ratio >= 0.45
+
+    # 3. CalibrationConfig v4.2 JSON round-trip + v4.0 legacy JSON backward compatibility
+    cal_42 = CalibrationConfig(
+        calibration_split="train",
+        active_hole_p99_beats=8.0,
+        boundary_uncovered_p99_beats=12.0,
+        mechanical_loop_p99_bars=4,
+        dan_median_sunny_sr={"zeta": 9.1},
+        layer_a_quantiles={k: {"p10": 0.1, "p50": 0.5, "p90": 0.9, "p99": 0.99} for k in LAYER_A_QUANTILE_KEYS},
+        reward_version="v4.2",
+        fast_vibro_p99_streak_75=3,
+        fast_vibro_p99_streak_95=5,
+        drumless_4k_p99=0.22,
+    )
+    cal_p = tmp_path / "cal_v42.json"
+    cal_42.to_json(cal_p)
+    cal_rt = CalibrationConfig.from_json(cal_p)
+    assert cal_rt.reward_version == "v4.2"
+    assert cal_rt.fast_vibro_p99_streak_75 == 3
+    assert cal_rt.drumless_4k_p99 == pytest.approx(0.22)
+
+
+
 
