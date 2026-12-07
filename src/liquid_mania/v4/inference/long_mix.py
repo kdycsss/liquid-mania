@@ -89,6 +89,7 @@ class LongMixConfig:
     max_fast_jack_streak: int | None = 3
     fast_jack_dt_ms: float = 95.0
     max_rerolls: int = 2
+    enable_tempo_phase_split: bool = True
 
     def __post_init__(self) -> None:
         if self.target_seg_sec < 20.0 or self.target_seg_sec > 300.0:
@@ -224,6 +225,122 @@ def plan_trough_segments(
         cur = nxt
     cuts.append(float(total_dur_sec))
     return [(i, cuts[i], cuts[i + 1]) for i in range(len(cuts) - 1)]
+
+
+def _beat_phase_distance_ms(
+    offset_a_ms: float,
+    offset_b_ms: float,
+    period_ms: float,
+) -> float:
+    """Return shortest circular phase distance in [0, period_ms / 2]."""
+    if period_ms <= 0.0:
+        return 0.0
+    diff = (float(offset_b_ms) - float(offset_a_ms)) % float(period_ms)
+    return float(min(diff, period_ms - diff))
+
+
+def refine_segments_by_tempo_and_phase(
+    segments: Sequence[tuple[int, float, float]],
+    mono_waveform: np.ndarray,
+    rms_db_10hz: np.ndarray,
+    *,
+    timing_engine: ArrowVortexTimingEngine,
+    sample_rate: int = CANONICAL_SR,
+    bpm_range: tuple[float, float] = (120.0, 280.0),
+    min_split_seg_sec: float = 25.0,
+    trough_search_half_sec: float = 12.0,
+    bpm_jump_thresh: float = 2.5,
+    low_conf_thresh: float = 0.26,
+    conf_gain_thresh: float = 0.08,
+    phase_jump_ms: float = 15.0,
+) -> list[tuple[int, float, float]]:
+    """Split multi-track segments containing an internal BPM jump, low-conf hybrid tempo, or beat-phase jump."""
+    n_samples = int(len(mono_waveform))
+    n_frames = int(rms_db_10hz.size)
+    if n_frames > 0:
+        k = min(15, max(1, n_frames))
+        kernel = np.ones(k, dtype=np.float32) / float(k)
+        smooth_db = np.convolve(rms_db_10hz, kernel, mode="same")
+    else:
+        smooth_db = rms_db_10hz
+
+    refined: list[tuple[float, float]] = []
+    for _, start_s, end_s in segments:
+        dur_s = float(end_s) - float(start_s)
+        if dur_s < 2.0 * float(min_split_seg_sec):
+            refined.append((float(start_s), float(end_s)))
+            continue
+
+        mid_s = 0.5 * (float(start_s) + float(end_s))
+        lo_s = max(float(start_s) + float(min_split_seg_sec), mid_s - float(trough_search_half_sec))
+        hi_s = min(float(end_s) - float(min_split_seg_sec), mid_s + float(trough_search_half_sec))
+        i0 = max(0, int(round(lo_s * 10.0)))
+        i1 = min(n_frames, int(round(hi_s * 10.0)))
+        if i1 > i0:
+            best_i = i0 + int(np.argmin(smooth_db[i0:i1]))
+            split_s = float(best_i) / 10.0
+        else:
+            split_s = mid_s
+
+        s0 = max(0, min(n_samples, int(round(float(start_s) * sample_rate))))
+        sm = max(s0, min(n_samples, int(round(split_s * sample_rate))))
+        s1 = max(sm, min(n_samples, int(round(float(end_s) * sample_rate))))
+        if (sm - s0) < int(min_split_seg_sec * 0.8 * sample_rate) or (s1 - sm) < int(
+            min_split_seg_sec * 0.8 * sample_rate
+        ):
+            refined.append((float(start_s), float(end_s)))
+            continue
+
+        wav_full = np.array(mono_waveform[s0:s1], dtype=np.float32, copy=True)
+        wav_left = np.array(mono_waveform[s0:sm], dtype=np.float32, copy=True)
+        wav_right = np.array(mono_waveform[sm:s1], dtype=np.float32, copy=True)
+
+        res_full = timing_engine.analyze(wav_full, sample_rate=sample_rate, bpm_range=bpm_range)
+        res_left = timing_engine.analyze(wav_left, sample_rate=sample_rate, bpm_range=bpm_range)
+        res_right = timing_engine.analyze(wav_right, sample_rate=sample_rate, bpm_range=bpm_range)
+
+        conf_f = float(res_full.confidence)
+        bpm_l, off_l, conf_l = (
+            float(res_left.primary_bpm),
+            float(res_left.primary_offset_ms),
+            float(res_left.confidence),
+        )
+        bpm_r, off_r, conf_r = (
+            float(res_right.primary_bpm),
+            float(res_right.primary_offset_ms),
+            float(res_right.confidence),
+        )
+        bpm_diff = abs(bpm_l - bpm_r)
+        is_octave = (abs(bpm_l - 2.0 * bpm_r) <= 4.0) or (abs(bpm_r - 2.0 * bpm_l) <= 4.0)
+
+        split_bpm = (
+            bpm_diff > float(bpm_jump_thresh)
+            and max(conf_l, conf_r) >= 0.20
+            and ((not is_octave) or conf_f < float(low_conf_thresh))
+        )
+        split_low_conf = (
+            conf_f < float(low_conf_thresh)
+            and max(conf_l, conf_r) > conf_f + float(conf_gain_thresh)
+            and bpm_diff > 1.0
+        )
+        split_phase = False
+        if bpm_diff <= 0.5 and conf_l >= 0.30 and conf_r >= 0.30:
+            bpm_avg = 0.5 * (bpm_l + bpm_r)
+            q_period_ms = (60000.0 / bpm_avg) / 4.0
+            g_off_l = (s0 / float(sample_rate)) * 1000.0 + off_l
+            g_off_r = (sm / float(sample_rate)) * 1000.0 + off_r
+            phase_err_ms = _beat_phase_distance_ms(g_off_l, g_off_r, q_period_ms)
+            tol_ms = min(float(phase_jump_ms), 0.22 * q_period_ms)
+            if phase_err_ms > tol_ms:
+                split_phase = True
+
+        if split_bpm or split_low_conf or split_phase:
+            refined.append((float(start_s), split_s))
+            refined.append((split_s, float(end_s)))
+        else:
+            refined.append((float(start_s), float(end_s)))
+
+    return [(i, a, b) for i, (a, b) in enumerate(refined)]
 
 
 def find_next_active_ms(
@@ -883,15 +1000,27 @@ def generate_long_mix(
     )
 
     rms_db_10hz = compute_10hz_rms_db(mono_mm, sample_rate=CANONICAL_SR)
-    segments = plan_trough_segments(
+    raw_segments = plan_trough_segments(
         rms_db_10hz,
         total_dur_sec,
         target_seg_sec=config.target_seg_sec,
         search_half_sec=config.trough_search_half_sec,
         min_tail_sec=config.min_tail_sec,
     )
-    n_segs = len(segments)
     timing_engine = ArrowVortexTimingEngine()
+    if config.enable_tempo_phase_split:
+        segments = refine_segments_by_tempo_and_phase(
+            raw_segments,
+            mono_mm,
+            rms_db_10hz,
+            timing_engine=timing_engine,
+            sample_rate=CANONICAL_SR,
+            bpm_range=config.bpm_range,
+        )
+    else:
+        segments = raw_segments
+    tempo_phase_splits = max(0, len(segments) - len(raw_segments))
+    n_segs = len(segments)
     jsonl_path = out_dir / "monitor_chunks.jsonl"
     if jsonl_path.exists():
         jsonl_path.unlink()
@@ -1430,6 +1559,7 @@ def generate_long_mix(
                 "temperature": config.temperature,
                 "rc_ln_mode": config.rc_ln_mode,
                 "trough_segments": n_segs,
+                "tempo_phase_splits": tempo_phase_splits,
                 "total_heal_passes": total_heal_passes,
                 "total_rerolls": total_rerolls,
                 "max_fast_jack_streak": config.max_fast_jack_streak,
@@ -1847,6 +1977,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=2,
         help="Max zero-Demucs adaptive quality-gate rerolls per segment (0 disables)",
     )
+    parser.add_argument(
+        "--no-tempo-phase-split",
+        action="store_true",
+        help="Disable internal BPM-jump and beat-phase-drift segment splitting",
+    )
     args = parser.parse_args(argv)
 
     configure_runtime_dirs(args.work_dir, args.torch_home)
@@ -1864,6 +1999,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         seed=args.seed,
         max_fast_jack_streak=(None if args.max_fast_jack_streak <= 0 else args.max_fast_jack_streak),
         max_rerolls=max(0, int(args.max_rerolls)),
+        enable_tempo_phase_split=(not bool(args.no_tempo_phase_split)),
     )
     if args.heal_osu is not None:
         res = heal_active_gaps_in_osu(

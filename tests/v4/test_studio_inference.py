@@ -2894,5 +2894,130 @@ def test_phase7_segment_quality_gate_and_adaptive_reroll(tmp_path: Path) -> None
     assert res_soft["global_chart_metrics"]["chord_4k_pct"] <= 20.0
 
 
+def test_phase7_tempo_and_phase_drift_segment_splitting(tmp_path: Path) -> None:
+    """TDD Slice 3: detects internal BPM jumps (14:31) & same-BPM phase jumps (10:47) without false splits."""
+    import wave
+    import numpy as np
+    from liquid_mania.v4.inference.long_mix import (
+        LongMixConfig,
+        compute_10hz_rms_db,
+        generate_long_mix,
+        refine_segments_by_tempo_and_phase,
+    )
+    from liquid_mania.v4.model.liquid_v4_net import V4GeneratedChart
+    from liquid_mania.v4.timing.arrowvortex import ArrowVortexTimingEngine
+
+    sr = 48000
+
+    def _click_sig(dur_s: float, bpm: float, offset_ms: float = 0.0) -> np.ndarray:
+        n = int(round(dur_s * sr))
+        sig = np.zeros(n, dtype=np.float32)
+        bl_s = 60.0 / float(bpm)
+        pulse_len = int(0.020 * sr)
+        t_p = np.arange(pulse_len, dtype=np.float32) / float(sr)
+        pulse = (0.75 * np.exp(-t_p / 0.005) * np.sin(2.0 * np.pi * 660.0 * t_p)).astype(np.float32)
+        t_cur = offset_ms / 1000.0
+        while t_cur < dur_s:
+            i0 = int(round(t_cur * sr))
+            if 0 <= i0 < n:
+                i1 = min(n, i0 + pulse_len)
+                sig[i0:i1] += pulse[: i1 - i0]
+            t_cur += bl_s
+        return np.clip(sig, -0.98, 0.98)
+
+    engine = ArrowVortexTimingEngine()
+
+    # 1. Clean single-BPM 70s click track -> MUST NOT false-split
+    sig_clean = _click_sig(70.0, 180.0, offset_ms=50.0)
+    rms_clean = compute_10hz_rms_db(sig_clean, sample_rate=sr)
+    ref_clean = refine_segments_by_tempo_and_phase(
+        [(0, 0.0, 70.0)],
+        sig_clean,
+        rms_clean,
+        timing_engine=engine,
+        bpm_range=(120.0, 280.0),
+    )
+    assert len(ref_clean) == 1
+
+    # 2. Internal BPM jump (35s @ 170 BPM + 35s @ 220 BPM with crossfade trough at 35s) -> MUST split
+    s_left = _click_sig(35.0, 170.0, offset_ms=40.0)
+    s_right = _click_sig(35.0, 220.0, offset_ms=40.0)
+    sig_bpm_jump = np.concatenate([s_left, s_right])
+    sig_bpm_jump[int(34.5 * sr) : int(35.5 * sr)] *= 0.05  # crossfade dip at 35s
+    rms_bpm_jump = compute_10hz_rms_db(sig_bpm_jump, sample_rate=sr)
+    ref_bpm = refine_segments_by_tempo_and_phase(
+        [(0, 0.0, 70.0)],
+        sig_bpm_jump,
+        rms_bpm_jump,
+        timing_engine=engine,
+        bpm_range=(120.0, 280.0),
+    )
+    assert len(ref_bpm) == 2
+    split_t = ref_bpm[0][2]
+    assert 30.0 <= split_t <= 40.0
+    t_l = engine.analyze(sig_bpm_jump[: int(split_t * sr)], sample_rate=sr, bpm_range=(120.0, 280.0))
+    t_r = engine.analyze(sig_bpm_jump[int(split_t * sr) :], sample_rate=sr, bpm_range=(120.0, 280.0))
+    assert abs(t_l.primary_bpm - 170.0) <= 2.5
+    assert abs(t_r.primary_bpm - 220.0) <= 2.5
+
+    # 3. Same-BPM phase jump (35s @ 196 BPM + 35s @ 196 BPM shifted +32ms -> reproduces #2 10:47 drift!)
+    p_left = _click_sig(35.0, 196.0, offset_ms=20.0)
+    # Exact continuous phase at 35.0s would be (35000 - 20) % bl; shift it by +32ms (half of 1/4 beat = 38ms)!
+    bl_196 = 60000.0 / 196.0
+    rem_ms = (35000.0 - 20.0) % bl_196
+    cont_off_ms = (bl_196 - rem_ms) % bl_196
+    shifted_off_ms = (cont_off_ms + 32.0) % bl_196
+    p_right = _click_sig(35.0, 196.0, offset_ms=shifted_off_ms)
+    sig_phase = np.concatenate([p_left, p_right])
+    sig_phase[int(34.6 * sr) : int(35.4 * sr)] *= 0.05
+    rms_phase = compute_10hz_rms_db(sig_phase, sample_rate=sr)
+    ref_phase = refine_segments_by_tempo_and_phase(
+        [(0, 0.0, 70.0)],
+        sig_phase,
+        rms_phase,
+        timing_engine=engine,
+        bpm_range=(120.0, 280.0),
+    )
+    assert len(ref_phase) == 2
+    assert 30.0 <= ref_phase[0][2] <= 40.0
+
+    # 4. End-to-end generate_long_mix on the 2-BPM 70s WAV with target_seg_sec=90s auto-splits into 2 redlines
+    bpm_wav = tmp_path / "two_bpm_70s.wav"
+    pcm = np.clip(np.round(sig_bpm_jump * 32767.0), -32767, 32767).astype(np.int16)
+    with wave.open(str(bpm_wav), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(pcm.tobytes())
+
+    def _simple_stub(req, max_steps):
+        dur_ms = (req.waveform.shape[-1] / 48000.0) * 1000.0
+        bl = 60000.0 / float(req.beat_grid.red_lines[0].bpm)
+        starts = [200.0 + i * bl for i in range(max(4, int((dur_ms - 400.0) // bl)))]
+        arr = np.array(starts, dtype=np.float64)
+        return V4GeneratedChart(
+            note_start_ms=arr,
+            note_end_ms=arr.copy(),
+            lanes=np.array([i % 4 for i in range(arr.size)], dtype=np.uint8),
+            hitsound=np.zeros(arr.size, dtype=np.uint8),
+            volume=np.full(arr.size, 80, dtype=np.uint8),
+            metadata={},
+        )
+
+    summary = generate_long_mix(
+        audio_path=bpm_wav,
+        out_dir=tmp_path / "split_out",
+        work_dir=tmp_path / "split_work",
+        torch_home=tmp_path / "th",
+        config=LongMixConfig(target_seg_sec=90.0, pad_sec=2.0, max_rerolls=0),
+        model=_StubV4Model(demucs_variant="D0", chart_fn=_simple_stub),
+        device="cpu",
+        verbose=False,
+    )
+    assert summary["conditioning"]["tempo_phase_splits"] == 1
+    assert summary["global_chart_metrics"]["redline_count"] == 2
+
+
+
 
 
