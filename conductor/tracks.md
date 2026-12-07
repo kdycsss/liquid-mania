@@ -24,5 +24,5 @@ This file tracks all major tracks for the project. Each track has its own detail
 
 ---
 
-- [ ] **Track: Wave 4 — Studio Inference & WebUI (`studio-inference`: FastAPI v4.1 A3_D1/D0 Engine, Checkpoint Hot-Switch, .osu Redline Import + MP3 Delay Advisory & Zero-CDN OLED 60fps 4K Playfield WebUI)**
+- [x] **Track: Wave 4 — Studio Inference & WebUI (`studio-inference`: FastAPI v4.1 A3_D1/D0 Engine, Checkpoint Hot-Switch, .osu Redline Import + MP3 Delay Advisory & Zero-CDN OLED 60fps 4K Playfield WebUI)**
   *Link: [./tracks/studio_inference_20261207/index.md](./tracks/studio_inference_20261207/index.md)*
