@@ -2478,3 +2478,150 @@ def test_phase6_long_mix_dynamic_seam_handoff_and_short_loud_gap_healing(
     assert short_res["same_lane_overlaps"] == 0
 
 
+def test_phase7_anti_vibro_decode_guard_blocks_fast_single_lane_and_quad_spam() -> None:
+    """TDD Slice 1: reproduces 07:52 210 BPM single-lane vibro & 22:05 240 BPM 4K quad-anchor spam."""
+    import math
+    import numpy as np
+    import torch
+    from liquid_mania.v4.inference.schemas import CreateGenerationJobInput
+    from liquid_mania.v4.inference.service import build_generation_request
+    from liquid_mania.v4.model.liquid_v4_net import (
+        LiquidManiaV4Net,
+        V4GenerationRequest,
+        V4ModelConfig,
+        _CHORD_CLASS_TO_LANES_NP,
+        _apply_anti_vibro_mask_np,
+        _update_fast_jack_state_np,
+    )
+    from liquid_mania.v4.timing.interface import BeatGrid, RedLine
+
+    # 1. Pure mask unit test: 210 BPM (71ms <= 75ms ultra-fast) caps at 2 consecutive hits on lane 2
+    legal_all = np.ones(15, dtype=bool)
+    last_ms = np.full(4, -1e9, dtype=np.float64)
+    streak = np.zeros(4, dtype=np.int32)
+    lane2_mask = _CHORD_CLASS_TO_LANES_NP[3]  # bitmask 4 -> lane 2 only
+    assert bool(lane2_mask[2]) and int(np.sum(lane2_mask)) == 1
+    _update_fast_jack_state_np(lane2_mask, 1000.0, last_ms, streak, 95.0)
+    _update_fast_jack_state_np(lane2_mask, 1071.0, last_ms, streak, 95.0)
+    assert streak[2] == 2
+    refined = _apply_anti_vibro_mask_np(
+        legal_all, 1142.0, last_ms, streak, max_fast_jack_streak=3, fast_jack_dt_ms=95.0
+    )
+    assert bool(np.any(refined))
+    # Every chord touching lane 2 is blocked at 71ms after 2 consecutive hits
+    assert not bool(np.any(refined & _CHORD_CLASS_TO_LANES_NP[:, 2]))
+
+    # 2. 180 BPM (83ms in (75, 95]) allows 3 hits, blocks 4th hit
+    last_ms.fill(-1e9)
+    streak.fill(0)
+    for k in range(3):
+        _update_fast_jack_state_np(lane2_mask, 1000.0 + k * 83.0, last_ms, streak, 95.0)
+    assert streak[2] == 3
+    refined_180 = _apply_anti_vibro_mask_np(
+        legal_all, 1249.0, last_ms, streak, max_fast_jack_streak=3, fast_jack_dt_ms=95.0
+    )
+    assert not bool(np.any(refined_180 & _CHORD_CLASS_TO_LANES_NP[:, 2]))
+    # Slower 150 BPM (105ms > 95ms) NEVER blocks
+    refined_150 = _apply_anti_vibro_mask_np(
+        legal_all, 1271.0, last_ms, streak, max_fast_jack_streak=3, fast_jack_dt_ms=95.0
+    )
+    assert bool(np.all(refined_150))
+
+    # 3. 240 BPM (62.5ms) 4K quad-anchor fallback: all 4 lanes capped -> never deadlocks, blocks 4K (class 14)!
+    last_ms.fill(-1e9)
+    streak.fill(0)
+    quad_mask = _CHORD_CLASS_TO_LANES_NP[14]
+    assert int(np.sum(quad_mask)) == 4
+    _update_fast_jack_state_np(quad_mask, 2000.0, last_ms, streak, 95.0)
+    _update_fast_jack_state_np(quad_mask, 2062.5, last_ms, streak, 95.0)
+    refined_quad = _apply_anti_vibro_mask_np(
+        legal_all, 2125.0, last_ms, streak, max_fast_jack_streak=3, fast_jack_dt_ms=95.0
+    )
+    assert bool(np.any(refined_quad))
+    assert not bool(refined_quad[14])  # 4K quad blocked
+    assert all(int(np.sum(_CHORD_CLASS_TO_LANES_NP[c])) == 1 for c in np.flatnonzero(refined_quad))
+
+    # 4. End-to-end tiny LiquidManiaV4Net.generate(): bias chord_head heavily to lane 2 (class 3)
+    torch.manual_seed(42)
+    mcfg = V4ModelConfig(
+        d_model=64,
+        d_ff=128,
+        d_z=16,
+        enc_layers=1,
+        dec_layers=1,
+        n_heads=2,
+        d_ptr=32,
+        trigger_variant="A3",
+        demucs_variant="D0",
+    )
+    net = LiquidManiaV4Net(mcfg).eval()
+    with torch.no_grad():
+        # Strongly bias chord class 3 (lane 2 only) and bias pointer against SKIP/EOS
+        net.decoder.chord_head.bias.zero_()
+        net.decoder.chord_head.bias[3] = 25.0
+        net.decoder.ptr_k_skip.zero_()
+        net.decoder.ptr_k_eos.zero_()
+        # Make pointer strongly prefer ~55-75ms steps (210 BPM 1/4 = 71.4ms)
+        n_bins = int(net.decoder.bias_t_table.shape[0])
+        net.decoder.bias_t_table.fill_(-8.0)
+        lo_b = max(0, int(round((math.log1p(45.0) / math.log1p(2500.0)) * (n_bins - 1))))
+        hi_b = min(n_bins, int(round((math.log1p(85.0) / math.log1p(2500.0)) * (n_bins - 1))) + 1)
+        net.decoder.bias_t_table[lo_b:hi_b] = 12.0
+
+    sr = 48000
+    t_arr = np.arange(sr * 3, dtype=np.float32) / float(sr)
+    # 210 BPM 1/4 click train (71.43ms spacing) so A3 triggers crisp dense acoustic events
+    wav = np.zeros_like(t_arr)
+    for k in range(42):
+        i0 = int(round((k * 0.0714286) * sr))
+        i1 = min(wav.size, i0 + int(0.015 * sr))
+        if i1 > i0:
+            env = np.exp(-np.arange(i1 - i0, dtype=np.float32) / (0.004 * sr))
+            wav[i0:i1] += 0.6 * env * np.sin(2.0 * np.pi * (440.0 + 30.0 * (k % 4)) * np.arange(i1 - i0) / sr)
+    grid = BeatGrid.from_red_lines([RedLine(time_ms=0.0, bpm=210.0, meter=4)])
+
+    def _max_fast_lane_streak(chart, dt_lim_ms: float) -> int:
+        by_lane: dict[int, list[float]] = {0: [], 1: [], 2: [], 3: []}
+        for t_v, l_v in zip(chart.note_start_ms.tolist(), chart.lanes.tolist()):
+            by_lane[int(l_v)].append(float(t_v))
+        worst = 0
+        for times in by_lane.values():
+            cur = 0
+            prev = -1e9
+            for t_v in times:
+                cur = cur + 1 if (0.0 < t_v - prev <= dt_lim_ms) else 1
+                worst = max(worst, cur)
+                prev = t_v
+        return worst
+
+    raw_chart = net.generate(
+        V4GenerationRequest(
+            waveform=wav, beat_grid=grid, diff_token="dan:zeta", rc_ln_mode="pure_rice",
+            temperature=0.0, seed=1, max_fast_jack_streak=None,
+        ),
+        max_steps=40,
+    )
+    guarded_chart = net.generate(
+        V4GenerationRequest(
+            waveform=wav, beat_grid=grid, diff_token="dan:zeta", rc_ln_mode="pure_rice",
+            temperature=0.0, seed=1, max_fast_jack_streak=3, fast_jack_dt_ms=95.0,
+        ),
+        max_steps=40,
+    )
+    assert raw_chart.note_start_ms.size >= 10
+    assert guarded_chart.note_start_ms.size >= 10
+    assert _max_fast_lane_streak(raw_chart, 95.0) >= 6  # unguarded collapses to single-lane vibro
+    assert _max_fast_lane_streak(guarded_chart, 75.0) <= 2
+    assert _max_fast_lane_streak(guarded_chart, 95.0) <= 3
+    assert guarded_chart.metadata["max_fast_jack_streak"] == 3
+
+    # 5. Studio build_generation_request enables anti-vibro guard (max_fast_jack_streak=3) by default
+    studio_req = build_generation_request(
+        CreateGenerationJobInput(audio_token=str(uuid.uuid4()), difficulty={"type": "dan", "tier": "zeta"}),
+        wav,
+        grid,
+    )
+    assert studio_req.max_fast_jack_streak == 3
+
+
+

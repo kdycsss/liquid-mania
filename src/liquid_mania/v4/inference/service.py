@@ -211,6 +211,8 @@ def build_generation_request(
         top_p=0.92,
         seed=req.seed,
         audio_ssm=audio_ssm,
+        max_fast_jack_streak=3,
+        fast_jack_dt_ms=95.0,
     )
 
 
@@ -2269,6 +2271,8 @@ class V4InferenceEngine:
                 top_p=gen_req.top_p,
                 seed=sub_seed,
                 audio_ssm=None,
+                max_fast_jack_streak=gen_req.max_fast_jack_streak,
+                fast_jack_dt_ms=gen_req.fast_jack_dt_ms,
             )
             with amp_ctx:
                 sub_chart: V4GeneratedChart = model.generate(sub_req, max_steps=self.max_steps)

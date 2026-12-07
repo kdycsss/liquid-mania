@@ -151,6 +151,8 @@ class V4GenerationRequest:
     top_p: float = 0.92
     seed: int | None = None
     audio_ssm: AudioSSMResult | None = None
+    max_fast_jack_streak: int | None = None
+    fast_jack_dt_ms: float = 95.0
 
 
 @dataclass(frozen=True)
@@ -291,6 +293,66 @@ def _compute_blocked_and_legal_np(
     # _CHORD_CLASS_TO_LANES_NP: (15, 4)
     legal_15 = ~np.any(_CHORD_CLASS_TO_LANES_NP & blocked[None, :], axis=1)
     return blocked, legal_15
+
+
+def _apply_anti_vibro_mask_np(
+    legal_15: np.ndarray,
+    t_cur_ms: float,
+    lane_last_hit_ms: np.ndarray,
+    lane_fast_streak: np.ndarray,
+    *,
+    max_fast_jack_streak: int | None,
+    fast_jack_dt_ms: float = 95.0,
+    ultra_fast_dt_ms: float = 75.0,
+) -> np.ndarray:
+    """Speed-aware decoding mask capping consecutive fast single-lane hits (anti-vibro guard).
+
+    - Ultra-fast single-lane repeats (``dt <= ultra_fast_dt_ms``, e.g. >= 200 BPM 1/4) cap at ``min(cap, 2)``.
+    - Fast single-lane repeats (``ultra_fast_dt_ms < dt <= fast_jack_dt_ms``) cap at ``cap``.
+    - Slower intervals (``dt > fast_jack_dt_ms``, e.g. <= 158 BPM 1/4) are untouched.
+    - Safe fallback: if every LN-legal chord touches >= 1 capped lane (e.g. after consecutive 4K quads
+      at 240 BPM), keep the LN-legal chords touching the fewest capped lanes so legality is never empty.
+    """
+    if max_fast_jack_streak is None:
+        return legal_15
+    cap = max(1, int(max_fast_jack_streak))
+    ultra_cap = min(cap, 2)
+    dt_ms = float(t_cur_ms) - lane_last_hit_ms
+    is_fast = (dt_ms > 0.0) & (dt_ms <= float(fast_jack_dt_ms))
+    is_ultra = (dt_ms > 0.0) & (dt_ms <= float(ultra_fast_dt_ms))
+    capped_lanes = (is_fast & (lane_fast_streak >= cap)) | (is_ultra & (lane_fast_streak >= ultra_cap))
+    if not bool(np.any(capped_lanes)):
+        return legal_15
+    touches_capped = np.sum(_CHORD_CLASS_TO_LANES_NP & capped_lanes[None, :], axis=1)
+    refined = legal_15 & (touches_capped == 0)
+    if bool(np.any(refined)):
+        return refined
+    legal_indices = np.flatnonzero(legal_15)
+    if legal_indices.size == 0:
+        return legal_15
+    min_hits = int(np.min(touches_capped[legal_indices]))
+    return legal_15 & (touches_capped == min_hits)
+
+
+def _update_fast_jack_state_np(
+    active_lanes: np.ndarray,
+    t_cur_ms: float,
+    lane_last_hit_ms: np.ndarray,
+    lane_fast_streak: np.ndarray,
+    fast_jack_dt_ms: float,
+) -> None:
+    """Update per-lane fast-jack timestamp & consecutive streak counters in-place."""
+    t_val = float(t_cur_ms)
+    dt_lim = float(fast_jack_dt_ms)
+    for lane in range(N_LANES):
+        if not bool(active_lanes[lane]):
+            continue
+        dt_l = t_val - float(lane_last_hit_ms[lane])
+        if 0.0 < dt_l <= dt_lim:
+            lane_fast_streak[lane] = int(lane_fast_streak[lane]) + 1
+        else:
+            lane_fast_streak[lane] = 1
+        lane_last_hit_ms[lane] = t_val
 
 
 class _CudaDecodeStepGraphs:
@@ -712,6 +774,12 @@ class LiquidManiaV4Net(nn.Module):
             raise ValueError(f"temperature must be >= 0, got {req.temperature}")
         if not (0.0 < float(req.top_p) <= 1.0):
             raise ValueError(f"top_p must be in (0, 1], got {req.top_p}")
+        if req.max_fast_jack_streak is not None and int(req.max_fast_jack_streak) < 1:
+            raise ValueError(
+                f"max_fast_jack_streak must be >= 1 or None, got {req.max_fast_jack_streak}"
+            )
+        if float(req.fast_jack_dt_ms) <= 0.0:
+            raise ValueError(f"fast_jack_dt_ms must be > 0, got {req.fast_jack_dt_ms}")
 
         mix = self._validate_and_extract_mix(req.waveform)
 
@@ -778,6 +846,8 @@ class LiquidManiaV4Net(nn.Module):
         bar_note_kv_src: dict[int, list[Tensor]] = {}
         bar_kv_proj_cache: dict[int, tuple[Tensor, Tensor]] = {}
         lane_hold_end_b = np.full(N_LANES, -math.inf, dtype=np.float64)
+        lane_last_hit_ms = np.full(N_LANES, -1e9, dtype=np.float64)
+        lane_fast_streak = np.zeros(N_LANES, dtype=np.int32)
 
         w_look_ms = self.config.w_look_sec * 1000.0
         w_stride_ms = self.config.w_stride_sec * 1000.0
@@ -999,6 +1069,15 @@ class LiquidManiaV4Net(nn.Module):
                 blocked_np, legal_15_np = _compute_blocked_and_legal_np(
                     lane_hold_end_b, b_cur, INFERENCE_RELEASE_BUF_BEATS
                 )
+                if req.max_fast_jack_streak is not None:
+                    legal_15_np = _apply_anti_vibro_mask_np(
+                        legal_15_np,
+                        t_cur,
+                        lane_last_hit_ms,
+                        lane_fast_streak,
+                        max_fast_jack_streak=req.max_fast_jack_streak,
+                        fast_jack_dt_ms=req.fast_jack_dt_ms,
+                    )
                 chord_raw = (
                     chord_raw_no_ssm
                     if (chord_raw_no_ssm is not None and not did_ssm)
@@ -1053,6 +1132,14 @@ class LiquidManiaV4Net(nn.Module):
                 vol_val = int(VOLUME_BUCKET_VALUES[vol_cls])
 
                 active_lanes_np = _CHORD_CLASS_TO_LANES_NP[chord_cls]
+                if req.max_fast_jack_streak is not None:
+                    _update_fast_jack_state_np(
+                        active_lanes_np,
+                        t_cur,
+                        lane_last_hit_ms,
+                        lane_fast_streak,
+                        req.fast_jack_dt_ms,
+                    )
                 # Unscaled debiased Bernoulli sampling for DECO_LN sustain gate (deterministic if temperature == 0)
                 debiased_logits_np = gate_logits_np - float(log_pos_weight)
                 if float(req.temperature) <= 0.0:
@@ -1147,6 +1234,8 @@ class LiquidManiaV4Net(nn.Module):
                 "diff_token": req.diff_token,
                 "style_tags": list(req.style_tags),
                 "negative_style_tags": list(req.negative_style_tags),
+                "max_fast_jack_streak": req.max_fast_jack_streak,
+                "fast_jack_dt_ms": float(req.fast_jack_dt_ms),
             },
         )
 

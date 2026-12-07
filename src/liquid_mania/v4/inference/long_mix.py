@@ -81,6 +81,8 @@ class LongMixConfig:
     bpm_range: tuple[float, float] = (120.0, 280.0)
     max_steps_per_seg: int = 6000
     seed: int = 8800
+    max_fast_jack_streak: int | None = 3
+    fast_jack_dt_ms: float = 95.0
 
     def __post_init__(self) -> None:
         if self.target_seg_sec < 20.0 or self.target_seg_sec > 300.0:
@@ -96,6 +98,12 @@ class LongMixConfig:
         lo, hi = self.bpm_range
         if not (40.0 <= lo < hi <= 400.0):
             raise ValueError(f"Invalid bpm_range={self.bpm_range!r}")
+        if self.max_fast_jack_streak is not None and int(self.max_fast_jack_streak) < 1:
+            raise ValueError(
+                f"max_fast_jack_streak must be >= 1 or None, got {self.max_fast_jack_streak}"
+            )
+        if float(self.fast_jack_dt_ms) <= 0.0:
+            raise ValueError(f"fast_jack_dt_ms must be > 0, got {self.fast_jack_dt_ms}")
 
 
 def _query_nvidia_smi() -> tuple[int | None, int | None, int | None]:
@@ -679,6 +687,8 @@ def generate_long_mix(
                 top_p=config.top_p,
                 seed=config.seed + c_idx,
                 audio_ssm=audio_ssm,
+                max_fast_jack_streak=config.max_fast_jack_streak,
+                fast_jack_dt_ms=config.fast_jack_dt_ms,
             )
             amp_ctx = _amp_context_for_device(resolved_dev)
             with torch.inference_mode(), amp_ctx:
@@ -771,6 +781,8 @@ def generate_long_mix(
                     top_p=config.top_p,
                     seed=config.seed + c_idx + 1000 * heal_passes,
                     audio_ssm=None,
+                    max_fast_jack_streak=config.max_fast_jack_streak,
+                    fast_jack_dt_ms=config.fast_jack_dt_ms,
                 )
                 with torch.inference_mode(), amp_ctx:
                     sub_chart = model.generate(sub_req, max_steps=config.max_steps_per_seg)
@@ -1036,6 +1048,7 @@ def generate_long_mix(
                 "rc_ln_mode": config.rc_ln_mode,
                 "trough_segments": n_segs,
                 "total_heal_passes": total_heal_passes,
+                "max_fast_jack_streak": config.max_fast_jack_streak,
             },
             "outputs": {
                 "osu_path": str(osu_path),
@@ -1263,6 +1276,8 @@ def heal_active_gaps_in_osu(
                         top_p=config.top_p,
                         seed=config.seed + 5000 + outer_pass * 997 + g_idx * 31 + attempt * 7,
                         audio_ssm=None,
+                        max_fast_jack_streak=config.max_fast_jack_streak,
+                        fast_jack_dt_ms=config.fast_jack_dt_ms,
                     )
                     with torch.inference_mode(), amp_ctx:
                         sub_chart = model.generate(req, max_steps=config.max_steps_per_seg)
@@ -1435,6 +1450,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--artist", default="Various Artists")
     parser.add_argument("--heal-osu", type=Path, default=None, help="Existing .osu to surgically heal active gaps")
     parser.add_argument("--min-gap-sec", type=float, default=2.5)
+    parser.add_argument(
+        "--max-fast-jack-streak",
+        type=int,
+        default=3,
+        help="Anti-vibro fast single-lane streak cap (<=95ms; 0 disables)",
+    )
     args = parser.parse_args(argv)
 
     configure_runtime_dirs(args.work_dir, args.torch_home)
@@ -1450,6 +1471,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         temperature=args.temperature,
         rc_ln_mode=args.rc_mode,
         seed=args.seed,
+        max_fast_jack_streak=(None if args.max_fast_jack_streak <= 0 else args.max_fast_jack_streak),
     )
     if args.heal_osu is not None:
         res = heal_active_gaps_in_osu(
