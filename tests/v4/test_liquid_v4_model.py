@@ -3640,7 +3640,7 @@ class TestGroup8Phase4TrainingPipelineAndBridgedEval:
         assert ultra_cfg["training"]["val_eval_ids"] == "configs/v4/val_eval_48.yaml"
         assert ultra_cfg["training"]["grad_checkpoint_encoder"] is True
         assert ultra_cfg["data"]["p_varispeed"] == pytest.approx(0.50)
-        assert ultra_cfg["data"]["cache_max_gb"] == 80
+        assert ultra_cfg["data"]["cache_max_gb"] == 165
         assert ultra_cfg["model"]["trigger_variant"] == "A3"
         assert ultra_cfg["model"]["demucs_variant"] == "D1"
         assert len(ultra_cfg["data"]["drop_packs_all"]) == 2

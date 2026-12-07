@@ -89,7 +89,7 @@ from liquid_mania.v4.model.liquid_v4_net import (
 )
 from liquid_mania.v4.model.prefix_cond import PrefixVocab
 from liquid_mania.v4.timing.arrowvortex import ArrowVortexTimingEngine
-from liquid_mania.v4.timing.interface import BeatGrid, TimingResult
+from liquid_mania.v4.timing.interface import BeatGrid, RedLine, TimingResult
 
 logger = logging.getLogger(__name__)
 
@@ -830,6 +830,20 @@ class V4InferenceEngine:
         if hasattr(model, "eval"):
             model.eval()
 
+    _NON_GENERATOR_CKPT_PREFIXES: tuple[str, ...] = (
+        "craft_critic",
+        "critic_",
+        "trainer_state",
+        "optimizer_",
+    )
+
+    @classmethod
+    def _is_generator_checkpoint_name(cls, name: str) -> bool:
+        low = name.lower()
+        if not low.endswith(".pt"):
+            return False
+        return not any(low.startswith(prefix) for prefix in cls._NON_GENERATOR_CKPT_PREFIXES)
+
     def _list_available_checkpoints(self) -> list[str]:
         if self.checkpoint_dir is None or not self.checkpoint_dir.is_dir():
             return []
@@ -837,7 +851,7 @@ class V4InferenceEngine:
         names: list[str] = []
         try:
             for entry in self.checkpoint_dir.iterdir():
-                if not entry.is_file() or entry.suffix.lower() != ".pt":
+                if not entry.is_file() or not self._is_generator_checkpoint_name(entry.name):
                     continue
                 try:
                     resolved = entry.resolve()
@@ -1836,6 +1850,18 @@ class V4InferenceEngine:
             with amp_ctx:
                 raw_chart: V4GeneratedChart = model.generate(gen_req, max_steps=self.max_steps)
 
+            # 4b. Anti-Premature-<EOS> Active-Music Continuation (reuses cached model_waveform; 0 extra Demucs)
+            raw_chart = self._continue_premature_eos_if_needed(
+                model=model,
+                raw_chart=raw_chart,
+                req=req,
+                gen_req=gen_req,
+                model_waveform=model_waveform,
+                beat_grid=beat_grid,
+                salience=salience,
+                amp_ctx=amp_ctx,
+            )
+
             # 5. Strict Export Invariants + Integer-ms Adapter (Zero Silent Mutation)
             self._set_job_stage(job_id, "evaluating")
             rounded_notes = self._validate_and_convert_notes(raw_chart, beat_grid, req.rc_ln_mode)
@@ -2139,6 +2165,166 @@ class V4InferenceEngine:
             last_end_by_lane[note.lane] = note.end_time_ms
 
         return tuple(notes_list)
+
+    def _continue_premature_eos_if_needed(
+        self,
+        *,
+        model: Any,
+        raw_chart: V4GeneratedChart,
+        req: CreateGenerationJobInput,
+        gen_req: V4GenerationRequest,
+        model_waveform: np.ndarray,
+        beat_grid: BeatGrid,
+        salience: AudioSalience,
+        amp_ctx: Any,
+        min_song_sec: float = 25.0,
+        min_tail_gap_ms: float = 10000.0,
+        max_hops: int = 3,
+    ) -> V4GeneratedChart:
+        """Automatically continue generation if <EOS> terminates early while active music remains.
+
+        Reuses the already-computed ``model_waveform`` (including cached D1 stems, 0 extra Demucs).
+        Leaves empty or invalid charts untouched so strict fail-fast export invariants always fire.
+        """
+        n_samples = int(model_waveform.shape[-1])
+        dur_sec = float(n_samples) / float(CANONICAL_SR)
+        if dur_sec < min_song_sec:
+            return raw_chart
+
+        starts = np.asarray(raw_chart.note_start_ms, dtype=np.float64)
+        ends = np.asarray(raw_chart.note_end_ms, dtype=np.float64)
+        lanes = np.asarray(raw_chart.lanes, dtype=np.uint8)
+        hs = np.asarray(raw_chart.hitsound, dtype=np.uint8)
+        vols = np.asarray(raw_chart.volume, dtype=np.uint8)
+        if starts.size == 0:
+            return raw_chart
+        if not (bool(np.all(np.isfinite(starts))) and bool(np.all(np.isfinite(ends)))):
+            return raw_chart
+
+        active_mask = np.asarray(salience.active_mask, dtype=bool)
+        frame_rms_db = np.asarray(salience.frame_rms_db, dtype=np.float32)
+        times_ms = np.asarray(salience.times_ms, dtype=np.float64)
+        effective_active = active_mask | (frame_rms_db > -36.0)
+        if effective_active.size == 0 or not bool(np.any(effective_active)):
+            return raw_chart
+        active_times = times_ms[effective_active]
+        last_active_ms = float(active_times[-1])
+        last_end_ms = float(np.max(np.maximum(starts, ends)))
+        if (last_active_ms - last_end_ms) < min_tail_gap_ms:
+            return raw_chart
+
+        all_s = starts.tolist()
+        all_e = ends.tolist()
+        all_l = lanes.tolist()
+        all_h = hs.tolist()
+        all_v = vols.tolist()
+        lane_ends = [-1e9, -1e9, -1e9, -1e9]
+        for s_v, e_v, ln_v in zip(all_s, all_e, all_l):
+            if 0 <= int(ln_v) <= 3:
+                lane_ends[int(ln_v)] = max(lane_ends[int(ln_v)], max(float(s_v), float(e_v)))
+
+        bl_primary_ms = float(beat_grid.red_lines[0].beat_length_ms)
+        bpm_primary = float(beat_grid.red_lines[0].bpm)
+        off_primary_ms = float(beat_grid.red_lines[0].time_ms)
+        hops_done = 0
+
+        for hop in range(1, max_hops + 1):
+            if (last_active_ms - last_end_ms) < min_tail_gap_ms:
+                break
+            later_active = active_times[active_times >= (last_end_ms + 1200.0)]
+            if later_active.size == 0:
+                break
+            next_active_ms = float(later_active[0])
+            if (last_active_ms - next_active_ms) < 4000.0:
+                break
+
+            sub_start_ms = max(0.0, next_active_ms - 6000.0)
+            s0 = max(0, int(round((sub_start_ms / 1000.0) * float(CANONICAL_SR))))
+            if n_samples - s0 < CANONICAL_SR * 3:
+                break
+            actual_sub_start_ms = (float(s0) / float(CANONICAL_SR)) * 1000.0
+            sub_wav = (
+                np.ascontiguousarray(model_waveform[:, s0:])
+                if model_waveform.ndim == 2
+                else np.ascontiguousarray(model_waveform[s0:])
+            )
+
+            sub_off = off_primary_ms - actual_sub_start_ms
+            while sub_off - bl_primary_ms >= 0.0:
+                sub_off -= bl_primary_ms
+            while sub_off < 0.0:
+                sub_off += bl_primary_ms
+            sub_grid = BeatGrid(red_lines=(RedLine(time_ms=sub_off, bpm=bpm_primary, meter=4),))
+
+            sub_seed = (int(req.seed) + 1000 * hop) % (2**32) if req.seed is not None else None
+            sub_req = V4GenerationRequest(
+                waveform=sub_wav,
+                beat_grid=sub_grid,
+                diff_token=gen_req.diff_token,
+                rc_ln_mode=gen_req.rc_ln_mode,
+                style_tags=gen_req.style_tags,
+                negative_style_tags=gen_req.negative_style_tags,
+                cfg_scale=gen_req.cfg_scale,
+                temperature=gen_req.temperature,
+                top_p=gen_req.top_p,
+                seed=sub_seed,
+                audio_ssm=None,
+            )
+            with amp_ctx:
+                sub_chart: V4GeneratedChart = model.generate(sub_req, max_steps=self.max_steps)
+
+            s_sub = np.asarray(sub_chart.note_start_ms, dtype=np.float64)
+            e_sub = np.asarray(sub_chart.note_end_ms, dtype=np.float64)
+            l_sub = np.asarray(sub_chart.lanes, dtype=np.uint8)
+            h_sub = np.asarray(sub_chart.hitsound, dtype=np.uint8)
+            v_sub = np.asarray(sub_chart.volume, dtype=np.uint8)
+
+            keep_from_ms = max(last_end_ms + 40.0, next_active_ms - 250.0)
+            added = 0
+            for idx in range(int(s_sub.size)):
+                sv = float(s_sub[idx])
+                ev = float(e_sub[idx])
+                if not (math.isfinite(sv) and math.isfinite(ev)):
+                    continue
+                sg = actual_sub_start_ms + sv
+                eg = actual_sub_start_ms + max(ev, sv)
+                if sg < keep_from_ms:
+                    continue
+                ln = int(l_sub[idx])
+                if ln < 0 or ln > 3:
+                    continue
+                if sg < lane_ends[ln] + 25.0:
+                    continue
+                if req.rc_ln_mode == "pure_rice" or (eg - sg) < bl_primary_ms:
+                    eg = sg
+                lane_ends[ln] = eg
+                all_s.append(sg)
+                all_e.append(eg)
+                all_l.append(ln)
+                all_h.append(int(h_sub[idx]))
+                all_v.append(int(v_sub[idx]))
+                if eg > last_end_ms:
+                    last_end_ms = eg
+                added += 1
+
+            if added == 0:
+                break
+            hops_done += 1
+
+        if hops_done == 0:
+            return raw_chart
+
+        order = np.lexsort((np.asarray(all_e), np.asarray(all_l), np.asarray(all_s)))
+        merged_meta = dict(raw_chart.metadata)
+        merged_meta["eos_continuation_hops"] = hops_done
+        return V4GeneratedChart(
+            note_start_ms=np.asarray(all_s, dtype=np.float64)[order],
+            note_end_ms=np.asarray(all_e, dtype=np.float64)[order],
+            lanes=np.asarray(all_l, dtype=np.uint8)[order],
+            hitsound=np.asarray(all_h, dtype=np.uint8)[order],
+            volume=np.asarray(all_v, dtype=np.uint8)[order],
+            metadata=merged_meta,
+        )
 
 
 __all__ = [

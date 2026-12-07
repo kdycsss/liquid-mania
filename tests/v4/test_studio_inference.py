@@ -2001,3 +2001,259 @@ def test_phase3_http_model_switch_osu_import_shutdown_and_pinned_lease(
         )
     assert sd_exc.value.status_code == 503
     assert sd_exc.value.code == "SERVICE_BUSY"
+
+
+# ---------------------------------------------------------------------------
+# Phase 6 Production Hardening Tests: Critic Filter, Anti-EOS & Long-Mix Engine
+# ---------------------------------------------------------------------------
+
+
+def test_phase6_checkpoint_filter_excludes_critic_and_trainer_state(tmp_path: Path) -> None:
+    from liquid_mania.v4.inference import APIError, V4InferenceEngine
+    from liquid_mania.v4.model.liquid_v4_net import LiquidManiaV4Net, V4ModelConfig
+
+    ckpt_dir = tmp_path / "ckpts_filter"
+    ckpt_dir.mkdir()
+    tiny_cfg = V4ModelConfig(d_model=32, enc_layers=1, dec_layers=1, d_ff=64, n_heads=2, d_ptr=16, d_z=8)
+    m = LiquidManiaV4Net(tiny_cfg)
+    p_gen = ckpt_dir / "v4_1_grpo_best.pt"
+    m.save_checkpoint(p_gen)
+    # Non-generator files that must NOT be exposed in model hot-switch dropdown
+    for bad_name in ("craft_critic_v4.pt", "craft_critic_v4_1.pt", "critic_dev.pt", "trainer_state.pt"):
+        (ckpt_dir / bad_name).write_bytes(b"non-generator")
+
+    eng = V4InferenceEngine(
+        checkpoint_path=p_gen,
+        checkpoint_dir=ckpt_dir,
+        work_dir=tmp_path / "w_filter",
+        torch_home=tmp_path / "th",
+        device="cpu",
+    )
+    try:
+        info = eng.get_info()
+        assert info.available_checkpoints == ["v4_1_grpo_best.pt"]
+        for blocked in ("craft_critic_v4.pt", "craft_critic_v4_1.pt", "critic_dev.pt", "trainer_state.pt"):
+            with pytest.raises(APIError) as exc:
+                eng.switch_checkpoint(blocked)
+            assert exc.value.status_code == 404
+            assert exc.value.code == "NOT_FOUND"
+    finally:
+        eng.shutdown()
+
+
+def test_phase6_single_song_anti_premature_eos_continuation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import numpy as np
+    from liquid_mania.v4.inference import V4InferenceEngine
+    from liquid_mania.v4.inference.schemas import CreateGenerationJobInput
+    from liquid_mania.v4.model.liquid_v4_net import V4GeneratedChart
+
+    calls: list[float] = []
+
+    def _early_eos_then_full(req, max_steps):
+        dur_ms = (req.waveform.shape[-1] / 48000.0) * 1000.0
+        calls.append(dur_ms)
+        bl_ms = 60000.0 / float(req.beat_grid.red_lines[0].bpm)
+        if len(calls) == 1:
+            # First call stops prematurely at 6.4s on a 30s active song!
+            starts = [400.0 + i * bl_ms for i in range(16)]
+        else:
+            # Continuation fills remaining duration cleanly
+            n_notes = max(4, int((dur_ms - 800.0) // bl_ms))
+            starts = [400.0 + i * bl_ms for i in range(n_notes)]
+        return V4GeneratedChart(
+            note_start_ms=np.array(starts, dtype=np.float64),
+            note_end_ms=np.array(starts, dtype=np.float64),
+            lanes=np.array([i % 4 for i in range(len(starts))], dtype=np.uint8),
+            hitsound=np.zeros(len(starts), dtype=np.uint8),
+            volume=np.full(len(starts), 80, dtype=np.uint8),
+            metadata={"call": len(calls)},
+        )
+
+    stub = _StubV4Model(chart_fn=_early_eos_then_full)
+    eng = V4InferenceEngine(
+        checkpoint_path=None,
+        work_dir=tmp_path / "w_eos",
+        torch_home=tmp_path / "th",
+        device="cpu",
+        model=stub,
+    )
+    try:
+        monkeypatch.setattr(eng._timing_engine, "analyze", lambda *a, **kw: _make_fast_timing_result(150.0, 0.0))
+        wav_path = _write_click_wav(tmp_path / "active_30s.wav", duration_sec=30.0, bpm=150.0)
+        t_res = eng.analyze_timing(wav_path, "active_30s.wav")
+        _, job = eng.submit_job(
+            CreateGenerationJobInput(
+                audio_token=t_res.audio_token,
+                difficulty={"type": "dan", "tier": "gamma"},
+                rc_ln_mode="pure_rice",
+                seed=7,
+            ),
+            idempotency_key=None,
+        )
+        done = _wait_for_job(eng, job.job_id)
+        assert done.status == "COMPLETED"
+        assert len(calls) >= 2, "Expected automatic premature-<EOS> continuation on 30s active audio"
+        assert done.measured_metrics is not None
+        assert done.measured_metrics.note_count >= 50
+        assert done.measured_metrics.stub_ln_count == 0
+    finally:
+        eng.shutdown()
+
+
+def test_phase6_long_mix_trough_segmentation_eos_and_leading_skip_healing(
+    tmp_path: Path,
+) -> None:
+    import json
+    import zipfile
+    import numpy as np
+    from liquid_mania.v4.dataset.osu_lossless import parse_osu_lossless
+    from liquid_mania.v4.inference.long_mix import (
+        LongMixConfig,
+        compute_10hz_rms_db,
+        find_active_music_gaps,
+        generate_long_mix,
+        heal_active_gaps_in_osu,
+        plan_trough_segments,
+    )
+    from liquid_mania.v4.model.liquid_v4_net import V4GeneratedChart
+
+    # 1. Trough snapping accuracy on synthetic 200s signal with a deep trough at 96.0s
+    sr = 48000
+    t_arr = np.arange(sr * 200, dtype=np.float32) / float(sr)
+    sig = 0.25 * np.sin(2.0 * np.pi * 220.0 * t_arr).astype(np.float32)
+    sig[int(95.0 * sr) : int(97.0 * sr)] *= 0.01  # planted crossfade dip at 96.0s
+    rms_db = compute_10hz_rms_db(sig, sample_rate=sr)
+    segs = plan_trough_segments(rms_db, 200.0, target_seg_sec=90.0, search_half_sec=15.0)
+    assert len(segs) == 2
+    assert abs(segs[0][2] - 96.0) <= 1.2
+
+    # 2. find_active_music_gaps catches BOTH leading <SKIP_BREAK> & tail premature <EOS>, ignores genuine silence
+    from liquid_mania.v4.dataset.osu_lossless import LosslessNote
+
+    rms_100s = np.full(1000, -14.0, dtype=np.float32)  # 100s active audio
+    rms_100s[400:550] = -60.0  # genuine 15s silence between 40s and 55s
+    notes_with_holes = [
+        LosslessNote(25000.0 + i * 500.0, 25000.0 + i * 500.0, i % 4, False, 0, 1, 1, 0, 80, None)
+        for i in range(30)  # covers 25s..39.5s
+    ] + [
+        LosslessNote(55500.0 + i * 500.0, 55500.0 + i * 500.0, i % 4, False, 0, 1, 1, 0, 80, None)
+        for i in range(20)  # covers 55.5s..65s (tail 65s..100s uncharted!)
+    ]
+    gaps = find_active_music_gaps(
+        notes_with_holes, rms_100s, core_start_ms=0.0, core_end_ms=100000.0, min_gap_ms=8000.0
+    )
+    assert len(gaps) == 2
+    assert gaps[0][0] < 1000.0 and gaps[0][1] >= 24000.0  # leading skip caught
+    assert gaps[1][0] >= 65000.0 and gaps[1][1] >= 98000.0  # tail premature EOS caught
+
+    # 3. End-to-end generate_long_mix with DI stub simulating BOTH leading skip & early EOS
+    wav_path = _write_click_wav(tmp_path / "mini_mix.wav", duration_sec=80.0, bpm=180.0)
+    call_idx = {"n": 0}
+
+    def _flaky_longmix_stub(req, max_steps):
+        call_idx["n"] += 1
+        dur_ms = (req.waveform.shape[-1] / 48000.0) * 1000.0
+        bl_ms = 60000.0 / float(req.beat_grid.red_lines[0].bpm)
+        if call_idx["n"] == 1:
+            # Segment 0 primary: plants a 20s LEADING <SKIP_BREAK> (notes start at 22s!)
+            starts = [22000.0 + i * bl_ms for i in range(int((dur_ms - 23000.0) // bl_ms))]
+        elif call_idx["n"] == 3:
+            # Segment 1 primary: plants a premature <EOS> at 15s into a ~40s segment!
+            starts = [400.0 + i * bl_ms for i in range(int(15000.0 // bl_ms))]
+        else:
+            # Healing / continuation calls fill the full sub-window cleanly
+            starts = [300.0 + i * bl_ms for i in range(max(4, int((dur_ms - 500.0) // bl_ms)))]
+        return V4GeneratedChart(
+            note_start_ms=np.array(starts, dtype=np.float64),
+            note_end_ms=np.array(starts, dtype=np.float64),
+            lanes=np.array([i % 4 for i in range(len(starts))], dtype=np.uint8),
+            hitsound=np.zeros(len(starts), dtype=np.uint8),
+            volume=np.full(len(starts), 80, dtype=np.uint8),
+            metadata={"stub_longmix": call_idx["n"]},
+        )
+
+    out_dir = tmp_path / "longmix_out"
+    work_dir = tmp_path / "longmix_work"
+    cfg = LongMixConfig(
+        target_seg_sec=40.0,
+        trough_search_half_sec=5.0,
+        min_tail_sec=15.0,
+        pad_sec=4.0,
+        min_heal_gap_ms=8000.0,
+        diff_token="dan:zeta",
+        style_tags=("chordjack",),
+        negative_style_tags=("stream",),
+        cfg_scale=1.15,
+    )
+    summary = generate_long_mix(
+        audio_path=wav_path,
+        out_dir=out_dir,
+        work_dir=work_dir,
+        torch_home=tmp_path / "th",
+        config=cfg,
+        model=_StubV4Model(demucs_variant="D0", chart_fn=_flaky_longmix_stub),
+        device="cpu",
+        title="Mini Mix",
+        artist="Test DJ",
+    )
+    assert summary["global_chart_metrics"]["total_stub_lns"] == 0
+    assert summary["global_chart_metrics"]["same_lane_overlaps"] == 0
+    assert summary["global_chart_metrics"]["redline_count"] >= 2
+    assert summary["global_chart_metrics"]["gaps_ge_8s_active_count"] == 0
+    assert summary["conditioning"]["total_heal_passes"] >= 2
+    osu_p = Path(summary["outputs"]["osu_path"])
+    osz_p = Path(summary["outputs"]["osz_path"])
+    assert osu_p.is_file() and osz_p.is_file()
+    parsed = parse_osu_lossless(osu_p.read_bytes())
+    assert len(parsed.notes) == summary["global_chart_metrics"]["total_notes"]
+    with zipfile.ZipFile(osz_p, "r") as zf:
+        assert any(n.endswith(".osu") for n in zf.namelist())
+        assert wav_path.name in zf.namelist()
+    assert json.loads((out_dir / "generation_report.json").read_text(encoding="utf-8"))["global_chart_metrics"]["total_notes"] > 0
+
+    # 4. heal_active_gaps_in_osu patches a planted 22s gap in an existing .osu without disturbing outside notes
+    kept_notes = [n for n in parsed.notes if n.start_time_ms < 10000.0 or n.start_time_ms >= 35000.0]
+    from liquid_mania.v4.dataset.osu_lossless import LosslessOsuChart, serialize_osu_lossless
+
+    holed_osu_path = tmp_path / "holed.osu"
+    holed_chart = LosslessOsuChart(
+        title=parsed.title,
+        title_unicode=parsed.title_unicode,
+        artist=parsed.artist,
+        artist_unicode=parsed.artist_unicode,
+        creator=parsed.creator,
+        version="Holed",
+        tags=parsed.tags,
+        beatmap_id=None,
+        beatmapset_id=None,
+        audio_filename=wav_path.name,
+        preview_time_ms=0,
+        general_sample_set="Normal",
+        overall_difficulty=8.0,
+        hp_drain_rate=8.0,
+        keycount=4,
+        timing_points=parsed.timing_points,
+        notes=tuple(kept_notes),
+    )
+    holed_osu_path.write_text(serialize_osu_lossless(holed_chart, include_green_sv=False), encoding="utf-8")
+
+    healed_dir = tmp_path / "healed_out"
+    heal_res = heal_active_gaps_in_osu(
+        osu_path=holed_osu_path,
+        audio_path=wav_path,
+        out_dir=healed_dir,
+        work_dir=tmp_path / "heal_work",
+        torch_home=tmp_path / "th",
+        config=cfg,
+        model=_StubV4Model(demucs_variant="D0", chart_fn=_flaky_longmix_stub),
+        device="cpu",
+        min_gap_ms=10000.0,
+    )
+    assert heal_res["healed_gap_count"] == 1
+    assert heal_res["remaining_active_gaps_count"] == 0
+    assert heal_res["same_lane_overlaps"] == 0
+    healed_parsed = parse_osu_lossless(Path(heal_res["osu_path"]).read_bytes())
+    assert len(healed_parsed.notes) > len(kept_notes)
+

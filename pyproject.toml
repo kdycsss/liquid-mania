@@ -40,6 +40,7 @@ eval = [
 liquid-mania-gen = "liquid_mania.inference.generate:main"
 liquid-mania-web = "liquid_mania.inference.web_app:main"
 liquid-mania-v4-studio = "liquid_mania.v4.inference.web_app:main"
+liquid-mania-v4-longmix = "liquid_mania.v4.inference.long_mix:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
