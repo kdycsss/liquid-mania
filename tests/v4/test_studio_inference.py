@@ -1,0 +1,2003 @@
+"""Comprehensive unit, API, security, eviction, D1 offload, and CUDA SLA tests for Wave-4 Studio."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from pathlib import Path
+import tempfile
+import uuid
+
+from pydantic import ValidationError
+import pytest
+
+from liquid_mania.v4.dataset.schema import DAN_TIERS, STYLE_TAGS
+
+
+@pytest.fixture(autouse=True)
+def _redirect_tempfile_to_tmp_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep every test temporary file strictly under tmp_path (on E: via --basetemp)."""
+    tdir = tmp_path / "tmp"
+    tdir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(tempfile, "tempdir", str(tdir))
+
+
+# ---------------------------------------------------------------------------
+# Group 1: Pydantic v2 Schemas, extra="forbid", Dynamic Vocabularies & Validation
+# ---------------------------------------------------------------------------
+
+
+def test_group1_dynamic_vocab_parity_and_valid_requests() -> None:
+    from liquid_mania.v4.inference.schemas import (
+        CreateGenerationJobInput,
+        DanTarget,
+        EvalSummary,
+        JobListResponse,
+        JobRecord,
+        ModelSwitchRequest,
+        OsuTimingImportResponse,
+        PaginationMeta,
+        PostGenerationMetrics,
+        PreviewDataResponse,
+        PreviewRedLine,
+        SunnySrTarget,
+        SystemInfoResponse,
+        validate_idempotency_key,
+    )
+
+    tok = str(uuid.uuid4())
+    # Default cfg_scale=1.6, temperature=0.85, rc_ln_mode="deco_ln_only"
+    req_dan = CreateGenerationJobInput(
+        audio_token=tok,
+        difficulty={"type": "dan", "tier": DAN_TIERS[-1]},
+    )
+    assert str(req_dan.audio_token) == tok
+    assert isinstance(req_dan.difficulty, DanTarget)
+    assert req_dan.difficulty.tier == DAN_TIERS[-1]
+    assert req_dan.cfg_scale == pytest.approx(1.6)
+    assert req_dan.temperature == pytest.approx(0.85)
+    assert req_dan.rc_ln_mode == "deco_ln_only"
+    assert req_dan.style_tags == []
+    assert req_dan.negative_style_tags == []
+
+    req_sunny = CreateGenerationJobInput(
+        audio_token=tok,
+        rc_ln_mode="pure_rice",
+        difficulty={"type": "sunny", "value": 7.63},
+        style_tags=[STYLE_TAGS[0], STYLE_TAGS[1]],
+        negative_style_tags=[STYLE_TAGS[-1]],
+        cfg_scale=2.2,
+        temperature=1.0,
+        bpm_override=180.0,
+        offset_ms_override=-50.5,
+        title="My\r\nTitle\nLine",
+        artist="  \r\n  ",
+        seed=42,
+    )
+    assert isinstance(req_sunny.difficulty, SunnySrTarget)
+    assert req_sunny.title == "My Title Line"
+    assert req_sunny.artist is None
+
+    # Every canonical DAN_TIER and STYLE_TAG accepted dynamically
+    for tier in DAN_TIERS:
+        m = CreateGenerationJobInput(audio_token=tok, difficulty={"type": "dan", "tier": tier})
+        assert isinstance(m.difficulty, DanTarget) and m.difficulty.tier == tier
+    for tag in STYLE_TAGS:
+        m = CreateGenerationJobInput(
+            audio_token=tok,
+            difficulty={"type": "sunny", "value": 5.0},
+            style_tags=[tag],
+        )
+        assert m.style_tags == [tag]
+
+    # Idempotency-Key validation helper
+    assert validate_idempotency_key(None) is None
+    assert validate_idempotency_key("key-abc_123.XYZ") == "key-abc_123.XYZ"
+    for bad_key in ("", "has space", "bad\nline", "x" * 129, "non-ascii-\u2603"):
+        with pytest.raises(ValueError):
+            validate_idempotency_key(bad_key)
+
+    # ModelSwitchRequest, OsuTimingImportResponse, PreviewDataResponse, JobRecord, JobListResponse
+    sw = ModelSwitchRequest(checkpoint_name="v4_1_grpo_best.pt")
+    assert sw.checkpoint_name == "v4_1_grpo_best.pt"
+    with pytest.raises(ValidationError):
+        ModelSwitchRequest(checkpoint_name="a.pt", extra_field=1)  # type: ignore[call-arg]
+
+    osu_imp = OsuTimingImportResponse(
+        filename="song.osu",
+        primary_bpm=180.0,
+        primary_offset_ms=126.122,
+        red_line_count=1,
+        title="Fastest Crash",
+        artist="Camellia",
+        mp3_delay_warning="drift detected",
+        phase_delta_ms=-26.122,
+        suggested_aligned_offset_ms=100.0,
+    )
+    assert osu_imp.red_line_count == 1
+
+    prev = PreviewDataResponse(
+        duration_sec=120.0,
+        primary_bpm=180.0,
+        primary_offset_ms=100.0,
+        waveform_peaks=[0.0, 0.5, 1.0],
+        density_heatmap=[0.0, 12.5],
+        red_lines=[PreviewRedLine(time_ms=100.0, beat_length_ms=333.333, meter=4)],
+        notes=[[100, 100, 0, 0], [433, 1100, 3, 2]],
+    )
+    assert len(prev.notes) == 2
+
+    ev = EvalSummary(
+        prec_no_air=0.85,
+        recall_skeleton=0.75,
+        max_active_gap_beats=4.0,
+        accent_corr=0.45,
+        layer_consistency=0.65,
+        section_consistency=0.82,
+        pr_corr=0.25,
+        mechanical_loop_bars=1,
+    )
+    pm = PostGenerationMetrics(
+        measured_sunny_sr=6.5,
+        measured_osu_mania_sr=None,
+        note_count=1200,
+        ln_count=20,
+        stub_ln_count=0,
+        primary_bpm=180.0,
+        primary_offset_ms=100.0,
+        eval_summary=ev,
+        eval_badges=None,
+    )
+    now = datetime.now(timezone.utc)
+    jr = JobRecord(
+        job_id=str(uuid.uuid4()),
+        audio_token=tok,
+        filename="song.mp3",
+        difficulty=DanTarget(tier="alpha"),
+        rc_ln_mode="deco_ln_only",
+        status="COMPLETED",
+        stage="done",
+        created_at=now,
+        completed_at=now,
+        elapsed_sec=1.23,
+        measured_metrics=pm,
+        osz_url="/api/v4/jobs/x/osz",
+        keysound_preview_url="/api/v4/jobs/x/keysound-preview?mix=keysound_only",
+        preview_data_url="/api/v4/jobs/x/preview-data",
+        error=None,
+    )
+    jl = JobListResponse(
+        items=[jr],
+        pagination=PaginationMeta(page=1, page_size=20, total_items=1, total_pages=1),
+    )
+    assert jl.pagination.total_pages == 1
+
+    info = SystemInfoResponse(
+        model_loaded=False,
+        model_variant=None,
+        demucs_variant=None,
+        demucs_available=True,
+        calibration_loaded=False,
+        device="cpu",
+        rosu_pp_available=False,
+        max_upload_mb=50,
+        max_duration_sec=360,
+        dan_tiers=list(DAN_TIERS),
+        style_tags=list(STYLE_TAGS),
+        checkpoint_name=None,
+        available_checkpoints=[],
+        checkpoint_switching_enabled=False,
+    )
+    assert info.checkpoint_switching_enabled is False
+
+
+def test_group1_schema_rejections() -> None:
+    from liquid_mania.v4.inference.schemas import CreateGenerationJobInput, EvalSummary
+
+    tok = str(uuid.uuid4())
+
+    # Rejects "nps" via extra="forbid"
+    with pytest.raises(ValidationError):
+        CreateGenerationJobInput(
+            audio_token=tok,
+            difficulty={"type": "dan", "tier": "alpha"},
+            nps=12.0,  # type: ignore[call-arg]
+        )
+
+    # Rejects neither / invalid difficulty discriminator / mixed fields
+    with pytest.raises(ValidationError):
+        CreateGenerationJobInput(audio_token=tok)  # type: ignore[call-arg]
+    with pytest.raises(ValidationError):
+        CreateGenerationJobInput(
+            audio_token=tok,
+            difficulty={"type": "dan", "tier": "alpha", "value": 5.0},
+        )
+    with pytest.raises(ValidationError):
+        CreateGenerationJobInput(
+            audio_token=tok,
+            difficulty={"type": "nps", "value": 10.0},
+        )
+
+    # Rejects malformed UUID4 ("-" * 36 and UUIDv1)
+    with pytest.raises(ValidationError):
+        CreateGenerationJobInput(
+            audio_token="-" * 36,  # type: ignore[arg-type]
+            difficulty={"type": "dan", "tier": "alpha"},
+        )
+    with pytest.raises(ValidationError):
+        CreateGenerationJobInput(
+            audio_token=str(uuid.uuid1()),
+            difficulty={"type": "dan", "tier": "alpha"},
+        )
+
+    # Rejects unknown, duplicate, overlapping, and >4 style tags
+    with pytest.raises(ValidationError):
+        CreateGenerationJobInput(
+            audio_token=tok,
+            difficulty={"type": "dan", "tier": "alpha"},
+            style_tags=["not_a_real_style"],
+        )
+    with pytest.raises(ValidationError):
+        CreateGenerationJobInput(
+            audio_token=tok,
+            difficulty={"type": "dan", "tier": "alpha"},
+            style_tags=["tech", "tech"],
+        )
+    with pytest.raises(ValidationError):
+        CreateGenerationJobInput(
+            audio_token=tok,
+            difficulty={"type": "dan", "tier": "alpha"},
+            negative_style_tags=["speed", "speed"],
+        )
+    with pytest.raises(ValidationError):
+        CreateGenerationJobInput(
+            audio_token=tok,
+            difficulty={"type": "dan", "tier": "alpha"},
+            style_tags=["tech"],
+            negative_style_tags=["tech"],
+        )
+    with pytest.raises(ValidationError):
+        CreateGenerationJobInput(
+            audio_token=tok,
+            difficulty={"type": "dan", "tier": "alpha"},
+            style_tags=list(STYLE_TAGS[:5]),
+        )
+
+    # Rejects out-of-range seed, cfg_scale, temperature, sunny value
+    with pytest.raises(ValidationError):
+        CreateGenerationJobInput(
+            audio_token=tok,
+            difficulty={"type": "dan", "tier": "alpha"},
+            seed=-1,
+        )
+    with pytest.raises(ValidationError):
+        CreateGenerationJobInput(
+            audio_token=tok,
+            difficulty={"type": "dan", "tier": "alpha"},
+            seed=2**32,
+        )
+    with pytest.raises(ValidationError):
+        CreateGenerationJobInput(
+            audio_token=tok,
+            difficulty={"type": "sunny", "value": 12.5},
+        )
+
+    # EvalSummary forbids extra keys
+    with pytest.raises(ValidationError):
+        EvalSummary(
+            prec_no_air=0.8,
+            recall_skeleton=0.8,
+            max_active_gap_beats=2.0,
+            accent_corr=0.4,
+            layer_consistency=0.6,
+            section_consistency=0.8,
+            pr_corr=0.1,
+            mechanical_loop_bars=1,
+            extra_metric=1.0,  # type: ignore[call-arg]
+        )
+
+
+# ---------------------------------------------------------------------------
+# Shared Helpers for Phase 2-3 Engine & API Tests
+# ---------------------------------------------------------------------------
+
+
+def _write_click_wav(path: Path, *, duration_sec: float = 12.0, bpm: float = 150.0, sr: int = 48000) -> Path:
+    """Create a deterministic 48 kHz mono PCM16 click-track WAV without external audio tools."""
+    import wave
+    import numpy as np
+
+    n_samples = int(round(duration_sec * sr))
+    sig = np.zeros(n_samples, dtype=np.float32)
+    step = int(round((60.0 / bpm) * sr))
+    click_len = min(int(0.015 * sr), step)
+    t_click = np.arange(click_len, dtype=np.float32) / float(sr)
+    click = (0.7 * np.sin(2.0 * np.pi * 1000.0 * t_click) * np.exp(-t_click / 0.004)).astype(np.float32)
+    for idx in range(int(0.1 * sr), n_samples - click_len, step):
+        sig[idx : idx + click_len] += click
+    pcm16 = np.clip(np.round(sig * 32767.0), -32767, 32767).astype(np.int16)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(pcm16.tobytes())
+    return path
+
+
+def _transcode_audio_fixture(src_wav: Path, dst_path: Path, extra_args: list[str]) -> Path:
+    import subprocess
+
+    cmd = ["ffmpeg", "-nostdin", "-vn", "-v", "error", "-y", "-i", str(src_wav), *extra_args, str(dst_path)]
+    proc = subprocess.run(cmd, capture_output=True, timeout=30.0, check=False)
+    assert proc.returncode == 0, f"ffmpeg fixture encode failed: {proc.stderr.decode('utf-8', errors='replace')}"
+    return dst_path
+
+
+def _make_calibration_json(path: Path, *, drop_key: str | None = None) -> Path:
+    from liquid_mania.v4.eval.schema import CalibrationConfig, LAYER_A_QUANTILE_KEYS
+
+    quantiles = {
+        k: {"p10": 0.1, "p50": 0.5, "p90": 0.8, "p99": 0.95}
+        for k in LAYER_A_QUANTILE_KEYS
+        if k != drop_key
+    }
+    cal = CalibrationConfig(
+        calibration_split="train",
+        active_hole_p99_beats=16.0,
+        boundary_uncovered_p99_beats=64.0,
+        mechanical_loop_p99_bars=4,
+        dan_median_sunny_sr={"alpha": 6.5},
+        layer_a_quantiles=quantiles,
+        train_ref_lag_ms=0.0,
+    )
+    cal.to_json(path)
+    return path
+
+
+class _StubV4Model:
+    """Lightweight deterministic DI model matching LiquidManiaV4Net's public inference interface."""
+
+    def __init__(
+        self,
+        *,
+        demucs_variant: str = "D0",
+        chart_fn=None,
+        device_str: str = "cpu",
+    ) -> None:
+        import torch
+        from liquid_mania.v4.model.liquid_v4_net import V4ModelConfig
+
+        self.config = V4ModelConfig(demucs_variant=demucs_variant)  # type: ignore[arg-type]
+        self._param = torch.nn.Parameter(torch.zeros(1, device=device_str))
+        self.to_calls: list[str] = []
+        self.generate_calls: list = []
+        self.chart_fn = chart_fn
+        self.fail_to_device_once = False
+        self.fail_to_device_error: Exception | None = None
+
+    def parameters(self):
+        yield self._param
+
+    def eval(self):
+        return self
+
+    def to(self, device):
+        dev_str = str(device)
+        self.to_calls.append(dev_str)
+        if self.fail_to_device_once and dev_str != "cpu":
+            self.fail_to_device_once = False
+            if self.fail_to_device_error is not None:
+                raise self.fail_to_device_error
+        return self
+
+    def generate(self, req, *, max_steps: int = 8000):
+        import numpy as np
+        from liquid_mania.v4.model.liquid_v4_net import V4GeneratedChart
+
+        self.generate_calls.append((req, max_steps))
+        if self.chart_fn is not None:
+            return self.chart_fn(req, max_steps)
+
+        # Default valid chart aligned on beats (with 1 clean >=1.0-beat LN in deco_ln_only)
+        bl_ms = 60000.0 / float(req.beat_grid.red_lines[0].bpm)
+        t0 = max(100.0, float(req.beat_grid.red_lines[0].time_ms))
+        starts = [t0 + i * bl_ms for i in range(16)]
+        ends = list(starts)
+        lanes = [i % 4 for i in range(16)]
+        if req.rc_ln_mode == "deco_ln_only":
+            # Make note 0 a clean 1.5-beat LN on lane 0 (next lane-0 note is at i=4 -> 4 beats away)
+            ends[0] = starts[0] + 1.5 * bl_ms
+        hs = [2 if i % 4 == 0 else 0 for i in range(16)]
+        vols = [80] * 16
+        return V4GeneratedChart(
+            note_start_ms=np.array(starts, dtype=np.float64),
+            note_end_ms=np.array(ends, dtype=np.float64),
+            lanes=np.array(lanes, dtype=np.uint8),
+            hitsound=np.array(hs, dtype=np.uint8),
+            volume=np.array(vols, dtype=np.uint8),
+            metadata={"stub": True},
+        )
+
+
+def _wait_for_job(engine, job_id: str, timeout_sec: float = 15.0):
+    import time
+
+    deadline = time.monotonic() + timeout_sec
+    while time.monotonic() < deadline:
+        rec = engine.get_job(job_id)
+        if rec.status in ("COMPLETED", "FAILED"):
+            return rec
+        time.sleep(0.02)
+    raise TimeoutError(f"Job {job_id} did not finish within {timeout_sec}s")
+
+
+# ---------------------------------------------------------------------------
+# Phase 2 Engine Unit Tests (service.py)
+# ---------------------------------------------------------------------------
+
+
+def test_phase2_configure_runtime_dirs_and_zero_init_env_pollution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+    import sys
+    import types
+    import torch
+    from liquid_mania.v4.inference import V4InferenceEngine, configure_runtime_dirs
+
+    # Save & verify V4InferenceEngine.__init__ does NOT mutate os.environ
+    monkeypatch.setenv("TORCH_HOME", "SENTINEL_TORCH_HOME")
+    monkeypatch.setenv("HF_HOME", "SENTINEL_HF_HOME")
+    engine = V4InferenceEngine(
+        checkpoint_path=None,
+        work_dir=tmp_path / "work_init",
+        torch_home=tmp_path / "torch_init",
+        device="cpu",
+    )
+    try:
+        assert os.environ["TORCH_HOME"] == "SENTINEL_TORCH_HOME"
+        assert os.environ["HF_HOME"] == "SENTINEL_HF_HOME"
+    finally:
+        engine.shutdown()
+
+    # Fake huggingface_hub.constants in sys.modules to confirm live patching
+    fake_hf_pkg = types.ModuleType("huggingface_hub")
+    fake_hf_const = types.ModuleType("huggingface_hub.constants")
+    fake_hf_const.HF_HOME = "C:/bad"  # type: ignore[attr-defined]
+    fake_hf_const.HF_HUB_CACHE = "C:/bad/hub"  # type: ignore[attr-defined]
+    fake_hf_const.HUGGINGFACE_HUB_CACHE = "C:/bad/hub"  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "huggingface_hub", fake_hf_pkg)
+    monkeypatch.setitem(sys.modules, "huggingface_hub.constants", fake_hf_const)
+
+    work_dir = tmp_path / "runtime_work"
+    torch_home = tmp_path / "runtime_torch"
+    monkeypatch.setenv("TMPDIR", "OLD")
+    monkeypatch.setenv("TMP", "OLD")
+    monkeypatch.setenv("TEMP", "OLD")
+    monkeypatch.setenv("HF_HUB_CACHE", "OLD")
+    orig_hub_dir = torch.hub.get_dir()
+    try:
+        configure_runtime_dirs(work_dir, torch_home)
+        assert (work_dir / "tmp").is_dir()
+        assert torch_home.is_dir()
+        assert (torch_home / "huggingface" / "hub").is_dir()
+        assert Path(tempfile.gettempdir()) == work_dir / "tmp"
+        assert os.environ["TMP"] == str(work_dir / "tmp")
+        assert os.environ["TEMP"] == str(work_dir / "tmp")
+        assert os.environ["TORCH_HOME"] == str(torch_home)
+        assert os.environ["HF_HOME"] == str(torch_home / "huggingface")
+        assert os.environ["HF_HUB_CACHE"] == str(torch_home / "huggingface" / "hub")
+        assert fake_hf_const.HF_HOME == str(torch_home / "huggingface")
+        assert fake_hf_const.HF_HUB_CACHE == str(torch_home / "huggingface" / "hub")
+        assert Path(torch.hub.get_dir()) == torch_home
+    finally:
+        torch.hub.set_dir(orig_hub_dir)
+
+
+def test_phase2_build_generation_request_mapping() -> None:
+    import numpy as np
+    from liquid_mania.v4.inference.schemas import CreateGenerationJobInput
+    from liquid_mania.v4.inference.service import build_generation_request
+    from liquid_mania.v4.timing.interface import BeatGrid, RedLine
+
+    grid = BeatGrid.from_red_lines([RedLine(time_ms=100.0, bpm=150.0, meter=4)])
+    wav = np.zeros(48000, dtype=np.float32)
+
+    req_sunny = CreateGenerationJobInput(
+        audio_token=str(uuid.uuid4()),
+        difficulty={"type": "sunny", "value": 7.63},
+        style_tags=[],
+        negative_style_tags=[],
+    )
+    gen_req = build_generation_request(req_sunny, wav, grid)
+    assert gen_req.diff_token == "sunny:7.75"
+    assert gen_req.style_tags == ()
+    assert gen_req.negative_style_tags == ()
+    assert gen_req.top_p == pytest.approx(0.92)
+    assert gen_req.cfg_scale == pytest.approx(1.6)
+
+    req_dan = CreateGenerationJobInput(
+        audio_token=str(uuid.uuid4()),
+        difficulty={"type": "dan", "tier": "gamma"},
+        style_tags=["tech", "minijack"],
+        negative_style_tags=["speed"],
+        rc_ln_mode="pure_rice",
+        seed=7,
+    )
+    gen_dan = build_generation_request(req_dan, wav, grid)
+    assert gen_dan.diff_token == "dan:gamma"
+    assert gen_dan.style_tags == ("tech", "minijack")
+    assert gen_dan.negative_style_tags == ("speed",)
+    assert gen_dan.rc_ln_mode == "pure_rice"
+    assert gen_dan.seed == 7
+
+
+def test_phase2_calibration_validation_and_badges(tmp_path: Path) -> None:
+    from liquid_mania.v4.inference import V4InferenceEngine
+    from liquid_mania.v4.inference.schemas import CreateGenerationJobInput
+
+    # Missing required quantile key raises ValueError at startup
+    bad_cal = _make_calibration_json(tmp_path / "bad_cal.json", drop_key="accent_corr")
+    with pytest.raises(ValueError, match="accent_corr"):
+        V4InferenceEngine(
+            checkpoint_path=None,
+            work_dir=tmp_path / "w_bad",
+            torch_home=tmp_path / "th",
+            device="cpu",
+            calibration_path=bad_cal,
+        )
+
+    good_cal = _make_calibration_json(tmp_path / "good_cal.json")
+    wav_path = _write_click_wav(tmp_path / "track.wav", duration_sec=12.0, bpm=150.0)
+
+    # With calibration -> eval_badges populated for all 8 EvalSummary keys
+    eng_cal = V4InferenceEngine(
+        checkpoint_path=None,
+        work_dir=tmp_path / "w_cal",
+        torch_home=tmp_path / "th",
+        device="cpu",
+        calibration_path=good_cal,
+        model=_StubV4Model(demucs_variant="D0"),
+    )
+    try:
+        assert eng_cal.get_info().calibration_loaded is True
+        timing = eng_cal.analyze_timing(wav_path, "Artist - Song.WAV")
+        status_code, job = eng_cal.submit_job(
+            CreateGenerationJobInput(
+                audio_token=timing.audio_token,
+                difficulty={"type": "dan", "tier": "alpha"},
+            ),
+            idempotency_key=None,
+        )
+        assert status_code == 202
+        done = _wait_for_job(eng_cal, job.job_id)
+        assert done.status == "COMPLETED"
+        assert done.measured_metrics is not None
+        assert done.measured_metrics.eval_badges is not None
+        assert set(done.measured_metrics.eval_badges.keys()) == {
+            "prec_no_air",
+            "recall_skeleton",
+            "max_active_gap_beats",
+            "accent_corr",
+            "layer_consistency",
+            "section_consistency",
+            "pr_corr",
+            "mechanical_loop_bars",
+        }
+        assert done.preview_data_url == f"/api/v4/jobs/{job.job_id}/preview-data"
+    finally:
+        eng_cal.shutdown()
+
+    # Without calibration -> eval_badges is None
+    eng_no_cal = V4InferenceEngine(
+        checkpoint_path=None,
+        work_dir=tmp_path / "w_nocal",
+        torch_home=tmp_path / "th",
+        device="cpu",
+        calibration_path=None,
+        model=_StubV4Model(demucs_variant="D0"),
+    )
+    try:
+        assert eng_no_cal.get_info().calibration_loaded is False
+        timing = eng_no_cal.analyze_timing(wav_path, "song.wav")
+        _, job = eng_no_cal.submit_job(
+            CreateGenerationJobInput(
+                audio_token=timing.audio_token,
+                difficulty={"type": "dan", "tier": "alpha"},
+            ),
+            idempotency_key=None,
+        )
+        done = _wait_for_job(eng_no_cal, job.job_id)
+        assert done.status == "COMPLETED"
+        assert done.measured_metrics is not None
+        assert done.measured_metrics.eval_badges is None
+    finally:
+        eng_no_cal.shutdown()
+
+
+def test_phase2_d1_demucs_offload_cache_mono_slicing_and_restore_oom(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import numpy as np
+    import torch
+    import liquid_mania.v4.inference.service as svc
+    from liquid_mania.v4.inference import V4InferenceEngine
+    from liquid_mania.v4.inference.schemas import CreateGenerationJobInput
+
+    # 1. Fail-fast RuntimeError when is_demucs_available() == False for D1 DI model
+    monkeypatch.setattr(svc, "is_demucs_available", lambda: False)
+    with pytest.raises(RuntimeError, match="demucs"):
+        V4InferenceEngine(
+            checkpoint_path=None,
+            work_dir=tmp_path / "w_nodemucs",
+            torch_home=tmp_path / "th",
+            device="cpu",
+            model=_StubV4Model(demucs_variant="D1"),
+        )
+
+    # 2. D1 cold -> offload/restore + fp16 cache + mono slicing; Job #2 -> cache hit + pre-allocated (5, S) float32
+    monkeypatch.setattr(svc, "is_demucs_available", lambda: True)
+    sep_calls: list[Path] = []
+    mono_ndims: list[int] = []
+
+    orig_extract = svc.extract_shared_100hz_features
+    orig_ssm = svc.compute_audio_ssm
+    orig_diag = svc.compute_offline_diagnostics
+    orig_render = svc.render_keysound_wav
+
+    def _spy_extract(wav, *args, **kwargs):
+        mono_ndims.append(np.asarray(wav).ndim)
+        return orig_extract(wav, *args, **kwargs)
+
+    def _spy_ssm(wav, *args, **kwargs):
+        if wav is not None:
+            mono_ndims.append(np.asarray(wav).ndim)
+        return orig_ssm(wav, *args, **kwargs)
+
+    def _spy_diag(chart, wav=None, *args, **kwargs):
+        if wav is not None:
+            mono_ndims.append(np.asarray(wav).ndim)
+        return orig_diag(chart, wav, *args, **kwargs)
+
+    def _spy_render(chart, orig_wav=None, *args, **kwargs):
+        if orig_wav is not None:
+            mono_ndims.append(np.asarray(orig_wav).ndim)
+        return orig_render(chart, orig_wav, *args, **kwargs)
+
+    def _fake_separate(path: Path, *, device: str, torch_home: Path, timeout_sec: float, max_duration_sec: float):
+        sep_calls.append(Path(path))
+        mix = svc.decode_file_mono_48k(path, max_duration_sec=max_duration_sec)
+        stems = np.zeros((5, mix.shape[0]), dtype=np.float32)
+        stems[0] = mix
+        stems[1] = mix * 0.5
+        stems[2] = mix * 0.25
+        return stems
+
+    monkeypatch.setattr(svc, "extract_shared_100hz_features", _spy_extract)
+    monkeypatch.setattr(svc, "compute_audio_ssm", _spy_ssm)
+    monkeypatch.setattr(svc, "compute_offline_diagnostics", _spy_diag)
+    monkeypatch.setattr(svc, "render_keysound_wav", _spy_render)
+    monkeypatch.setattr(svc, "separate_file_5ch_48k", _fake_separate)
+
+    wav_path = _write_click_wav(tmp_path / "d1_song.wav", duration_sec=12.0, bpm=150.0)
+    stub = _StubV4Model(demucs_variant="D1")
+    eng = V4InferenceEngine(
+        checkpoint_path=None,
+        work_dir=tmp_path / "w_d1",
+        torch_home=tmp_path / "th",
+        device="cpu",
+        model=stub,
+    )
+    try:
+        timing = eng.analyze_timing(wav_path, "d1_song.wav")
+
+        # Job 1 (cold D1 miss)
+        _, j1 = eng.submit_job(
+            CreateGenerationJobInput(
+                audio_token=timing.audio_token,
+                difficulty={"type": "dan", "tier": "alpha"},
+            ),
+            idempotency_key=None,
+        )
+        done1 = _wait_for_job(eng, j1.job_id)
+        assert done1.status == "COMPLETED"
+        assert len(sep_calls) == 1
+        assert stub.generate_calls[0][0].waveform.shape[0] == 5
+        assert stub.generate_calls[0][0].waveform.dtype == np.float32
+        assert "cpu" in stub.to_calls
+        assert all(nd == 1 for nd in mono_ndims)
+
+        # Job 2 (cached D1 hit -> zero second Demucs call, pre-allocated (5, S) float32)
+        _, j2 = eng.submit_job(
+            CreateGenerationJobInput(
+                audio_token=timing.audio_token,
+                difficulty={"type": "dan", "tier": "beta"},
+            ),
+            idempotency_key=None,
+        )
+        done2 = _wait_for_job(eng, j2.job_id)
+        assert done2.status == "COMPLETED"
+        assert len(sep_calls) == 1
+        assert stub.generate_calls[1][0].waveform.shape[0] == 5
+        assert stub.generate_calls[1][0].waveform.dtype == np.float32
+    finally:
+        eng.shutdown()
+
+    # 3. Fail-fast restore OOM recovery -> Job #1 fails cleanly with model on CPU, Job #2 reconciles post-separation
+    stub_oom = _StubV4Model(demucs_variant="D1")
+    eng_oom = V4InferenceEngine(
+        checkpoint_path=None,
+        work_dir=tmp_path / "w_d1_oom",
+        torch_home=tmp_path / "th",
+        device="cpu",
+        model=stub_oom,
+    )
+    try:
+        # Simulate non-CPU target device name on restore check via monkeypatched device object
+        eng_oom.device = torch.device("meta")
+        stub_oom.fail_to_device_once = True
+        stub_oom.fail_to_device_error = torch.cuda.OutOfMemoryError("simulated restore OOM")
+
+        timing = eng_oom.analyze_timing(wav_path, "d1_oom.wav")
+        _, j1 = eng_oom.submit_job(
+            CreateGenerationJobInput(
+                audio_token=timing.audio_token,
+                difficulty={"type": "dan", "tier": "alpha"},
+            ),
+            idempotency_key=None,
+        )
+        done1 = _wait_for_job(eng_oom, j1.job_id)
+        assert done1.status == "FAILED"
+        assert done1.error is not None and done1.error.code == "INTERNAL_ERROR"
+        # Restore OOM left model cleanly on CPU (no split state)
+        assert stub_oom.to_calls[-1] == "cpu"
+
+        # Job #2 succeeds: reconciles device strictly after D1 cache hit and before generate()
+        stub_oom.to_calls.clear()
+        _, j2 = eng_oom.submit_job(
+            CreateGenerationJobInput(
+                audio_token=timing.audio_token,
+                difficulty={"type": "dan", "tier": "alpha"},
+            ),
+            idempotency_key=None,
+        )
+        done2 = _wait_for_job(eng_oom, j2.job_id)
+        assert done2.status == "COMPLETED"
+        assert "meta" in stub_oom.to_calls
+    finally:
+        eng_oom.shutdown()
+
+
+def test_phase2_osu_import_mp3_drift_and_zero_silent_mutation(tmp_path: Path) -> None:
+    from liquid_mania.v4.inference import V4InferenceEngine
+
+    wav_path = _write_click_wav(tmp_path / "fc.wav", duration_sec=12.0, bpm=150.0)
+    mp3_path = _transcode_audio_fixture(wav_path, tmp_path / "fc.mp3", ["-c:a", "libmp3lame", "-b:a", "128k"])
+
+    eng = V4InferenceEngine(
+        checkpoint_path=None,
+        work_dir=tmp_path / "w_osu",
+        torch_home=tmp_path / "th",
+        device="cpu",
+    )
+    try:
+        timing = eng.analyze_timing(mp3_path, "Camellia - Fastest Crash.MP3")
+        assert timing.audio_format == "mp3"
+
+        # Build a valid .osu shifted by +26.122 ms from ArrowVortex PCM offset
+        shifted_offset = timing.primary_offset_ms + 26.122
+        beat_len = 60000.0 / timing.primary_bpm
+        osu_bytes = (
+            "osu file format v14\n\n"
+            "[General]\nAudioFilename: audio.mp3\nMode: 3\n\n"
+            "[Metadata]\nTitle:Fastest Crash\nArtist:Camellia\n\n"
+            "[Difficulty]\nCircleSize:4\nOverallDifficulty:8\n\n"
+            f"[TimingPoints]\n{shifted_offset:.3f},{beat_len:.9f},4,1,0,100,1,0\n\n"
+            "[HitObjects]\n64,192,1000,1,0,0:0:0:0:\n"
+        ).encode("utf-8")
+
+        imp = eng.import_osu_timing(osu_bytes, "fastest.osu", audio_token=timing.audio_token)
+        # Zero silent mutation: imported primary_offset_ms matches .osu verbatim!
+        assert imp.primary_offset_ms == pytest.approx(shifted_offset, abs=1e-3)
+        assert imp.primary_bpm == pytest.approx(timing.primary_bpm, abs=1e-2)
+        assert imp.red_line_count == 1
+        assert imp.title == "Fastest Crash"
+        assert imp.artist == "Camellia"
+        assert imp.mp3_delay_warning is not None
+        assert imp.phase_delta_ms == pytest.approx(-26.122, abs=0.5)
+        assert imp.suggested_aligned_offset_ms == pytest.approx(timing.primary_offset_ms, abs=0.5)
+
+        # Aligned .osu (within 8 ms) -> warning & suggestion are None
+        aligned_osu = osu_bytes.replace(
+            f"{shifted_offset:.3f}".encode("utf-8"),
+            f"{timing.primary_offset_ms + 2.0:.3f}".encode("utf-8"),
+        )
+        imp_ok = eng.import_osu_timing(aligned_osu, "aligned.osu", audio_token=timing.audio_token)
+        assert imp_ok.mp3_delay_warning is None
+        assert imp_ok.suggested_aligned_offset_ms is None
+    finally:
+        eng.shutdown()
+
+
+def test_phase2_checkpoint_hot_switch_whitelist_and_busy_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+    from liquid_mania.v4.inference import APIError, V4InferenceEngine
+    from liquid_mania.v4.inference.schemas import CreateGenerationJobInput
+    from liquid_mania.v4.model.liquid_v4_net import LiquidManiaV4Net, V4ModelConfig
+
+    ckpt_dir = tmp_path / "ckpts"
+    ckpt_dir.mkdir()
+    tiny_cfg = V4ModelConfig(d_model=32, enc_layers=1, dec_layers=1, d_ff=64, n_heads=2, d_ptr=16, d_z=8)
+    m1 = LiquidManiaV4Net(tiny_cfg)
+    m2 = LiquidManiaV4Net(tiny_cfg)
+    p1 = ckpt_dir / "model_a.pt"
+    p2 = ckpt_dir / "model_b.pt"
+    m1.save_checkpoint(p1)
+    m2.save_checkpoint(p2)
+    # Create decoy outside dir
+    outside = tmp_path / "outside.pt"
+    m1.save_checkpoint(outside)
+
+    eng = V4InferenceEngine(
+        checkpoint_path=p1,
+        checkpoint_dir=ckpt_dir,
+        work_dir=tmp_path / "w_sw",
+        torch_home=tmp_path / "th",
+        device="cpu",
+    )
+    try:
+        info = eng.get_info()
+        assert info.checkpoint_switching_enabled is True
+        assert info.checkpoint_name == "model_a.pt"
+        assert info.available_checkpoints == ["model_a.pt", "model_b.pt"]
+
+        # Path traversal & unknown rejected with 404 NOT_FOUND
+        for bad_name in ("../outside.pt", "sub/model_b.pt", "missing.pt", "..\\outside.pt"):
+            with pytest.raises(APIError) as exc:
+                eng.switch_checkpoint(bad_name)
+            assert exc.value.status_code == 404
+            assert exc.value.code == "NOT_FOUND"
+
+        # Valid switch succeeds
+        info2 = eng.switch_checkpoint("model_b.pt")
+        assert info2.checkpoint_name == "model_b.pt"
+        assert info2.model_loaded is True
+
+        # Busy guard: 503 SERVICE_BUSY while job is RUNNING
+        gate = threading.Event()
+        started = threading.Event()
+
+        def _slow_chart(req, max_steps):
+            started.set()
+            gate.wait(timeout=5.0)
+            return _StubV4Model().generate(req, max_steps=max_steps)
+
+        eng.model = _StubV4Model(chart_fn=_slow_chart)
+        wav_path = _write_click_wav(tmp_path / "sw_song.wav", duration_sec=12.0, bpm=150.0)
+        timing = eng.analyze_timing(wav_path, "sw_song.wav")
+        _, job = eng.submit_job(
+            CreateGenerationJobInput(
+                audio_token=timing.audio_token,
+                difficulty={"type": "dan", "tier": "alpha"},
+            ),
+            idempotency_key=None,
+        )
+        assert started.wait(timeout=5.0)
+        with pytest.raises(APIError) as busy_exc:
+            eng.switch_checkpoint("model_a.pt")
+        assert busy_exc.value.status_code == 503
+        assert busy_exc.value.code == "SERVICE_BUSY"
+        gate.set()
+        _wait_for_job(eng, job.job_id)
+    finally:
+        eng.shutdown()
+
+
+def test_phase2_export_invariants_transcode_and_preview_data(tmp_path: Path) -> None:
+    import json
+    import zipfile
+    import numpy as np
+    from liquid_mania.v4.dataset.osu_lossless import parse_osu_lossless
+    from liquid_mania.v4.inference import V4InferenceEngine
+    from liquid_mania.v4.inference.schemas import CreateGenerationJobInput
+    from liquid_mania.v4.model.liquid_v4_net import V4GeneratedChart
+
+    wav_path = _write_click_wav(tmp_path / "src.wav", duration_sec=12.0, bpm=150.0)
+    flac_path = _transcode_audio_fixture(wav_path, tmp_path / "src.flac", ["-c:a", "flac"])
+    opus_ogg_path = _transcode_audio_fixture(wav_path, tmp_path / "opus.ogg", ["-c:a", "libopus", "-b:a", "96k"])
+
+    # 1. Valid FLAC & Opus-in-OGG transcode to sibling audio_vorbis.ogg, integer-ms HitObjects, OD=8.0, preview_data.json
+    eng = V4InferenceEngine(
+        checkpoint_path=None,
+        work_dir=tmp_path / "w_exp",
+        torch_home=tmp_path / "th",
+        device="cpu",
+        model=_StubV4Model(),
+    )
+    try:
+        for path, fname, custom_artist, custom_title in (
+            (flac_path, "Art:ist - Ti?tle.FLAC", None, None),
+            (opus_ogg_path, "日本語.OGG", "作曲家", "日本語"),
+        ):
+            timing = eng.analyze_timing(path, fname)
+            _, job = eng.submit_job(
+                CreateGenerationJobInput(
+                    audio_token=timing.audio_token,
+                    difficulty={"type": "dan", "tier": "alpha"},
+                    rc_ln_mode="deco_ln_only",
+                    artist=custom_artist,
+                    title=custom_title,
+                ),
+                idempotency_key=None,
+            )
+            done = _wait_for_job(eng, job.job_id)
+            assert done.status == "COMPLETED"
+
+            # Transcoded sibling exists without overwriting original audio.<ext>
+            upload_dir = tmp_path / "w_exp" / "uploads" / timing.audio_token
+            assert (upload_dir / "audio_vorbis.ogg").is_file()
+            assert (upload_dir / f"audio.{timing.audio_format}").is_file()
+
+            osz_lease = eng.acquire_osz_lease(job.job_id)
+            try:
+                with zipfile.ZipFile(osz_lease.path, "r") as zf:
+                    names = zf.namelist()
+                    assert "audio.ogg" in names
+                    osu_members = [n for n in names if n.endswith(".osu")]
+                    assert len(osu_members) == 1
+                    assert ":" not in osu_members[0] and "?" not in osu_members[0]
+                    osu_bytes = zf.read(osu_members[0])
+                parsed = parse_osu_lossless(osu_bytes)
+                assert parsed.overall_difficulty == pytest.approx(8.0)
+                assert all(tp.uninherited for tp in parsed.timing_points)
+                assert parsed.audio_filename == "audio.ogg"
+                # Verify pure integer-ms [HitObjects] strings in serialized .osu
+                osu_text = osu_bytes.decode("utf-8")
+                ho_section = osu_text.split("[HitObjects]\n", 1)[1].strip().splitlines()
+                assert len(ho_section) == 16
+                for line in ho_section:
+                    cols = line.split(",")
+                    assert "." not in cols[2]
+                    if int(cols[3]) == 128:
+                        end_part = cols[5].split(":", 1)[0]
+                        assert "." not in end_part
+                # Non-ASCII filename falls back to "chart.osz" in ASCII filename="..."
+                if fname.startswith("日本語"):
+                    assert 'filename="chart.osz"' in osz_lease.headers["Content-Disposition"]
+            finally:
+                osz_lease.release()
+
+            # Preview data JSON contract
+            prev_lease = eng.acquire_preview_data_lease(job.job_id)
+            try:
+                pdata = json.loads(prev_lease.path.read_text(encoding="utf-8"))
+                assert len(pdata["waveform_peaks"]) == 640
+                assert len(pdata["density_heatmap"]) == 160
+                assert all(0.0 <= v <= 1.0 for v in pdata["waveform_peaks"])
+                assert len(pdata["notes"]) == 16
+                assert len(pdata["red_lines"]) >= 1
+            finally:
+                prev_lease.release()
+    finally:
+        eng.shutdown()
+
+    # 2. Export invariant violations fail job cleanly & delete partial artifacts
+    def _bad_stub_ln(req, _):
+        bl = 60000.0 / float(req.beat_grid.red_lines[0].bpm)
+        return V4GeneratedChart(
+            note_start_ms=np.array([1000.0], dtype=np.float64),
+            note_end_ms=np.array([1000.0 + 0.5 * bl], dtype=np.float64),  # < 1.0 beat stub!
+            lanes=np.array([0], dtype=np.uint8),
+            hitsound=np.array([0], dtype=np.uint8),
+            volume=np.array([80], dtype=np.uint8),
+            metadata={},
+        )
+
+    def _bad_overlap(req, _):
+        bl = 60000.0 / float(req.beat_grid.red_lines[0].bpm)
+        return V4GeneratedChart(
+            note_start_ms=np.array([1000.0, 1000.0 + 0.5 * bl], dtype=np.float64),
+            note_end_ms=np.array([1000.0 + 1.5 * bl, 1000.0 + 0.5 * bl], dtype=np.float64),
+            lanes=np.array([1, 1], dtype=np.uint8),
+            hitsound=np.array([0, 0], dtype=np.uint8),
+            volume=np.array([80, 80], dtype=np.uint8),
+            metadata={},
+        )
+
+    def _bad_empty(req, _):
+        return V4GeneratedChart(
+            note_start_ms=np.zeros(0, dtype=np.float64),
+            note_end_ms=np.zeros(0, dtype=np.float64),
+            lanes=np.zeros(0, dtype=np.uint8),
+            hitsound=np.zeros(0, dtype=np.uint8),
+            volume=np.zeros(0, dtype=np.uint8),
+            metadata={},
+        )
+
+    def _bad_nan(req, _):
+        return V4GeneratedChart(
+            note_start_ms=np.array([float("nan")], dtype=np.float64),
+            note_end_ms=np.array([float("nan")], dtype=np.float64),
+            lanes=np.array([0], dtype=np.uint8),
+            hitsound=np.array([0], dtype=np.uint8),
+            volume=np.array([80], dtype=np.uint8),
+            metadata={},
+        )
+
+    def _bad_pure_rice_ln(req, _):
+        bl = 60000.0 / float(req.beat_grid.red_lines[0].bpm)
+        return V4GeneratedChart(
+            note_start_ms=np.array([1000.0], dtype=np.float64),
+            note_end_ms=np.array([1000.0 + 2.0 * bl], dtype=np.float64),
+            lanes=np.array([0], dtype=np.uint8),
+            hitsound=np.array([0], dtype=np.uint8),
+            volume=np.array([80], dtype=np.uint8),
+            metadata={},
+        )
+
+    for idx, (fn, mode) in enumerate(
+        [
+            (_bad_stub_ln, "deco_ln_only"),
+            (_bad_overlap, "deco_ln_only"),
+            (_bad_empty, "deco_ln_only"),
+            (_bad_nan, "deco_ln_only"),
+            (_bad_pure_rice_ln, "pure_rice"),
+        ]
+    ):
+        wdir = tmp_path / f"w_inv_{idx}"
+        eng_bad = V4InferenceEngine(
+            checkpoint_path=None,
+            work_dir=wdir,
+            torch_home=tmp_path / "th",
+            device="cpu",
+            model=_StubV4Model(chart_fn=fn),
+        )
+        try:
+            t = eng_bad.analyze_timing(wav_path, "inv.wav")
+            _, j = eng_bad.submit_job(
+                CreateGenerationJobInput(
+                    audio_token=t.audio_token,
+                    difficulty={"type": "dan", "tier": "alpha"},
+                    rc_ln_mode=mode,  # type: ignore[arg-type]
+                ),
+                idempotency_key=None,
+            )
+            done = _wait_for_job(eng_bad, j.job_id)
+            assert done.status == "FAILED"
+            assert done.error is not None and done.error.code == "INTERNAL_ERROR"
+            assert not (wdir / "jobs" / j.job_id).exists()
+        finally:
+            eng_bad.shutdown()
+
+
+# ---------------------------------------------------------------------------
+# Phase 3 Tests: Pure-ASGI Middlewares, REST Contracts, Eviction, Range & AST Isolation
+# ---------------------------------------------------------------------------
+
+
+def _make_fast_timing_result(bpm: float = 150.0, offset_ms: float = 100.0):
+    from liquid_mania.v4.timing.interface import RedLine, TimingCandidate, TimingResult
+
+    return TimingResult(
+        red_lines=(RedLine(time_ms=offset_ms, bpm=bpm, meter=4),),
+        primary_bpm=bpm,
+        primary_offset_ms=offset_ms,
+        confidence=0.92,
+        is_variable_bpm=False,
+        backend="arrowvortex",
+        candidates=(TimingCandidate(bpm=bpm, offset_ms=offset_ms, score=0.92),),
+    )
+
+
+def _upload_audio_via_api(client, wav_path: Path, filename: str = "Artist - Song.wav", **form_data):
+    with open(wav_path, "rb") as fh:
+        return client.post(
+            "/api/v4/timing/analyze",
+            files={"file": (filename, fh, "audio/wav")},
+            data=form_data,
+        )
+
+
+def test_group1_api_422_model_validator_never_500(tmp_path: Path) -> None:
+    from starlette.testclient import TestClient
+    from liquid_mania.v4.inference import V4InferenceEngine, create_app
+
+    eng = V4InferenceEngine(
+        checkpoint_path=None,
+        work_dir=tmp_path / "w_422",
+        torch_home=tmp_path / "th",
+        device="cpu",
+        model=_StubV4Model(),
+    )
+    app = create_app(eng)
+    with TestClient(app, base_url="http://127.0.0.1", raise_server_exceptions=False) as client:
+        # Overlapping positive & negative style triggers @model_validator ValueError -> must return 422 JSON, NEVER 500!
+        resp = client.post(
+            "/api/v4/jobs",
+            json={
+                "audio_token": str(uuid.uuid4()),
+                "difficulty": {"type": "dan", "tier": "alpha"},
+                "style_tags": ["tech"],
+                "negative_style_tags": ["tech"],
+            },
+        )
+        assert resp.status_code == 422
+        body = resp.json()
+        assert body["error"]["code"] == "VALIDATION_ERROR"
+        assert isinstance(body["error"]["details"]["errors"], list)
+        assert len(body["error"]["details"]["errors"]) >= 1
+
+        # Extra "nps" rejected with 422 VALIDATION_ERROR
+        resp_nps = client.post(
+            "/api/v4/jobs",
+            json={
+                "audio_token": str(uuid.uuid4()),
+                "difficulty": {"type": "dan", "tier": "alpha"},
+                "nps": 15.0,
+            },
+        )
+        assert resp_nps.status_code == 422
+        assert resp_nps.json()["error"]["code"] == "VALIDATION_ERROR"
+
+        # Malformed Idempotency-Key rejected with 422 VALIDATION_ERROR
+        resp_key = client.post(
+            "/api/v4/jobs",
+            headers={"Idempotency-Key": "invalid key with spaces"},
+            json={
+                "audio_token": str(uuid.uuid4()),
+                "difficulty": {"type": "dan", "tier": "alpha"},
+            },
+        )
+        assert resp_key.status_code == 422
+        assert resp_key.json()["error"]["code"] == "VALIDATION_ERROR"
+
+
+def test_group2_upload_limits_audio_validation_override_and_info(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import liquid_mania.v4.inference.service as svc
+    import liquid_mania.v4.inference.web_app as web_mod
+    from starlette.testclient import TestClient
+    from liquid_mania.v4.inference import V4InferenceEngine, create_app
+
+    wav_path = _write_click_wav(tmp_path / "g2.wav", duration_sec=12.0, bpm=150.0)
+    short_wav = _write_click_wav(tmp_path / "short.wav", duration_sec=4.0, bpm=150.0)
+
+    # Track ffprobe calls to verify .ogg-only strict probe (zero ffprobe on .wav/.flac)
+    ffprobe_calls: list[list[str]] = []
+    orig_subproc_run = svc.subprocess.run
+
+    def _spy_run(cmd, *args, **kwargs):
+        if isinstance(cmd, (list, tuple)) and cmd and str(cmd[0]).lower().startswith("ffprobe"):
+            ffprobe_calls.append(list(cmd))
+        return orig_subproc_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(svc.subprocess, "run", _spy_run)
+
+    # 1. Server without checkpoint -> GET /api/v4/info + 503 MODEL_NOT_LOADED
+    eng_no_model = V4InferenceEngine(
+        checkpoint_path=None,
+        work_dir=tmp_path / "w_nomdl",
+        torch_home=tmp_path / "th",
+        device="cpu",
+    )
+    with TestClient(create_app(eng_no_model), base_url="http://127.0.0.1") as client:
+        info = client.get("/api/v4/info")
+        assert info.status_code == 200
+        data = info.json()
+        assert data["model_loaded"] is False
+        assert data["model_variant"] is None
+        assert data["demucs_variant"] is None
+        assert data["calibration_loaded"] is False
+        assert data["dan_tiers"] == list(DAN_TIERS)
+        assert data["style_tags"] == list(STYLE_TAGS)
+        assert data["checkpoint_switching_enabled"] is False
+
+        # Switching when disabled -> 400 BAD_REQUEST
+        sw = client.post("/api/v4/model/switch", json={"checkpoint_name": "a.pt"})
+        assert sw.status_code == 400
+        assert sw.json()["error"]["code"] == "BAD_REQUEST"
+
+        # Submitting job when model_loaded == False -> 503 MODEL_NOT_LOADED
+        r_job = client.post(
+            "/api/v4/jobs",
+            json={
+                "audio_token": str(uuid.uuid4()),
+                "difficulty": {"type": "dan", "tier": "alpha"},
+            },
+        )
+        assert r_job.status_code == 503
+        assert r_job.json()["error"]["code"] == "MODEL_NOT_LOADED"
+
+    # 2. BodyLimitMiddleware & Upload Validation & Override + RAM-miss Read-Through
+    eng = V4InferenceEngine(
+        checkpoint_path=None,
+        work_dir=tmp_path / "w_g2",
+        torch_home=tmp_path / "th",
+        device="cpu",
+        model=_StubV4Model(),
+    )
+    # Use small body limit in a secondary app to test chunked stream _BodyTooLarge without allocating 52 MB RAM
+    app_small = create_app(eng, max_body_bytes=64 * 1024)
+    with TestClient(app_small, base_url="http://127.0.0.1", raise_server_exceptions=False) as client_sm:
+        # Malformed Content-Length -> 400 BAD_REQUEST
+        r_bad_cl = client_sm.post(
+            "/api/v4/jobs",
+            content=b"{}",
+            headers={"Content-Length": "not-an-int", "Content-Type": "application/json"},
+        )
+        assert r_bad_cl.status_code == 400
+        assert r_bad_cl.json()["error"]["code"] == "BAD_REQUEST"
+
+        # Pre-spool Content-Length > limit -> 413 PAYLOAD_TOO_LARGE
+        r_big_cl = client_sm.post(
+            "/api/v4/timing/analyze",
+            content=b"x" * (65 * 1024),
+        )
+        assert r_big_cl.status_code == 413
+        assert r_big_cl.json()["error"]["code"] == "PAYLOAD_TOO_LARGE"
+
+        # Chunked multipart & JSON transfers (no Content-Length) exceeding limit -> _BodyTooLarge -> 413 PAYLOAD_TOO_LARGE
+        def _chunk_multipart():
+            yield b"--BOUND\r\nContent-Disposition: form-data; name=\"file\"; filename=\"big.wav\"\r\nContent-Type: audio/wav\r\n\r\n"
+            for _ in range(10):
+                yield b"a" * (8 * 1024)
+            yield b"\r\n--BOUND--\r\n"
+
+        r_chunked_mp = client_sm.post(
+            "/api/v4/timing/analyze",
+            headers={"Content-Type": "multipart/form-data; boundary=BOUND"},
+            content=_chunk_multipart(),
+        )
+        assert r_chunked_mp.status_code == 413
+        assert r_chunked_mp.json()["error"]["code"] == "PAYLOAD_TOO_LARGE"
+
+        def _chunk_json():
+            yield b'{"pad":"'
+            for _ in range(10):
+                yield b"x" * (8 * 1024)
+            yield b'"}'
+
+        r_chunked_json = client_sm.post(
+            "/api/v4/jobs",
+            headers={"Content-Type": "application/json"},
+            content=_chunk_json(),
+        )
+        assert r_chunked_json.status_code == 413
+        assert r_chunked_json.json()["error"]["code"] == "PAYLOAD_TOO_LARGE"
+
+    # Exact file cap > MAX_UPLOAD_BYTES (50 MB) & > MAX_OSU_IMPORT_BYTES (2 MB) via monkeypatched limit
+    eng2 = V4InferenceEngine(
+        checkpoint_path=None,
+        work_dir=tmp_path / "w_g2_full",
+        torch_home=tmp_path / "th",
+        device="cpu",
+        model=_StubV4Model(),
+    )
+    app = create_app(eng2)
+    with TestClient(app, base_url="http://127.0.0.1", raise_server_exceptions=False) as client:
+        # Oversized .osu > 2 MB -> 413 PAYLOAD_TOO_LARGE
+        big_osu = b"osu file format v14\n" + (b"A" * (2 * 1024 * 1024 + 32))
+        r_big_osu = client.post(
+            "/api/v4/timing/import-osu",
+            files={"file": ("huge.osu", big_osu, "text/plain")},
+        )
+        assert r_big_osu.status_code == 413
+        assert r_big_osu.json()["error"]["code"] == "PAYLOAD_TOO_LARGE"
+
+        # Exact audio file cap breach -> 413 & tmp dir cleaned
+        monkeypatch.setattr(web_mod, "MAX_UPLOAD_BYTES", 1024)
+        r_big_file = client.post(
+            "/api/v4/timing/analyze",
+            files={"file": ("big.wav", b"0" * 2048, "audio/wav")},
+        )
+        assert r_big_file.status_code == 413
+        assert r_big_file.json()["error"]["code"] == "PAYLOAD_TOO_LARGE"
+        assert list((tmp_path / "w_g2_full" / "tmp").iterdir()) == []
+        monkeypatch.setattr(web_mod, "MAX_UPLOAD_BYTES", svc.MAX_UPLOAD_BYTES)
+
+        # Bad extension -> 400 AUDIO_INVALID & tmp dir cleaned
+        r_ext = client.post(
+            "/api/v4/timing/analyze",
+            files={"file": ("bad.exe", b"not-audio", "application/octet-stream")},
+        )
+        assert r_ext.status_code == 400
+        assert r_ext.json()["error"]["code"] == "AUDIO_INVALID"
+        assert list((tmp_path / "w_g2_full" / "tmp").iterdir()) == []
+
+        # Out-of-duration (<10s) -> 400 AUDIO_INVALID & tmp dir cleaned
+        r_short = _upload_audio_via_api(client, short_wav, filename="short.WAV")
+        assert r_short.status_code == 400
+        assert r_short.json()["error"]["code"] == "AUDIO_INVALID"
+        assert list((tmp_path / "w_g2_full" / "tmp").iterdir()) == []
+
+        # Invalid bpm_min / bpm_max -> 422 VALIDATION_ERROR
+        r_bpm = _upload_audio_via_api(client, wav_path, bpm_min="200", bpm_max="100")
+        assert r_bpm.status_code == 422
+        assert r_bpm.json()["error"]["code"] == "VALIDATION_ERROR"
+
+        # Valid .WAV upload -> zero ffprobe calls
+        ffprobe_calls.clear()
+        analyze_calls: list[dict] = []
+        orig_analyze = eng2._timing_engine.analyze
+
+        def _spy_analyze(wav, sr, **kwargs):
+            analyze_calls.append(dict(kwargs))
+            return _make_fast_timing_result(
+                bpm=kwargs.get("user_bpm") or 150.0,
+                offset_ms=kwargs.get("user_offset_ms") if kwargs.get("user_offset_ms") is not None else 100.0,
+            )
+
+        monkeypatch.setattr(eng2._timing_engine, "analyze", _spy_analyze)
+        r_ok = _upload_audio_via_api(client, wav_path, filename="Track.WAV", bpm_min="90", bpm_max="210")
+        assert r_ok.status_code == 200
+        assert len(ffprobe_calls) == 0
+        tok = r_ok.json()["audio_token"]
+        assert len(analyze_calls) == 1
+        assert analyze_calls[0]["bpm_range"] == (90.0, 210.0)
+
+        # Cached timing reuse (no override -> analyze NOT called again)
+        r_j1 = client.post(
+            "/api/v4/jobs",
+            json={"audio_token": tok, "difficulty": {"type": "dan", "tier": "alpha"}},
+        )
+        assert r_j1.status_code == 202
+        done1 = _wait_for_job(eng2, r_j1.json()["job_id"])
+        assert done1.status == "COMPLETED"
+        assert len(analyze_calls) == 1
+
+        # Clear RAM cache to force read-through decode + override re-run forwarding cached (90, 210)
+        with eng2._lock:
+            eng2._audio_cache.clear()
+        r_j2 = client.post(
+            "/api/v4/jobs",
+            json={
+                "audio_token": tok,
+                "difficulty": {"type": "dan", "tier": "alpha"},
+                "bpm_override": 175.0,
+            },
+        )
+        assert r_j2.status_code == 202
+        done2 = _wait_for_job(eng2, r_j2.json()["job_id"])
+        assert done2.status == "COMPLETED"
+        assert len(analyze_calls) == 2
+        assert analyze_calls[1]["bpm_range"] == (90.0, 210.0)
+        assert analyze_calls[1]["user_bpm"] == pytest.approx(175.0)
+        assert done2.measured_metrics is not None
+        assert done2.measured_metrics.primary_bpm == pytest.approx(175.0)
+
+
+def test_group3_idempotency_queue_cap_eviction_deferred_deletes_and_pagination(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shutil
+    import threading
+    from starlette.testclient import TestClient
+    from liquid_mania.v4.inference import V4InferenceEngine, create_app
+
+    wav_path = _write_click_wav(tmp_path / "g3.wav", duration_sec=12.0, bpm=150.0)
+    gate = threading.Event()
+    started = threading.Event()
+    block_enabled = {"on": True}
+
+    def _controlled_chart(req, max_steps):
+        if block_enabled["on"]:
+            started.set()
+            gate.wait(timeout=5.0)
+        return _StubV4Model().generate(req, max_steps=max_steps)
+
+    eng = V4InferenceEngine(
+        checkpoint_path=None,
+        work_dir=tmp_path / "w_g3",
+        torch_home=tmp_path / "th",
+        device="cpu",
+        max_queued=1,  # max_queued + 1 == 2 active jobs allowed (1 RUNNING + 1 QUEUED)
+        model=_StubV4Model(chart_fn=_controlled_chart),
+    )
+    monkeypatch.setattr(eng._timing_engine, "analyze", lambda *a, **kw: _make_fast_timing_result())
+
+    with TestClient(create_app(eng), base_url="http://127.0.0.1") as client:
+        tok = _upload_audio_via_api(client, wav_path, filename="song1.wav").json()["audio_token"]
+
+        # Rejected 404 MUST NOT persist Idempotency-Key!
+        r_404 = client.post(
+            "/api/v4/jobs",
+            headers={"Idempotency-Key": "reusable-after-404"},
+            json={"audio_token": str(uuid.uuid4()), "difficulty": {"type": "dan", "tier": "alpha"}},
+        )
+        assert r_404.status_code == 404
+
+        payload_1 = {"audio_token": tok, "difficulty": {"type": "dan", "tier": "alpha"}}
+        r1 = client.post("/api/v4/jobs", headers={"Idempotency-Key": "reusable-after-404"}, json=payload_1)
+        assert r1.status_code == 202
+        j1_id = r1.json()["job_id"]
+        assert started.wait(timeout=5.0)
+
+        # In-flight same key + same payload -> 409 IDEMPOTENCY_CONFLICT with details.job_id
+        r_conflict = client.post("/api/v4/jobs", headers={"Idempotency-Key": "reusable-after-404"}, json=payload_1)
+        assert r_conflict.status_code == 409
+        assert r_conflict.json()["error"]["code"] == "IDEMPOTENCY_CONFLICT"
+        assert r_conflict.json()["error"]["details"]["job_id"] == j1_id
+
+        # Same key + different payload -> 422 IDEMPOTENCY_PAYLOAD_MISMATCH
+        r_mismatch = client.post(
+            "/api/v4/jobs",
+            headers={"Idempotency-Key": "reusable-after-404"},
+            json={"audio_token": tok, "difficulty": {"type": "dan", "tier": "beta"}},
+        )
+        assert r_mismatch.status_code == 422
+        assert r_mismatch.json()["error"]["code"] == "IDEMPOTENCY_PAYLOAD_MISMATCH"
+
+        # Before COMPLETED -> /osz, /keysound-preview, /preview-data return 409 JOB_NOT_READY
+        for ep in (
+            f"/api/v4/jobs/{j1_id}/osz",
+            f"/api/v4/jobs/{j1_id}/keysound-preview",
+            f"/api/v4/jobs/{j1_id}/preview-data",
+        ):
+            r_nr = client.get(ep)
+            assert r_nr.status_code == 409
+            assert r_nr.json()["error"]["code"] == "JOB_NOT_READY"
+
+        # Queue 2nd job (active_count == 2 == max_queued + 1) -> accepted 202
+        r2 = client.post(
+            "/api/v4/jobs",
+            json={"audio_token": tok, "difficulty": {"type": "dan", "tier": "beta"}},
+        )
+        assert r2.status_code == 202
+        j2_id = r2.json()["job_id"]
+
+        # 3rd concurrent job exceeds max_queued + 1 -> 503 SERVICE_BUSY (and key not stored!)
+        r3_busy = client.post(
+            "/api/v4/jobs",
+            headers={"Idempotency-Key": "key-after-503"},
+            json={"audio_token": tok, "difficulty": {"type": "dan", "tier": "gamma"}},
+        )
+        assert r3_busy.status_code == 503
+        assert r3_busy.json()["error"]["code"] == "SERVICE_BUSY"
+
+        # Release worker so j1 and j2 complete cleanly
+        block_enabled["on"] = False
+        gate.set()
+        done1 = _wait_for_job(eng, j1_id)
+        done2 = _wait_for_job(eng, j2_id)
+        assert done1.status == "COMPLETED" and done2.status == "COMPLETED"
+
+        # Completed replay -> 200 with identical job_id
+        r_replay = client.post("/api/v4/jobs", headers={"Idempotency-Key": "reusable-after-404"}, json=payload_1)
+        assert r_replay.status_code == 200
+        assert r_replay.json()["job_id"] == j1_id
+
+        # Key from rejected 503 was never persisted -> succeeds now
+        r3_ok = client.post(
+            "/api/v4/jobs",
+            headers={"Idempotency-Key": "key-after-503"},
+            json={"audio_token": tok, "difficulty": {"type": "dan", "tier": "gamma"}},
+        )
+        assert r3_ok.status_code == 202
+        j3_id = r3_ok.json()["job_id"]
+        _wait_for_job(eng, j3_id)
+
+        # Pagination: created_at DESC, page_size=2 over 3 jobs -> 2 pages
+        p1 = client.get("/api/v4/jobs?page=1&page_size=2").json()
+        p2 = client.get("/api/v4/jobs?page=2&page_size=2").json()
+        assert p1["pagination"] == {"page": 1, "page_size": 2, "total_items": 3, "total_pages": 2}
+        assert [it["job_id"] for it in p1["items"]] == [j3_id, j2_id]
+        assert [it["job_id"] for it in p2["items"]] == [j1_id]
+
+        # Tier-1 Per-Job Eviction + Lease Pinning + _deferred_deletes WinError 32 immunity
+        # Pin j1 via lease; trigger tight byte cap when j4 finishes -> j2 evicted (oldest unpinned), j1 & upload preserved!
+        lease_j1 = eng.acquire_osz_lease(j1_id)
+        try:
+            orig_rmtree = shutil.rmtree
+            winerr_locked = {"locked": True}
+
+            def _flaky_rmtree(p, *args, **kwargs):
+                if winerr_locked["locked"] and Path(p).name == j2_id:
+                    raise PermissionError("Simulated WinError 32 file in use")
+                return orig_rmtree(p, *args, **kwargs)
+
+            monkeypatch.setattr(shutil, "rmtree", _flaky_rmtree)
+            # Set tiny cap so Tier-1 must evict j2 & j3 while j1 (pinned) & j4 (triggering exempt) survive!
+            eng.max_work_dir_bytes = 1
+            r4 = client.post(
+                "/api/v4/jobs",
+                json={"audio_token": tok, "difficulty": {"type": "dan", "tier": "delta"}},
+            )
+            assert r4.status_code == 202
+            j4_id = r4.json()["job_id"]
+            done4 = _wait_for_job(eng, j4_id)
+            assert done4.status == "COMPLETED"
+
+            # Parent upload & j1 (pinned) & j4 (triggering exempt) MUST survive!
+            assert (tmp_path / "w_g3" / "uploads" / tok).is_dir()
+            assert client.get(f"/api/v4/jobs/{j1_id}").status_code == 200
+            assert client.get(f"/api/v4/jobs/{j4_id}").status_code == 200
+            # j2 and j3 were evicted -> 404, and j2 dir stays safely in _deferred_deletes while WinError 32 persists
+            assert client.get(f"/api/v4/jobs/{j2_id}").status_code == 404
+            assert (tmp_path / "w_g3" / "jobs" / j2_id) in eng._deferred_deletes
+
+            # Once file lock clears, subsequent sweep retries _deferred_deletes and deletes it cleanly
+            winerr_locked["locked"] = False
+            monkeypatch.setattr(shutil, "rmtree", orig_rmtree)
+            eng._sweep_ttl()
+            assert (tmp_path / "w_g3" / "jobs" / j2_id) not in eng._deferred_deletes
+            assert not (tmp_path / "w_g3" / "jobs" / j2_id).exists()
+        finally:
+            lease_j1.release()
+
+        # Tier-2 Idle Session Eviction: upload a 2nd session under tiny byte cap -> evicts idle session 1 + children + cache!
+        r_sess2 = _upload_audio_via_api(client, wav_path, filename="song2.wav")
+        assert r_sess2.status_code == 200
+        tok2 = r_sess2.json()["audio_token"]
+        assert tok2 != tok
+        assert not (tmp_path / "w_g3" / "uploads" / tok).exists()
+        assert client.get(f"/api/v4/jobs/{j1_id}").status_code == 404
+        assert client.get(f"/api/v4/jobs/{j4_id}").status_code == 404
+        assert tok not in eng._audio_cache
+
+
+def test_group4_range_streaming_preview_endpoint_static_allowlist_and_500_redaction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from starlette.testclient import TestClient
+    from liquid_mania.v4.inference import V4InferenceEngine, create_app
+
+    wav_path = _write_click_wav(tmp_path / "g4.wav", duration_sec=12.0, bpm=150.0)
+    eng = V4InferenceEngine(
+        checkpoint_path=None,
+        work_dir=tmp_path / "w_g4",
+        torch_home=tmp_path / "th",
+        device="cpu",
+        model=_StubV4Model(),
+    )
+    monkeypatch.setattr(eng._timing_engine, "analyze", lambda *a, **kw: _make_fast_timing_result())
+    app = create_app(eng)
+
+    # Add a synthetic crashing route to verify global 500 handler redacts tracebacks
+    @app.get("/api/v4/_test_boom")
+    def _boom():
+        raise RuntimeError("SECRET_STACK_DETAIL_DO_NOT_LEAK")
+
+    with TestClient(app, base_url="http://127.0.0.1", raise_server_exceptions=False) as client:
+        # 500 redaction
+        r_boom = client.get("/api/v4/_test_boom")
+        assert r_boom.status_code == 500
+        assert r_boom.json()["error"]["code"] == "INTERNAL_ERROR"
+        assert "SECRET_STACK_DETAIL_DO_NOT_LEAK" not in r_boom.text
+        assert "Traceback" not in r_boom.text
+
+        # Static allowlist & traversal protection
+        for bad_asset in ("../web_app.py", "service.py", "index_v4.html", "subdir/studio.js", "missing.js"):
+            r_bad = client.get(f"/static/{bad_asset}")
+            assert r_bad.status_code == 404
+            assert r_bad.json()["error"]["code"] == "NOT_FOUND"
+
+        for js_asset in ("shader.js", "playfield.js"):
+            r_js = client.get(f"/static/{js_asset}")
+            assert r_js.status_code == 200
+            assert r_js.headers["x-content-type-options"] == "nosniff"
+            assert "text/javascript" in r_js.headers["content-type"]
+
+        # Full job -> Range 206 / 416 streaming + preview-data + osz + lease release verification
+        tok = _upload_audio_via_api(client, wav_path, filename="Range - Test.wav").json()["audio_token"]
+        r_job = client.post(
+            "/api/v4/jobs",
+            json={"audio_token": tok, "difficulty": {"type": "dan", "tier": "alpha"}},
+        )
+        assert r_job.status_code == 202
+        jid = r_job.json()["job_id"]
+        done = _wait_for_job(eng, jid)
+        assert done.status == "COMPLETED"
+
+        # Invalid mix -> 422 VALIDATION_ERROR
+        r_bad_mix = client.get(f"/api/v4/jobs/{jid}/keysound-preview?mix=invalid")
+        assert r_bad_mix.status_code == 422
+        assert r_bad_mix.json()["error"]["code"] == "VALIDATION_ERROR"
+
+        # Valid keysound_only & stereo_ab Range 206 Partial Content + 416 Range Not Satisfiable
+        for mix in ("keysound_only", "stereo_ab"):
+            r_206 = client.get(
+                f"/api/v4/jobs/{jid}/keysound-preview?mix={mix}",
+                headers={"Range": "bytes=0-1023"},
+            )
+            assert r_206.status_code == 206
+            assert r_206.headers["content-type"].startswith("audio/wav")
+            assert len(r_206.content) == 1024
+            assert r_206.content[:4] == b"RIFF"
+
+            r_416 = client.get(
+                f"/api/v4/jobs/{jid}/keysound-preview?mix={mix}",
+                headers={"Range": "bytes=999999999-"},
+            )
+            assert r_416.status_code == 416
+
+        # /osz download + /preview-data JSON
+        r_osz = client.get(f"/api/v4/jobs/{jid}/osz")
+        assert r_osz.status_code == 200
+        assert r_osz.headers["content-type"] == "application/octet-stream"
+        assert "filename*=UTF-8''" in r_osz.headers["content-disposition"]
+
+        r_prev = client.get(f"/api/v4/jobs/{jid}/preview-data")
+        assert r_prev.status_code == 200
+        assert r_prev.headers["content-type"].startswith("application/json")
+        pdata = r_prev.json()
+        assert len(pdata["waveform_peaks"]) == 640
+        assert len(pdata["density_heatmap"]) == 160
+        assert len(pdata["notes"]) == 16
+
+        # All _PinnedFileResponse leases MUST be cleanly released (pin_count == 0)
+        with eng._lock:
+            assert eng._jobs[jid].pin_count == 0
+
+
+def test_group5_localhost_security_asgi_guard_and_ast_isolation(tmp_path: Path) -> None:
+    import ast
+    from starlette.testclient import TestClient
+    from liquid_mania.v4.inference import V4InferenceEngine, create_app
+
+    eng = V4InferenceEngine(
+        checkpoint_path=None,
+        work_dir=tmp_path / "w_g5",
+        torch_home=tmp_path / "th",
+        device="cpu",
+    )
+    app = create_app(eng)
+
+    # Pure-ASGI verification: zero BaseHTTPMiddleware in middleware stack
+    for mw in app.user_middleware:
+        assert "BaseHTTPMiddleware" not in str(mw.cls)
+
+    with TestClient(app, base_url="http://127.0.0.1:7860", raise_server_exceptions=False) as client:
+        # Allowed localhost Hosts (IPv4, localhost, bracketed & unbracketed IPv6)
+        for ok_host in ("127.0.0.1:7860", "localhost:7860", "[::1]:7860", "::1"):
+            r = client.get("/api/v4/info", headers={"Host": ok_host})
+            assert r.status_code == 200, f"Host {ok_host!r} should be allowed"
+
+        # Non-localhost Host rejected on BOTH GET and POST with 403 FORBIDDEN
+        for bad_host in ("evil.example.com", "192.168.1.5:7860", "127.0.0.1@evil.com", "localhost:999999"):
+            rg = client.get("/api/v4/info", headers={"Host": bad_host})
+            assert rg.status_code == 403 and rg.json()["error"]["code"] == "FORBIDDEN"
+            rp = client.post("/api/v4/model/switch", headers={"Host": bad_host}, json={"checkpoint_name": "a.pt"})
+            assert rp.status_code == 403 and rp.json()["error"]["code"] == "FORBIDDEN"
+
+        # Matching Origin allowed on mutating POST (hits handler 400 switching disabled, NOT 403!)
+        r_ok_orig = client.post(
+            "/api/v4/model/switch",
+            headers={"Host": "127.0.0.1:7860", "Origin": "http://127.0.0.1:7860"},
+            json={"checkpoint_name": "a.pt"},
+        )
+        assert r_ok_orig.status_code == 400
+
+        r_ok_ipv6 = client.post(
+            "/api/v4/model/switch",
+            headers={"Host": "[::1]:7860", "Origin": "http://[::1]:7860"},
+            json={"checkpoint_name": "a.pt"},
+        )
+        assert r_ok_ipv6.status_code == 400
+
+        # Bad Origins on mutating POST -> 403 FORBIDDEN (HostOriginMiddleware outside BodyLimitMiddleware)
+        for bad_origin in (
+            "null",
+            "NULL",
+            "http://evil.com",
+            "http://localhost:3000",  # cross-port & cross-host
+            "http://127.0.0.1:3000",  # cross-port
+            "http://127.0.0.1:7860/path",
+            "http://user@127.0.0.1:7860",
+            "http://127.0.0.1:99999",
+            "ftp://127.0.0.1:7860",
+        ):
+            r_bad = client.post(
+                "/api/v4/model/switch",
+                headers={"Host": "127.0.0.1:7860", "Origin": bad_origin},
+                json={"checkpoint_name": "a.pt"},
+            )
+            assert r_bad.status_code == 403, f"Origin {bad_origin!r} must be 403"
+            assert r_bad.json()["error"]["code"] == "FORBIDDEN"
+
+        # Cross-origin oversized POST MUST fail with 403 BEFORE BodyLimitMiddleware (413)!
+        r_order = client.post(
+            "/api/v4/timing/analyze",
+            headers={
+                "Host": "127.0.0.1:7860",
+                "Origin": "http://evil.com",
+                "Content-Length": str(100 * 1024 * 1024),
+            },
+            content=b"tiny",
+        )
+        assert r_order.status_code == 403
+        assert r_order.json()["error"]["code"] == "FORBIDDEN"
+
+    # Raw ASGI check for missing & duplicate Host headers -> 403 FORBIDDEN
+    import anyio
+
+    async def _call_asgi(headers: list[tuple[bytes, bytes]]) -> int:
+        status_holder: list[int] = []
+
+        async def _recv():
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def _send(msg):
+            if msg["type"] == "http.response.start":
+                status_holder.append(int(msg["status"]))
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "GET",
+            "scheme": "http",
+            "path": "/api/v4/info",
+            "raw_path": b"/api/v4/info",
+            "query_string": b"",
+            "headers": headers,
+        }
+        await app(scope, _recv, _send)
+        return status_holder[0]
+
+    assert anyio.run(_call_asgi, []) == 403
+    assert anyio.run(_call_asgi, [(b"host", b"127.0.0.1"), (b"host", b"localhost")]) == 403
+
+    # Static AST check: ZERO liquid_mania.inference, ncps, beat_this, torchaudio imports in src/liquid_mania/v4/inference/
+    inf_dir = Path(__file__).resolve().parents[2] / "src" / "liquid_mania" / "v4" / "inference"
+    forbidden_prefixes = ("liquid_mania.inference", "ncps", "beat_this", "torchaudio")
+    py_files = sorted(inf_dir.glob("*.py"))
+    assert len(py_files) >= 4
+    for py_path in py_files:
+        tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    for bad in forbidden_prefixes:
+                        assert not (alias.name == bad or alias.name.startswith(f"{bad}.")), (
+                            f"Forbidden import {alias.name!r} in {py_path.name}"
+                        )
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                for bad in forbidden_prefixes:
+                    assert not (mod == bad or mod.startswith(f"{bad}.")), (
+                        f"Forbidden from-import {mod!r} in {py_path.name}"
+                    )
+
+
+def test_group4_ui_static_hygiene_smoke(tmp_path: Path) -> None:
+    import re
+    from starlette.testclient import TestClient
+    from liquid_mania.v4.inference import V4InferenceEngine, create_app
+
+    static_dir = Path(__file__).resolve().parents[2] / "src" / "liquid_mania" / "v4" / "inference" / "static"
+    required_files = ("index_v4.html", "studio.css", "shader.js", "playfield.js", "studio.js")
+    missing = [f for f in required_files if not (static_dir / f).is_file()]
+    if missing:
+        pytest.skip(f"Frontend static assets not yet landed: {missing}")
+
+    eng = V4InferenceEngine(
+        checkpoint_path=None,
+        work_dir=tmp_path / "w_ui",
+        torch_home=tmp_path / "th",
+        device="cpu",
+    )
+    with TestClient(create_app(eng), base_url="http://127.0.0.1") as client:
+        r_html = client.get("/")
+        assert r_html.status_code == 200
+        assert "text/html" in r_html.headers["content-type"]
+        html_text = r_html.text
+
+        # Zero external CDN links, zero NPS input fields
+        assert "http://" not in html_text and "https://" not in html_text
+        assert re.search(r'name\s*=\s*["\']nps["\']|id\s*=\s*["\']nps', html_text, re.IGNORECASE) is None
+
+        for asset in ("studio.css", "shader.js", "playfield.js", "studio.js"):
+            r_asset = client.get(f"/static/{asset}")
+            assert r_asset.status_code == 200
+            assert r_asset.headers["x-content-type-options"] == "nosniff"
+            txt = r_asset.text
+            assert "http://" not in txt and "https://" not in txt
+            if asset.endswith(".js"):
+                assert ".innerHTML" not in txt
+
+
+def test_group6_cuda_sla_benchmark(tmp_path: Path) -> None:
+    import os
+    import time
+    import torch
+    from liquid_mania.v4.inference import V4InferenceEngine
+    from liquid_mania.v4.inference.schemas import CreateGenerationJobInput
+    from liquid_mania.v4.model.liquid_v4_net import LiquidManiaV4Net, V4ModelConfig
+
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required for Group 6 SLA benchmark")
+
+    wav_path = _write_click_wav(tmp_path / "sla_180s.wav", duration_sec=180.0, bpm=160.0)
+    ckpt_env = os.environ.get("LIQUID_MANIA_V4_CHECKPOINT", "").strip()
+    ckpt_path = Path(ckpt_env) if ckpt_env else None
+    in_mem_model = None if ckpt_path is not None else LiquidManiaV4Net(V4ModelConfig())
+
+    torch.cuda.reset_peak_memory_stats()
+    eng = V4InferenceEngine(
+        checkpoint_path=ckpt_path,
+        work_dir=tmp_path / "w_cuda_sla",
+        torch_home=Path(os.environ.get("TORCH_HOME", str(tmp_path / "torch_home"))),
+        device="cuda",
+        max_steps=2500,
+        model=in_mem_model,
+    )
+    try:
+        t0 = time.perf_counter()
+        timing = eng.analyze_timing(wav_path, "sla_180s.wav")
+        _, job = eng.submit_job(
+            CreateGenerationJobInput(
+                audio_token=timing.audio_token,
+                difficulty={"type": "dan", "tier": "alpha"},
+                rc_ln_mode="deco_ln_only",
+                seed=42,
+            ),
+            idempotency_key=None,
+        )
+        done = _wait_for_job(eng, job.job_id, timeout_sec=60.0)
+        elapsed = time.perf_counter() - t0
+        peak_gb = torch.cuda.max_memory_allocated() / float(1024**3)
+        demucs_var = eng.get_info().demucs_variant or "D0"
+        budget_sec = 20.0 if demucs_var == "D1" else 15.0
+
+        assert done.status == "COMPLETED", f"CUDA SLA job failed: {done.error}"
+        assert peak_gb < 4.0, f"Peak VRAM {peak_gb:.3f} GB exceeded 4.0 GB SLA"
+        assert elapsed < budget_sec, f"Elapsed {elapsed:.2f}s exceeded {budget_sec:.1f}s ({demucs_var}) SLA"
+    finally:
+        eng.shutdown()
+
+
+def test_phase3_http_model_switch_osu_import_shutdown_and_pinned_lease(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+    from starlette.testclient import TestClient
+    from liquid_mania.v4.inference import V4InferenceEngine, create_app
+    from liquid_mania.v4.inference.service import _ArtifactLease
+    from liquid_mania.v4.inference.web_app import _PinnedFileResponse, _build_arg_parser
+    from liquid_mania.v4.model.liquid_v4_net import LiquidManiaV4Net, V4ModelConfig
+
+    # 1. CLI arg parser defaults
+    args = _build_arg_parser().parse_args([])
+    assert args.host == "127.0.0.1"
+    assert args.port == 7860
+    assert args.checkpoint is None
+    assert args.checkpoint_dir is None
+    assert str(args.work_dir) == r"E:\liquid_mania_v4\tmp\studio"
+    assert str(args.torch_home) == r"E:\liquid_mania_v4\cache\torch"
+
+    # 2. _PinnedFileResponse releases lease on __init__ failure (never double-releases)
+    released_count = {"n": 0}
+    bad_lease = _ArtifactLease(
+        path=tmp_path / "does_not_exist.bin",
+        media_type="application/octet-stream",
+        headers={},
+        on_release=lambda: released_count.__setitem__("n", released_count["n"] + 1),
+    )
+    with pytest.raises(RuntimeError):
+        # Force super().__init__ failure via stat_result=invalid or monkeypatched FileResponse.__init__
+        import liquid_mania.v4.inference.web_app as wm
+
+        orig_init = wm.FileResponse.__init__
+
+        def _boom_init(self, *a, **kw):
+            raise RuntimeError("init boom")
+
+        monkeypatch.setattr(wm.FileResponse, "__init__", _boom_init)
+        try:
+            _PinnedFileResponse(bad_lease)
+        finally:
+            monkeypatch.setattr(wm.FileResponse, "__init__", orig_init)
+    assert released_count["n"] == 1
+    bad_lease.release()  # idempotent
+    assert released_count["n"] == 1
+
+    # 3. HTTP POST /api/v4/model/switch & POST /api/v4/timing/import-osu
+    ckpt_dir = tmp_path / "http_ckpts"
+    ckpt_dir.mkdir()
+    tiny_cfg = V4ModelConfig(d_model=32, enc_layers=1, dec_layers=1, d_ff=64, n_heads=2, d_ptr=16, d_z=8)
+    LiquidManiaV4Net(tiny_cfg).save_checkpoint(ckpt_dir / "alpha.pt")
+    LiquidManiaV4Net(tiny_cfg).save_checkpoint(ckpt_dir / "beta.pt")
+
+    eng = V4InferenceEngine(
+        checkpoint_path=ckpt_dir / "alpha.pt",
+        work_dir=tmp_path / "w_http_ext",
+        torch_home=tmp_path / "th",
+        device="cpu",
+    )
+    monkeypatch.setattr(eng._timing_engine, "analyze", lambda *a, **kw: _make_fast_timing_result(180.0, 100.0))
+
+    with TestClient(create_app(eng), base_url="http://127.0.0.1") as client:
+        info = client.get("/api/v4/info").json()
+        assert info["checkpoint_switching_enabled"] is True
+        assert info["checkpoint_name"] == "alpha.pt"
+        assert info["available_checkpoints"] == ["alpha.pt", "beta.pt"]
+
+        # Switch HTTP 200
+        r_sw = client.post("/api/v4/model/switch", json={"checkpoint_name": "beta.pt"})
+        assert r_sw.status_code == 200
+        assert r_sw.json()["checkpoint_name"] == "beta.pt"
+
+        # Traversal HTTP 404
+        r_trav = client.post("/api/v4/model/switch", json={"checkpoint_name": "../alpha.pt"})
+        assert r_trav.status_code == 404
+        assert r_trav.json()["error"]["code"] == "NOT_FOUND"
+
+        # /timing/import-osu valid without audio_token (supports even osu!standard Mode: 0 redline fallback!)
+        std_osu = (
+            "osu file format v14\n\n[General]\nMode: 0\n\n"
+            "[Metadata]\nTitle:Std Song\nArtist:Std Artist\n\n"
+            "[TimingPoints]\n126.122,333.333333333,4,1,0,100,1,0\n"
+            "2000,-50,4,1,0,100,0,0\n"
+        ).encode("utf-8")
+        r_imp = client.post(
+            "/api/v4/timing/import-osu",
+            files={"file": ("std.osu", std_osu, "text/plain")},
+        )
+        assert r_imp.status_code == 200
+        idata = r_imp.json()
+        assert idata["primary_bpm"] == pytest.approx(180.0, abs=1e-3)
+        assert idata["primary_offset_ms"] == pytest.approx(126.122, abs=1e-3)
+        assert idata["red_line_count"] == 1
+        assert idata["mp3_delay_warning"] is None
+
+        # /timing/import-osu bad extension -> 400, malformed audio_token -> 422, unknown token -> 404
+        r_bad_ext = client.post(
+            "/api/v4/timing/import-osu",
+            files={"file": ("not_osu.txt", std_osu, "text/plain")},
+        )
+        assert r_bad_ext.status_code == 400
+        r_bad_tok = client.post(
+            "/api/v4/timing/import-osu",
+            files={"file": ("std.osu", std_osu, "text/plain")},
+            data={"audio_token": "not-a-uuid4"},
+        )
+        assert r_bad_tok.status_code == 422
+        r_miss_tok = client.post(
+            "/api/v4/timing/import-osu",
+            files={"file": ("std.osu", std_osu, "text/plain")},
+            data={"audio_token": str(uuid.uuid4())},
+        )
+        assert r_miss_tok.status_code == 404
+
+    # 4. shutdown() releases lock before executor.shutdown (zero ABBA deadlock!) & rejects new jobs with 503
+    started = threading.Event()
+    gate = threading.Event()
+
+    def _blocking_gen(req, max_steps):
+        started.set()
+        gate.wait(timeout=2.0)
+        return _StubV4Model().generate(req, max_steps=max_steps)
+
+    eng_sd = V4InferenceEngine(
+        checkpoint_path=None,
+        work_dir=tmp_path / "w_sd",
+        torch_home=tmp_path / "th",
+        device="cpu",
+        model=_StubV4Model(chart_fn=_blocking_gen),
+    )
+    monkeypatch.setattr(eng_sd._timing_engine, "analyze", lambda *a, **kw: _make_fast_timing_result())
+    wav_path = _write_click_wav(tmp_path / "sd.wav", duration_sec=12.0, bpm=150.0)
+    t_res = eng_sd.analyze_timing(wav_path, "sd.wav")
+    from liquid_mania.v4.inference.schemas import CreateGenerationJobInput
+    from liquid_mania.v4.inference.service import APIError
+
+    _, job_sd = eng_sd.submit_job(
+        CreateGenerationJobInput(audio_token=t_res.audio_token, difficulty={"type": "dan", "tier": "alpha"}),
+        idempotency_key=None,
+    )
+    assert started.wait(timeout=5.0)
+    # Release gate shortly after shutdown() starts waiting -> must complete without ABBA deadlock!
+    threading.Timer(0.15, gate.set).start()
+    eng_sd.shutdown()
+    assert eng_sd.get_job(job_sd.job_id).status == "COMPLETED"
+
+    with pytest.raises(APIError) as sd_exc:
+        eng_sd.submit_job(
+            CreateGenerationJobInput(audio_token=t_res.audio_token, difficulty={"type": "dan", "tier": "alpha"}),
+            idempotency_key=None,
+        )
+    assert sd_exc.value.status_code == 503
+    assert sd_exc.value.code == "SERVICE_BUSY"

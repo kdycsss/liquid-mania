@@ -1,0 +1,1036 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="dark">
+    <title>Liquid-Mania v4 Studio</title>
+    <link rel="icon" type="image/png" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAAL0lEQVR42mNgY+f9TwlmGBADlC6/g2OsBnTHfIPjwWEAOp/6BiALjBowcg2gBAMA8Qn9zUT0VwQAAAAASUVORK5CYII=">
+    <link rel="stylesheet" href="/static/studio.css">
+    <script type="module" src="/static/studio.js"></script>
+  </head>
+  <body data-slot-accent="A" data-pipeline-stage="idle">
+    <canvas id="liquid-backdrop" class="liquid-backdrop" aria-hidden="true"></canvas>
+
+    <a class="skip-link" href="#studio-main">Skip to Studio Console</a>
+
+    <!-- Offline Inline SVG Symbol Sprite (Zero External CDN, Zero Emoji Icons) -->
+    <svg id="icon-sprite" class="svg-sprite" aria-hidden="true" focusable="false">
+      <symbol id="icon-brand" viewBox="0 0 28 28">
+        <rect x="2" y="12" width="4" height="12" rx="1.5" fill="currentColor" opacity="0.9"></rect>
+        <rect x="9" y="5" width="4" height="19" rx="1.5" fill="currentColor" opacity="0.65"></rect>
+        <rect x="16" y="8" width="4" height="16" rx="1.5" fill="currentColor" opacity="0.78"></rect>
+        <rect x="23" y="3" width="4" height="21" rx="1.5" fill="currentColor"></rect>
+        <path d="M1 22 C7 14, 14 24, 27 9" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"></path>
+      </symbol>
+      <symbol id="icon-upload" viewBox="0 0 24 24">
+        <path d="M12 16V4m0 0-4.5 4.5M12 4l4.5 4.5M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"></path>
+      </symbol>
+      <symbol id="icon-wave" viewBox="0 0 24 24">
+        <path d="M3 12h2.5l2-6 3 12 3-9 2 6 2-3H21" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"></path>
+      </symbol>
+      <symbol id="icon-file-osu" viewBox="0 0 24 24">
+        <path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"></path>
+        <path d="M14 3v5h5M9 13h6M9 17h4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"></path>
+      </symbol>
+      <symbol id="icon-sliders" viewBox="0 0 24 24">
+        <path d="M4 7h10m4 0h2M4 12h4m4 0h8M4 17h12m4 0h0" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"></path>
+        <circle cx="16" cy="7" r="2.2" fill="none" stroke="currentColor" stroke-width="1.9"></circle>
+        <circle cx="10" cy="12" r="2.2" fill="none" stroke="currentColor" stroke-width="1.9"></circle>
+        <circle cx="18" cy="17" r="2.2" fill="none" stroke="currentColor" stroke-width="1.9"></circle>
+      </symbol>
+      <symbol id="icon-spark" viewBox="0 0 24 24">
+        <path d="M12 2.5 14.6 9.4 21.5 12l-6.9 2.6L12 21.5l-2.6-6.9L2.5 12l6.9-2.6z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"></path>
+      </symbol>
+      <symbol id="icon-play" viewBox="0 0 24 24">
+        <path d="M7 5.2v13.6L18.8 12z" fill="currentColor"></path>
+      </symbol>
+      <symbol id="icon-pause" viewBox="0 0 24 24">
+        <rect x="6" y="5" width="4.2" height="14" rx="1.2" fill="currentColor"></rect>
+        <rect x="13.8" y="5" width="4.2" height="14" rx="1.2" fill="currentColor"></rect>
+      </symbol>
+      <symbol id="icon-download" viewBox="0 0 24 24">
+        <path d="M12 4v11m0 0-4.2-4.2M12 15l4.2-4.2M4 18.5h16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"></path>
+      </symbol>
+      <symbol id="icon-history" viewBox="0 0 24 24">
+        <path d="M4.5 12a7.5 7.5 0 1 1 2.2 5.3M4.5 7v5h5M12 8.2V12l2.8 1.8" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"></path>
+      </symbol>
+      <symbol id="icon-check" viewBox="0 0 24 24">
+        <path d="M5 12.5 9.6 17 19 7.5" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"></path>
+      </symbol>
+      <symbol id="icon-warn" viewBox="0 0 24 24">
+        <path d="M12 3.8 21 19.5H3z" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linejoin="round"></path>
+        <path d="M12 10v4.2M12 16.8v.4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"></path>
+      </symbol>
+      <symbol id="icon-error" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="1.85"></circle>
+        <path d="M9.2 9.2 14.8 14.8M14.8 9.2 9.2 14.8" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"></path>
+      </symbol>
+      <symbol id="icon-info" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="1.85"></circle>
+        <path d="M12 11v5M12 8v.4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"></path>
+      </symbol>
+      <symbol id="icon-lock" viewBox="0 0 24 24">
+        <rect x="5.5" y="10.5" width="13" height="9.5" rx="2" fill="none" stroke="currentColor" stroke-width="1.85"></rect>
+        <path d="M8.5 10.5V7.8a3.5 3.5 0 0 1 7 0v2.7" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round"></path>
+      </symbol>
+      <symbol id="icon-close" viewBox="0 0 24 24">
+        <path d="M6.5 6.5 17.5 17.5M17.5 6.5 6.5 17.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"></path>
+      </symbol>
+      <symbol id="icon-compare" viewBox="0 0 24 24">
+        <rect x="3.5" y="5" width="7" height="14" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.8"></rect>
+        <rect x="13.5" y="5" width="7" height="14" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.8"></rect>
+        <path d="M12 3v18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-dasharray="2 2"></path>
+      </symbol>
+      <symbol id="icon-metronome" viewBox="0 0 24 24">
+        <path d="M6.5 20 10.2 5h3.6L17.5 20zM12 16l4.6-8.4" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"></path>
+        <circle cx="15.2" cy="10.2" r="1.4" fill="currentColor"></circle>
+      </symbol>
+      <symbol id="icon-volume" viewBox="0 0 24 24">
+        <path d="M4.5 9.5h3.8L13 5.5v13l-4.7-4H4.5zM16.5 8.8a4.5 4.5 0 0 1 0 6.4M19 6.5a7.8 7.8 0 0 1 0 11" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"></path>
+      </symbol>
+      <symbol id="icon-refresh" viewBox="0 0 24 24">
+        <path d="M19.5 12a7.5 7.5 0 1 1-2.1-5.2M19.5 4.8v4.5H15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"></path>
+      </symbol>
+      <symbol id="icon-scroll-down" viewBox="0 0 24 24">
+        <path d="M12 4.5v14m0 0-4.5-4.5M12 18.5l4.5-4.5M5 20.5h14" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"></path>
+      </symbol>
+      <symbol id="icon-scroll-up" viewBox="0 0 24 24">
+        <path d="M12 19.5v-14m0 0-4.5 4.5M12 5.5l4.5 4.5M5 3.5h14" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"></path>
+      </symbol>
+      <symbol id="icon-skin-bar" viewBox="0 0 24 24">
+        <rect x="3" y="9" width="18" height="6" rx="2" fill="none" stroke="currentColor" stroke-width="1.85"></rect>
+      </symbol>
+      <symbol id="icon-skin-circle" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="7" fill="none" stroke="currentColor" stroke-width="1.85"></circle>
+        <circle cx="12" cy="12" r="2.5" fill="currentColor"></circle>
+      </symbol>
+      <symbol id="icon-skin-arrow" viewBox="0 0 24 24">
+        <path d="M12 4.5 19.5 12 12 19.5M5 12h14.2" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"></path>
+      </symbol>
+      <symbol id="icon-chip" viewBox="0 0 24 24">
+        <rect x="6.5" y="6.5" width="11" height="11" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"></rect>
+        <path d="M9.5 3.5v3M14.5 3.5v3M9.5 17.5v3M14.5 17.5v3M3.5 9.5h3M3.5 14.5h3M17.5 9.5h3M17.5 14.5h3" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"></path>
+      </symbol>
+      <symbol id="icon-radar" viewBox="0 0 24 24">
+        <polygon points="12,3 20,8 20,16 12,21 4,16 4,8" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linejoin="round"></polygon>
+        <polygon points="12,7 16.5,10 15.5,15.5 12,17.5 8,14.5 9,9.5" fill="currentColor" opacity="0.32"></polygon>
+      </symbol>
+      <symbol id="icon-chevron" viewBox="0 0 24 24">
+        <path d="M6.5 9.5 12 15l5.5-5.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"></path>
+      </symbol>
+    </svg>
+
+    <!-- Top Studio Telemetry Header -->
+    <header class="studio-header">
+      <div class="header-brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg class="icon icon-brand"><use href="#icon-brand"></use></svg>
+        </span>
+        <div class="brand-copy">
+          <h1 class="brand-title">Liquid-Mania v4 Studio</h1>
+          <p class="brand-subtitle">4K Neural Synthesizer &amp; Live Audition Console</p>
+        </div>
+      </div>
+
+      <div class="telemetry-strip" aria-label="Runtime telemetry status">
+        <span id="badge-model" class="status-pill" data-tone="neutral">
+          <span class="pill-dot" aria-hidden="true"></span>
+          <span class="pill-label">Model</span>
+          <strong id="info-model-text" class="pill-value">Connecting</strong>
+        </span>
+        <span id="badge-device" class="status-pill" data-tone="neutral">
+          <svg class="icon icon-xs" aria-hidden="true"><use href="#icon-chip"></use></svg>
+          <span class="pill-label">Device</span>
+          <strong id="info-device-text" class="pill-value">--</strong>
+        </span>
+        <span id="badge-demucs" class="status-pill" data-tone="neutral">
+          <span class="pill-label">Stems</span>
+          <strong id="info-demucs-text" class="pill-value">--</strong>
+        </span>
+        <span id="badge-calibration" class="status-pill" data-tone="neutral">
+          <span class="pill-label">Calibration</span>
+          <strong id="info-calibration-text" class="pill-value">--</strong>
+        </span>
+        <span id="badge-rosu" class="status-pill" data-tone="neutral">
+          <span class="pill-label">rosu-pp</span>
+          <strong id="info-rosu-text" class="pill-value">--</strong>
+        </span>
+
+        <div id="checkpoint-switcher-wrap" class="checkpoint-wrap" hidden>
+          <label class="sr-only" for="checkpoint-select">Active checkpoint</label>
+          <select id="checkpoint-select" class="checkpoint-select" aria-label="Switch active checkpoint"></select>
+        </div>
+      </div>
+
+      <div class="header-actions">
+        <div id="header-ab-switch" class="ab-quick-pill" role="group" aria-label="Slot A and Slot B quick compare" hidden>
+          <button id="header-slot-a" type="button" class="ab-btn" data-slot="A" aria-pressed="true">
+            <span class="slot-dot slot-dot-a" aria-hidden="true"></span>
+            <span>Slot A</span>
+          </button>
+          <button id="header-slot-b" type="button" class="ab-btn" data-slot="B" aria-pressed="false">
+            <span class="slot-dot slot-dot-b" aria-hidden="true"></span>
+            <span>Slot B</span>
+          </button>
+        </div>
+
+        <button id="history-open-btn" type="button" class="btn btn-surface">
+          <svg class="icon icon-sm" aria-hidden="true"><use href="#icon-history"></use></svg>
+          <span>History</span>
+          <span id="history-count-badge" class="count-chip">0</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Live Status Banner / Toast Region -->
+    <div id="toast-region" class="toast-region" aria-live="polite" aria-atomic="true"></div>
+    <div id="error-live-region" class="sr-only" aria-live="assertive" aria-atomic="true"></div>
+
+    <!-- Main 3-Step Studio Console -->
+    <main id="studio-main" class="studio-main">
+      <!-- Step Navigation Rail -->
+      <nav class="step-rail" aria-label="Studio workflow steps">
+        <button id="nav-step-1" type="button" class="step-tab" data-step="1" aria-current="step">
+          <span class="step-num">01</span>
+          <span class="step-label">Audio &amp; Timing</span>
+          <span id="step-1-state" class="step-state">Ready</span>
+        </button>
+        <button id="nav-step-2" type="button" class="step-tab" data-step="2">
+          <span class="step-num">02</span>
+          <span class="step-label">Intent &amp; Style Matrix</span>
+          <span id="step-2-state" class="step-state">Waiting</span>
+        </button>
+        <button id="nav-step-3" type="button" class="step-tab" data-step="3">
+          <span class="step-num">03</span>
+          <span class="step-label">Live 4K Stage &amp; Telemetry</span>
+          <span id="step-3-state" class="step-state">Standby</span>
+        </button>
+      </nav>
+
+      <!-- Upper Studio Deck: Step 1 & Step 2 -->
+      <div class="console-grid">
+        <!-- STEP 1: Audio Upload, ArrowVortex Timing & .osu Redline Helper -->
+        <section id="step-1-panel" class="studio-card step-card" aria-labelledby="step-1-heading">
+          <header class="card-header">
+            <div class="card-title-group">
+              <span class="card-kicker">Step 01</span>
+              <h2 id="step-1-heading" tabindex="-1" class="card-title">Audio &amp; ArrowVortex Timing</h2>
+            </div>
+            <span id="audio-format-pill" class="meta-chip" hidden></span>
+          </header>
+
+          <!-- Audio Upload Dropzone -->
+          <div id="audio-dropzone" class="upload-zone" data-drag-active="false">
+            <input id="audio-file-input" class="file-input" type="file" accept=".mp3,.ogg,.wav,.flac,audio/*">
+            <div class="upload-visual" aria-hidden="true">
+              <svg class="icon icon-lg"><use href="#icon-upload"></use></svg>
+            </div>
+            <div class="upload-copy">
+              <p class="upload-primary">Drop audio track or click to browse</p>
+              <p id="upload-limits-hint" class="upload-secondary">.mp3, .ogg, .wav, .flac &middot; max 50 MB &middot; 10&ndash;360 s</p>
+            </div>
+            <button id="audio-browse-btn" type="button" class="btn btn-primary btn-sm">Choose Audio</button>
+          </div>
+
+          <!-- Collapsible ArrowVortex BPM Search Bounds -->
+          <details class="studio-details">
+            <summary class="details-summary">
+              <span class="summary-left">
+                <svg class="icon icon-sm" aria-hidden="true"><use href="#icon-sliders"></use></svg>
+                <span>ArrowVortex BPM Search Bounds</span>
+              </span>
+              <svg class="icon icon-xs chevron-icon" aria-hidden="true"><use href="#icon-chevron"></use></svg>
+            </summary>
+            <div class="details-body field-row-2">
+              <div class="field-group">
+                <label class="field-label" for="bpm-min-input">BPM Min (40&ndash;399)</label>
+                <input id="bpm-min-input" class="text-input mono" type="number" min="40" max="399" step="1" value="70">
+              </div>
+              <div class="field-group">
+                <label class="field-label" for="bpm-max-input">BPM Max (41&ndash;400)</label>
+                <input id="bpm-max-input" class="text-input mono" type="number" min="41" max="400" step="1" value="320">
+              </div>
+            </div>
+          </details>
+
+          <!-- Timing Analysis Loading Indicator -->
+          <div id="timing-loading" class="inline-status" hidden>
+            <span class="pulse-ring" aria-hidden="true"></span>
+            <span>Running pure-CPU ArrowVortex phase &amp; BPM analysis&hellip;</span>
+          </div>
+
+          <!-- Timing Result Card -->
+          <div id="timing-result" class="timing-result" hidden>
+            <div class="timing-summary-top">
+              <div class="track-identity">
+                <svg class="icon icon-sm accent-cyan" aria-hidden="true"><use href="#icon-wave"></use></svg>
+                <span id="timing-filename" class="track-filename"></span>
+                <span id="timing-duration" class="mono muted-text"></span>
+              </div>
+              <span id="timing-confidence-badge" class="confidence-badge" data-level="high">
+                <svg class="icon icon-xs" aria-hidden="true"><use href="#icon-check"></use></svg>
+                <span id="timing-confidence-text">High</span>
+              </span>
+            </div>
+
+            <div class="timing-readout-grid">
+              <div class="readout-tile">
+                <span class="readout-label">Detected BPM</span>
+                <strong id="timing-bpm-value" class="readout-value mono">--</strong>
+              </div>
+              <div class="readout-tile">
+                <span class="readout-label">Downbeat Offset</span>
+                <strong id="timing-offset-value" class="readout-value mono">--</strong>
+              </div>
+              <div class="readout-tile">
+                <span class="readout-label">Backend</span>
+                <strong id="timing-backend-value" class="readout-value mono">--</strong>
+              </div>
+            </div>
+
+            <!-- Variable BPM Advisory -->
+            <div id="variable-bpm-banner" class="advisory-banner" data-tone="warn" hidden>
+              <svg class="icon icon-sm" aria-hidden="true"><use href="#icon-warn"></use></svg>
+              <div class="advisory-copy">
+                <strong>Variable-BPM track detected</strong>
+                <p>v4-RC exports a single constant redline. Pick a candidate below or import a reference .osu redline if drift is audible.</p>
+              </div>
+            </div>
+
+            <!-- Top-5 Downbeat-Anchored Candidates -->
+            <div class="sub-block">
+              <div class="sub-block-head">
+                <span class="field-label">Top-5 Downbeat-Anchored Candidates</span>
+                <span class="micro-hint">Click to populate override</span>
+              </div>
+              <div id="timing-candidates-list" class="candidate-grid" role="group" aria-label="Detected BPM candidates"></div>
+            </div>
+
+            <!-- Manual BPM / Offset Override Inputs -->
+            <div class="sub-block">
+              <div class="sub-block-head">
+                <span class="field-label">Manual Grid Override (Optional)</span>
+                <button id="clear-timing-override-btn" type="button" class="link-btn" hidden>Reset to detected</button>
+              </div>
+              <div class="field-row-2">
+                <div class="field-group">
+                  <label class="field-label" for="bpm-override-input">BPM Override</label>
+                  <input id="bpm-override-input" class="text-input mono" type="number" min="40" max="400" step="0.01" placeholder="Use detected">
+                </div>
+                <div class="field-group">
+                  <label class="field-label" for="offset-override-input">Offset Override (ms)</label>
+                  <input id="offset-override-input" class="text-input mono" type="number" min="-10000" max="30000" step="0.1" placeholder="Use detected">
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Optional .osu Redline Helper + MP3 Delay Advisory -->
+          <div class="osu-import-panel">
+            <div class="osu-import-row">
+              <div class="osu-import-copy">
+                <span class="field-label">
+                  <svg class="icon icon-xs" aria-hidden="true"><use href="#icon-file-osu"></use></svg>
+                  <span>Import .osu Redline Helper</span>
+                </span>
+                <p class="micro-hint">Load an existing map&rsquo;s redline &amp; check MP3 encoder delay alignment (zero silent mutation).</p>
+              </div>
+              <input id="osu-file-input" class="file-input" type="file" accept=".osu">
+              <button id="osu-import-btn" type="button" class="btn btn-surface btn-sm">
+                <svg class="icon icon-xs" aria-hidden="true"><use href="#icon-file-osu"></use></svg>
+                <span>Import .osu</span>
+              </button>
+            </div>
+
+            <div id="osu-import-summary" class="osu-summary" hidden>
+              <span id="osu-import-meta" class="mono"></span>
+            </div>
+
+            <div id="mp3-delay-banner" class="advisory-banner" data-tone="warn" hidden>
+              <svg class="icon icon-sm" aria-hidden="true"><use href="#icon-warn"></use></svg>
+              <div class="advisory-copy">
+                <strong>MP3 Encoder Delay Drift Detected (<span id="mp3-phase-delta" class="mono"></span>)</strong>
+                <p id="mp3-delay-message"></p>
+                <div class="advisory-actions">
+                  <button id="apply-aligned-offset-btn" type="button" class="btn btn-amber btn-sm">Apply Aligned Offset</button>
+                  <span id="mp3-suggested-value" class="mono micro-hint"></span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- STEP 2: v4.1 Intent & Style Matrix Console -->
+        <section id="step-2-panel" class="studio-card step-card" aria-labelledby="step-2-heading">
+          <header class="card-header">
+            <div class="card-title-group">
+              <span class="card-kicker">Step 02</span>
+              <h2 id="step-2-heading" tabindex="-1" class="card-title">v4.1 Intent &amp; Style Matrix</h2>
+            </div>
+            <span class="meta-chip">Truthful Post-Gen Measurement Only</span>
+          </header>
+
+          <form id="generation-form" class="intent-form" novalidate>
+            <!-- Mutually Exclusive Difficulty Target: Dan Tier OR Sunny SR -->
+            <fieldset class="control-block difficulty-card">
+              <legend class="field-label">Difficulty Target (Pick Exactly One)</legend>
+              <div class="segmented-control" role="radiogroup" aria-label="Difficulty target mode">
+                <label class="segment-option">
+                  <input id="diff-mode-dan" type="radio" name="difficulty_mode" value="dan" checked>
+                  <span>Dan Tier</span>
+                </label>
+                <label class="segment-option">
+                  <input id="diff-mode-sunny" type="radio" name="difficulty_mode" value="sunny">
+                  <span>Sunny SR</span>
+                </label>
+              </div>
+
+              <div id="dan-target-pane" class="target-pane">
+                <label class="field-label" for="dan-tier-select">Select 4K Dan Tier</label>
+                <select id="dan-tier-select" class="select-input mono"></select>
+              </div>
+
+              <div id="sunny-target-pane" class="target-pane" hidden>
+                <div class="slider-header">
+                  <label class="field-label" for="sunny-sr-slider">Target Sunny SR (2.00&ndash;12.00)</label>
+                  <output id="sunny-sr-output" class="slider-value mono" for="sunny-sr-slider">6.00 SR</output>
+                </div>
+                <input
+                  id="sunny-sr-slider"
+                  class="studio-range"
+                  type="range"
+                  min="2"
+                  max="12"
+                  step="0.25"
+                  value="6"
+                  aria-valuetext="6.00 Sunny SR"
+                >
+                <div class="range-scale mono" aria-hidden="true">
+                  <span>2.0</span>
+                  <span>5.0</span>
+                  <span>8.0</span>
+                  <span>12.0</span>
+                </div>
+              </div>
+            </fieldset>
+
+            <!-- v4.1 Style Steering Matrix -->
+            <div class="control-block style-matrix">
+              <div class="sub-block-head">
+                <span class="field-label">v4.1 Style Steering Presets</span>
+                <span id="style-selection-count" class="micro-hint mono">0 / 4 positive &middot; UNK mode</span>
+              </div>
+              <div id="style-presets-strip" class="preset-strip" role="group" aria-label="Quick v4.1 style presets"></div>
+
+              <div class="style-lanes">
+                <div class="style-group">
+                  <div class="sub-block-head">
+                    <span class="field-label">Positive Style Tags (max 4 &middot; 1&ndash;2 recommended)</span>
+                  </div>
+                  <div id="positive-style-chips" class="chip-grid" role="group" aria-label="Positive style tags"></div>
+                </div>
+
+                <div class="style-group">
+                  <div class="sub-block-head">
+                    <span class="field-label">Negative Exclusion Tags (max 4)</span>
+                  </div>
+                  <div id="negative-style-chips" class="chip-grid" role="group" aria-label="Negative exclusion tags"></div>
+                </div>
+              </div>
+            </div>
+
+            <!-- CFG Scale (Disabled with Accessible [popover="hint"] when Style Tags Empty) -->
+            <div class="control-block cfg-control">
+              <div class="slider-header">
+                <div class="label-with-tip">
+                  <label class="field-label" for="cfg-scale-slider">CFG Scale (Classifier-Free Guidance)</label>
+                  <button
+                    id="cfg-tip-btn"
+                    type="button"
+                    class="tip-trigger"
+                    interestfor="tip-cfg-scale"
+                    popovertarget="tip-cfg-scale"
+                    popovertargetaction="show"
+                    aria-expanded="false"
+                    aria-label="Explain CFG Scale activation rule"
+                  >
+                    <svg class="icon icon-xs" aria-hidden="true"><use href="#icon-info"></use></svg>
+                  </button>
+                  <div id="tip-cfg-scale" class="studio-popover" popover="hint" role="tooltip">
+                    <p class="popover-title">CFG Activation Rule</p>
+                    <p>Select a positive or negative style tag to activate CFG. When both tag lists are empty, the model runs unconstrained (UNK) so CFG has zero effect and stays locked.</p>
+                  </div>
+                </div>
+                <span id="cfg-status-badge" class="cfg-badge" data-locked="true">
+                  <svg class="icon icon-xs" aria-hidden="true"><use href="#icon-lock"></use></svg>
+                  <output id="cfg-scale-output" class="mono" for="cfg-scale-slider">Locked (UNK)</output>
+                </span>
+              </div>
+              <input
+                id="cfg-scale-slider"
+                class="studio-range"
+                type="range"
+                min="1"
+                max="4"
+                step="0.1"
+                value="1.6"
+                disabled
+                aria-describedby="cfg-disabled-note"
+                aria-valuetext="Disabled: select a positive or negative style tag to activate CFG"
+              >
+              <p id="cfg-disabled-note" class="micro-hint">Select a positive or negative style tag to activate CFG (recommended 1.6).</p>
+            </div>
+
+            <!-- RC LN Mode 2-Way Toggle -->
+            <fieldset class="control-block">
+              <legend class="field-label">RC Mode (Zero Stub LNs Guaranteed)</legend>
+              <div class="segmented-control" role="radiogroup" aria-label="RC long note mode">
+                <label class="segment-option">
+                  <input id="rc-mode-deco" type="radio" name="rc_ln_mode" value="deco_ln_only" checked>
+                  <span>Deco LN (&ge;1 beat, 0 stubs)</span>
+                </label>
+                <label class="segment-option">
+                  <input id="rc-mode-rice" type="radio" name="rc_ln_mode" value="pure_rice">
+                  <span>Pure Rice (0 LN)</span>
+                </label>
+              </div>
+            </fieldset>
+
+            <!-- Collapsible Advanced Sampling & Metadata Drawer -->
+            <details class="studio-details">
+              <summary class="details-summary">
+                <span class="summary-left">
+                  <svg class="icon icon-sm" aria-hidden="true"><use href="#icon-sliders"></use></svg>
+                  <span>Advanced Sampling &amp; Beatmap Metadata</span>
+                </span>
+                <svg class="icon icon-xs chevron-icon" aria-hidden="true"><use href="#icon-chevron"></use></svg>
+              </summary>
+              <div class="details-body advanced-grid">
+                <div class="field-group span-2">
+                  <div class="slider-header">
+                    <label class="field-label" for="temperature-slider">Sampling Temperature (0.20&ndash;1.50)</label>
+                    <output id="temperature-output" class="slider-value mono" for="temperature-slider">0.85</output>
+                  </div>
+                  <input
+                    id="temperature-slider"
+                    class="studio-range"
+                    type="range"
+                    min="0.2"
+                    max="1.5"
+                    step="0.05"
+                    value="0.85"
+                    aria-valuetext="0.85 temperature"
+                  >
+                </div>
+                <div class="field-group">
+                  <label class="field-label" for="seed-input">Random Seed (Optional)</label>
+                  <input id="seed-input" class="text-input mono" type="number" min="0" max="4294967295" step="1" placeholder="Random">
+                </div>
+                <div class="field-group">
+                  <label class="field-label" for="title-input">Custom Title (Optional)</label>
+                  <input id="title-input" class="text-input" type="text" maxlength="120" placeholder="Derived from filename">
+                </div>
+                <div class="field-group span-2">
+                  <label class="field-label" for="artist-input">Custom Artist (Optional)</label>
+                  <input id="artist-input" class="text-input" type="text" maxlength="120" placeholder="Derived from filename">
+                </div>
+              </div>
+            </details>
+
+            <!-- Hero Synthesize CTA -->
+            <div class="cta-block">
+              <button id="synthesize-btn" type="submit" class="btn btn-hero" disabled>
+                <svg class="icon icon-md" aria-hidden="true"><use href="#icon-spark"></use></svg>
+                <span id="synthesize-btn-label">Synthesize 4K Chart</span>
+              </button>
+              <p id="synthesize-guard-hint" class="micro-hint">Upload and analyze an audio track in Step 01 to begin.</p>
+            </div>
+          </form>
+
+          <!-- 6-Stage GPU Pipeline Telemetry Rail -->
+          <div id="pipeline-rail" class="pipeline-rail" data-active="false" hidden aria-live="polite">
+            <div class="pipeline-head">
+              <span id="pipeline-status-label" class="pipeline-status">Queued on GPU worker</span>
+              <span id="pipeline-elapsed" class="mono muted-text">0.0 s</span>
+            </div>
+            <ol class="pipeline-stages">
+              <li class="pipeline-node" data-stage-node="queued">
+                <span class="node-dot" aria-hidden="true"></span>
+                <span class="node-name">Queued</span>
+              </li>
+              <li class="pipeline-node" data-stage-node="timing">
+                <span class="node-dot" aria-hidden="true"></span>
+                <span class="node-name">Timing</span>
+              </li>
+              <li class="pipeline-node" data-stage-node="demucs">
+                <span class="node-dot" aria-hidden="true"></span>
+                <span class="node-name">Demucs</span>
+              </li>
+              <li class="pipeline-node" data-stage-node="generating">
+                <span class="node-dot" aria-hidden="true"></span>
+                <span class="node-name">Generating</span>
+              </li>
+              <li class="pipeline-node" data-stage-node="evaluating">
+                <span class="node-dot" aria-hidden="true"></span>
+                <span class="node-name">Evaluating</span>
+              </li>
+              <li class="pipeline-node" data-stage-node="packaging">
+                <span class="node-dot" aria-hidden="true"></span>
+                <span class="node-name">Packaging</span>
+              </li>
+            </ol>
+          </div>
+        </section>
+      </div>
+
+      <!-- STEP 3: 60fps 4K Live Falling-Note Stage, Waveform/FFT/Heatmap & 8-Dim Radar HUD -->
+      <section id="step-3-panel" class="studio-card stage-panel" aria-labelledby="step-3-heading">
+        <header class="stage-header">
+          <div class="card-title-group">
+            <span class="card-kicker">Step 03 &middot; Live Audition &amp; Telemetry</span>
+            <h2 id="step-3-heading" tabindex="-1" class="card-title">4K Falling-Note Stage &amp; Diagnostic HUD</h2>
+          </div>
+
+          <div class="stage-header-controls">
+            <div class="slot-actions" role="group" aria-label="Slot A and Slot B comparison controls">
+              <button id="pin-slot-a-btn" type="button" class="btn btn-surface btn-sm" disabled>
+                <span class="slot-dot slot-dot-a" aria-hidden="true"></span>
+                <span>Pin A</span>
+              </button>
+              <button id="pin-slot-b-btn" type="button" class="btn btn-surface btn-sm" disabled>
+                <span class="slot-dot slot-dot-b" aria-hidden="true"></span>
+                <span>Pin B</span>
+              </button>
+              <button id="toggle-compare-btn" type="button" class="btn btn-surface btn-sm" disabled aria-pressed="false">
+                <svg class="icon icon-xs" aria-hidden="true"><use href="#icon-compare"></use></svg>
+                <span id="toggle-compare-label">Compare A/B</span>
+              </button>
+            </div>
+            <button id="regen-same-song-btn" type="button" class="btn btn-surface btn-sm" disabled>
+              <svg class="icon icon-xs" aria-hidden="true"><use href="#icon-refresh"></use></svg>
+              <span>Re-Gen Same Song</span>
+            </button>
+            <a id="download-osz-link" class="btn btn-primary btn-sm" aria-disabled="true" tabindex="-1" download>
+              <svg class="icon icon-xs" aria-hidden="true"><use href="#icon-download"></use></svg>
+              <span>Download .osz</span>
+            </a>
+          </div>
+        </header>
+
+        <!-- Active Chart / Slot Compare Banner -->
+        <div id="active-chart-strip" class="active-chart-strip" hidden>
+          <div class="active-chart-info">
+            <span id="active-slot-tag" class="slot-pill" data-slot="A">Active</span>
+            <strong id="stage-chart-title" class="chart-title"></strong>
+            <span id="stage-chart-meta" class="mono muted-text"></span>
+          </div>
+          <div id="compare-summary-strip" class="compare-summary-strip" hidden>
+            <span class="compare-legend-item">
+              <span class="slot-dot slot-dot-a" aria-hidden="true"></span>
+              <span id="compare-slot-a-label" class="mono">Slot A</span>
+            </span>
+            <span class="compare-legend-item">
+              <span class="slot-dot slot-dot-b" aria-hidden="true"></span>
+              <span id="compare-slot-b-label" class="mono">Slot B</span>
+            </span>
+          </div>
+        </div>
+
+        <!-- Stage Split Grid: Left = 60fps 4K Playfield, Right = Waveform/FFT + Transport + Radar/Metrics -->
+        <div class="stage-split">
+          <!-- LEFT COLUMN: 60fps 4K Falling-Note Canvas & Playfield Deck -->
+          <div class="playfield-column">
+            <div class="playfield-viewport">
+              <canvas id="playfield-canvas" class="playfield-canvas" aria-label="60fps 4K osu!mania falling-note preview"></canvas>
+              <div id="playfield-standby-overlay" class="standby-overlay">
+                <svg class="icon icon-lg accent-cyan" aria-hidden="true"><use href="#icon-brand"></use></svg>
+                <p class="standby-title">4K Playfield Standby</p>
+                <p class="standby-desc">Synthesize a chart or select a completed job from History to launch live 60fps 4K playback.</p>
+              </div>
+            </div>
+
+            <!-- Playfield Hardware Controls -->
+            <div class="playfield-controls" aria-label="4K playfield display controls">
+              <div class="pf-control-row">
+                <div class="pf-toggle-group" role="group" aria-label="Scroll direction">
+                  <button id="pf-dir-down" type="button" class="chip-btn" data-direction="downscroll" aria-pressed="true">
+                    <svg class="icon icon-xs" aria-hidden="true"><use href="#icon-scroll-down"></use></svg>
+                    <span>Down</span>
+                  </button>
+                  <button id="pf-dir-up" type="button" class="chip-btn" data-direction="upscroll" aria-pressed="false">
+                    <svg class="icon icon-xs" aria-hidden="true"><use href="#icon-scroll-up"></use></svg>
+                    <span>Up</span>
+                  </button>
+                </div>
+
+                <div class="pf-toggle-group" role="group" aria-label="Note skin">
+                  <button id="pf-skin-bar" type="button" class="chip-btn" data-skin="bar" aria-pressed="true" aria-label="Bar skin">
+                    <svg class="icon icon-xs" aria-hidden="true"><use href="#icon-skin-bar"></use></svg>
+                    <span>Bar</span>
+                  </button>
+                  <button id="pf-skin-circle" type="button" class="chip-btn" data-skin="circle" aria-pressed="false" aria-label="Circle skin">
+                    <svg class="icon icon-xs" aria-hidden="true"><use href="#icon-skin-circle"></use></svg>
+                    <span>Circle</span>
+                  </button>
+                  <button id="pf-skin-arrow" type="button" class="chip-btn" data-skin="arrow" aria-pressed="false" aria-label="Arrow skin">
+                    <svg class="icon icon-xs" aria-hidden="true"><use href="#icon-skin-arrow"></use></svg>
+                    <span>Arrow</span>
+                  </button>
+                </div>
+
+                <button id="pf-metronome-btn" type="button" class="chip-btn" aria-pressed="false">
+                  <svg class="icon icon-xs" aria-hidden="true"><use href="#icon-metronome"></use></svg>
+                  <span>Metro</span>
+                </button>
+              </div>
+
+              <div class="pf-slider-grid">
+                <div class="pf-slider-item">
+                  <div class="slider-header">
+                    <label class="field-label" for="pf-speed-slider">Scroll Window</label>
+                    <output id="pf-speed-output" class="mono slider-value" for="pf-speed-slider">500 ms</output>
+                  </div>
+                  <input
+                    id="pf-speed-slider"
+                    class="studio-range"
+                    type="range"
+                    min="200"
+                    max="1000"
+                    step="25"
+                    value="500"
+                    aria-valuetext="500 milliseconds approach window"
+                  >
+                </div>
+
+                <div class="pf-slider-item">
+                  <div class="slider-header">
+                    <label class="field-label" for="pf-offset-slider">Visual Offset</label>
+                    <output id="pf-offset-output" class="mono slider-value" for="pf-offset-slider">0 ms</output>
+                  </div>
+                  <input
+                    id="pf-offset-slider"
+                    class="studio-range"
+                    type="range"
+                    min="-100"
+                    max="100"
+                    step="5"
+                    value="0"
+                    aria-valuetext="0 milliseconds visual offset"
+                  >
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- RIGHT COLUMN: Waveform/FFT/Heatmap Scrubber, Audio Transport & Measured Telemetry + 8-Dim Radar -->
+          <div class="stage-telemetry-column">
+            <!-- Interactive Waveform + FFT Spectrum + Density Heatmap Canvas -->
+            <div class="waveform-module">
+              <div class="waveform-header">
+                <span class="field-label">Waveform &middot; Live FFT Spectrum &middot; Density Heatmap Scrubber</span>
+                <span class="micro-hint mono">Space Play/Pause &middot; &larr;/&rarr; &plusmn;5s &middot; Click Heatmap to Jump</span>
+              </div>
+              <div class="waveform-canvas-wrap">
+                <canvas
+                  id="waveform-canvas"
+                  class="waveform-canvas"
+                  tabindex="0"
+                  role="slider"
+                  aria-label="Audio timeline and note density scrubber"
+                  aria-valuemin="0"
+                  aria-valuemax="100"
+                  aria-valuenow="0"
+                  aria-valuetext="00:00"
+                ></canvas>
+              </div>
+
+              <!-- Native Audio Element + Custom Studio Transport -->
+              <audio id="audition-audio" class="sr-only" preload="metadata"></audio>
+              <div class="transport-bar">
+                <button id="transport-play-btn" type="button" class="btn btn-primary transport-play" disabled aria-label="Play or pause audition audio">
+                  <svg id="transport-play-icon" class="icon icon-sm" aria-hidden="true"><use href="#icon-play"></use></svg>
+                  <span id="transport-play-label">Play</span>
+                </button>
+
+                <span id="transport-timecode" class="timecode mono">00:00.0 / 00:00.0</span>
+
+                <div class="mix-switch" role="group" aria-label="Audio mix mode">
+                  <button id="mix-keysound-btn" type="button" class="chip-btn" data-mix="keysound_only" aria-pressed="true" disabled>Keysound Only</button>
+                  <button id="mix-stereo-btn" type="button" class="chip-btn" data-mix="stereo_ab" aria-pressed="false" disabled>Stereo A/B</button>
+                </div>
+
+                <div class="volume-control">
+                  <svg class="icon icon-sm muted-text" aria-hidden="true"><use href="#icon-volume"></use></svg>
+                  <label class="sr-only" for="volume-slider">Playback volume</label>
+                  <input
+                    id="volume-slider"
+                    class="studio-range"
+                    type="range"
+                    min="0"
+                    max="1"
+                    step="0.02"
+                    value="0.85"
+                    aria-valuetext="85 percent volume"
+                  >
+                </div>
+              </div>
+            </div>
+
+            <!-- Post-Generation Truthful Measured Telemetry KPIs -->
+            <div id="measured-kpis" class="kpi-grid" aria-label="Measured post-generation chart metrics">
+              <article class="kpi-card">
+                <span class="kpi-label">Actual Sunny SR</span>
+                <strong id="kpi-sunny-sr" class="kpi-value mono">--</strong>
+              </article>
+              <article class="kpi-card">
+                <span class="kpi-label">Official osu!mania SR</span>
+                <strong id="kpi-osu-sr" class="kpi-value kpi-value-sm mono">--</strong>
+              </article>
+              <article class="kpi-card">
+                <span class="kpi-label">Total Notes</span>
+                <strong id="kpi-note-count" class="kpi-value mono">--</strong>
+              </article>
+              <article class="kpi-card">
+                <span class="kpi-label">LN Structure</span>
+                <strong id="kpi-ln-summary" class="kpi-value kpi-value-sm mono">--</strong>
+              </article>
+            </div>
+
+            <!-- 8-Dim Layer-A Diagnostic Radar HUD + Accessible Metrics Grid -->
+            <div class="diagnostics-deck">
+              <div class="radar-panel">
+                <div class="sub-block-head">
+                  <span class="field-label">
+                    <svg class="icon icon-xs accent-cyan" aria-hidden="true"><use href="#icon-radar"></use></svg>
+                    <span>8-Dim Layer-A Craft Radar</span>
+                  </span>
+                  <span id="calibration-mode-note" class="micro-hint">Awaiting chart</span>
+                </div>
+
+                <!-- Pure HTML5 Inline SVG Radar (Zero external namespace URLs, updated via DOM attributes) -->
+                <svg id="radar-svg" class="radar-svg" viewBox="-24 0 368 300" role="img" aria-labelledby="radar-svg-title radar-svg-desc">
+                  <title id="radar-svg-title">8-Dimensional Layer-A Chart Diagnostics Radar</title>
+                  <desc id="radar-svg-desc">Displays precision, skeleton recall, accent correlation, layer consistency, section consistency, pitch correlation, active gap safety, and anti-loop score.</desc>
+                  <g class="radar-grid">
+                    <polygon points="160,121 180.5,129.5 189,150 180.5,170.5 160,179 139.5,170.5 131,150 139.5,129.5"></polygon>
+                    <polygon points="160,92 201,109 218,150 201,191 160,208 119,191 102,150 119,109"></polygon>
+                    <polygon points="160,63 221.5,88.5 247,150 221.5,211.5 160,237 98.5,211.5 73,150 98.5,88.5"></polygon>
+                    <polygon points="160,34 242,68 276,150 242,232 160,266 78,232 44,150 78,68"></polygon>
+                    <line x1="160" y1="150" x2="160" y2="34"></line>
+                    <line x1="160" y1="150" x2="242" y2="68"></line>
+                    <line x1="160" y1="150" x2="276" y2="150"></line>
+                    <line x1="160" y1="150" x2="242" y2="232"></line>
+                    <line x1="160" y1="150" x2="160" y2="266"></line>
+                    <line x1="160" y1="150" x2="78" y2="232"></line>
+                    <line x1="160" y1="150" x2="44" y2="150"></line>
+                    <line x1="160" y1="150" x2="78" y2="68"></line>
+                  </g>
+                  <polygon id="radar-poly-b" class="radar-poly radar-poly-b" points="160,150 160,150 160,150 160,150 160,150 160,150 160,150 160,150" hidden></polygon>
+                  <polygon id="radar-poly-a" class="radar-poly radar-poly-a" points="160,150 160,150 160,150 160,150 160,150 160,150 160,150 160,150"></polygon>
+                  <g id="radar-dots-b" class="radar-dots-b" hidden>
+                    <circle data-dim="0" cx="160" cy="150" r="3.4"></circle>
+                    <circle data-dim="1" cx="160" cy="150" r="3.4"></circle>
+                    <circle data-dim="2" cx="160" cy="150" r="3.4"></circle>
+                    <circle data-dim="3" cx="160" cy="150" r="3.4"></circle>
+                    <circle data-dim="4" cx="160" cy="150" r="3.4"></circle>
+                    <circle data-dim="5" cx="160" cy="150" r="3.4"></circle>
+                    <circle data-dim="6" cx="160" cy="150" r="3.4"></circle>
+                    <circle data-dim="7" cx="160" cy="150" r="3.4"></circle>
+                  </g>
+                  <g id="radar-dots-a" class="radar-dots-a">
+                    <circle data-dim="0" cx="160" cy="150" r="3.8"></circle>
+                    <circle data-dim="1" cx="160" cy="150" r="3.8"></circle>
+                    <circle data-dim="2" cx="160" cy="150" r="3.8"></circle>
+                    <circle data-dim="3" cx="160" cy="150" r="3.8"></circle>
+                    <circle data-dim="4" cx="160" cy="150" r="3.8"></circle>
+                    <circle data-dim="5" cx="160" cy="150" r="3.8"></circle>
+                    <circle data-dim="6" cx="160" cy="150" r="3.8"></circle>
+                    <circle data-dim="7" cx="160" cy="150" r="3.8"></circle>
+                  </g>
+                  <g class="radar-labels">
+                    <text x="160" y="21" text-anchor="middle">Precision</text>
+                    <text x="250" y="61" text-anchor="start">Recall</text>
+                    <text x="283" y="154" text-anchor="start">Accent</text>
+                    <text x="250" y="246" text-anchor="start">Layer</text>
+                    <text x="160" y="287" text-anchor="middle">Section</text>
+                    <text x="70" y="246" text-anchor="end">PR Corr</text>
+                    <text x="37" y="154" text-anchor="end">Gap Safe</text>
+                    <text x="70" y="61" text-anchor="end">Anti-Loop</text>
+                  </g>
+                </svg>
+              </div>
+
+              <!-- 8 Layer-A Metric Cards with Native [popover="hint"] Definitions -->
+              <div id="layer-a-metrics-grid" class="metrics-grid" aria-label="Layer-A diagnostic breakdown">
+                <article class="metric-card" data-metric-key="prec_no_air">
+                  <div class="metric-head">
+                    <span class="metric-name">Precision (No-Air)</span>
+                    <button type="button" class="tip-trigger" interestfor="tip-m-prec" popovertarget="tip-m-prec" popovertargetaction="show" aria-expanded="false" aria-label="Explain Precision No-Air">
+                      <svg class="icon icon-xs" aria-hidden="true"><use href="#icon-info"></use></svg>
+                    </button>
+                    <div id="tip-m-prec" class="studio-popover" popover="hint" role="tooltip">
+                      <p class="popover-title">Precision (No-Air)</p>
+                      <p>Share of placed notes aligning with real audio onset salience rather than dead silence.</p>
+                    </div>
+                  </div>
+                  <div class="metric-body">
+                    <strong class="metric-val mono" data-metric-val="prec_no_air">--</strong>
+                    <span class="metric-badge" data-metric-badge="prec_no_air" hidden></span>
+                  </div>
+                </article>
+
+                <article class="metric-card" data-metric-key="recall_skeleton">
+                  <div class="metric-head">
+                    <span class="metric-name">Skeleton Recall</span>
+                    <button type="button" class="tip-trigger" interestfor="tip-m-recall" popovertarget="tip-m-recall" popovertargetaction="show" aria-expanded="false" aria-label="Explain Skeleton Recall">
+                      <svg class="icon icon-xs" aria-hidden="true"><use href="#icon-info"></use></svg>
+                    </button>
+                    <div id="tip-m-recall" class="studio-popover" popover="hint" role="tooltip">
+                      <p class="popover-title">Skeleton Recall</p>
+                      <p>Fraction of top-25% structural audio salience peaks captured by chart notes.</p>
+                    </div>
+                  </div>
+                  <div class="metric-body">
+                    <strong class="metric-val mono" data-metric-val="recall_skeleton">--</strong>
+                    <span class="metric-badge" data-metric-badge="recall_skeleton" hidden></span>
+                  </div>
+                </article>
+
+                <article class="metric-card" data-metric-key="accent_corr">
+                  <div class="metric-head">
+                    <span class="metric-name">Accent Correlation</span>
+                    <button type="button" class="tip-trigger" interestfor="tip-m-accent" popovertarget="tip-m-accent" popovertargetaction="show" aria-expanded="false" aria-label="Explain Accent Correlation">
+                      <svg class="icon icon-xs" aria-hidden="true"><use href="#icon-info"></use></svg>
+                    </button>
+                    <div id="tip-m-accent" class="studio-popover" popover="hint" role="tooltip">
+                      <p class="popover-title">Accent Correlation</p>
+                      <p>Correlation between chord size / hitsound accents and local musical energy spikes.</p>
+                    </div>
+                  </div>
+                  <div class="metric-body">
+                    <strong class="metric-val mono" data-metric-val="accent_corr">--</strong>
+                    <span class="metric-badge" data-metric-badge="accent_corr" hidden></span>
+                  </div>
+                </article>
+
+                <article class="metric-card" data-metric-key="layer_consistency">
+                  <div class="metric-head">
+                    <span class="metric-name">Layer Consistency</span>
+                    <button type="button" class="tip-trigger" interestfor="tip-m-layer" popovertarget="tip-m-layer" popovertargetaction="show" aria-expanded="false" aria-label="Explain Layer Consistency">
+                      <svg class="icon icon-xs" aria-hidden="true"><use href="#icon-info"></use></svg>
+                    </button>
+                    <div id="tip-m-layer" class="studio-popover" popover="hint" role="tooltip">
+                      <p class="popover-title">Layer Consistency</p>
+                      <p>Coherence of mapped musical stem/layer focus within phrases without erratic jumps.</p>
+                    </div>
+                  </div>
+                  <div class="metric-body">
+                    <strong class="metric-val mono" data-metric-val="layer_consistency">--</strong>
+                    <span class="metric-badge" data-metric-badge="layer_consistency" hidden></span>
+                  </div>
+                </article>
+
+                <article class="metric-card" data-metric-key="section_consistency">
+                  <div class="metric-head">
+                    <span class="metric-name">Section Consistency</span>
+                    <button type="button" class="tip-trigger" interestfor="tip-m-section" popovertarget="tip-m-section" popovertargetaction="show" aria-expanded="false" aria-label="Explain Section Consistency">
+                      <svg class="icon icon-xs" aria-hidden="true"><use href="#icon-info"></use></svg>
+                    </button>
+                    <div id="tip-m-section" class="studio-popover" popover="hint" role="tooltip">
+                      <p class="popover-title">Section Consistency</p>
+                      <p>Pattern motif recurrence across musically similar sections detected by Audio SSM.</p>
+                    </div>
+                  </div>
+                  <div class="metric-body">
+                    <strong class="metric-val mono" data-metric-val="section_consistency">--</strong>
+                    <span class="metric-badge" data-metric-badge="section_consistency" hidden></span>
+                  </div>
+                </article>
+
+                <article class="metric-card" data-metric-key="pr_corr">
+                  <div class="metric-head">
+                    <span class="metric-name">Pitch Relevance</span>
+                    <button type="button" class="tip-trigger" interestfor="tip-m-pr" popovertarget="tip-m-pr" popovertargetaction="show" aria-expanded="false" aria-label="Explain Pitch Relevance">
+                      <svg class="icon icon-xs" aria-hidden="true"><use href="#icon-info"></use></svg>
+                    </button>
+                    <div id="tip-m-pr" class="studio-popover" popover="hint" role="tooltip">
+                      <p class="popover-title">Pitch Relevance (PR Corr)</p>
+                      <p>Directional alignment between left-to-right column movement and melody pitch contour.</p>
+                    </div>
+                  </div>
+                  <div class="metric-body">
+                    <strong class="metric-val mono" data-metric-val="pr_corr">--</strong>
+                    <span class="metric-badge" data-metric-badge="pr_corr" hidden></span>
+                  </div>
+                </article>
+
+                <article class="metric-card" data-metric-key="max_active_gap_beats">
+                  <div class="metric-head">
+                    <span class="metric-name">Max Active Gap</span>
+                    <button type="button" class="tip-trigger" interestfor="tip-m-gap" popovertarget="tip-m-gap" popovertargetaction="show" aria-expanded="false" aria-label="Explain Max Active Gap">
+                      <svg class="icon icon-xs" aria-hidden="true"><use href="#icon-info"></use></svg>
+                    </button>
+                    <div id="tip-m-gap" class="studio-popover" popover="hint" role="tooltip">
+                      <p class="popover-title">Max Active Gap (Lower is Better)</p>
+                      <p>Longest unmapped gap (in beats) during active music. Inverse-normalized on Radar.</p>
+                    </div>
+                  </div>
+                  <div class="metric-body">
+                    <strong class="metric-val mono" data-metric-val="max_active_gap_beats">--</strong>
+                    <span class="metric-badge" data-metric-badge="max_active_gap_beats" hidden></span>
+                  </div>
+                </article>
+
+                <article class="metric-card" data-metric-key="mechanical_loop_bars">
+                  <div class="metric-head">
+                    <span class="metric-name">Mechanical Loops</span>
+                    <button type="button" class="tip-trigger" interestfor="tip-m-loop" popovertarget="tip-m-loop" popovertargetaction="show" aria-expanded="false" aria-label="Explain Mechanical Loops">
+                      <svg class="icon icon-xs" aria-hidden="true"><use href="#icon-info"></use></svg>
+                    </button>
+                    <div id="tip-m-loop" class="studio-popover" popover="hint" role="tooltip">
+                      <p class="popover-title">Mechanical Loop Bars (Lower is Better)</p>
+                      <p>Consecutive bars stuck in robotic copy-paste repetition. Inverse-normalized on Radar.</p>
+                    </div>
+                  </div>
+                  <div class="metric-body">
+                    <strong class="metric-val mono" data-metric-val="mechanical_loop_bars">--</strong>
+                    <span class="metric-badge" data-metric-badge="mechanical_loop_bars" hidden></span>
+                  </div>
+                </article>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- Top-Layer <dialog> Session History Drawer (Scroll-Snap Swipe-to-Dismiss + Scroll-Driven Backdrop) -->
+    <dialog id="history-drawer" class="history-drawer" aria-labelledby="history-drawer-title">
+      <div id="drawer-scroll-track" class="drawer-scroll-track">
+        <div id="drawer-dismiss-spacer" class="drawer-dismiss-spacer" aria-hidden="true"></div>
+        <aside id="drawer-sheet" class="drawer-sheet">
+          <header class="drawer-header">
+            <div class="drawer-title-wrap">
+              <svg class="icon icon-sm accent-cyan" aria-hidden="true"><use href="#icon-history"></use></svg>
+              <h2 id="history-drawer-title" tabindex="-1" class="drawer-title">Session History &amp; A/B Slots</h2>
+            </div>
+            <button id="history-close-btn" type="button" class="btn btn-icon" aria-label="Close session history drawer">
+              <svg class="icon icon-sm" aria-hidden="true"><use href="#icon-close"></use></svg>
+            </button>
+          </header>
+
+          <p class="drawer-hint">Click a completed chart to audition, or pin two charts to Slots A &amp; B for instant synchronized comparison.</p>
+
+          <div id="history-list" class="history-list" role="list"></div>
+
+          <footer class="drawer-footer">
+            <button id="history-prev-btn" type="button" class="btn btn-surface btn-sm" disabled>Prev</button>
+            <span id="history-page-info" class="mono micro-hint">Page 1 / 1</span>
+            <button id="history-next-btn" type="button" class="btn btn-surface btn-sm" disabled>Next</button>
+          </footer>
+        </aside>
+      </div>
+    </dialog>
+  </body>
+</html>

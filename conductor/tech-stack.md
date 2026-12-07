@@ -24,12 +24,12 @@
 - **Optional Official SR (`[eval]` extra)**: `rosu-pp-py>=3.0.0` (strictly optional, runtime-probed via `is_rosu_pp_available()`)
 
 ### Wave 4 — Local Studio Inference & WebUI (`studio-inference`)
-- **Web Backend (`[web]` extra)**: `fastapi>=0.120.2`, `starlette>=0.49.1`, `pydantic>=2.6`, `uvicorn>=0.29`, `python-multipart>=0.0.9`; `ffprobe` on `PATH` (used strictly on `.ogg` uploads to detect non-Vorbis codecs)
-- **Frontend**: Zero-CDN single-file offline HTML/CSS/JS (`src/liquid_mania/v4/inference/static/index_v4.html`)
+- **Web Backend (`[web]` extra)**: `fastapi>=0.120.2`, `starlette>=0.49.1`, `pydantic>=2.6`, `uvicorn>=0.29`, `python-multipart>=0.0.9`; `ffprobe` on `PATH` (used on `.ogg` uploads to detect non-Vorbis codecs and lightweight priming-delay probing on `.mp3` uploads); CLI script entry `liquid-mania-v4-studio = "liquid_mania.v4.inference.web_app:main"`
+- **Frontend**: Modular zero-CDN offline OLED Liquid Synthesizer Studio assets (`src/liquid_mania/v4/inference/static/{index_v4.html,studio.css,shader.js,playfield.js,studio.js}`)
 
 ### Testing & QA (`[dev]` extra)
 - **Test Runner & HTTP Client**: `pytest>=8.0.0`, `httpx2>=2.0` (compatible with Starlette `1.10.0`; `httpx>=0.27` fallback on Starlette `0.49.x`)
-- **Packaging**: `setuptools>=68.0` (`pyproject.toml` with `[tool.setuptools.package-data]` for `index_v4.html`; `addopts = "--basetemp=.pytest_tmp"` removed in Wave 1 so tests never spill onto `C:`)
+- **Packaging**: `setuptools>=68.0` (`pyproject.toml` with `[tool.setuptools.package-data]` for `v4/inference/static/*`; `addopts = "--basetemp=.pytest_tmp"` removed in Wave 1 so tests never spill onto `C:`)
 
 ## Strict Import Isolation Boundaries
 
