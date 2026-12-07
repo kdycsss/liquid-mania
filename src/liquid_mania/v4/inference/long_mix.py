@@ -65,10 +65,10 @@ class LongMixConfig:
     target_seg_sec: float = 90.0
     trough_search_half_sec: float = 15.0
     min_tail_sec: float = 30.0
-    pad_sec: float = 10.0
-    cont_pre_pad_sec: float = 6.0
-    min_heal_gap_ms: float = 8000.0
-    active_rms_db_floor: float = -34.0
+    pad_sec: float = 16.0
+    cont_pre_pad_sec: float = 12.0
+    min_heal_gap_ms: float = 2500.0
+    active_rms_db_floor: float = -30.0
     max_heal_passes_per_seg: int = 4
     min_lane_gap_ms: float = 25.0
     diff_token: str = "dan:zeta"
@@ -89,8 +89,8 @@ class LongMixConfig:
             raise ValueError("trough_search_half_sec must be >= 0")
         if self.pad_sec < 0.0:
             raise ValueError("pad_sec must be >= 0")
-        if self.min_heal_gap_ms < 2000.0:
-            raise ValueError("min_heal_gap_ms must be >= 2000.0")
+        if self.min_heal_gap_ms < 1500.0:
+            raise ValueError("min_heal_gap_ms must be >= 1500.0")
         if self.rc_ln_mode not in ("deco_ln_only", "pure_rice"):
             raise ValueError(f"Unsupported rc_ln_mode={self.rc_ln_mode!r}")
         lo, hi = self.bpm_range
@@ -274,20 +274,42 @@ def find_active_music_gaps(
         candidates.append((cursor, float(core_end_ms)))
 
     active_gaps: list[tuple[float, float]] = []
-    min_active_frames = max(10, int(round((min_gap_ms * 0.65) / 100.0)))
+    # 500 ms (±2 frames at 10 Hz) morphological dilation bridges inter-beat valleys in
+    # sparse percussion / click tracks while preserving genuine >= 0.6 s silent breaks
+    # and isolating loud active runs inside mixed quiet+loud uncharted intervals.
+    bridge_radius = 2
     for g_start, g_end in candidates:
         i0 = max(0, int(math.floor(g_start / 100.0)))
         i1 = min(int(rms_db_10hz.size), int(math.ceil(g_end / 100.0)))
         if i1 <= i0:
             continue
         sub = rms_db_10hz[i0:i1]
-        active_idx = np.flatnonzero(sub > rms_db_floor)
-        if int(active_idx.size) < min_active_frames:
+        raw_active = sub > rms_db_floor
+        if not np.any(raw_active):
             continue
-        a_start_ms = max(g_start, float((i0 + int(active_idx[0])) * 100.0))
-        a_end_ms = min(g_end, float((i0 + int(active_idx[-1]) + 1) * 100.0))
-        if a_end_ms - a_start_ms >= min_gap_ms * 0.75:
-            active_gaps.append((a_start_ms, a_end_ms))
+        n_sub = int(raw_active.size)
+        dilated = raw_active.copy()
+        for shift in range(1, bridge_radius + 1):
+            if shift < n_sub:
+                dilated[shift:] |= raw_active[:-shift]
+                dilated[:-shift] |= raw_active[shift:]
+
+        # Extract contiguous active runs and trim each back to exact raw active boundaries
+        padded = np.empty(n_sub + 2, dtype=bool)
+        padded[0] = False
+        padded[1:-1] = dilated
+        padded[-1] = False
+        diff = np.diff(padded.astype(np.int8))
+        run_starts = np.flatnonzero(diff == 1)
+        run_ends = np.flatnonzero(diff == -1)
+        for r0, r1 in zip(run_starts.tolist(), run_ends.tolist()):
+            raw_in_run = np.flatnonzero(raw_active[r0:r1])
+            if raw_in_run.size == 0:
+                continue
+            a_start_ms = max(g_start, float((i0 + r0 + int(raw_in_run[0])) * 100.0))
+            a_end_ms = min(g_end, float((i0 + r0 + int(raw_in_run[-1]) + 1) * 100.0))
+            if a_end_ms - a_start_ms >= min_gap_ms * 0.85:
+                active_gaps.append((a_start_ms, a_end_ms))
 
     return active_gaps
 
@@ -564,6 +586,7 @@ def generate_long_mix(
     global_peak_smi_mib = base_smi
     global_peak_temp_c = base_temp or 0
     total_heal_passes = 0
+    prev_tail_info: tuple[V4GeneratedChart, float, float] | None = None
 
     try:
         for c_idx, core_start_s, core_end_s in segments:
@@ -672,6 +695,38 @@ def generate_long_mix(
                 rc_ln_mode=config.rc_ln_mode,
                 min_lane_gap_ms=config.min_lane_gap_ms,
             )
+
+            # Dynamic Seam Handoff: if Segment c_idx cold-started with leading <SKIP_BREAK>
+            # past core_start_ms, smoothly carry Segment c_idx - 1's already-warmed trailing pad
+            # notes right up to Segment c_idx's first emitted note (zero seam gap, zero extra GPU!).
+            if prev_tail_info is not None:
+                prev_chart, prev_pad_start_ms, prev_bl_ms = prev_tail_info
+                first_cur_ms = seg_notes[0].start_time_ms if seg_notes else core_end_ms
+                if first_cur_ms > core_start_ms + 300.0:
+                    handoff_end_ms = min(first_cur_ms, core_start_ms + config.pad_sec * 1000.0, core_end_ms)
+                    seam_next_starts = [math.inf, math.inf, math.inf, math.inf]
+                    for existing in seg_notes:
+                        if existing.start_time_ms >= handoff_end_ms - 5.0:
+                            seam_next_starts[existing.lane] = min(
+                                seam_next_starts[existing.lane], existing.start_time_ms
+                            )
+                    bridged = extract_window_notes_safe(
+                        prev_chart,
+                        win_start_ms=prev_pad_start_ms,
+                        keep_start_ms=core_start_ms,
+                        keep_end_ms=handoff_end_ms,
+                        bl_ms=prev_bl_ms,
+                        prev_lane_end_ms=list(seg_prev_snapshot),
+                        next_lane_start_ms=seam_next_starts,
+                        rc_ln_mode=config.rc_ln_mode,
+                        min_lane_gap_ms=config.min_lane_gap_ms,
+                    )
+                    if bridged:
+                        seg_notes = bridged + seg_notes
+                        seg_notes.sort(key=lambda n: (n.start_time_ms, n.lane, n.end_time_ms))
+
+            # Stash current segment's raw chart so Segment c_idx + 1 can use its trailing pad
+            prev_tail_info = (chart, actual_pad_start_ms, bl_ms)
 
             # Unified gap-healing loop for ANY active music gap >= config.min_heal_gap_ms
             heal_passes = 0
@@ -1136,9 +1191,11 @@ def heal_active_gaps_in_osu(
             bpm = 60000.0 / float(active_tp.beat_length_ms)
             bl_ms = float(active_tp.beat_length_ms)
 
-            # Use a short 2s pre-pad & 4s post-pad so the decoder starts emitting immediately on the gap
-            win_start_s = max(0.0, (g_start_ms / 1000.0) - 2.0)
-            win_end_s = min(total_dur_sec, (g_end_ms / 1000.0) + 4.0)
+            # Adaptive pre-pad (up to 26s) + 6s post-pad in a single Demucs pass so the decoder
+            # finishes any BOS <SKIP_BREAK> warmup well BEFORE entering [g_start_ms, g_end_ms)!
+            max_pre_pad_s = 26.0
+            win_start_s = max(0.0, (g_start_ms / 1000.0) - max_pre_pad_s)
+            win_end_s = min(total_dur_sec, (g_end_ms / 1000.0) + 6.0)
             m0 = int(round(win_start_s * CANONICAL_SR))
             m1 = min(n_mono, int(round(win_end_s * CANONICAL_SR)))
             actual_win_start_ms = (m0 / float(CANONICAL_SR)) * 1000.0
@@ -1171,13 +1228,22 @@ def heal_active_gaps_in_osu(
                 elif existing.start_time_ms >= g_end_ms - 5.0:
                     gap_next_starts[existing.lane] = min(gap_next_starts[existing.lane], existing.start_time_ms)
 
-            # Retry up to 3 seeds on the gap window in case one seed skips again
+            # Try adaptive pre-pads (14s, 20s, 26s) slicing from the single separated model_wav
             best_added: list[LosslessNote] = []
-            win_grid = _phase_anchored_grid(float(active_tp.time_ms), bpm, actual_win_start_ms)
-            for attempt in range(3):
+            best_rank: tuple[int, float, int] = (999, 1e12, 0)
+            for attempt, pre_pad_s in enumerate((14.0, 20.0, 26.0)):
+                sub_start_ms = max(actual_win_start_ms, g_start_ms - pre_pad_s * 1000.0)
+                rel_s0 = max(0, int(round((sub_start_ms - actual_win_start_ms) * 48.0)))
+                actual_sub_start_ms = actual_win_start_ms + (rel_s0 / 48.0)
+                sub_wav = (
+                    np.ascontiguousarray(model_wav[:, rel_s0:])
+                    if model_wav.ndim == 2
+                    else np.ascontiguousarray(model_wav[rel_s0:])
+                )
+                sub_grid = _phase_anchored_grid(float(active_tp.time_ms), bpm, actual_sub_start_ms)
                 req = V4GenerationRequest(
-                    waveform=model_wav,
-                    beat_grid=win_grid,
+                    waveform=sub_wav,
+                    beat_grid=sub_grid,
                     diff_token=config.diff_token,
                     rc_ln_mode=config.rc_ln_mode,
                     style_tags=config.style_tags,
@@ -1192,7 +1258,7 @@ def heal_active_gaps_in_osu(
                     sub_chart = model.generate(req, max_steps=config.max_steps_per_seg)
                 cand = extract_window_notes_safe(
                     sub_chart,
-                    win_start_ms=actual_win_start_ms,
+                    win_start_ms=actual_sub_start_ms,
                     keep_start_ms=g_start_ms,
                     keep_end_ms=g_end_ms,
                     bl_ms=bl_ms,
@@ -1201,17 +1267,20 @@ def heal_active_gaps_in_osu(
                     rc_ln_mode=config.rc_ln_mode,
                     min_lane_gap_ms=config.min_lane_gap_ms,
                 )
-                if len(cand) > len(best_added):
-                    best_added = cand
                 rem = find_active_music_gaps(
-                    best_added,
+                    cand,
                     rms_db_10hz,
                     core_start_ms=g_start_ms,
                     core_end_ms=g_end_ms,
                     min_gap_ms=min_gap_ms,
                     rms_db_floor=config.active_rms_db_floor,
                 )
-                if not rem and best_added:
+                max_rem_ms = max((b - a for a, b in rem), default=0.0)
+                rank = (len(rem), max_rem_ms, -len(cand))
+                if rank < best_rank:
+                    best_rank = rank
+                    best_added = cand
+                if not rem and cand:
                     break
 
             if is_cuda:
@@ -1350,7 +1419,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--title", default=None)
     parser.add_argument("--artist", default="Various Artists")
     parser.add_argument("--heal-osu", type=Path, default=None, help="Existing .osu to surgically heal active gaps")
-    parser.add_argument("--min-gap-sec", type=float, default=10.0)
+    parser.add_argument("--min-gap-sec", type=float, default=2.5)
     args = parser.parse_args(argv)
 
     configure_runtime_dirs(args.work_dir, args.torch_home)

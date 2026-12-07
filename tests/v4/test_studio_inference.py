@@ -2257,3 +2257,188 @@ def test_phase6_long_mix_trough_segmentation_eos_and_leading_skip_healing(
     healed_parsed = parse_osu_lossless(Path(heal_res["osu_path"]).read_bytes())
     assert len(healed_parsed.notes) > len(kept_notes)
 
+
+def test_phase6_long_mix_dynamic_seam_handoff_and_short_loud_gap_healing(
+    tmp_path: Path,
+) -> None:
+    """Reproduces the 1:15.52->1:20.90 5.38s seam cutoff & 16:29 short-prepad healer skip bug."""
+    import numpy as np
+    from liquid_mania.v4.dataset.osu_lossless import (
+        LosslessNote,
+        LosslessOsuChart,
+        LosslessTimingPoint,
+        parse_osu_lossless,
+        serialize_osu_lossless,
+    )
+    from liquid_mania.v4.inference.long_mix import (
+        LongMixConfig,
+        find_active_music_gaps,
+        generate_long_mix,
+        heal_active_gaps_in_osu,
+    )
+    from liquid_mania.v4.model.liquid_v4_net import V4GeneratedChart
+
+    # 1. find_active_music_gaps catches a 5.38s loud (-7 dBFS) seam gap while ignoring a 6s quiet (-45 dBFS) break
+    rms_60s = np.full(600, -7.0, dtype=np.float32)
+    rms_60s[400:460] = -45.0  # genuine 6s quiet break at 40s..46s
+    notes_seam = [
+        LosslessNote(1000.0 + i * 250.0, 1000.0 + i * 250.0, i % 4, False, 0, 1, 1, 0, 80, None)
+        for i in range(56)  # 1.0s .. 14.75s
+    ] + [
+        # 5.38s loud gap: 14.75s -> 20.13s!
+        LosslessNote(20130.0 + i * 250.0, 20130.0 + i * 250.0, i % 4, False, 0, 1, 1, 0, 80, None)
+        for i in range(79)  # 20.13s .. 39.63s
+    ] + [
+        # Quiet 6s break 40s..46s, then resumes 46.2s..59s
+        LosslessNote(46200.0 + i * 250.0, 46200.0 + i * 250.0, i % 4, False, 0, 1, 1, 0, 80, None)
+        for i in range(50)
+    ]
+    loud_gaps = find_active_music_gaps(
+        notes_seam, rms_60s, core_start_ms=0.0, core_end_ms=60000.0, min_gap_ms=2500.0, rms_db_floor=-30.0
+    )
+    assert len(loud_gaps) == 1
+    assert 14500.0 <= loud_gaps[0][0] <= 15500.0
+    assert 19800.0 <= loud_gaps[0][1] <= 20500.0
+
+    # 1b. Mixed quiet-crossfade (3.3s at -45 dBFS) + loud-drop (5.0s at -15 dBFS) inside one 8.3s gap:
+    #     must ignore the quiet fade and surgically isolate ONLY the 5.0s loud drop!
+    rms_mixed = np.full(600, -7.0, dtype=np.float32)
+    rms_mixed[200:233] = -45.0  # 20.0s..23.3s quiet fade
+    rms_mixed[233:283] = -15.0  # 23.3s..28.3s loud drop
+    notes_mixed = [
+        LosslessNote(1000.0 + i * 250.0, 1000.0 + i * 250.0, i % 4, False, 0, 1, 1, 0, 80, None)
+        for i in range(76)  # 1.0s .. 19.75s
+    ] + [
+        LosslessNote(28500.0 + i * 250.0, 28500.0 + i * 250.0, i % 4, False, 0, 1, 1, 0, 80, None)
+        for i in range(120)  # 28.5s .. 58.25s
+    ]
+    mixed_gaps = find_active_music_gaps(
+        notes_mixed, rms_mixed, core_start_ms=0.0, core_end_ms=60000.0, min_gap_ms=2500.0, rms_db_floor=-30.0
+    )
+    assert len(mixed_gaps) == 1
+    assert 23200.0 <= mixed_gaps[0][0] <= 23500.0
+    assert 28200.0 <= mixed_gaps[0][1] <= 28600.0
+
+    # 2. Dynamic Seam Handoff: Segment 0 generates cleanly across trailing pad, Segment 1 cold-starts
+    #    with a 15s <SKIP_BREAK> (first note arrives 5s PAST core_start!). Dynamic seam handoff must
+    #    bridge the seam using Segment 0's trailing overlap with ZERO >= 2.5s gap and ZERO heal passes!
+    wav_path = _write_click_wav(tmp_path / "seam_mix.wav", duration_sec=80.0, bpm=180.0)
+    seg_calls = {"n": 0}
+
+    def _cold_skip_seg1_stub(req, max_steps):
+        seg_calls["n"] += 1
+        dur_ms = (req.waveform.shape[-1] / 48000.0) * 1000.0
+        bl_ms = 60000.0 / float(req.beat_grid.red_lines[0].bpm)
+        if seg_calls["n"] == 1:
+            # Segment 0: dense unbroken notes across ENTIRE padded window (including trailing pad!)
+            starts = [300.0 + i * bl_ms for i in range(int((dur_ms - 400.0) // bl_ms))]
+        else:
+            # Segment 1+: cold-start <SKIP_BREAK> skips first 19s of padded window (past 14s pre-pad by 5s!)
+            skip_ms = 19000.0
+            starts = [skip_ms + i * bl_ms for i in range(max(1, int((dur_ms - skip_ms - 400.0) // bl_ms)))]
+        return V4GeneratedChart(
+            note_start_ms=np.array(starts, dtype=np.float64),
+            note_end_ms=np.array(starts, dtype=np.float64),
+            lanes=np.array([i % 4 for i in range(len(starts))], dtype=np.uint8),
+            hitsound=np.zeros(len(starts), dtype=np.uint8),
+            volume=np.full(len(starts), 80, dtype=np.uint8),
+            metadata={"call": seg_calls["n"]},
+        )
+
+    cfg = LongMixConfig(
+        target_seg_sec=40.0,
+        trough_search_half_sec=4.0,
+        min_tail_sec=15.0,
+        pad_sec=14.0,
+        min_heal_gap_ms=2500.0,
+        max_heal_passes_per_seg=0,  # Disable post-hoc healing to prove Dynamic Seam Handoff alone bridges it!
+        diff_token="dan:zeta",
+        style_tags=("chordjack",),
+        negative_style_tags=("stream",),
+        cfg_scale=1.15,
+    )
+    summary = generate_long_mix(
+        audio_path=wav_path,
+        out_dir=tmp_path / "seam_out",
+        work_dir=tmp_path / "seam_work",
+        torch_home=tmp_path / "th",
+        config=cfg,
+        model=_StubV4Model(demucs_variant="D0", chart_fn=_cold_skip_seg1_stub),
+        device="cpu",
+        verbose=False,
+    )
+    assert summary["global_chart_metrics"]["same_lane_overlaps"] == 0
+    assert summary["global_chart_metrics"]["max_gap_ms"] < 2500.0
+
+    # 3. Adaptive Pre-Pad Healing in heal_active_gaps_in_osu:
+    #    Stub ALWAYS emits a 10s cold-start <SKIP_BREAK> from win_start=0 -> a 2s pre-pad fails with 0 notes,
+    #    while adaptive >=14s pre-pad wakes up before g_start_ms and fills the entire 5.5s gap!
+    def _always_10s_cold_skip_stub(req, max_steps):
+        dur_ms = (req.waveform.shape[-1] / 48000.0) * 1000.0
+        bl_ms = 60000.0 / float(req.beat_grid.red_lines[0].bpm)
+        skip_ms = 10000.0
+        if dur_ms <= skip_ms + bl_ms:
+            starts: list[float] = []
+        else:
+            starts = [skip_ms + i * bl_ms for i in range(int((dur_ms - skip_ms - 300.0) // bl_ms))]
+        return V4GeneratedChart(
+            note_start_ms=np.array(starts, dtype=np.float64),
+            note_end_ms=np.array(starts, dtype=np.float64),
+            lanes=np.array([i % 4 for i in range(len(starts))], dtype=np.uint8),
+            hitsound=np.zeros(len(starts), dtype=np.uint8),
+            volume=np.full(len(starts), 80, dtype=np.uint8),
+            metadata={},
+        )
+
+    # Create continuous loud 60s WAV (sine wave so every 100ms frame is > -15 dBFS!)
+    import wave
+
+    loud_wav = tmp_path / "loud_60s.wav"
+    sr = 48000
+    t_s = np.arange(sr * 60, dtype=np.float32) / float(sr)
+    pcm = np.clip(np.round(0.35 * np.sin(2.0 * np.pi * 220.0 * t_s) * 32767.0), -32767, 32767).astype(np.int16)
+    with wave.open(str(loud_wav), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(pcm.tobytes())
+
+    # Plant a 5.5s hole at 30.0s .. 35.5s
+    bl = 60000.0 / 180.0
+    base_notes = [
+        LosslessNote(round(t), round(t), idx % 4, False, 0, 1, 1, 0, 80, None)
+        for idx, t in enumerate(np.arange(300.0, 59500.0, bl))
+        if not (30000.0 <= t < 35500.0)
+    ]
+    holed_path = tmp_path / "seam_holed.osu"
+    holed_path.write_text(
+        serialize_osu_lossless(
+            LosslessOsuChart(
+                title="LoudMix", title_unicode="LoudMix", artist="DJ", artist_unicode="DJ",
+                creator="v4.1", version="Holed5s", tags="", beatmap_id=None, beatmapset_id=None,
+                audio_filename=loud_wav.name, preview_time_ms=0, general_sample_set="Normal",
+                overall_difficulty=8.0, hp_drain_rate=8.0, keycount=4,
+                timing_points=(LosslessTimingPoint(0, 0.0, bl, 4, 1, 0, 100, True, 0),),
+                notes=tuple(base_notes),
+            ),
+            include_green_sv=False,
+        ),
+        encoding="utf-8",
+    )
+    heal_res = heal_active_gaps_in_osu(
+        osu_path=holed_path,
+        audio_path=loud_wav,
+        out_dir=tmp_path / "seam_healed",
+        work_dir=tmp_path / "seam_heal_work",
+        torch_home=tmp_path / "th",
+        config=LongMixConfig(min_heal_gap_ms=2500.0, active_rms_db_floor=-30.0),
+        model=_StubV4Model(demucs_variant="D0", chart_fn=_always_10s_cold_skip_stub),
+        device="cpu",
+        min_gap_ms=2500.0,
+    )
+    assert heal_res["healed_gap_count"] == 1
+    assert heal_res["added_notes_total"] >= 10
+    assert heal_res["remaining_active_gaps_count"] == 0
+    assert heal_res["same_lane_overlaps"] == 0
+
+
