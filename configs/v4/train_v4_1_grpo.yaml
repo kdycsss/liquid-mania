@@ -1,18 +1,18 @@
 # Liquid-Mania v4.1 Phase-5 GRPO Refinement Config (Exponential-Normalized Style Tags + v4.1 Critic)
-# Starts from v4.1 SFT style-recalibrated champion; 100 steps = 2,400 full-song on-policy rollouts (~115m on G4).
+# Starts from v4.1 SFT style-recalibrated champion; 75 steps x 20 rollouts = 1,500 full-song on-policy rollouts (~65-70m on G4).
 
 grpo:
   seed: 1042
-  total_steps: 100
-  warmup_steps: 12
+  total_steps: 75
+  warmup_steps: 10
   prompts_per_step: 4
-  group_size: 6
+  group_size: 5
   ppo_epochs: 2
-  micro_batch_rollouts: 3
+  micro_batch_rollouts: 5
   temperature: 0.80
   clip_eps: 0.2
   beta_kl: 0.08
-  lr: 8.0e-6
+  lr: 1.0e-5
   min_lr: 2.0e-6
   weight_decay: 0.01
   grad_clip: 1.0
