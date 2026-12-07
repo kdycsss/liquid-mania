@@ -1168,140 +1168,155 @@ def heal_active_gaps_in_osu(
     try:
         rms_db_10hz = compute_10hz_rms_db(mono_mm, sample_rate=CANONICAL_SR)
         notes = list(parsed.notes)
-        gaps = find_active_music_gaps(
-            notes,
-            rms_db_10hz,
-            core_start_ms=0.0,
-            core_end_ms=total_dur_sec * 1000.0,
-            min_gap_ms=min_gap_ms,
-            rms_db_floor=config.active_rms_db_floor,
-        )
-
         healed_details: list[dict[str, Any]] = []
         amp_ctx = _amp_context_for_device(resolved_dev)
+        initial_gap_count = 0
 
-        for g_idx, (g_start_ms, g_end_ms) in enumerate(gaps):
-            # Locate active redline covering g_start_ms
-            active_tp = redlines[0]
-            for tp in redlines:
-                if tp.time_ms <= g_start_ms + 50.0:
-                    active_tp = tp
-                else:
-                    break
-            bpm = 60000.0 / float(active_tp.beat_length_ms)
-            bl_ms = float(active_tp.beat_length_ms)
-
-            # Adaptive pre-pad (up to 26s) + 6s post-pad in a single Demucs pass so the decoder
-            # finishes any BOS <SKIP_BREAK> warmup well BEFORE entering [g_start_ms, g_end_ms)!
-            max_pre_pad_s = 26.0
-            win_start_s = max(0.0, (g_start_ms / 1000.0) - max_pre_pad_s)
-            win_end_s = min(total_dur_sec, (g_end_ms / 1000.0) + 6.0)
-            m0 = int(round(win_start_s * CANONICAL_SR))
-            m1 = min(n_mono, int(round(win_end_s * CANONICAL_SR)))
-            actual_win_start_ms = (m0 / float(CANONICAL_SR)) * 1000.0
-            mix_win = np.array(mono_mm[m0:m1], dtype=np.float32, copy=True)
-
-            if need_d1 and stereo_mm is not None:
-                s0 = int(round(win_start_s * STEREO_SR))
-                s1 = min(n_stereo_frames, int(round(win_end_s * STEREO_SR)))
-                stereo_win = np.ascontiguousarray(stereo_mm[s0:s1].T, dtype=np.float32)
-                stems = sep_callable(
-                    stereo_win,
-                    target_len_48k=mix_win.shape[0],
-                    device=str(resolved_dev),
-                    torch_home=torch_home,
-                    offload_to_cpu=True,
-                )
-                model_wav = np.vstack([mix_win[None, :], stems]).astype(np.float32, copy=False)
-                del stereo_win, stems
-            else:
-                model_wav = mix_win
-
-            if hasattr(model, "to"):
-                model.to(resolved_dev)
-
-            gap_prev_ends = [-1e9, -1e9, -1e9, -1e9]
-            gap_next_starts = [math.inf, math.inf, math.inf, math.inf]
-            for existing in notes:
-                if existing.end_time_ms <= g_start_ms + 5.0:
-                    gap_prev_ends[existing.lane] = max(gap_prev_ends[existing.lane], existing.end_time_ms)
-                elif existing.start_time_ms >= g_end_ms - 5.0:
-                    gap_next_starts[existing.lane] = min(gap_next_starts[existing.lane], existing.start_time_ms)
-
-            # Try adaptive pre-pads (14s, 20s, 26s) slicing from the single separated model_wav
-            best_added: list[LosslessNote] = []
-            best_rank: tuple[int, float, int] = (999, 1e12, 0)
-            for attempt, pre_pad_s in enumerate((14.0, 20.0, 26.0)):
-                sub_start_ms = max(actual_win_start_ms, g_start_ms - pre_pad_s * 1000.0)
-                rel_s0 = max(0, int(round((sub_start_ms - actual_win_start_ms) * 48.0)))
-                actual_sub_start_ms = actual_win_start_ms + (rel_s0 / 48.0)
-                sub_wav = (
-                    np.ascontiguousarray(model_wav[:, rel_s0:])
-                    if model_wav.ndim == 2
-                    else np.ascontiguousarray(model_wav[rel_s0:])
-                )
-                sub_grid = _phase_anchored_grid(float(active_tp.time_ms), bpm, actual_sub_start_ms)
-                req = V4GenerationRequest(
-                    waveform=sub_wav,
-                    beat_grid=sub_grid,
-                    diff_token=config.diff_token,
-                    rc_ln_mode=config.rc_ln_mode,
-                    style_tags=config.style_tags,
-                    negative_style_tags=config.negative_style_tags,
-                    cfg_scale=config.cfg_scale,
-                    temperature=config.temperature,
-                    top_p=config.top_p,
-                    seed=config.seed + 5000 + g_idx * 31 + attempt * 7,
-                    audio_ssm=None,
-                )
-                with torch.inference_mode(), amp_ctx:
-                    sub_chart = model.generate(req, max_steps=config.max_steps_per_seg)
-                cand = extract_window_notes_safe(
-                    sub_chart,
-                    win_start_ms=actual_sub_start_ms,
-                    keep_start_ms=g_start_ms,
-                    keep_end_ms=g_end_ms,
-                    bl_ms=bl_ms,
-                    prev_lane_end_ms=list(gap_prev_ends),
-                    next_lane_start_ms=gap_next_starts,
-                    rc_ln_mode=config.rc_ln_mode,
-                    min_lane_gap_ms=config.min_lane_gap_ms,
-                )
-                rem = find_active_music_gaps(
-                    cand,
-                    rms_db_10hz,
-                    core_start_ms=g_start_ms,
-                    core_end_ms=g_end_ms,
-                    min_gap_ms=min_gap_ms,
-                    rms_db_floor=config.active_rms_db_floor,
-                )
-                max_rem_ms = max((b - a for a, b in rem), default=0.0)
-                rank = (len(rem), max_rem_ms, -len(cand))
-                if rank < best_rank:
-                    best_rank = rank
-                    best_added = cand
-                if not rem and cand:
-                    break
-
-            if is_cuda:
-                torch.cuda.synchronize(resolved_dev)
-                if hasattr(model, "to"):
-                    model.to("cpu")
-                torch.cuda.empty_cache()
-
-            if best_added:
-                notes.extend(best_added)
-            healed_details.append(
-                {
-                    "from": _fmt_mmss(g_start_ms / 1000.0),
-                    "to": _fmt_mmss(g_end_ms / 1000.0),
-                    "gap_sec": round((g_end_ms - g_start_ms) / 1000.0, 2),
-                    "added_notes": len(best_added),
-                    "bpm": round(bpm, 2),
-                }
+        for outer_pass in range(2):
+            gaps = find_active_music_gaps(
+                notes,
+                rms_db_10hz,
+                core_start_ms=0.0,
+                core_end_ms=total_dur_sec * 1000.0,
+                min_gap_ms=min_gap_ms,
+                rms_db_floor=config.active_rms_db_floor,
             )
-            del mix_win, model_wav
-            gc.collect()
+            if outer_pass == 0:
+                initial_gap_count = len(gaps)
+            if not gaps:
+                break
+
+            pass_added_total = 0
+            for g_idx, (g_start_ms, g_end_ms) in enumerate(gaps):
+                # Locate active redline covering g_start_ms
+                active_tp = redlines[0]
+                for tp in redlines:
+                    if tp.time_ms <= g_start_ms + 50.0:
+                        active_tp = tp
+                    else:
+                        break
+                bpm = 60000.0 / float(active_tp.beat_length_ms)
+                bl_ms = float(active_tp.beat_length_ms)
+
+                # Multi-scale pre-pad (up to 26s) + 6s post-pad in a single Demucs pass:
+                # long pre-pads (14s/26s) finish BOS warmup before seam cuts; short pre-pads
+                # (2s/6s) avoid inheriting a preceding breakdown's <SKIP_BREAK>.
+                max_pre_pad_s = 26.0
+                win_start_s = max(0.0, (g_start_ms / 1000.0) - max_pre_pad_s)
+                win_end_s = min(total_dur_sec, (g_end_ms / 1000.0) + 6.0)
+                m0 = int(round(win_start_s * CANONICAL_SR))
+                m1 = min(n_mono, int(round(win_end_s * CANONICAL_SR)))
+                actual_win_start_ms = (m0 / float(CANONICAL_SR)) * 1000.0
+                mix_win = np.array(mono_mm[m0:m1], dtype=np.float32, copy=True)
+
+                if need_d1 and stereo_mm is not None:
+                    s0 = int(round(win_start_s * STEREO_SR))
+                    s1 = min(n_stereo_frames, int(round(win_end_s * STEREO_SR)))
+                    stereo_win = np.ascontiguousarray(stereo_mm[s0:s1].T, dtype=np.float32)
+                    stems = sep_callable(
+                        stereo_win,
+                        target_len_48k=mix_win.shape[0],
+                        device=str(resolved_dev),
+                        torch_home=torch_home,
+                        offload_to_cpu=True,
+                    )
+                    model_wav = np.vstack([mix_win[None, :], stems]).astype(np.float32, copy=False)
+                    del stereo_win, stems
+                else:
+                    model_wav = mix_win
+
+                if hasattr(model, "to"):
+                    model.to(resolved_dev)
+
+                gap_prev_ends = [-1e9, -1e9, -1e9, -1e9]
+                gap_next_starts = [math.inf, math.inf, math.inf, math.inf]
+                for existing in notes:
+                    if existing.end_time_ms <= g_start_ms + 5.0:
+                        gap_prev_ends[existing.lane] = max(gap_prev_ends[existing.lane], existing.end_time_ms)
+                    elif existing.start_time_ms >= g_end_ms - 5.0:
+                        gap_next_starts[existing.lane] = min(gap_next_starts[existing.lane], existing.start_time_ms)
+
+                # Try multi-scale pre-pads (14s, 2s, 26s, 6s) slicing from the single separated model_wav
+                best_added: list[LosslessNote] = []
+                best_rank: tuple[int, float, int] = (999, 1e12, 0)
+                gap_sec = max(0.5, (g_end_ms - g_start_ms) / 1000.0)
+                dense_early_exit = max(4, int(gap_sec * 5.0))
+                for attempt, pre_pad_s in enumerate((14.0, 2.0, 26.0, 6.0)):
+                    sub_start_ms = max(actual_win_start_ms, g_start_ms - pre_pad_s * 1000.0)
+                    rel_s0 = max(0, int(round((sub_start_ms - actual_win_start_ms) * 48.0)))
+                    actual_sub_start_ms = actual_win_start_ms + (rel_s0 / 48.0)
+                    sub_wav = (
+                        np.ascontiguousarray(model_wav[:, rel_s0:])
+                        if model_wav.ndim == 2
+                        else np.ascontiguousarray(model_wav[rel_s0:])
+                    )
+                    sub_grid = _phase_anchored_grid(float(active_tp.time_ms), bpm, actual_sub_start_ms)
+                    req = V4GenerationRequest(
+                        waveform=sub_wav,
+                        beat_grid=sub_grid,
+                        diff_token=config.diff_token,
+                        rc_ln_mode=config.rc_ln_mode,
+                        style_tags=config.style_tags,
+                        negative_style_tags=config.negative_style_tags,
+                        cfg_scale=config.cfg_scale,
+                        temperature=config.temperature,
+                        top_p=config.top_p,
+                        seed=config.seed + 5000 + outer_pass * 997 + g_idx * 31 + attempt * 7,
+                        audio_ssm=None,
+                    )
+                    with torch.inference_mode(), amp_ctx:
+                        sub_chart = model.generate(req, max_steps=config.max_steps_per_seg)
+                    cand = extract_window_notes_safe(
+                        sub_chart,
+                        win_start_ms=actual_sub_start_ms,
+                        keep_start_ms=g_start_ms,
+                        keep_end_ms=g_end_ms,
+                        bl_ms=bl_ms,
+                        prev_lane_end_ms=list(gap_prev_ends),
+                        next_lane_start_ms=gap_next_starts,
+                        rc_ln_mode=config.rc_ln_mode,
+                        min_lane_gap_ms=config.min_lane_gap_ms,
+                    )
+                    rem = find_active_music_gaps(
+                        cand,
+                        rms_db_10hz,
+                        core_start_ms=g_start_ms,
+                        core_end_ms=g_end_ms,
+                        min_gap_ms=min_gap_ms,
+                        rms_db_floor=config.active_rms_db_floor,
+                    )
+                    max_rem_ms = max((b - a for a, b in rem), default=0.0)
+                    rank = (len(rem), max_rem_ms, -len(cand))
+                    if rank < best_rank:
+                        best_rank = rank
+                        best_added = cand
+                    if not rem and len(cand) >= dense_early_exit:
+                        break
+
+                if is_cuda:
+                    torch.cuda.synchronize(resolved_dev)
+                    if hasattr(model, "to"):
+                        model.to("cpu")
+                    torch.cuda.empty_cache()
+
+                if best_added:
+                    notes.extend(best_added)
+                    pass_added_total += len(best_added)
+                healed_details.append(
+                    {
+                        "pass": outer_pass + 1,
+                        "from": _fmt_mmss(g_start_ms / 1000.0),
+                        "to": _fmt_mmss(g_end_ms / 1000.0),
+                        "gap_sec": round((g_end_ms - g_start_ms) / 1000.0, 2),
+                        "added_notes": len(best_added),
+                        "bpm": round(bpm, 2),
+                    }
+                )
+                del mix_win, model_wav
+                gc.collect()
+
+            if pass_added_total == 0:
+                break
 
         notes.sort(key=lambda n: (n.start_time_ms, n.lane, n.end_time_ms))
         overlaps = _count_same_lane_overlaps(notes)
@@ -1365,7 +1380,7 @@ def heal_active_gaps_in_osu(
             "osz_path": str(out_osz),
             "total_notes": len(notes),
             "added_notes_total": sum(d["added_notes"] for d in healed_details),
-            "healed_gap_count": len(gaps),
+            "healed_gap_count": initial_gap_count,
             "remaining_active_gaps_count": len(remaining),
             "remaining_active_gaps": [
                 {"from": _fmt_mmss(a / 1000.0), "to": _fmt_mmss(b / 1000.0), "sec": round((b - a) / 1000.0, 2)}

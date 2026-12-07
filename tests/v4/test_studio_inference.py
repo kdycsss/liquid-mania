@@ -2441,4 +2441,40 @@ def test_phase6_long_mix_dynamic_seam_handoff_and_short_loud_gap_healing(
     assert heal_res["remaining_active_gaps_count"] == 0
     assert heal_res["same_lane_overlaps"] == 0
 
+    # 4. Multi-scale pre-pad fallback: stub skips the gap when pre-pad >= 10s (long window starts in
+    #    a preceding breakdown) and ONLY emits notes on short pre-pad (<= 6s). Multi-scale ladder must
+    #    automatically fall back to 2s/6s pre-pad and heal cleanly!
+    def _only_short_prepad_succeeds_stub(req, max_steps):
+        dur_ms = (req.waveform.shape[-1] / 48000.0) * 1000.0
+        bl_ms = 60000.0 / float(req.beat_grid.red_lines[0].bpm)
+        # Gap is 5.5s + 6s post-pad = 11.5s; 2s pre-pad -> ~13.5s, 14s pre-pad -> ~25.5s
+        if dur_ms > 19000.0:
+            starts: list[float] = []
+        else:
+            starts = [200.0 + i * bl_ms for i in range(int((dur_ms - 400.0) // bl_ms))]
+        return V4GeneratedChart(
+            note_start_ms=np.array(starts, dtype=np.float64),
+            note_end_ms=np.array(starts, dtype=np.float64),
+            lanes=np.array([i % 4 for i in range(len(starts))], dtype=np.uint8),
+            hitsound=np.zeros(len(starts), dtype=np.uint8),
+            volume=np.full(len(starts), 80, dtype=np.uint8),
+            metadata={},
+        )
+
+    short_res = heal_active_gaps_in_osu(
+        osu_path=holed_path,
+        audio_path=loud_wav,
+        out_dir=tmp_path / "seam_healed_short",
+        work_dir=tmp_path / "seam_heal_short_work",
+        torch_home=tmp_path / "th",
+        config=LongMixConfig(min_heal_gap_ms=2500.0, active_rms_db_floor=-30.0),
+        model=_StubV4Model(demucs_variant="D0", chart_fn=_only_short_prepad_succeeds_stub),
+        device="cpu",
+        min_gap_ms=2500.0,
+    )
+    assert short_res["healed_gap_count"] == 1
+    assert short_res["added_notes_total"] >= 10
+    assert short_res["remaining_active_gaps_count"] == 0
+    assert short_res["same_lane_overlaps"] == 0
+
 
