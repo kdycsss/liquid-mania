@@ -688,28 +688,37 @@ def evaluate_segment_quality(
     reasons: list[str] = []
 
     # 1. Target difficulty under-shoot on loud segments (e.g. 6.3* collapse on dan:zeta)
-    if is_loud_seg and target_sr is not None and sunny_sr < target_sr - 1.6:
-        deficit = (target_sr - 1.6) - sunny_sr
+    if is_loud_seg and target_sr is not None and sunny_sr < target_sr - 2.0:
+        deficit = (target_sr - 2.0) - sunny_sr
         w = 2.0 + deficit * 1.5
         penalty += w
         push_score += w
         reasons.append("low_sunny_sr")
 
     # 2. Sliding 10s loud-window NPS collapse (catches 1/1-beat drops like 9.1 NPS inside -2 dBFS drop)
+    #    When D1 drums stem is available, skip drumless vocal/synth interludes (drums_p50 <= -16 dBFS).
     min_loud_nps: float | None = None
+    n_dr = int(drums_db_10hz.size) if drums_db_10hz is not None else 0
     if target_sr is not None and core_end_ms - core_start_ms >= 10000.0:
-        nps_floor = max(4.0, (target_sr - 2.6) * 1.9)
+        nps_floor = max(4.0, (target_sr - 2.9) * 1.7)
         w0 = float(core_start_ms)
         while w0 + 10000.0 <= core_end_ms + 1.0:
             w1 = w0 + 10000.0
             i0 = max(0, int(math.floor(w0 / 100.0)))
             i1 = min(n_rms, int(math.ceil(w1 / 100.0)))
             if i1 - i0 >= 50 and float(np.median(rms_db_10hz[i0:i1])) > -12.0:
-                n_lo = int(np.searchsorted(note_times, w0, side="left"))
-                n_hi = int(np.searchsorted(note_times, w1, side="left"))
-                w_nps = float(n_hi - n_lo) / 10.0
-                if min_loud_nps is None or w_nps < min_loud_nps:
-                    min_loud_nps = round(w_nps, 2)
+                has_drums = True
+                if drums_db_10hz is not None and n_dr > 0:
+                    d0 = max(0, int(math.floor((w0 - stem_start_ms) / 100.0)))
+                    d1 = min(n_dr, int(math.ceil((w1 - stem_start_ms) / 100.0)))
+                    if d1 - d0 >= 50 and float(np.median(drums_db_10hz[d0:d1])) <= -16.0:
+                        has_drums = False
+                if has_drums:
+                    n_lo = int(np.searchsorted(note_times, w0, side="left"))
+                    n_hi = int(np.searchsorted(note_times, w1, side="left"))
+                    w_nps = float(n_hi - n_lo) / 10.0
+                    if min_loud_nps is None or w_nps < min_loud_nps:
+                        min_loud_nps = round(w_nps, 2)
             w0 += 5000.0
         if min_loud_nps is not None and min_loud_nps < nps_floor:
             w = 2.5 + (nps_floor - min_loud_nps) * 0.25
@@ -717,7 +726,7 @@ def evaluate_segment_quality(
             push_score += w
             reasons.append("loud_window_nps_collapse")
 
-    # 3. Chordjack style drift (chunk-level & sliding 15s loud sub-windows)
+    # 3. Chordjack style drift (chunk-level & sliding 15s drum-driven loud sub-windows)
     tags_lower = {str(t).strip().lower() for t in style_tags}
     want_chordjack = ("chordjack" in tags_lower) and ("stream" not in tags_lower)
     if is_loud_seg and want_chordjack and (target_sr is None or target_sr >= 6.0):
@@ -740,19 +749,26 @@ def evaluate_segment_quality(
                 i0 = max(0, int(math.floor(w0 / 100.0)))
                 i1 = min(n_rms, int(math.ceil(w1 / 100.0)))
                 if i1 - i0 >= 75 and float(np.median(rms_db_10hz[i0:i1])) > -12.0:
-                    r_lo = int(np.searchsorted(row_times, w0, side="left"))
-                    r_hi = int(np.searchsorted(row_times, w1, side="left"))
-                    if r_hi - r_lo >= 30:
-                        sub_rows = rows[r_lo:r_hi]
-                        wj = sum(
-                            1
-                            for k in range(len(sub_rows) - 1)
-                            if (sub_rows[k][1] & sub_rows[k + 1][1]) != 0
-                            and (sub_rows[k + 1][0] - sub_rows[k][0]) <= 220.0
-                        )
-                        w_jack_pct = 100.0 * wj / max(len(sub_rows) - 1, 1)
-                        if worst_win_jack is None or w_jack_pct < worst_win_jack:
-                            worst_win_jack = w_jack_pct
+                    has_drums = True
+                    if drums_db_10hz is not None and n_dr > 0:
+                        d0 = max(0, int(math.floor((w0 - stem_start_ms) / 100.0)))
+                        d1 = min(n_dr, int(math.ceil((w1 - stem_start_ms) / 100.0)))
+                        if d1 - d0 >= 75 and float(np.median(drums_db_10hz[d0:d1])) <= -16.0:
+                            has_drums = False
+                    if has_drums:
+                        r_lo = int(np.searchsorted(row_times, w0, side="left"))
+                        r_hi = int(np.searchsorted(row_times, w1, side="left"))
+                        if r_hi - r_lo >= 30:
+                            sub_rows = rows[r_lo:r_hi]
+                            wj = sum(
+                                1
+                                for k in range(len(sub_rows) - 1)
+                                if (sub_rows[k][1] & sub_rows[k + 1][1]) != 0
+                                and (sub_rows[k + 1][0] - sub_rows[k][0]) <= 220.0
+                            )
+                            w_jack_pct = 100.0 * wj / max(len(sub_rows) - 1, 1)
+                            if worst_win_jack is None or w_jack_pct < worst_win_jack:
+                                worst_win_jack = w_jack_pct
                 w0 += 5000.0
         if worst_win_jack is not None and worst_win_jack < 20.0:
             w = 1.8 + (20.0 - worst_win_jack) * 0.05
@@ -1248,12 +1264,19 @@ def generate_long_mix(
             prev_tail_info = (chart, actual_pad_start_ms, bl_ms)
 
             # Unified gap-healing loop for ANY active music gap >= config.min_heal_gap_ms
+            # Extend check start back to the previous segment's final note end (within pre-pad)
+            # so a gap straddling two segment boundaries (e.g. 2.4s tail + 1.0s lead = 3.4s) is healed cleanly!
+            prev_last_end_ms = max(seg_prev_snapshot)
+            if prev_last_end_ms > 0.0 and prev_last_end_ms < core_start_ms:
+                seam_check_start_ms = max(actual_pad_start_ms, prev_last_end_ms)
+            else:
+                seam_check_start_ms = core_start_ms
             heal_passes = 0
             while heal_passes < config.max_heal_passes_per_seg:
                 gaps = find_active_music_gaps(
                     seg_notes,
                     rms_db_10hz,
-                    core_start_ms=core_start_ms,
+                    core_start_ms=seam_check_start_ms,
                     core_end_ms=core_end_ms,
                     min_gap_ms=config.min_heal_gap_ms,
                     rms_db_floor=config.active_rms_db_floor,
@@ -1308,7 +1331,7 @@ def generate_long_mix(
                 added = extract_window_notes_safe(
                     sub_chart,
                     win_start_ms=actual_sub_start_ms,
-                    keep_start_ms=max(core_start_ms, g_start_ms),
+                    keep_start_ms=max(seam_check_start_ms, g_start_ms),
                     keep_end_ms=min(core_end_ms, g_end_ms),
                     bl_ms=bl_ms,
                     prev_lane_end_ms=gap_prev_ends,

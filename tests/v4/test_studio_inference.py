@@ -2775,6 +2775,28 @@ def test_phase7_segment_quality_gate_and_adaptive_reroll(tmp_path: Path) -> None
     )
     assert q_quiet.passed is True
 
+    # 1g. Light drumless vocal interlude (mix=-6dB, drums=-25dB, 10 NPS 1K) inside a chordjack chunk
+    #     must NOT falsely trigger loud_window_nps_collapse or window_style_drift_low_jack!
+    light_interlude_notes = (
+        _make_notes(0.0, 15000.0, 75.0, cj_masks)
+        + _make_notes(15000.0, 28000.0, 100.0, ls_masks)
+        + _make_notes(28000.0, 40000.0, 75.0, cj_masks)
+    )
+    q_light_int = evaluate_segment_quality(
+        light_interlude_notes,
+        rms_db_10hz=rms_loud,
+        core_start_ms=0.0,
+        core_end_ms=40000.0,
+        diff_token="dan:zeta",
+        style_tags=("chordjack",),
+        drums_db_10hz=drums_db,
+        bass_db_10hz=bass_db,
+        stem_start_ms=0.0,
+    )
+    assert "loud_window_nps_collapse" not in q_light_int.reasons
+    assert "window_style_drift_low_jack" not in q_light_int.reasons
+    assert q_light_int.passed is True
+
     # 2. End-to-end generate_long_mix reroll tests on a continuous loud 35s WAV (1 segment)
     loud_wav = tmp_path / "loud_35s.wav"
     sr = 48000
