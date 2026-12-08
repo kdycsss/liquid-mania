@@ -41,13 +41,16 @@ const VIBRO_POS_RE = /\bvibro\b|vibrojack|vibromania|震指|纯震/i;
 const VIBRO_NEG_RE = /(?:less|no|non|anti|without|un|de)[\s\-_]*vibro|去震|非震指|无震指/i;
 
 function parseArgs(argv) {
-  const out = { withEtterna: true };
+  const out = { withEtterna: true, patternsOnly: false };
   for (let i = 2; i < argv.length; i++) {
     if (argv[i] === "--mma-dir" && i + 1 < argv.length) out.mmaDir = argv[++i];
     else if (argv[i] === "--input-jsonl" && i + 1 < argv.length) out.inputJsonl = argv[++i];
     else if (argv[i] === "--output-jsonl" && i + 1 < argv.length) out.outputJsonl = argv[++i];
     else if (argv[i] === "--no-etterna") out.withEtterna = false;
-    else if (argv[i] === "--workers" && i + 1 < argv.length) {
+    else if (argv[i] === "--patterns-only") {
+      out.patternsOnly = true;
+      out.withEtterna = false;
+    } else if (argv[i] === "--workers" && i + 1 < argv.length) {
       const w = Number.parseInt(argv[++i], 10);
       if (Number.isFinite(w) && w >= 1) out.workers = w;
     }
@@ -285,10 +288,99 @@ function downsampleGraphTo1Hz(graph) {
   return curve.map((v) => Number(v.toFixed(3)));
 }
 
-async function loadMmaModules(mmaRoot, withEtterna = true) {
+function stripLnTailsAndDedupeOsuText(osuText) {
+  const lines = osuText.split(/\r?\n/);
+  let keys = 4;
+  let section = "";
+  for (const raw of lines) {
+    const t = raw.trim();
+    if (t.startsWith("[") && t.endsWith("]")) {
+      section = t;
+      continue;
+    }
+    if (section === "[Difficulty]" && t.startsWith("CircleSize:")) {
+      const parsed = Number.parseInt(t.slice(11).trim(), 10);
+      if (Number.isFinite(parsed) && parsed >= 1 && parsed <= 18) keys = parsed;
+      break;
+    }
+  }
+
+  let hadLn = false;
+  let dedupedNotes = 0;
+  const seen = new Set();
+  const outLines = [];
+  section = "";
+
+  for (const raw of lines) {
+    const trimmed = raw.trim();
+    if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+      section = trimmed;
+      outLines.push(raw);
+      continue;
+    }
+    if (section !== "[HitObjects]" || !trimmed || trimmed.startsWith("//")) {
+      outLines.push(raw);
+      continue;
+    }
+    const parts = trimmed.split(",");
+    if (parts.length < 5) continue;
+    const x = Number(parts[0]);
+    const y = parts[1];
+    const timeMs = Number(parts[2]);
+    const typeBits = Number.parseInt(parts[3], 10);
+    const hitSound = parts[4];
+    if (!Number.isFinite(x) || !Number.isFinite(timeMs) || !Number.isFinite(typeBits)) continue;
+
+    const lane = Math.max(0, Math.min(keys - 1, Math.floor((x * keys) / 512)));
+    const key = `${Math.round(timeMs)}:${lane}`;
+    if (seen.has(key)) {
+      dedupedNotes += 1;
+      continue;
+    }
+    seen.add(key);
+
+    if ((typeBits & 128) !== 0) {
+      hadLn = true;
+      outLines.push(`${parts[0]},${y},${Math.round(timeMs)},1,${hitSound},0:0:0:0:`);
+    } else {
+      outLines.push(`${parts[0]},${y},${Math.round(timeMs)},1,${hitSound},0:0:0:0:`);
+    }
+  }
+
+  return { text: outLines.join("\n"), hadLn, dedupedNotes };
+}
+
+function serializeImportantClusters(report) {
+  const imp = Array.isArray(report?.ImportantClusters) ? report.ImportantClusters : [];
+  const source = imp.length > 0 ? imp : (Array.isArray(report?.Clusters) ? report.Clusters.slice(0, 1) : []);
+  const out = [];
+  for (const c of source) {
+    const specs = Array.isArray(c?.SpecificTypes) ? c.SpecificTypes : [];
+    const topSpec = specs.length > 0 && Array.isArray(specs[0]) && Number(specs[0][1]) > 0.05
+      ? String(specs[0][0])
+      : null;
+    const topRatio = specs.length > 0 && Array.isArray(specs[0]) ? Number(Number(specs[0][1] ?? 0).toFixed(4)) : 0.0;
+    out.push({
+      pattern: String(c?.Pattern ?? ""),
+      subtype: topSpec,
+      subtype_ratio: topRatio,
+      mixed: Boolean(c?.Mixed),
+      importance: Number(Number(c?.Importance ?? 0).toFixed(4)),
+      amount: Number(Number(c?.Amount ?? 0).toFixed(4)),
+      bpm: Number(Number(c?.BPM ?? 0).toFixed(2)),
+      specific_types: specs.slice(0, 3).map((pair) => [String(pair[0]), Number(Number(pair[1] ?? 0).toFixed(4))]),
+    });
+  }
+  return out;
+}
+
+async function loadMmaModules(mmaRoot, withEtterna = true, patternsOnly = false) {
   const { analyzePatternFromText } = await import(
     pathToFileURL(path.join(mmaRoot, "js", "patterns", "service.js")).href
   );
+  if (patternsOnly) {
+    return { analyzePatternFromText };
+  }
   const { runMixedEstimatorFromText } = await import(
     pathToFileURL(path.join(mmaRoot, "js", "estimator", "mixedEstimator.js")).href
   );
@@ -316,6 +408,70 @@ async function loadMmaModules(mmaRoot, withEtterna = true) {
     PATTERNS_CONFIG,
     analyzeEtternaFromText,
   };
+}
+
+async function analyzePatternsOnlyItem(mods, item) {
+  const chartId = String(item.chart_id ?? item.osu_hash ?? "");
+  const osuHash = String(item.osu_hash ?? chartId);
+  const beatmapId = String(item.beatmap_id ?? "");
+  try {
+    const osuText = typeof item.osu_text === "string"
+      ? item.osu_text
+      : fs.readFileSync(String(item.osu_path ?? ""), "utf8");
+    const { text: rcText, hadLn, dedupedNotes } = stripLnTailsAndDedupeOsuText(osuText);
+    const rcRes = mods.analyzePatternFromText(rcText, 1.0);
+    const report = rcRes?.report;
+    const rcCategory = String(report?.Category ?? "Uncategorised");
+    const impClusters = serializeImportantClusters(report);
+    const topCluster = impClusters.length > 0 ? impClusters[0] : null;
+    const { core, sub20 } = extractPatternVectors(report);
+
+    let rawCategory = rcCategory;
+    if (hadLn || dedupedNotes > 0) {
+      try {
+        const rawRes = mods.analyzePatternFromText(osuText, 1.0);
+        rawCategory = String(rawRes?.report?.Category ?? "");
+      } catch {
+        rawCategory = null;
+      }
+    }
+
+    return JSON.stringify({
+      chart_id: chartId,
+      osu_hash: osuHash,
+      beatmap_id: beatmapId,
+      ok: true,
+      raw_category: rawCategory,
+      rc_category: rcCategory,
+      rc_major: topCluster ? (topCluster.pattern || null) : null,
+      rc_subtype: topCluster ? topCluster.subtype : null,
+      rc_mixed: Boolean(topCluster?.mixed),
+      rc_important_clusters: impClusters,
+      rc_core_6d: core,
+      rc_subtype_20d: sub20,
+      had_ln: hadLn,
+      deduped_notes: dedupedNotes,
+      error: null,
+    });
+  } catch (err) {
+    return JSON.stringify({
+      chart_id: chartId,
+      osu_hash: osuHash,
+      beatmap_id: beatmapId,
+      ok: false,
+      raw_category: null,
+      rc_category: null,
+      rc_major: null,
+      rc_subtype: null,
+      rc_mixed: false,
+      rc_important_clusters: [],
+      rc_core_6d: null,
+      rc_subtype_20d: null,
+      had_ln: false,
+      deduped_notes: 0,
+      error: String(err?.message ?? err),
+    });
+  }
 }
 
 async function analyzeSingleItem(mods, item) {
@@ -444,15 +600,17 @@ async function analyzeSingleItem(mods, item) {
   }
 }
 
-async function runPool(items, mmaRoot, numWorkers, withEtterna) {
+async function runPool(items, mmaRoot, numWorkers, withEtterna, patternsOnly = false) {
   if (items.length === 0) return [];
   const results = new Array(items.length);
   const actualWorkers = Math.min(numWorkers, items.length);
 
   if (actualWorkers <= 1) {
-    const mods = await loadMmaModules(mmaRoot, withEtterna);
+    const mods = await loadMmaModules(mmaRoot, withEtterna, patternsOnly);
     for (let i = 0; i < items.length; i++) {
-      results[i] = await analyzeSingleItem(mods, items[i]);
+      results[i] = patternsOnly
+        ? await analyzePatternsOnlyItem(mods, items[i])
+        : await analyzeSingleItem(mods, items[i]);
     }
     return results;
   }
@@ -474,7 +632,7 @@ async function runPool(items, mmaRoot, numWorkers, withEtterna) {
 
     for (let w = 0; w < actualWorkers; w++) {
       const worker = new Worker(new URL(import.meta.url), {
-        workerData: { mmaRoot, withEtterna },
+        workerData: { mmaRoot, withEtterna, patternsOnly },
       });
       workers.push(worker);
       worker.on("message", (msg) => {
@@ -504,13 +662,15 @@ async function runPool(items, mmaRoot, numWorkers, withEtterna) {
 
 async function main() {
   if (!isMainThread) {
-    const mods = await loadMmaModules(workerData.mmaRoot, workerData.withEtterna);
+    const mods = await loadMmaModules(workerData.mmaRoot, workerData.withEtterna, Boolean(workerData.patternsOnly));
     parentPort.on("message", async (msg) => {
       if (msg === null) {
         parentPort.close();
         return;
       }
-      const line = await analyzeSingleItem(mods, msg.item);
+      const line = workerData.patternsOnly
+        ? await analyzePatternsOnlyItem(mods, msg.item)
+        : await analyzeSingleItem(mods, msg.item);
       parentPort.postMessage({ idx: msg.idx, line });
     });
     return;
@@ -518,7 +678,7 @@ async function main() {
 
   const args = parseArgs(process.argv);
   if (!args.mmaDir || !args.inputJsonl || !args.outputJsonl) {
-    console.error("Usage: analyze_batch.mjs --mma-dir <dir> --input-jsonl <in.jsonl> --output-jsonl <out.jsonl> [--workers N] [--no-etterna]");
+    console.error("Usage: analyze_batch.mjs --mma-dir <dir> --input-jsonl <in.jsonl> --output-jsonl <out.jsonl> [--workers N] [--no-etterna] [--patterns-only]");
     process.exit(1);
   }
 
@@ -541,7 +701,7 @@ async function main() {
 
   const defaultWorkers = Math.max(1, Math.min(Math.max(1, os.cpus().length - 2), 16));
   const numWorkers = args.workers ?? defaultWorkers;
-  const results = await runPool(items, mmaRoot, numWorkers, args.withEtterna);
+  const results = await runPool(items, mmaRoot, numWorkers, args.withEtterna, args.patternsOnly);
 
   fs.mkdirSync(path.dirname(path.resolve(args.outputJsonl)), { recursive: true });
   const outStream = fs.createWriteStream(args.outputJsonl, { encoding: "utf8" });

@@ -45,6 +45,95 @@ STYLE_TAGS: tuple[str, ...] = (
     "pitch_relevant",
 )
 
+# Liquid-Mania v4.3 MMA-native hierarchical style taxonomy (SPEC-v4_3 §2.1):
+# 3 strictly mutually exclusive majors, 8 valid child subtypes, 1 independent tech flag,
+# plus section-only special modes ("auto", "rest").
+STYLE_MAJORS: tuple[str, ...] = ("stream", "chordstream", "jacks")
+
+STYLE_SUBTYPES_BY_MAJOR: dict[str, tuple[str, ...]] = {
+    "stream": ("rolls", "minitrills"),
+    "chordstream": ("jumpstream", "handstream", "jumptrill"),
+    "jacks": ("chordjacks", "minijacks", "longjacks"),
+}
+
+STYLE_SUBTYPES: tuple[str, ...] = (
+    "rolls",
+    "minitrills",
+    "jumpstream",
+    "handstream",
+    "jumptrill",
+    "chordjacks",
+    "minijacks",
+    "longjacks",
+)
+
+SECTION_SPECIAL_MODES: tuple[str, ...] = ("auto", "rest")
+
+StyleMajor = Literal["stream", "chordstream", "jacks"]
+StyleSubtype = Literal[
+    "rolls",
+    "minitrills",
+    "jumpstream",
+    "handstream",
+    "jumptrill",
+    "chordjacks",
+    "minijacks",
+    "longjacks",
+]
+SectionMode = Literal["auto", "rest", "style"]
+
+
+@dataclass(frozen=True)
+class StyleCondition:
+    """Validated v4.3 hierarchical style selection: optional major, optional child subtype, independent tech."""
+
+    major: StyleMajor | None = None
+    subtype: StyleSubtype | None = None
+    tech: bool = False
+
+    def __post_init__(self) -> None:
+        if self.major is not None and self.major not in STYLE_MAJORS:
+            raise ValueError(f"Invalid style_major {self.major!r}; expected one of {STYLE_MAJORS} or None")
+        if self.subtype is not None:
+            if self.major is None:
+                raise ValueError(f"style_subtype {self.subtype!r} requires a non-None style_major")
+            allowed = STYLE_SUBTYPES_BY_MAJOR[self.major]
+            if self.subtype not in allowed:
+                raise ValueError(
+                    f"style_subtype {self.subtype!r} is not valid for style_major {self.major!r}; expected one of {allowed}"
+                )
+        if not isinstance(self.tech, bool):
+            raise ValueError(f"style_tech must be bool, got {type(self.tech).__name__}")
+
+    @property
+    def is_auto(self) -> bool:
+        return self.major is None and self.subtype is None and not self.tech
+
+    def to_label_str(self) -> str:
+        if self.is_auto:
+            return "auto"
+        parts: list[str] = []
+        if self.major is not None:
+            parts.append(f"{self.major}/{self.subtype}" if self.subtype is not None else self.major)
+        if self.tech:
+            parts.append("tech")
+        return " + ".join(parts)
+
+
+def validate_style_condition(
+    major: str | None = None,
+    subtype: str | None = None,
+    tech: bool = False,
+) -> StyleCondition:
+    """Normalize and strictly validate a v4.3 hierarchical style condition."""
+    norm_major = major.strip().lower() if isinstance(major, str) and major.strip() else None
+    norm_sub = subtype.strip().lower() if isinstance(subtype, str) and subtype.strip() else None
+    return StyleCondition(
+        major=norm_major,  # type: ignore[arg-type]
+        subtype=norm_sub,  # type: ignore[arg-type]
+        tech=bool(tech),
+    )
+
 STEM_ORDER: tuple[str, ...] = ("mix", "drums", "bass", "vocals", "other")
 
 # Single Source of Truth for tier priority across intra-Realm dedup, Step-3 rate collapse, and ablation_subset_2k:
@@ -273,5 +362,26 @@ def ablation_subset_pa_schema() -> Any:
             pa.field("cluster_id", pa.string(), nullable=False),
             pa.field("source_tier", pa.string(), nullable=False),
             pa.field("primary_stratum", pa.string(), nullable=False),
+        ]
+    )
+
+
+def mma_patterns_v43_pa_schema() -> Any:
+    """Return exact PyArrow schema for mma_patterns_v4_3.parquet (rice-equivalent MMA native patterns)."""
+    import pyarrow as pa
+
+    return pa.schema(
+        [
+            pa.field("chart_id", pa.string(), nullable=False),
+            pa.field("ok", pa.bool_(), nullable=False),
+            pa.field("raw_category", pa.string(), nullable=True),
+            pa.field("rc_category", pa.string(), nullable=True),
+            pa.field("rc_major", pa.string(), nullable=True),
+            pa.field("rc_subtype", pa.string(), nullable=True),
+            pa.field("rc_mixed", pa.bool_(), nullable=False),
+            pa.field("rc_important_clusters_json", pa.string(), nullable=True),
+            pa.field("had_ln", pa.bool_(), nullable=False),
+            pa.field("deduped_notes", pa.int32(), nullable=False),
+            pa.field("error", pa.string(), nullable=True),
         ]
     )

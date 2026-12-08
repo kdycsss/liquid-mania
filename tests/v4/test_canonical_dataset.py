@@ -2097,6 +2097,481 @@ def test_derive_audio_free_style_tags_exponential_normalization_shift_invariance
     assert "jumpstream" not in tags_mjt  # Background JS must not drown out minijack tech!
 
 
+def test_v43_hierarchical_style_schema_and_validation() -> None:
+    """SPEC-v4_3 §2.1: 3 mutually exclusive majors, 8 valid subtypes, independent tech, zero orphan subtypes."""
+    import pytest
+    from liquid_mania.v4.dataset.schema import (
+        SECTION_SPECIAL_MODES,
+        STYLE_MAJORS,
+        STYLE_SUBTYPES,
+        STYLE_SUBTYPES_BY_MAJOR,
+        StyleCondition,
+        validate_style_condition,
+    )
+
+    assert STYLE_MAJORS == ("stream", "chordstream", "jacks")
+    assert STYLE_SUBTYPES_BY_MAJOR == {
+        "stream": ("rolls", "minitrills"),
+        "chordstream": ("jumpstream", "handstream", "jumptrill"),
+        "jacks": ("chordjacks", "minijacks", "longjacks"),
+    }
+    assert STYLE_SUBTYPES == (
+        "rolls",
+        "minitrills",
+        "jumpstream",
+        "handstream",
+        "jumptrill",
+        "chordjacks",
+        "minijacks",
+        "longjacks",
+    )
+    assert "broken" not in STYLE_SUBTYPES
+    assert "jumptrill" in STYLE_SUBTYPES
+    assert "longjacks" in STYLE_SUBTYPES
+    assert SECTION_SPECIAL_MODES == ("auto", "rest")
+
+    # Valid combinations
+    auto = StyleCondition()
+    assert auto.is_auto is True
+    assert auto.to_label_str() == "auto"
+
+    tech_only = StyleCondition(tech=True)
+    assert tech_only.is_auto is False
+    assert tech_only.major is None and tech_only.subtype is None and tech_only.tech is True
+
+    major_only = StyleCondition(major="stream")
+    assert major_only.major == "stream" and major_only.subtype is None and major_only.tech is False
+
+    major_tech = StyleCondition(major="jacks", tech=True)
+    assert major_tech.major == "jacks" and major_tech.subtype is None and major_tech.tech is True
+
+    full_mj = StyleCondition(major="jacks", subtype="minijacks", tech=True)
+    assert validate_style_condition("jacks", "minijacks", True) == full_mj
+
+    assert StyleCondition(major="chordstream", subtype="jumptrill").subtype == "jumptrill"
+    assert StyleCondition(major="jacks", subtype="longjacks").subtype == "longjacks"
+
+    # Invalid combinations must raise ValueError
+    with pytest.raises(ValueError, match="subtype"):
+        StyleCondition(major=None, subtype="minijacks")
+    with pytest.raises(ValueError, match="not valid"):
+        StyleCondition(major="stream", subtype="jumpstream")
+    with pytest.raises(ValueError, match="not valid"):
+        StyleCondition(major="jacks", subtype="jumptrill")
+    with pytest.raises(ValueError, match="not valid"):
+        StyleCondition(major="chordstream", subtype="longjacks")
+    with pytest.raises(ValueError, match="not valid"):
+        StyleCondition(major="chordstream", subtype="broken")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="major"):
+        StyleCondition(major="speed")  # type: ignore[arg-type]
+
+
+def test_derive_v43_hierarchical_style_mma_mapping_and_jack_tech_supplement() -> None:
+    """SPEC-v4_3 §2.1: Exact MMA native mapping + jack-family secondary-mixed/tech_pack supplement."""
+    from liquid_mania.v4.dataset.build_sidecar import derive_v43_hierarchical_style
+    from liquid_mania.v4.dataset.schema import StyleCondition
+
+    # Stream family
+    assert derive_v43_hierarchical_style(rc_major="Stream", rc_subtype="Rolls", rc_mixed=False) == StyleCondition(
+        major="stream", subtype="rolls", tech=False
+    )
+    assert derive_v43_hierarchical_style(rc_major="Stream", rc_subtype="Minitrills", rc_mixed=True) == StyleCondition(
+        major="stream", subtype="minitrills", tech=True
+    )
+    assert derive_v43_hierarchical_style(rc_major="Stream", rc_subtype="Trills", rc_mixed=False) == StyleCondition(
+        major="stream", subtype=None, tech=False
+    )
+    assert derive_v43_hierarchical_style(rc_major="Stream", rc_subtype="Stream", rc_mixed=False) == StyleCondition(
+        major="stream", subtype=None, tech=False
+    )
+
+    # Chordstream family (Split Trill & Jumptrill -> jumptrill)
+    assert derive_v43_hierarchical_style(
+        rc_major="Chordstream", rc_subtype="Jumpstream", rc_mixed=False
+    ) == StyleCondition(major="chordstream", subtype="jumpstream", tech=False)
+    assert derive_v43_hierarchical_style(
+        rc_major="Chordstream", rc_subtype="Handstream", rc_mixed=True
+    ) == StyleCondition(major="chordstream", subtype="handstream", tech=True)
+    assert derive_v43_hierarchical_style(
+        rc_major="Chordstream", rc_subtype="Jumptrill", rc_mixed=False
+    ) == StyleCondition(major="chordstream", subtype="jumptrill", tech=False)
+    assert derive_v43_hierarchical_style(
+        rc_major="Chordstream", rc_subtype="Split Trill", rc_mixed=True
+    ) == StyleCondition(major="chordstream", subtype="jumptrill", tech=True)
+    assert derive_v43_hierarchical_style(
+        rc_major="Chordstream", rc_subtype=None, rc_mixed=False
+    ) == StyleCondition(major="chordstream", subtype=None, tech=False)
+
+    # Jacks family (Gluts / Quadstream -> chordjacks; keep longjacks)
+    assert derive_v43_hierarchical_style(rc_major="Jacks", rc_subtype="Chordjacks", rc_mixed=False) == StyleCondition(
+        major="jacks", subtype="chordjacks", tech=False
+    )
+    assert derive_v43_hierarchical_style(rc_major="Jacks", rc_subtype="Gluts", rc_mixed=False) == StyleCondition(
+        major="jacks", subtype="chordjacks", tech=False
+    )
+    assert derive_v43_hierarchical_style(rc_major="Jacks", rc_subtype="Quadstream", rc_mixed=False) == StyleCondition(
+        major="jacks", subtype="chordjacks", tech=False
+    )
+    assert derive_v43_hierarchical_style(rc_major="Jacks", rc_subtype="Minijacks", rc_mixed=False) == StyleCondition(
+        major="jacks", subtype="minijacks", tech=False
+    )
+    assert derive_v43_hierarchical_style(rc_major="Jacks", rc_subtype="Longjacks", rc_mixed=False) == StyleCondition(
+        major="jacks", subtype="longjacks", tech=False
+    )
+    assert derive_v43_hierarchical_style(rc_major="Jacks", rc_subtype="Jacks", rc_mixed=False) == StyleCondition(
+        major="jacks", subtype=None, tech=False
+    )
+
+    # Uncategorised -> Auto
+    assert derive_v43_hierarchical_style(rc_category="Uncategorised") == StyleCondition()
+
+    # Fallback parsing from rc_category string alone
+    assert derive_v43_hierarchical_style(rc_category="Split Trill Tech") == StyleCondition(
+        major="chordstream", subtype="jumptrill", tech=True
+    )
+    assert derive_v43_hierarchical_style(rc_category="Longjacks") == StyleCondition(
+        major="jacks", subtype="longjacks", tech=False
+    )
+
+    # Jack-family tech supplement 1: secondary important cluster has mixed=True
+    assert derive_v43_hierarchical_style(
+        rc_major="Jacks",
+        rc_subtype="Minijacks",
+        rc_mixed=False,
+        rc_important_clusters=[
+            {"pattern": "Jacks", "subtype": "Minijacks", "mixed": False},
+            {"pattern": "Stream", "subtype": "Minitrills", "mixed": True},
+        ],
+    ) == StyleCondition(major="jacks", subtype="minijacks", tech=True)
+
+    # Non-jack major must NOT trigger the jack-only secondary mixed supplement
+    assert derive_v43_hierarchical_style(
+        rc_major="Stream",
+        rc_subtype="Minitrills",
+        rc_mixed=False,
+        rc_important_clusters=[
+            {"pattern": "Stream", "subtype": "Minitrills", "mixed": False},
+            {"pattern": "Chordstream", "subtype": "Jumpstream", "mixed": True},
+        ],
+    ) == StyleCondition(major="stream", subtype="minitrills", tech=False)
+
+    # Jack-family tech supplement 2: tech_pack + z_tech >= 0.45
+    high_tech_ett = {"Overall": 24.0, "Technical": 22.5}  # rel=-1.5, z=( -1.5 - (-4.216) )/3.997 = +0.68 >= 0.45
+    low_tech_ett = {"Overall": 24.0, "Technical": 18.0}   # rel=-6.0, z=-0.45 < 0.45
+    assert derive_v43_hierarchical_style(
+        rc_major="Jacks",
+        rc_subtype="Chordjacks",
+        rc_mixed=False,
+        source_tier="tech_pack",
+        etterna_8d=high_tech_ett,
+    ) == StyleCondition(major="jacks", subtype="chordjacks", tech=True)
+    assert derive_v43_hierarchical_style(
+        rc_major="Jacks",
+        rc_subtype="Chordjacks",
+        rc_mixed=False,
+        source_tier="tech_pack",
+        etterna_8d=low_tech_ett,
+    ) == StyleCondition(major="jacks", subtype="chordjacks", tech=False)
+    assert derive_v43_hierarchical_style(
+        rc_major="Jacks",
+        rc_subtype="Chordjacks",
+        rc_mixed=False,
+        source_tier="graveyard",
+        etterna_8d=high_tech_ett,
+    ) == StyleCondition(major="jacks", subtype="chordjacks", tech=False)
+
+
+def test_mma_bridge_patterns_only_strips_deco_ln_and_survives_stacked_ln(tmp_path: Path) -> None:
+    """analyze_batch.mjs --patterns-only must strip LN tails to rice-equiv and survive stacked notes."""
+    import json
+    import shutil
+    import subprocess
+    import pytest
+
+    mma_dir = Path(r"E:\liquid_mania_v4\_deps\osumania_map_analyser")
+    bridge = Path(__file__).resolve().parents[2] / "tools" / "mma_bridge" / "analyze_batch.mjs"
+    if not mma_dir.is_dir() or shutil.which("node") is None:
+        pytest.skip("Local MMA or Node.js unavailable")
+
+    def _make_osu(hit_lines: list[str]) -> str:
+        header = [
+            "osu file format v14",
+            "",
+            "[General]",
+            "AudioFilename: audio.mp3",
+            "Mode: 3",
+            "",
+            "[Metadata]",
+            "Title: Synthetic Test",
+            "Artist: Test",
+            "Creator: Test",
+            "Version: 4K",
+            "",
+            "[Difficulty]",
+            "HPDrainRate:8",
+            "CircleSize:4",
+            "OverallDifficulty:8",
+            "ApproachRate:5",
+            "SliderMultiplier:1.4",
+            "SliderTickRate:1",
+            "",
+            "[TimingPoints]",
+            "0,333.333333,4,2,1,70,1,0",
+            "",
+            "[HitObjects]",
+        ]
+        return "\n".join(header + hit_lines) + "\n"
+
+    # Build a crisp 180 BPM 1/4 zero-jack jumpstream pattern (2-1-2-1... cycle, strictly disjoint consecutive rows)
+    lane_x = [64, 192, 320, 448]
+    js_cycle = ([0, 2], [3], [0, 1], [2], [1, 3], [0], [2, 3], [1])
+    rice_lines: list[str] = []
+    deco_ln_lines: list[str] = []
+    step_ms = 83  # ~180 BPM 1/4
+    for row in range(240):
+        t = 1000 + row * step_ms
+        lanes = js_cycle[row % len(js_cycle)]
+        for ln in lanes:
+            rice_lines.append(f"{lane_x[ln]},192,{t},1,0,0:0:0:0:")
+            # Make 40% of rows non-overlapping LNs (> 15% MMA LN threshold -> triggers LN mode in raw MMA!)
+            if row % 5 < 2:
+                deco_ln_lines.append(f"{lane_x[ln]},192,{t},128,0,{t + 60}:0:0:0:0:")
+            else:
+                deco_ln_lines.append(f"{lane_x[ln]},192,{t},1,0,0:0:0:0:")
+
+    # Stacked duplicate LN variant (crashes raw MMA patternOsuParser with "Stacked LN")
+    stacked_lines = list(deco_ln_lines)
+    stacked_lines.insert(10, deco_ln_lines[10])  # exact duplicate LN at same (time, lane)
+
+    rice_path = tmp_path / "rice.osu"
+    ln_path = tmp_path / "deco_ln.osu"
+    stacked_path = tmp_path / "stacked.osu"
+    rice_path.write_text(_make_osu(rice_lines), encoding="utf-8")
+    ln_path.write_text(_make_osu(deco_ln_lines), encoding="utf-8")
+    stacked_path.write_text(_make_osu(stacked_lines), encoding="utf-8")
+
+    in_jsonl = tmp_path / "in.jsonl"
+    out_jsonl = tmp_path / "out.jsonl"
+    items = [
+        {"chart_id": "rice_1", "osu_hash": "rice_1", "osu_path": str(rice_path)},
+        {"chart_id": "ln_1", "osu_hash": "ln_1", "osu_path": str(ln_path)},
+        {"chart_id": "stacked_1", "osu_hash": "stacked_1", "osu_path": str(stacked_path)},
+        {"chart_id": "inline_1", "osu_hash": "inline_1", "osu_text": _make_osu(rice_lines)},
+    ]
+    in_jsonl.write_text("\n".join(json.dumps(it) for it in items) + "\n", encoding="utf-8")
+
+    proc = subprocess.run(
+        [
+            "node",
+            str(bridge),
+            "--mma-dir",
+            str(mma_dir),
+            "--input-jsonl",
+            str(in_jsonl),
+            "--output-jsonl",
+            str(out_jsonl),
+            "--patterns-only",
+            "--workers",
+            "2",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stderr={proc.stderr}"
+    recs = {r["chart_id"]: r for r in (json.loads(ln) for ln in out_jsonl.read_text(encoding="utf-8").splitlines() if ln.strip())}
+
+    assert set(recs.keys()) == {"rice_1", "ln_1", "stacked_1", "inline_1"}
+    assert recs["rice_1"]["ok"] is True
+    assert recs["rice_1"]["rc_major"] in {"Stream", "Chordstream", "Jacks"}
+    assert recs["rice_1"]["had_ln"] is False
+    assert isinstance(recs["rice_1"]["rc_important_clusters"], list) and len(recs["rice_1"]["rc_important_clusters"]) >= 1
+
+    # LN-stripped rice-equiv MUST match pure rice classification and never leak LN-only core patterns
+    assert recs["ln_1"]["ok"] is True
+    assert recs["ln_1"]["had_ln"] is True
+    assert recs["ln_1"]["rc_major"] == recs["rice_1"]["rc_major"]
+    assert recs["ln_1"]["rc_category"] == recs["rice_1"]["rc_category"]
+
+    # Stacked duplicate LN MUST be sanitized rather than crashing MMA
+    assert recs["stacked_1"]["ok"] is True
+    assert recs["stacked_1"]["deduped_notes"] >= 1
+    assert recs["stacked_1"]["rc_major"] == recs["rice_1"]["rc_major"]
+
+    # Inline osu_text mode MUST match file mode identically
+    assert recs["inline_1"]["ok"] is True
+    assert recs["inline_1"]["rc_category"] == recs["rice_1"]["rc_category"]
+
+
+def test_audit_v43_tags_deterministic_70_30_sampling_and_reports(tmp_path: Path) -> None:
+    """Gate G0 audit: deterministic 70 random + 30 targeted RC sampling without mutating sidecar_v4.parquet."""
+    import json
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from liquid_mania.v4.dataset.audit_v43_tags import run_v43_tag_audit
+    from liquid_mania.v4.dataset.schema import (
+        charts_pa_schema,
+        mma_patterns_v43_pa_schema,
+        sidecar_pa_schema,
+    )
+
+    canonical_dir = tmp_path / "canonical"
+    canonical_dir.mkdir()
+
+    # Build 160 synthetic charts: 140 valid RC (PURE_RC / DECO_LN), 10 HYBRID/FULL_LN, 10 vibro_spam
+    specs = [
+        ("Stream", "Minitrills", True, "ranked", "PURE_RC", 0.0, False),
+        ("Stream", "Rolls", False, "graveyard", "PURE_RC", 0.0, False),
+        ("Chordstream", "Jumpstream", False, "ranked", "DECO_LN", 0.08, False),
+        ("Chordstream", "Handstream", True, "tournament", "PURE_RC", 0.0, False),
+        ("Chordstream", "Jumptrill", False, "tech_pack", "PURE_RC", 0.0, False),
+        ("Jacks", "Chordjacks", False, "dan_single", "DECO_LN", 0.09, False),
+        ("Jacks", "Minijacks", True, "tech_pack", "PURE_RC", 0.0, False),
+        ("Jacks", "Longjacks", False, "graveyard", "PURE_RC", 0.0, False),
+    ]
+    charts_rows = []
+    sidecar_rows = []
+    mma_raw_rows = []
+    pat_rows = []
+
+    for i in range(160):
+        cid = f"chart_{i:04d}"
+        if i < 140:
+            rc_maj, rc_sub, rc_mix, tier, mode, ln_r, vibro = specs[i % len(specs)]
+        elif i < 150:
+            rc_maj, rc_sub, rc_mix, tier, mode, ln_r, vibro = ("Chordstream", "Jumpstream", False, "ranked", "HYBRID", 0.30, False)
+        else:
+            rc_maj, rc_sub, rc_mix, tier, mode, ln_r, vibro = ("Jacks", "Longjacks", False, "graveyard", "PURE_RC", 0.0, True)
+
+        charts_rows.append(
+            {
+                "chart_id": cid,
+                "audio_sha256": f"sha_{i:04d}",
+                "cluster_id": f"cl_{i:04d}",
+                "pattern_fp": f"fp_{i:04d}",
+                "split": "train" if i % 10 != 0 else "val",
+                "source_tier": tier,
+                "keycount": 4,
+                "duration_sec": 120.0,
+                "note_count": 1200,
+                "grouped_rows_1ms": 800,
+                "ln_ratio": ln_r,
+                "overall_difficulty": 8.0,
+                "hp_drain_rate": 8.0,
+                "preview_time_ms": 30000,
+                "audio_filename": "a.mp3",
+                "general_sample_set": "Soft",
+                "has_nontrivial_hitsounds": False,
+                "title": f"Song {i}",
+                "title_unicode": f"Song {i}",
+                "artist": f"Artist {i % 7}",
+                "artist_unicode": f"Artist {i % 7}",
+                "creator": "Mapper",
+                "version": f"Diff {i}",
+                "beatmap_id": 100000 + i,
+                "beatmapset_id": 10000 + i,
+                "source_origin": "lazer",
+            }
+        )
+        sidecar_rows.append(
+            {
+                "chart_id": cid,
+                "sunny_sr": 5.0 + (i % 5) * 0.7,
+                "sunny_sr_rates": [4.5, 4.8, 5.0, 5.3, 5.6, 5.9],
+                "dan_tier": "10th",
+                "is_vibro_spam": vibro,
+                "ln_median_beats": 1.5 if ln_r > 0 else 0.0,
+                "ln_stub_frac_095": 0.05 if ln_r > 0 else 0.0,
+                "chart_mode_v4": mode,
+                "tags": ["stream", "tech"],
+            }
+        )
+        mma_raw_rows.append(
+            {
+                "chart_id": cid,
+                "mma_ok": True,
+                "dominant_bpm": 175.0,
+                "non_duple_frac": 0.02,
+                "core_6d_json": json.dumps({rc_maj: 1.0}),
+                "subtype_20d_json": json.dumps({rc_sub: 1.0}),
+                "etterna_8d_json": json.dumps({"Overall": 24.0, "Technical": 22.5 if tier == "tech_pack" else 17.0}),
+            }
+        )
+        cat = f"{rc_sub}{' Tech' if rc_mix else ''}"
+        pat_rows.append(
+            {
+                "chart_id": cid,
+                "ok": True,
+                "raw_category": "JS Density" if mode == "DECO_LN" and i % 3 == 0 else cat,
+                "rc_category": cat,
+                "rc_major": rc_maj,
+                "rc_subtype": rc_sub,
+                "rc_mixed": rc_mix,
+                "rc_important_clusters_json": json.dumps(
+                    [{"pattern": rc_maj, "subtype": rc_sub, "mixed": rc_mix, "importance": 100.0}]
+                ),
+                "had_ln": ln_r > 0,
+                "deduped_notes": 0,
+                "error": None,
+            }
+        )
+
+    pq.write_table(pa.Table.from_pylist(charts_rows, schema=charts_pa_schema()), canonical_dir / "charts.parquet")
+    sidecar_path = canonical_dir / "sidecar_v4.parquet"
+    pq.write_table(pa.Table.from_pylist(sidecar_rows, schema=sidecar_pa_schema()), sidecar_path)
+    sidecar_bytes_before = sidecar_path.read_bytes()
+
+    pq.write_table(pa.Table.from_pylist(mma_raw_rows), canonical_dir / "mma_raw_v4.parquet")
+    pq.write_table(
+        pa.Table.from_pylist(pat_rows, schema=mma_patterns_v43_pa_schema()),
+        canonical_dir / "mma_patterns_v4_3.parquet",
+    )
+
+    out_md_1 = tmp_path / "audit_1.md"
+    out_json_1 = tmp_path / "summary_1.json"
+    out_md_2 = tmp_path / "audit_2.md"
+    out_json_2 = tmp_path / "summary_2.json"
+
+    res1 = run_v43_tag_audit(
+        canonical_dir=canonical_dir,
+        out_md=out_md_1,
+        out_json=out_json_1,
+        random_n=70,
+        targeted_n=30,
+        seed=43,
+        extract_if_missing=False,
+    )
+    res2 = run_v43_tag_audit(
+        canonical_dir=canonical_dir,
+        out_md=out_md_2,
+        out_json=out_json_2,
+        random_n=70,
+        targeted_n=30,
+        seed=43,
+        extract_if_missing=False,
+    )
+
+    # Gate G0 invariant: sidecar_v4.parquet MUST remain byte-for-byte untouched!
+    assert sidecar_path.read_bytes() == sidecar_bytes_before
+
+    # Exact determinism & 70+30=100 non-overlapping valid RC charts
+    assert res1["valid_rc_total"] == 140
+    assert res1["audit_random_ids"] == res2["audit_random_ids"]
+    assert res1["audit_targeted_ids"] == res2["audit_targeted_ids"]
+    assert len(res1["audit_random_ids"]) == 70
+    assert len(res1["audit_targeted_ids"]) == 30
+    all_100 = res1["audit_random_ids"] + res1["audit_targeted_ids"]
+    assert len(set(all_100)) == 100
+    assert all(int(cid.split("_")[1]) < 140 for cid in all_100)  # Zero HYBRID/vibro leaked!
+    assert out_md_1.read_text(encoding="utf-8") == out_md_2.read_text(encoding="utf-8")
+    assert out_json_1.is_file()
+    md_text = out_md_1.read_text(encoding="utf-8")
+    assert "| 100 |" in md_text
+    assert "jacks" in md_text and "chordstream" in md_text and "stream" in md_text
+
+
+
 
 
 

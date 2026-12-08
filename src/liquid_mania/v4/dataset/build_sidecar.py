@@ -43,7 +43,10 @@ from liquid_mania.v4.dataset.schema import (
     DAN_TIERS,
     SOURCE_TIER_PRIORITY,
     SPLITS,
+    STYLE_MAJORS,
+    STYLE_SUBTYPES_BY_MAJOR,
     STYLE_TAGS,
+    StyleCondition,
     ablation_subset_pa_schema,
     sidecar_pa_schema,
 )
@@ -434,6 +437,163 @@ def derive_audio_free_style_tags(
         active.add(fallback_map[best_ett])
 
     return [t for t in STYLE_TAGS if t in active]
+
+
+_MMA_CATEGORY_TO_V43: dict[str, tuple[str, str | None]] = {
+    "stream": ("stream", None),
+    "trills": ("stream", None),
+    "rolls": ("stream", "rolls"),
+    "minitrills": ("stream", "minitrills"),
+    "chordstream": ("chordstream", None),
+    "jumpstream/handstream": ("chordstream", None),
+    "jumpstream": ("chordstream", "jumpstream"),
+    "handstream": ("chordstream", "handstream"),
+    "jumptrill": ("chordstream", "jumptrill"),
+    "split trill": ("chordstream", "jumptrill"),
+    "jacks": ("jacks", None),
+    "chordjacks": ("jacks", "chordjacks"),
+    "gluts": ("jacks", "chordjacks"),
+    "quadstream": ("jacks", "chordjacks"),
+    "minijacks": ("jacks", "minijacks"),
+    "longjacks": ("jacks", "longjacks"),
+}
+
+_MMA_SUBTYPE_BY_MAJOR_V43: dict[str, dict[str, str | None]] = {
+    "stream": {
+        "rolls": "rolls",
+        "minitrills": "minitrills",
+        "trills": None,
+        "stream": None,
+    },
+    "chordstream": {
+        "jumpstream": "jumpstream",
+        "handstream": "handstream",
+        "jumptrill": "jumptrill",
+        "split trill": "jumptrill",
+        "chordstream": None,
+        "jumpstream/handstream": None,
+    },
+    "jacks": {
+        "chordjacks": "chordjacks",
+        "gluts": "chordjacks",
+        "quadstream": "chordjacks",
+        "minijacks": "minijacks",
+        "longjacks": "longjacks",
+        "jacks": None,
+    },
+}
+
+
+def compute_etterna_z_tech(etterna_8d: Mapping[str, Any] | None) -> float | None:
+    """Compute shift-invariant Etterna Technical relative Z-score (or None if Etterna unavailable)."""
+    if not isinstance(etterna_8d, Mapping):
+        return None
+    ov = _safe_float_map(etterna_8d, "Overall")
+    if ov <= 0.0:
+        return None
+    tech_rel = _safe_float_map(etterna_8d, "Technical") - ov
+    mu, sd = _ETT_REL_BASELINE["Technical"]
+    return (tech_rel - mu) / max(sd, 1e-6)
+
+
+def derive_v43_hierarchical_style_with_reason(
+    *,
+    rc_major: str | None = None,
+    rc_subtype: str | None = None,
+    rc_mixed: bool = False,
+    rc_important_clusters: Sequence[Mapping[str, Any]] | None = None,
+    rc_category: str | None = None,
+    source_tier: str = "",
+    etterna_8d: Mapping[str, Any] | None = None,
+) -> tuple[StyleCondition, str]:
+    """Derive v4.3 MMA-native hierarchical StyleCondition + tech provenance tag (SPEC-v4_3 §2.1).
+
+    Returns ``(StyleCondition, tech_source)`` where ``tech_source`` is one of:
+    ``"none"``, ``"mma_mixed"``, ``"jack_secondary_mixed"``, or ``"jack_tech_pack_zett"``.
+    """
+    cat_clean = str(rc_category or "").strip()
+    cat_has_tech = False
+    cat_base = ""
+    if cat_clean and cat_clean.lower() != "uncategorised":
+        tmp = cat_clean
+        if tmp.lower().endswith(" tech"):
+            cat_has_tech = True
+            tmp = tmp[:-5].strip()
+        if tmp.lower().endswith(" hybrid"):
+            tmp = tmp[:-7].strip()
+        cat_base = tmp.lower()
+
+    major: str | None = None
+    subtype: str | None = None
+
+    raw_major = str(rc_major or "").strip().lower()
+    raw_sub = str(rc_subtype or "").strip().lower()
+
+    if raw_major in STYLE_MAJORS:
+        major = raw_major
+        sub_table = _MMA_SUBTYPE_BY_MAJOR_V43[major]
+        if raw_sub:
+            subtype = sub_table.get(raw_sub)
+        elif cat_base in sub_table:
+            subtype = sub_table[cat_base]
+    elif cat_base in _MMA_CATEGORY_TO_V43:
+        major, subtype = _MMA_CATEGORY_TO_V43[cat_base]
+    else:
+        return StyleCondition(), "none"
+
+    # Primary tech anchor: MMA native primary-cluster Mixed (interval spread >= 5 ms)
+    tech = bool(rc_mixed) or cat_has_tech
+    tech_source = "mma_mixed" if tech else "none"
+
+    # Jack-family tech supplement (SPEC-v4_3 §2.1): prevents jacks+tech starvation
+    if major == "jacks" and not tech:
+        if rc_important_clusters:
+            for cl in rc_important_clusters:
+                if isinstance(cl, Mapping) and bool(cl.get("mixed")):
+                    tech = True
+                    tech_source = "jack_secondary_mixed"
+                    break
+        if not tech and str(source_tier or "").strip().lower() == "tech_pack":
+            z_tech = compute_etterna_z_tech(etterna_8d)
+            if z_tech is not None and z_tech >= 0.45:
+                tech = True
+                tech_source = "jack_tech_pack_zett"
+
+    # Defensive guard against any unexpected subtype mismatch
+    if subtype is not None and subtype not in STYLE_SUBTYPES_BY_MAJOR[major]:
+        subtype = None
+
+    return (
+        StyleCondition(
+            major=major,  # type: ignore[arg-type]
+            subtype=subtype,  # type: ignore[arg-type]
+            tech=tech,
+        ),
+        tech_source,
+    )
+
+
+def derive_v43_hierarchical_style(
+    *,
+    rc_major: str | None = None,
+    rc_subtype: str | None = None,
+    rc_mixed: bool = False,
+    rc_important_clusters: Sequence[Mapping[str, Any]] | None = None,
+    rc_category: str | None = None,
+    source_tier: str = "",
+    etterna_8d: Mapping[str, Any] | None = None,
+) -> StyleCondition:
+    """Derive v4.3 MMA-native hierarchical StyleCondition (SPEC-v4_3 §2.1)."""
+    cond, _ = derive_v43_hierarchical_style_with_reason(
+        rc_major=rc_major,
+        rc_subtype=rc_subtype,
+        rc_mixed=rc_mixed,
+        rc_important_clusters=rc_important_clusters,
+        rc_category=rc_category,
+        source_tier=source_tier,
+        etterna_8d=etterna_8d,
+    )
+    return cond
 
 
 def _run_mma_batch_recursive(
