@@ -3153,12 +3153,16 @@ def train_craft_critic(
         b_idx = int(rng.choice(len(buckets), p=bucket_probs))
         bucket = buckets[b_idx]
         b_probs = bucket_item_probs[b_idx]
-        # Balanced family assignment across active families
+        # Balanced family assignment across active families, with hard-craft focus on saturated slots
         fam_order = list(active_families)
-        if (not is_v42) and n_pairs >= len(fam_order):
+        if n_pairs >= len(fam_order):
             slot_roll = float(rng.random())
             if slot_roll < 0.65:
-                sat_fams = ("wrong_song", "air_stuffing", "chorus_hole")
+                sat_fams = (
+                    ("wrong_song", "air_stuffing", "chorus_hole", "single_lane_vibro", "drumless_interlude_4k")
+                    if is_v42
+                    else ("wrong_song", "air_stuffing", "chorus_hole")
+                )
                 drop_fam = sat_fams[int(rng.integers(0, len(sat_fams)))]
                 if slot_roll < 0.30:
                     fam_order[fam_order.index(drop_fam)] = "broken_flow"
@@ -3166,6 +3170,12 @@ def train_craft_critic(
                     fam_order[fam_order.index(drop_fam)] = "layer_flip"
                 else:
                     fam_order[fam_order.index(drop_fam)] = "time_shift"
+                if is_v42 and float(rng.random()) < 0.50:
+                    rem_sat = [f for f in sat_fams if f != drop_fam]
+                    drop2 = rem_sat[int(rng.integers(0, len(rem_sat)))]
+                    fam_order[fam_order.index(drop2)] = (
+                        "broken_flow" if float(rng.random()) < 0.50 else "layer_flip"
+                    )
         rng.shuffle(fam_order)
 
         batch_items: list[tuple[np.ndarray, int, int, list[int]]] = []

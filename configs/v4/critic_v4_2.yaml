@@ -15,7 +15,7 @@ d_model: 256
 d_ff: 768
 cond_dim: 128
 dilations: [1, 2, 4, 8, 16, 32]
-dropout: 0.08
+dropout: 0.10
 grad_checkpoint: true
 
 # Optimization (11 matched pos/neg pairs per step = 22 sequences = 1 pair per corruption family!)
