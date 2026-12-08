@@ -3122,6 +3122,126 @@ def test_phase8_v42_studio_hot_switch_and_yaml_configs(tmp_path: Path) -> None:
         engine.shutdown()
 
 
+def test_phase8_structure_aware_chunking_and_json_loader(tmp_path: Path) -> None:
+    """TDD: Optional SongFormer/external structure boundaries snap long-mix cuts & tempo splits without altering defaults."""
+    import json
+    import numpy as np
+
+    from liquid_mania.v4.inference.long_mix import (
+        LongMixConfig,
+        generate_long_mix,
+        load_structure_boundaries_from_json,
+        plan_structure_segments,
+        plan_trough_segments,
+        refine_segments_by_tempo_and_phase,
+    )
+    from liquid_mania.v4.model.liquid_v4_net import V4GeneratedChart
+    from liquid_mania.v4.timing.arrowvortex import ArrowVortexTimingEngine
+
+    # 1. JSON loader handles both SongFormer {"segments": [...]} and raw [...] formats
+    sf_dict = tmp_path / "sf_dict.json"
+    sf_dict.write_text(
+        json.dumps(
+            {
+                "duration_sec": 300.0,
+                "segments": [
+                    {"start": 0.0, "end": 40.0, "label": "intro"},
+                    {"start": 40.0, "end": 86.5, "label": "verse"},
+                    {"start": 86.5, "end": 178.2, "label": "chorus"},
+                    {"start": 178.2, "end": 265.0, "label": "inst"},
+                    {"start": 265.0, "end": 300.0, "label": "outro"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    sf_list = tmp_path / "sf_list.json"
+    sf_list.write_text(
+        json.dumps([{"start": 0.0, "end": 86.5, "label": "verse"}, {"start": 86.5, "end": 180.0, "label": "chorus"}]),
+        encoding="utf-8",
+    )
+    b_dict = load_structure_boundaries_from_json(sf_dict)
+    assert b_dict == [40.0, 86.5, 178.2, 265.0]
+    assert load_structure_boundaries_from_json(sf_list) == [86.5]
+
+    # 2. plan_structure_segments snaps to exact structure boundaries inside search window, ignoring fake RMS dips
+    rms_db = np.full(3000, -10.0, dtype=np.float32)
+    rms_db[940:960] = -40.0  # artificial RMS trough at 95.0s inside a phrase
+    segs_sf = plan_structure_segments(
+        b_dict,
+        rms_db,
+        300.0,
+        target_seg_sec=90.0,
+        search_half_sec=20.0,
+        min_tail_sec=30.0,
+    )
+    assert segs_sf == [(0, 0.0, 86.5), (1, 86.5, 178.2), (2, 178.2, 265.0), (3, 265.0, 300.0)]
+
+    # Empty boundaries fall back bit-identically to plan_trough_segments
+    assert plan_structure_segments([], rms_db, 300.0, target_seg_sec=90.0, search_half_sec=15.0, min_tail_sec=30.0) == (
+        plan_trough_segments(rms_db, 300.0, target_seg_sec=90.0, search_half_sec=15.0, min_tail_sec=30.0)
+    )
+
+    # 3. refine_segments_by_tempo_and_phase snaps split cut onto an in-window structure boundary
+    sr = 48000
+    n_tot = int(90.0 * sr)
+    wav = np.zeros(n_tot, dtype=np.float32)
+    # First 46.2s at 180 BPM, remaining 43.8s at 218 BPM
+    split_true = 46.2
+    for t_s in np.arange(0.0, split_true, 60.0 / 180.0):
+        idx = int(round(t_s * sr))
+        if idx + 120 < n_tot:
+            wav[idx : idx + 120] += 0.8 * np.sin(2.0 * np.pi * 110.0 * np.arange(120) / sr)
+    for t_s in np.arange(split_true, 90.0, 60.0 / 218.0):
+        idx = int(round(t_s * sr))
+        if idx + 120 < n_tot:
+            wav[idx : idx + 120] += 0.8 * np.sin(2.0 * np.pi * 110.0 * np.arange(120) / sr)
+    rms_90 = np.full(900, -10.0, dtype=np.float32)
+    rms_90[370:390] = -40.0  # misleading RMS trough at 38s
+    ref = refine_segments_by_tempo_and_phase(
+        [(0, 0.0, 90.0)],
+        wav,
+        rms_90,
+        timing_engine=ArrowVortexTimingEngine(),
+        sample_rate=sr,
+        structure_boundaries_sec=[20.0, split_true, 75.0],
+    )
+    assert len(ref) == 2
+    assert ref[0][2] == pytest.approx(split_true, abs=1e-6)
+    assert ref[1][1] == pytest.approx(split_true, abs=1e-6)
+
+    # 4. generate_long_mix accepts structure_boundaries_sec and records metadata cleanly
+    wav_p = _write_click_wav(tmp_path / "sf_100s.wav", duration_sec=100.0, bpm=180.0)
+
+    def _stub_chart(req, _):
+        dur_ms = (float(req.waveform.shape[-1]) / 48000.0) * 1000.0
+        arr = np.arange(1000.0, max(1500.0, dur_ms - 500.0), 250.0, dtype=np.float64)
+        return V4GeneratedChart(
+            note_start_ms=arr,
+            note_end_ms=arr.copy(),
+            lanes=np.array([i % 4 for i in range(arr.size)], dtype=np.uint8),
+            hitsound=np.zeros(arr.size, dtype=np.uint8),
+            volume=np.full(arr.size, 80, dtype=np.uint8),
+            metadata={},
+        )
+
+    summary = generate_long_mix(
+        audio_path=wav_p,
+        out_dir=tmp_path / "sf_out",
+        work_dir=tmp_path / "sf_work",
+        torch_home=tmp_path / "th",
+        config=LongMixConfig(target_seg_sec=50.0, trough_search_half_sec=15.0, min_tail_sec=20.0, pad_sec=2.0, max_rerolls=0),
+        model=_StubV4Model(demucs_variant="D0", chart_fn=_stub_chart),
+        structure_boundaries_sec=[47.5],
+        device="cpu",
+        verbose=False,
+    )
+    assert summary["conditioning"]["structure_boundaries_used"] == 1
+    assert len(summary["chunks"]) == 2
+    assert summary["chunks"][0]["end_s"] == pytest.approx(47.5, abs=0.1)
+
+
+
 
 
 

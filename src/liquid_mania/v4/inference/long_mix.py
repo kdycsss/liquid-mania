@@ -227,6 +227,76 @@ def plan_trough_segments(
     return [(i, cuts[i], cuts[i + 1]) for i in range(len(cuts) - 1)]
 
 
+def load_structure_boundaries_from_json(path: Path | str) -> list[float]:
+    """Load sorted internal section boundary timestamps (seconds) from a SongFormer/structure JSON file."""
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    segs = data.get("segments", []) if isinstance(data, dict) else data
+    if not isinstance(segs, list) or not segs:
+        return []
+    ends = [float(s["end"]) for s in segs if isinstance(s, dict) and "end" in s]
+    starts = [float(s["start"]) for s in segs if isinstance(s, dict) and "start" in s]
+    max_end = max(ends) if ends else (max(starts) if starts else 0.0)
+    raw = sorted(t for t in (starts + ends) if 1.0 < t < max_end - 1.0)
+    deduped: list[float] = []
+    for t in raw:
+        if not deduped or t - deduped[-1] > 0.25:
+            deduped.append(round(t, 3))
+    return deduped
+
+
+def plan_structure_segments(
+    boundaries_sec: Sequence[float],
+    rms_db_10hz: np.ndarray,
+    total_dur_sec: float,
+    *,
+    target_seg_sec: float = 90.0,
+    search_half_sec: float = 20.0,
+    min_tail_sec: float = 30.0,
+) -> list[tuple[int, float, float]]:
+    """Snap ~target_seg_sec cut boundaries onto musical section boundaries, falling back to RMS troughs."""
+    clean_b = sorted(float(b) for b in boundaries_sec if 1.0 < float(b) < float(total_dur_sec) - 1.0)
+    if not clean_b:
+        return plan_trough_segments(
+            rms_db_10hz,
+            total_dur_sec,
+            target_seg_sec=target_seg_sec,
+            search_half_sec=search_half_sec,
+            min_tail_sec=min_tail_sec,
+        )
+
+    n_frames = int(rms_db_10hz.size)
+    if n_frames > 0:
+        k = min(15, max(1, n_frames))
+        kernel = np.ones(k, dtype=np.float32) / float(k)
+        smooth_db = np.convolve(rms_db_10hz, kernel, mode="same")
+    else:
+        smooth_db = rms_db_10hz
+
+    cuts = [0.0]
+    cur = 0.0
+    while cur + target_seg_sec + min_tail_sec < total_dur_sec:
+        lo_s = max(cur + 10.0, cur + target_seg_sec - search_half_sec)
+        hi_s = min(total_dur_sec - min_tail_sec, cur + target_seg_sec + search_half_sec)
+        in_win = [b for b in clean_b if lo_s <= b <= hi_s]
+        if in_win:
+            target_t = cur + target_seg_sec
+            nxt = min(in_win, key=lambda b: abs(b - target_t))
+        else:
+            i0 = max(0, int(round(lo_s * 10.0)))
+            i1 = min(n_frames, int(round(hi_s * 10.0)))
+            if i1 > i0:
+                best_i = i0 + int(np.argmin(smooth_db[i0:i1]))
+                nxt = float(best_i) / 10.0
+            else:
+                nxt = cur + target_seg_sec
+        if nxt <= cur + 5.0:
+            nxt = min(total_dur_sec, cur + target_seg_sec)
+        cuts.append(nxt)
+        cur = nxt
+    cuts.append(float(total_dur_sec))
+    return [(i, cuts[i], cuts[i + 1]) for i in range(len(cuts) - 1)]
+
+
 def _beat_phase_distance_ms(
     offset_a_ms: float,
     offset_b_ms: float,
@@ -253,6 +323,7 @@ def refine_segments_by_tempo_and_phase(
     low_conf_thresh: float = 0.26,
     conf_gain_thresh: float = 0.08,
     phase_jump_ms: float = 15.0,
+    structure_boundaries_sec: Sequence[float] | None = None,
 ) -> list[tuple[int, float, float]]:
     """Split multi-track segments containing an internal BPM jump, low-conf hybrid tempo, or beat-phase jump."""
     n_samples = int(len(mono_waveform))
@@ -263,6 +334,11 @@ def refine_segments_by_tempo_and_phase(
         smooth_db = np.convolve(rms_db_10hz, kernel, mode="same")
     else:
         smooth_db = rms_db_10hz
+    clean_struct_b = (
+        sorted(float(b) for b in structure_boundaries_sec)
+        if structure_boundaries_sec
+        else []
+    )
 
     refined: list[tuple[float, float]] = []
     for _, start_s, end_s in segments:
@@ -274,13 +350,17 @@ def refine_segments_by_tempo_and_phase(
         mid_s = 0.5 * (float(start_s) + float(end_s))
         lo_s = max(float(start_s) + float(min_split_seg_sec), mid_s - float(trough_search_half_sec))
         hi_s = min(float(end_s) - float(min_split_seg_sec), mid_s + float(trough_search_half_sec))
-        i0 = max(0, int(round(lo_s * 10.0)))
-        i1 = min(n_frames, int(round(hi_s * 10.0)))
-        if i1 > i0:
-            best_i = i0 + int(np.argmin(smooth_db[i0:i1]))
-            split_s = float(best_i) / 10.0
+        in_win_b = [b for b in clean_struct_b if lo_s <= b <= hi_s]
+        if in_win_b:
+            split_s = min(in_win_b, key=lambda b: abs(b - mid_s))
         else:
-            split_s = mid_s
+            i0 = max(0, int(round(lo_s * 10.0)))
+            i1 = min(n_frames, int(round(hi_s * 10.0)))
+            if i1 > i0:
+                best_i = i0 + int(np.argmin(smooth_db[i0:i1]))
+                split_s = float(best_i) / 10.0
+            else:
+                split_s = mid_s
 
         s0 = max(0, min(n_samples, int(round(float(start_s) * sample_rate))))
         sm = max(s0, min(n_samples, int(round(split_s * sample_rate))))
@@ -969,6 +1049,7 @@ def generate_long_mix(
     checkpoint_path: Path | None = None,
     model: Any = None,
     separate_fn: Callable[..., np.ndarray] | None = None,
+    structure_boundaries_sec: Sequence[float] | None = None,
     device: str = "auto",
     title: str | None = None,
     artist: str = "Various Artists",
@@ -1016,13 +1097,24 @@ def generate_long_mix(
     )
 
     rms_db_10hz = compute_10hz_rms_db(mono_mm, sample_rate=CANONICAL_SR)
-    raw_segments = plan_trough_segments(
-        rms_db_10hz,
-        total_dur_sec,
-        target_seg_sec=config.target_seg_sec,
-        search_half_sec=config.trough_search_half_sec,
-        min_tail_sec=config.min_tail_sec,
-    )
+    struct_bounds = list(structure_boundaries_sec) if structure_boundaries_sec else []
+    if struct_bounds:
+        raw_segments = plan_structure_segments(
+            struct_bounds,
+            rms_db_10hz,
+            total_dur_sec,
+            target_seg_sec=config.target_seg_sec,
+            search_half_sec=max(float(config.trough_search_half_sec), 20.0),
+            min_tail_sec=config.min_tail_sec,
+        )
+    else:
+        raw_segments = plan_trough_segments(
+            rms_db_10hz,
+            total_dur_sec,
+            target_seg_sec=config.target_seg_sec,
+            search_half_sec=config.trough_search_half_sec,
+            min_tail_sec=config.min_tail_sec,
+        )
     timing_engine = ArrowVortexTimingEngine()
     if config.enable_tempo_phase_split:
         segments = refine_segments_by_tempo_and_phase(
@@ -1032,6 +1124,7 @@ def generate_long_mix(
             timing_engine=timing_engine,
             sample_rate=CANONICAL_SR,
             bpm_range=config.bpm_range,
+            structure_boundaries_sec=(struct_bounds or None),
         )
     else:
         segments = raw_segments
@@ -1456,6 +1549,8 @@ def generate_long_mix(
                 "chunk": c_idx + 1,
                 "total_chunks": n_segs,
                 "range": f"{_fmt_mmss(core_start_s)}-{_fmt_mmss(core_end_s)}",
+                "start_s": round(float(core_start_s), 2),
+                "end_s": round(float(core_end_s), 2),
                 "dur_s": round(seg_dur_s, 1),
                 "bpm": round(bpm, 2),
                 "conf": round(float(timing_res.confidence), 2),
@@ -1583,6 +1678,7 @@ def generate_long_mix(
                 "rc_ln_mode": config.rc_ln_mode,
                 "trough_segments": n_segs,
                 "tempo_phase_splits": tempo_phase_splits,
+                "structure_boundaries_used": len(struct_bounds),
                 "total_heal_passes": total_heal_passes,
                 "total_rerolls": total_rerolls,
                 "max_fast_jack_streak": config.max_fast_jack_streak,
@@ -2005,6 +2101,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="Disable internal BPM-jump and beat-phase-drift segment splitting",
     )
+    parser.add_argument(
+        "--structure-json",
+        type=Path,
+        default=None,
+        help="Optional SongFormer/external music structure JSON file to snap segment cuts onto phrase boundaries",
+    )
     args = parser.parse_args(argv)
 
     configure_runtime_dirs(args.work_dir, args.torch_home)
@@ -2038,6 +2140,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         print(json.dumps(res, indent=2), flush=True)
     else:
+        struct_bounds = load_structure_boundaries_from_json(args.structure_json) if args.structure_json else None
         res = generate_long_mix(
             audio_path=args.audio,
             out_dir=args.out_dir,
@@ -2045,6 +2148,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             torch_home=args.torch_home,
             config=cfg,
             checkpoint_path=args.checkpoint,
+            structure_boundaries_sec=struct_bounds,
             device=args.device,
             title=args.title,
             artist=args.artist,
