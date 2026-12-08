@@ -1313,3 +1313,79 @@ def test_benchmark_timing_v4_holdout_guard_filtering_active_beats_and_null_metri
     assert rep_mis["signed_median_offset_bias_ms"] is None
     assert rep_mis["all_median_phase_err_ms"] is not None
 
+
+def test_arrowvortex_loud_offbeat_hihat_over_reverse_bass_kick_locks_true_beat() -> None:
+    """TDD regression for Fastest Crash: crisp off-beat stab over split reverse-bass kick MUST lock on 0.0 beat, not 0.5."""
+    from liquid_mania.v4.timing import ArrowVortexTimingEngine
+
+    sr = 48000
+    true_bpm = 210.0
+    bl_ms = 60000.0 / true_bpm
+    true_off_ms = 202.0
+    dur_sec = 30.0
+    n_samples = int(round(dur_sec * sr))
+    wav = np.zeros(n_samples, dtype=np.float32)
+
+    # Hardstyle kick transient tok at +0ms (broadband 320/1400/3200Hz punch) + delayed sub-bass tail at +42ms (65Hz)
+    t_click = np.arange(int(0.014 * sr), dtype=np.float64) / sr
+    kick_click = (
+        0.24
+        * np.exp(-t_click / 0.003)
+        * (
+            np.sin(2.0 * math.pi * 320.0 * t_click)
+            + np.sin(2.0 * math.pi * 1400.0 * t_click)
+            + np.sin(2.0 * math.pi * 3200.0 * t_click)
+        )
+    ).astype(np.float32)
+
+    t_sub = np.arange(int(0.070 * sr), dtype=np.float64) / sr
+    sub_env = np.sin(math.pi * np.clip(t_sub / 0.070, 0.0, 1.0)) ** 1.5
+    kick_sub = (0.75 * sub_env * np.sin(2.0 * math.pi * 65.0 * t_sub)).astype(np.float32)
+
+    # Crisp isolated off-beat stab at +0.5*bl (400-3500Hz, strictly stronger onset_env than split kick)
+    t_hat = np.arange(int(0.020 * sr), dtype=np.float64) / sr
+    stab = (
+        0.42
+        * np.exp(-t_hat / 0.004)
+        * (
+            np.sin(2.0 * math.pi * 420.0 * t_hat)
+            + np.sin(2.0 * math.pi * 1200.0 * t_hat)
+            + np.sin(2.0 * math.pi * 3400.0 * t_hat)
+        )
+    ).astype(np.float32)
+
+    t_ms = true_off_ms
+    while t_ms < dur_sec * 1000.0 - 200.0:
+        s0 = int(round(t_ms / 1000.0 * sr))
+        if s0 + kick_click.size < n_samples:
+            wav[s0 : s0 + kick_click.size] += kick_click
+        s_sub = int(round((t_ms + 42.0) / 1000.0 * sr))
+        if s_sub + kick_sub.size < n_samples:
+            wav[s_sub : s_sub + kick_sub.size] += kick_sub
+        s_half = int(round((t_ms + 0.5 * bl_ms) / 1000.0 * sr))
+        if s_half + stab.size < n_samples:
+            wav[s_half : s_half + stab.size] += stab
+        t_ms += bl_ms
+
+    eng = ArrowVortexTimingEngine()
+    # First prove raw _fast_phase WOULD invert to off-beat (+0.5*bl) without half-beat kick disambiguation!
+    from liquid_mania.v4.timing.arrowvortex import _fast_phase
+    from liquid_mania.v4.timing.flux import extract_timing_features
+
+    feats_raw = extract_timing_features(wav, sr)
+    raw_phi = _fast_phase(feats_raw.peak_times_ms, feats_raw.peak_weights, bl_ms, sigma_ms=5.0)
+    assert _circ_dist(raw_phi, true_off_ms + 0.5 * bl_ms, bl_ms) < 15.0, (
+        f"Test precondition failed: raw _fast_phase did not invert to 0.5*bl (raw_phi={raw_phi:.2f}ms)"
+    )
+
+    res = eng.analyze(wav, sample_rate=sr)
+    assert abs(res.primary_bpm - true_bpm) < 0.2, f"Expected 210 BPM, got {res.primary_bpm}"
+    assert res.is_variable_bpm is False
+    # MUST lock on true 0.0 beat (~202ms mod bl), NOT off-beat 0.5*bl (~59ms mod bl)!
+    err_ms = _circ_dist(res.primary_offset_ms, true_off_ms, bl_ms)
+    assert err_ms < 12.0, (
+        f"Half-beat inversion! pred_off={res.primary_offset_ms:.2f}ms (mod bl={res.primary_offset_ms % bl_ms:.2f}ms) "
+        f"vs true_off={true_off_ms:.2f}ms (err={err_ms:.2f}ms, bl/2={0.5*bl_ms:.2f}ms)"
+    )
+
+

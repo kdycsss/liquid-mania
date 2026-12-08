@@ -368,6 +368,59 @@ def _ac_seeds(
     return deduped
 
 
+def _resolve_half_beat_phase(bpm: float, phi: float, feats: TimingFeatures) -> float:
+    """Resolve 1/2-beat (red vs blue) phase ambiguity when crisp off-beats beat a split kick/reverse-bass."""
+    bl = 60000.0 / bpm
+    phi0 = _wrap_phase(phi, bl)
+    times_ms = feats.times_ms
+    if times_ms.size < 8:
+        return phi0
+
+    t0_ms = float(times_ms[0])
+    dur_ms = float(times_ms[-1])
+    dt_ms = 1000.0 / feats.fps
+    n_f = int(times_ms.size)
+    o_low = feats.onset_low
+    oe = feats.onset_env
+    mac = feats.macro_rms_db
+
+    w_pre = max(1, int(round(15.0 / dt_ms)))
+    w_fwd = max(2, int(round(min(65.0, 0.25 * bl) / dt_ms)))
+    w_near = max(1, int(round(20.0 / dt_ms)))
+
+    def _eval_phase(ph: float) -> tuple[float, float]:
+        beats = np.arange(ph, dur_ms - 0.5 * bl, bl, dtype=np.float64)
+        if beats.size < 4:
+            return 0.0, 0.0
+        cf = np.clip(np.round((beats - t0_ms) / dt_ms).astype(np.int64), 0, n_f - 1)
+        cf = cf[mac[cf] > -30.0]
+        if cf.size < 4:
+            return 0.0, 0.0
+        low_fwd = float(
+            np.mean(
+                [float(np.max(o_low[max(0, int(c) - w_pre) : min(n_f, int(c) + w_fwd + 1)])) for c in cf]
+            )
+        )
+        oe_pk = float(
+            np.mean(
+                [float(np.max(oe[max(0, int(c) - w_near) : min(n_f, int(c) + w_near + 1)])) for c in cf]
+            )
+        )
+        return low_fwd, oe_pk
+
+    phi_half = _wrap_phase(phi0 + 0.5 * bl, bl)
+    low0, oe0 = _eval_phase(phi0)
+    low5, oe5 = _eval_phase(phi_half)
+
+    if low5 >= 0.10 and low5 > 1.20 * low0 and oe5 >= 0.40 * oe0:
+        # Polish onto the true beat's crisp transient peak (bounded <= 12 ms so delayed bass tail cannot pull)
+        polished = _refine_phase_mean_shift(feats.peak_times_ms, feats.peak_weights, phi_half, bl, sigma_ms=4.0)
+        if _circ_phase_dist_ms(polished, phi_half, bl) <= 12.0:
+            return polished
+        return phi_half
+    return phi0
+
+
 def _lock_downbeat(bpm: float, phi: float, feats: TimingFeatures) -> float:
     """Phase-sensitive 4/4 downbeat lock combining low-band kick onset + inter-beat spectral delta."""
     bl = 60000.0 / bpm
@@ -673,6 +726,7 @@ class ArrowVortexTimingEngine:
             bl_u = 60000.0 / u_bpm
             phi_coarse = _fast_phase(peak_t, peak_w, bl_u, sigma_ms=5.0)
             phi_ref = _refine_phase_mean_shift(peak_t, peak_w, phi_coarse, bl_u)
+            phi_beat = _resolve_half_beat_phase(u_bpm, phi_ref, feats)
             f1_u, _, _ = _eval_f1_grid(
                 u_bpm,
                 phi_ref,
@@ -685,7 +739,7 @@ class ArrowVortexTimingEngine:
                 t0_ms,
                 t_end_ms,
             )
-            off_db = _lock_downbeat(u_bpm, phi_ref, feats)
+            off_db = _lock_downbeat(u_bpm, phi_beat, feats)
             is_var = _check_variable_bpm(u_bpm, phi_ref, feats, dur_sec)
             conf = float(np.clip(f1_u, 0.0, 1.0))
             return TimingResult(
@@ -879,7 +933,7 @@ class ArrowVortexTimingEngine:
         margin_factor = float(np.clip(0.5 + 2.0 * (score_top1 - score_top2_nh), 0.0, 1.0))
         confidence = float(np.clip(score_top1 * margin_factor, 0.0, 1.0))
 
-        # Step 5: Downbeat lock across ALL top-K candidates
+        # Step 5: Half-beat kick disambiguation + downbeat lock across ALL top-K candidates
         locked_candidates: list[TimingCandidate] = []
         auto_phi = phi_top1
         for k_idx, (sc_k, bpm_k, phi_k) in enumerate(top_k):
@@ -887,7 +941,8 @@ class ArrowVortexTimingEngine:
             phi_polished = _refine_phase_mean_shift(peak_t, peak_w, phi_k, bl_k)
             if k_idx == 0:
                 auto_phi = phi_polished
-            off_k = _lock_downbeat(bpm_k, phi_polished, feats)
+            phi_beat = _resolve_half_beat_phase(bpm_k, phi_polished, feats)
+            off_k = _lock_downbeat(bpm_k, phi_beat, feats)
             locked_candidates.append(
                 TimingCandidate(bpm=bpm_k, offset_ms=off_k, score=sc_k)
             )
