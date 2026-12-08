@@ -39,6 +39,7 @@ from liquid_mania.v4.eval._corpus_io import (
     load_beat_grids_for_charts,
     load_corpus_metadata,
     load_eval_charts,
+    load_raw_mma_map,
     load_structure_for_audio,
 )
 from liquid_mania.v4.eval.diagnostics import compute_pr_corr_from_chart_and_salience
@@ -1282,6 +1283,10 @@ def _rebuild_chart(
         target_sunny_sr=base.target_sunny_sr if keep_target_sr else target_sunny_sr,
         style_tags=base.style_tags if style_tags is None else style_tags,
         has_nontrivial_hitsounds=base.has_nontrivial_hitsounds,
+        style_major=base.style_major,
+        style_subtype=base.style_subtype,
+        style_tech=base.style_tech,
+        section_overrides=base.section_overrides,
     )
 
 
@@ -1302,36 +1307,8 @@ def apply_symmetric_beatgrid_jitter(
     if float(rng.random()) >= p:
         return pos, neg, 0.0
     delta = float(rng.uniform(-max_jitter_ms, max_jitter_ms))
-    pos_j = EvalChart(
-        start_ms=pos.start_ms,
-        end_ms=pos.end_ms,
-        lane=pos.lane,
-        is_ln=pos.is_ln,
-        hitsound=pos.hitsound,
-        volume=pos.volume,
-        beat_grid=pos.beat_grid.shift_offset(delta),
-        rc_ln_mode=pos.rc_ln_mode,
-        is_generated_v4_rc=pos.is_generated_v4_rc,
-        dan_tier=pos.dan_tier,
-        target_sunny_sr=pos.target_sunny_sr,
-        style_tags=pos.style_tags,
-        has_nontrivial_hitsounds=pos.has_nontrivial_hitsounds,
-    )
-    neg_j = EvalChart(
-        start_ms=neg.start_ms,
-        end_ms=neg.end_ms,
-        lane=neg.lane,
-        is_ln=neg.is_ln,
-        hitsound=neg.hitsound,
-        volume=neg.volume,
-        beat_grid=neg.beat_grid.shift_offset(delta),
-        rc_ln_mode=neg.rc_ln_mode,
-        is_generated_v4_rc=neg.is_generated_v4_rc,
-        dan_tier=neg.dan_tier,
-        target_sunny_sr=neg.target_sunny_sr,
-        style_tags=neg.style_tags,
-        has_nontrivial_hitsounds=neg.has_nontrivial_hitsounds,
-    )
+    pos_j = replace(pos, beat_grid=pos.beat_grid.shift_offset(delta))
+    neg_j = replace(neg, beat_grid=neg.beat_grid.shift_offset(delta))
     return pos_j, neg_j, delta
 
 
@@ -1732,7 +1709,10 @@ def _corrupt_broken_flow(
     if sub_mode == "anchors":
         # Chord-preserving alternating anchors (dt <= 125ms so row_gap==2 strictly <= 250ms!) vs single-lane jack streaks
         r_times = np.array([float(s[grp[0]]) for grp in rows], dtype=np.float64)
-        is_jack_style = bool(set(chart.style_tags) & {"chordjack", "minijack"})
+        is_jack_style = bool(
+            set(chart.effective_style_tokens)
+            & {"major:jacks", "sub:chordjacks", "sub:minijacks", "sub:longjacks", "chordjack", "minijack"}
+        )
         # Build fast spans (dt <= 125 ms -> 2-row gap <= 250 ms) for alternating anchors and general spans (dt <= 180 ms)
         alt_spans: list[tuple[int, int]] = []
         run_a = 0
@@ -2384,6 +2364,139 @@ def _strongly_absent_style_candidates(
     return cands
 
 
+_V43_SUBTYPE_MMA_KEYS: dict[str, tuple[str, ...]] = {
+    "rolls": ("Rolls",),
+    "minitrills": ("Minitrills", "Trills"),
+    "jumpstream": ("Jumpstream",),
+    "handstream": ("Handstream",),
+    "jumptrill": ("Jumptrill", "Split Trill"),
+    "chordjacks": ("Chordjacks", "Gluts", "Quadstream"),
+    "minijacks": ("Minijacks",),
+    "longjacks": ("Longjacks",),
+}
+
+
+def _chart_pattern_ratios(chart: EvalChart) -> tuple[float, float, int]:
+    """Compute sanitized geometric (chord_frac, jack_frac, n_rows) directly from EvalChart notes."""
+    s = np.asarray(chart.start_ms, dtype=np.float64)
+    l = np.asarray(chart.lane, dtype=np.int64)
+    n_min = min(int(s.size), int(l.size))
+    if n_min == 0:
+        return 0.0, 0.0, 0
+    s = s[:n_min]
+    l = l[:n_min]
+    valid = np.isfinite(s) & (s >= 0.0)
+    if not np.any(valid):
+        return 0.0, 0.0, 0
+    s = s[valid]
+    l = l[valid]
+    order = np.argsort(s, kind="mergesort")
+    s = s[order]
+    l = l[order]
+    row_times: list[float] = []
+    row_masks: list[int] = []
+    cur_t = float(s[0])
+    cur_m = 1 << (int(l[0]) & 0x3)
+    for i in range(1, int(s.size)):
+        ti = float(s[i])
+        bit = 1 << (int(l[i]) & 0x3)
+        if ti - cur_t <= 2.0:
+            cur_m |= bit
+        else:
+            row_times.append(cur_t)
+            row_masks.append(cur_m)
+            cur_t = ti
+            cur_m = bit
+    row_times.append(cur_t)
+    row_masks.append(cur_m)
+    n_rows = len(row_masks)
+    if n_rows == 0:
+        return 0.0, 0.0, 0
+    n_chords = sum(1 for m in row_masks if (m & (m - 1)) != 0)
+    n_jacks = 0
+    for i in range(n_rows - 1):
+        if (row_masks[i] & row_masks[i + 1]) != 0 and (row_times[i + 1] - row_times[i]) <= 220.0:
+            n_jacks += 1
+    chord_frac = float(n_chords) / float(n_rows)
+    jack_frac = float(n_jacks) / float(max(1, n_rows - 1))
+    return chord_frac, jack_frac, n_rows
+
+
+def _strongly_absent_v43_style_candidates(
+    chart: EvalChart,
+    *,
+    raw_mma: Mapping[str, Any] | None = None,
+) -> list[tuple[str, tuple[str, ...]]]:
+    """Return disjoint (new_major, eligible_subtypes) genuinely absent in the chart (MMA-grounded + geometry fallback)."""
+    cur_maj = chart.style_major
+    if cur_maj is None:
+        return []
+    chord_frac, jack_frac, n_rows = _chart_pattern_ratios(chart)
+    if n_rows < 8:
+        return []
+
+    core_6d = (raw_mma.get("core_6d") or {}) if isinstance(raw_mma, Mapping) else {}
+    sub_20d = (raw_mma.get("subtype_20d") or {}) if isinstance(raw_mma, Mapping) else {}
+    has_mma = bool(core_6d) or bool(sub_20d)
+
+    def _sub_absent(sub_name: str) -> bool:
+        if not sub_20d:
+            return True
+        keys = _V43_SUBTYPE_MMA_KEYS.get(sub_name, ())
+        return all(float(sub_20d.get(k, 0.0) or 0.0) < 0.05 for k in keys)
+
+    def _filter_subs(maj: str) -> tuple[str, ...]:
+        subs = STYLE_SUBTYPES_BY_MAJOR[maj]
+        if not sub_20d:
+            return subs
+        return tuple(s for s in subs if _sub_absent(s))
+
+    def _all_child_subs_absent(maj: str) -> bool:
+        if not sub_20d:
+            return True
+        return all(_sub_absent(s) for s in STYLE_SUBTYPES_BY_MAJOR[maj])
+
+    require_sub = chart.style_subtype is not None
+
+    if has_mma:
+        # Exact MMA core_6d + complete child subtype_20d absence checks (zero geometric distortion on chordjacks/streams!)
+        out: list[tuple[str, tuple[str, ...]]] = []
+        for cand_maj, core_key in (
+            ("stream", "Stream"),
+            ("chordstream", "Chordstream"),
+            ("jacks", "Jacks"),
+        ):
+            if cur_maj == cand_maj:
+                continue
+            if core_6d and float(core_6d.get(core_key, 0.0) or 0.0) >= 0.08:
+                continue
+            if not _all_child_subs_absent(cand_maj):
+                continue
+            elig_subs = _filter_subs(cand_maj)
+            if require_sub and not elig_subs:
+                continue
+            out.append((cand_maj, elig_subs))
+        return out
+
+    # Geometry-only fallback (when mma_raw_v4.parquet is absent, e.g. synthetic fixtures):
+    # First confirm the chart cleanly exhibits its own positive major so ambiguous hybrids fall back to diff.
+    if cur_maj == "jacks" and jack_frac < 0.18:
+        return []
+    if cur_maj == "chordstream" and chord_frac < 0.20:
+        return []
+    if cur_maj == "stream" and (chord_frac > 0.25 or jack_frac > 0.12):
+        return []
+
+    out_geom: list[tuple[str, tuple[str, ...]]] = []
+    if cur_maj != "stream" and ((chord_frac >= 0.45) or (jack_frac >= 0.28)):
+        out_geom.append(("stream", STYLE_SUBTYPES_BY_MAJOR["stream"]))
+    if cur_maj != "chordstream" and chord_frac <= 0.08:
+        out_geom.append(("chordstream", STYLE_SUBTYPES_BY_MAJOR["chordstream"]))
+    if cur_maj != "jacks" and jack_frac <= 0.06:
+        out_geom.append(("jacks", STYLE_SUBTYPES_BY_MAJOR["jacks"]))
+    return out_geom
+
+
 def _corrupt_condition_mismatch(
     chart: EvalChart,
     salience: AudioSalience,
@@ -2398,20 +2511,28 @@ def _corrupt_condition_mismatch(
 ) -> CorruptedSample:
     is_v43_style = str(style_vocab_version) == "v4.3" or chart.style_major is not None
     if is_v43_style:
-        can_style = chart.style_major is not None
+        v43_cands = _strongly_absent_v43_style_candidates(chart, raw_mma=raw_mma)
+        can_style = len(v43_cands) > 0
         corrupt_diff = (not can_style) or (float(rng.random()) < 0.5)
-        if not corrupt_diff and chart.style_major is not None:
-            # Swap to a genuinely disjoint major (jacks <-> stream, chordstream -> stream/jacks)
-            if chart.style_major == "jacks":
-                alt_majors = ["stream"]
-            elif chart.style_major == "stream":
-                alt_majors = ["jacks"]
+        if not corrupt_diff and can_style:
+            # Weight multi-candidate majors by positive train major frequency to prevent marginal-prior shortcuts
+            if len(v43_cands) > 1 and tag_frequencies:
+                m_weights = np.array(
+                    [max(1.0, float(tag_frequencies.get(f"major:{m}", 1.0))) for m, _ in v43_cands],
+                    dtype=np.float64,
+                )
+                m_probs = m_weights / float(np.sum(m_weights))
+                pick_i = int(rng.choice(len(v43_cands), p=m_probs))
             else:
-                alt_majors = ["stream", "jacks"]
-            new_maj = alt_majors[int(rng.integers(0, len(alt_majors)))]
-            sub_choices = STYLE_SUBTYPES_BY_MAJOR[new_maj]
-            new_sub = sub_choices[int(rng.integers(0, len(sub_choices)))] if float(rng.random()) < 0.65 else None
-            new_tech = not bool(chart.style_tech) if float(rng.random()) < 0.30 else bool(chart.style_tech)
+                pick_i = int(rng.integers(0, len(v43_cands)))
+            new_maj, sub_choices = v43_cands[pick_i]
+            # Strict symmetric subtype cardinality (zero 2-token vs 1-token shortcut!)
+            if chart.style_subtype is not None:
+                new_sub = sub_choices[int(rng.integers(0, len(sub_choices)))]
+            else:
+                new_sub = None
+            # Preserve style_tech so we never inject unverified tech flips on borderline charts
+            new_tech = bool(chart.style_tech)
             new_toks = [f"major:{new_maj}"]
             if new_sub is not None:
                 new_toks.append(f"sub:{new_sub}")
@@ -3303,6 +3424,7 @@ class _LoadedEntry:
     audio_ssm: AudioSSMResult
     n_frames: int
     structure: StructureFeatures | None = None
+    raw_mma: Mapping[str, Any] | None = None
 
 
 def _prebuild_critic_dev_pairs(
@@ -3339,6 +3461,7 @@ def _prebuild_critic_dev_pairs(
                 is_pitch_relevant=entry.meta.is_pitch_relevant,
                 pr_corr=entry.meta.pr_corr,
                 source_tier=entry.meta.source_tier,
+                raw_mma=entry.raw_mma,
                 tag_frequencies=tag_frequencies,
                 wrong_song_pool=wrong_pool,
                 structure=entry.structure,
@@ -3503,6 +3626,7 @@ def train_craft_critic(
 
     grids = load_beat_grids_for_charts(cdir, {r.chart_id for r in train_meta})
     charts_map = load_eval_charts(cdir, train_meta, grids=grids)
+    raw_mma_map = load_raw_mma_map(cdir, chart_ids={r.chart_id for r in train_meta}) if is_v43 else {}
 
     # Preload (salience, ssm, optional structure) per unique song/grid from cache
     need_stems = is_v42 and demucs_dir is not None
@@ -3530,7 +3654,15 @@ def train_craft_critic(
         t_len = int(sal.times_ms.size)
         if 1 <= t_len <= MAX_CRITIC_FRAMES:
             entries.append(
-                _LoadedEntry(meta=meta, chart=chart, salience=sal, audio_ssm=ssm, n_frames=t_len, structure=sf_e)
+                _LoadedEntry(
+                    meta=meta,
+                    chart=chart,
+                    salience=sal,
+                    audio_ssm=ssm,
+                    n_frames=t_len,
+                    structure=sf_e,
+                    raw_mma=raw_mma_map.get(meta.chart_id),
+                )
             )
 
     # Objective audio-sync & beatmap completeness hygiene (computed strictly on train; skipped on tiny synthetic fixtures!)
@@ -3580,7 +3712,11 @@ def train_craft_critic(
     for e in fit_entries:
         for t in e.meta.merged_style_tags:
             tag_counts[t] += 1
+        if e.meta.style_major is not None:
+            tag_counts[f"major:{e.meta.style_major}"] += 1
     tag_frequencies = {t: float(tag_counts.get(t, 0)) for t in STYLE_TAGS}
+    for maj in STYLE_MAJORS:
+        tag_frequencies[f"major:{maj}"] = float(tag_counts.get(f"major:{maj}", 0))
 
     # Fine length bucketing (up to 16 quantiles) + exact inverted-U (3*..Theta-) x Core 2.0x weighting
     use_buckets = bool(cfg.get("length_bucket", True))
@@ -3751,6 +3887,7 @@ def train_craft_critic(
                     is_pitch_relevant=entry.meta.is_pitch_relevant,
                     pr_corr=entry.meta.pr_corr,
                     source_tier=entry.meta.source_tier,
+                    raw_mma=entry.raw_mma,
                     tag_frequencies=tag_frequencies,
                     wrong_song_pool=fit_wrong_pool,
                     structure=entry.structure,
@@ -3772,6 +3909,7 @@ def train_craft_critic(
                     is_pitch_relevant=entry.meta.is_pitch_relevant,
                     pr_corr=entry.meta.pr_corr,
                     source_tier=entry.meta.source_tier,
+                    raw_mma=entry.raw_mma,
                     tag_frequencies=tag_frequencies,
                     wrong_song_pool=fit_wrong_pool,
                     structure=entry.structure,

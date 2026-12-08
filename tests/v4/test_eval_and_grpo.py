@@ -3061,6 +3061,226 @@ def test_v43_review_regressions_section_json_acoustic_bnd_rest_gap_wrong_sf_and_
     assert r_hi.r_style > r_lo.r_style + 0.25
 
 
+def test_v43_condition_mismatch_respects_chart_geometry_and_raw_mma() -> None:
+    """v4.3 condition_mismatch enforces MMA/geometry absence, symmetric subtype cardinality, edge-case safety & v4.3 field forwarding."""
+    from liquid_mania.v4.audio_ssm import compute_audio_ssm, extract_shared_100hz_features
+    from liquid_mania.v4.eval.audio_salience import compute_audio_salience
+    from liquid_mania.v4.eval.critic import (
+        _rebuild_chart,
+        apply_symmetric_beatgrid_jitter,
+        corrupt_chart,
+    )
+    from liquid_mania.v4.eval.schema import EvalChart
+
+    dur_s = 16.0
+    bg = BeatGrid([RedLine(time_ms=0.0, bpm=150.0, meter=4)])
+    t = np.arange(int(dur_s * SR), dtype=np.float64) / float(SR)
+    wav = (0.20 * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float32)
+    spec = extract_shared_100hz_features(wav, sample_rate=SR)
+    sal = compute_audio_salience(None, sample_rate=SR, spectral=spec)
+    ssm = compute_audio_ssm(None, bg, sample_rate=SR, spectral=spec)
+
+    def _mk_chart(
+        s_list: list[float],
+        l_list: list[int],
+        *,
+        major: str | None,
+        subtype: str | None,
+        tech: bool = False,
+        section_overrides: tuple[dict[str, Any], ...] = (),
+    ) -> EvalChart:
+        return EvalChart(
+            start_ms=np.asarray(s_list, dtype=np.float64),
+            end_ms=np.asarray(s_list, dtype=np.float64),
+            lane=np.asarray(l_list, dtype=np.int64),
+            is_ln=np.zeros(len(s_list), dtype=bool),
+            hitsound=np.zeros(len(s_list), dtype=np.int64),
+            volume=np.full(len(s_list), 80, dtype=np.int64),
+            beat_grid=bg,
+            target_sunny_sr=6.0,
+            style_major=major,
+            style_subtype=subtype,
+            style_tech=tech,
+            section_overrides=section_overrides,
+        )
+
+    # 1) Borderline stream-like chart labeled "jacks" (jack_frac < 0.18):
+    #    must fall back strictly to difficulty mismatch ("diff") on geometry-only path and preserve style_tech!
+    s_border = [400.0 + 100.0 * k for k in range(120)]
+    l_border = [k % 4 for k in range(120)]
+    l_border[11] = l_border[10]
+    l_border[41] = l_border[40]
+    ch_border_jacks = _mk_chart(s_border, l_border, major="jacks", subtype="minijacks", tech=True)
+    for seed_i in range(40):
+        cor = corrupt_chart(
+            "condition_mismatch",
+            ch_border_jacks,
+            sal,
+            ssm,
+            rng=np.random.default_rng(100 + seed_i),
+            style_vocab_version="v4.3",
+        )
+        assert cor.meta.get("corrupted_slot") == "diff", (
+            f"Ambiguous stream-like jacks chart should fall back to diff, got: {cor.meta}"
+        )
+        assert cor.chart.style_tech is True
+
+    # 2) Pure dense chordjack chart (chord_frac=1.0, jack_frac=1.0):
+    #    geometry-only swaps strictly to "stream" with symmetric subtype cardinality (2 tokens -> 2 tokens, 1 -> 1)!
+    s_cj: list[float] = []
+    l_cj: list[int] = []
+    for k in range(80):
+        tk = 400.0 + 150.0 * k
+        lanes = (0, 1) if (k % 2 == 0) else (0, 2, 3)
+        for ln in lanes:
+            s_cj.append(tk)
+            l_cj.append(ln)
+    ch_pure_cj = _mk_chart(s_cj, l_cj, major="jacks", subtype="chordjacks", tech=False)
+    saw_stream_swap = False
+    for seed_i in range(40):
+        cor = corrupt_chart(
+            "condition_mismatch",
+            ch_pure_cj,
+            sal,
+            ssm,
+            rng=np.random.default_rng(200 + seed_i),
+            style_vocab_version="v4.3",
+        )
+        assert cor.chart.style_tech is False
+        if cor.meta.get("corrupted_slot") == "style":
+            assert cor.meta.get("new_major") == "stream"
+            assert cor.chart.style_subtype is not None, "Matched subtype cardinality violated (dropped sub!)"
+            saw_stream_swap = True
+    assert saw_stream_swap
+
+    # Subtype=None -> negative must ALSO keep style_subtype=None (matched 1-token cardinality!)
+    ch_pure_cj_nosub = _mk_chart(s_cj, l_cj, major="jacks", subtype=None, tech=False)
+    saw_nosub_style = False
+    for seed_i in range(40):
+        cor = corrupt_chart(
+            "condition_mismatch",
+            ch_pure_cj_nosub,
+            sal,
+            ssm,
+            rng=np.random.default_rng(250 + seed_i),
+            style_vocab_version="v4.3",
+        )
+        if cor.meta.get("corrupted_slot") == "style":
+            assert cor.chart.style_subtype is None
+            saw_nosub_style = True
+    assert saw_nosub_style
+
+    # 3) Pure stream and pure chordstream charts receive real style swaps on geometry + raw_mma paths!
+    s_str = [400.0 + 100.0 * k for k in range(120)]
+    l_str = [k % 4 for k in range(120)]
+    ch_pure_stream = _mk_chart(s_str, l_str, major="stream", subtype="rolls", tech=False)
+    saw_stream_neg_majors: set[str] = set()
+    for seed_i in range(60):
+        cor = corrupt_chart(
+            "condition_mismatch",
+            ch_pure_stream,
+            sal,
+            ssm,
+            rng=np.random.default_rng(300 + seed_i),
+            tag_frequencies={"major:jacks": 3000.0, "major:chordstream": 2000.0, "major:stream": 1000.0},
+            style_vocab_version="v4.3",
+        )
+        if cor.meta.get("corrupted_slot") == "style":
+            saw_stream_neg_majors.add(str(cor.meta["new_major"]))
+            assert cor.chart.style_subtype is not None
+    assert saw_stream_neg_majors == {"chordstream", "jacks"}
+
+    # Pure jumpstream (chordstream: 50% alternating 2-note jumps, 0% jacks): swaps cleanly to stream or jacks
+    s_js: list[float] = []
+    l_js: list[int] = []
+    for k in range(100):
+        tk = 400.0 + 100.0 * k
+        lanes = (0, 2) if (k % 2 == 0) else (1, 3)
+        for ln in lanes:
+            s_js.append(tk)
+            l_js.append(ln)
+    ch_pure_cs = _mk_chart(s_js, l_js, major="chordstream", subtype="jumpstream", tech=False)
+    saw_cs_neg_majors: set[str] = set()
+    for seed_i in range(60):
+        cor = corrupt_chart(
+            "condition_mismatch",
+            ch_pure_cs,
+            sal,
+            ssm,
+            rng=np.random.default_rng(350 + seed_i),
+            style_vocab_version="v4.3",
+        )
+        if cor.meta.get("corrupted_slot") == "style":
+            saw_cs_neg_majors.add(str(cor.meta["new_major"]))
+            assert cor.chart.style_subtype is not None
+    assert saw_cs_neg_majors == {"stream", "jacks"}
+
+    # 4) Partial raw_mma checks: minority MMA keys (Split Trill, Gluts, Longjacks, Trills) block their majors!
+    for seed_i in range(25):
+        cor_mma = corrupt_chart(
+            "condition_mismatch",
+            ch_pure_cj,
+            sal,
+            ssm,
+            rng=np.random.default_rng(400 + seed_i),
+            raw_mma={"subtype_20d": {"Trills": 0.12, "Split Trill": 0.15}},
+            style_vocab_version="v4.3",
+        )
+        assert cor_mma.meta.get("corrupted_slot") == "diff"
+
+    for seed_i in range(25):
+        cor_lj = corrupt_chart(
+            "condition_mismatch",
+            ch_pure_stream,
+            sal,
+            ssm,
+            rng=np.random.default_rng(430 + seed_i),
+            raw_mma={"subtype_20d": {"Longjacks": 0.10, "Split Trill": 0.08}},
+            style_vocab_version="v4.3",
+        )
+        assert cor_lj.meta.get("corrupted_slot") == "diff"
+
+    # 5) Edge cases: empty chart, 1-note chart, NaN/negative-lane resilience, style_major=None -> diff fallback, zero crash!
+    for ch_edge in (
+        _mk_chart([], [], major="jacks", subtype="chordjacks"),
+        _mk_chart([500.0], [0], major="stream", subtype="rolls"),
+        _mk_chart([float("nan"), -10.0, 500.0], [-1, 5, 2], major="jacks", subtype="minijacks"),
+        _mk_chart(s_cj, l_cj, major=None, subtype=None, tech=True),
+    ):
+        for seed_i in range(10):
+            cor_e = corrupt_chart(
+                "condition_mismatch",
+                ch_edge,
+                sal,
+                ssm,
+                rng=np.random.default_rng(500 + seed_i),
+                style_vocab_version="v4.3",
+            )
+            assert cor_e.meta.get("corrupted_slot") == "diff"
+
+    # 6) _rebuild_chart & apply_symmetric_beatgrid_jitter preserve v4.3 style_major/subtype/tech/section_overrides!
+    ov = ({"start_sec": 2.0, "end_sec": 6.0, "mode": "rest"},)
+    ch_ov = _mk_chart(s_cj, l_cj, major="jacks", subtype="chordjacks", tech=True, section_overrides=ov)
+    rebuilt = _rebuild_chart(ch_ov, ch_ov.start_ms, ch_ov.end_ms, ch_ov.lane, ch_ov.is_ln, ch_ov.hitsound, ch_ov.volume)
+    assert rebuilt.style_major == "jacks" and rebuilt.style_subtype == "chordjacks" and rebuilt.style_tech is True
+    assert rebuilt.section_overrides == ov
+    p_j, n_j, _ = apply_symmetric_beatgrid_jitter(ch_ov, ch_ov, rng=np.random.default_rng(7), p=1.0)
+    assert p_j.style_major == "jacks" and p_j.style_subtype == "chordjacks" and p_j.style_tech is True
+    assert n_j.section_overrides == ov
+
+    # 7) _corrupt_broken_flow recognizes v4.3 major:jacks via effective_style_tokens without error
+    cor_bf = corrupt_chart(
+        "broken_flow",
+        ch_pure_cj,
+        sal,
+        ssm,
+        rng=np.random.default_rng(9),
+        style_vocab_version="v4.3",
+    )
+    assert cor_bf.chart.style_major == "jacks" and cor_bf.chart.style_subtype == "chordjacks"
+
+
+
 
 
 

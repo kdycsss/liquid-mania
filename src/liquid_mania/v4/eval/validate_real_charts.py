@@ -26,7 +26,7 @@ from liquid_mania.v4.dataset.osu_lossless import (
     compute_has_nontrivial_hitsounds,
     parse_osu_lossless,
 )
-from liquid_mania.v4.dataset.schema import DAN_TIERS, STYLE_TAGS
+from liquid_mania.v4.dataset.schema import DAN_TIERS, STYLE_MAJORS, STYLE_TAGS
 from liquid_mania.v4.eval._corpus_io import (
     TIER_RANK,
     CorpusChartMetaRow,
@@ -38,6 +38,7 @@ from liquid_mania.v4.eval._corpus_io import (
     load_beat_grids_for_charts,
     load_corpus_metadata,
     load_eval_charts,
+    load_raw_mma_map,
     load_structure_for_audio,
     sha256_file,
 )
@@ -295,7 +296,11 @@ def run_real_chart_validation_gate(
     for r in train_meta:
         for t in r.merged_style_tags:
             tag_counts[t] += 1
+        if r.style_major is not None:
+            tag_counts[f"major:{r.style_major}"] += 1
     tag_frequencies = {t: float(tag_counts.get(t, 0)) for t in STYLE_TAGS}
+    for maj in STYLE_MAJORS:
+        tag_frequencies[f"major:{maj}"] = float(tag_counts.get(f"major:{maj}", 0))
 
     train_sorted = sorted(train_meta, key=lambda r: r.chart_id)
     if calibration_limit is not None and int(calibration_limit) > 0 and len(train_sorted) > int(calibration_limit):
@@ -525,6 +530,7 @@ def run_real_chart_validation_gate(
     ]
 
     # Gates #2 & #3: Score sampled val positives & deterministic corruptions per positive (8/11/13 families)
+    val_raw_mma = load_raw_mma_map(cdir, chart_ids={m.chart_id for m in sampled_val}) if is_v43 else {}
     pos_scores: list[float] = []
     cor_neg_scores: list[float] = []
     fam_wins: dict[str, list[int]] = {f: [] for f in active_families}
@@ -546,6 +552,7 @@ def run_real_chart_validation_gate(
                 is_pitch_relevant=meta.is_pitch_relevant,
                 pr_corr=meta.pr_corr,
                 source_tier=meta.source_tier,
+                raw_mma=val_raw_mma.get(meta.chart_id),
                 tag_frequencies=tag_frequencies,
                 wrong_song_pool=wrong_pool_val,
                 structure=sf_v,

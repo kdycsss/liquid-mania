@@ -887,3 +887,48 @@ def load_eval_charts(
                 style_tech=meta.style_tech,
             )
     return charts_out
+
+
+def load_raw_mma_map(
+    canonical_dir: Path,
+    *,
+    chart_ids: set[str] | None = None,
+    filename: str = "mma_raw_v4.parquet",
+) -> dict[str, dict[str, Any]]:
+    """Load optional per-chart MMA core_6d/subtype_20d/etterna_8d dicts from mma_raw_v4.parquet.
+
+    Returns an empty dict cleanly if the parquet file does not exist (e.g., synthetic fixtures).
+    """
+    import json as _json
+
+    p = Path(canonical_dir) / filename
+    if not p.is_file():
+        return {}
+    tbl = pq.read_table(
+        p,
+        columns=["chart_id", "mma_ok", "core_6d_json", "subtype_20d_json", "etterna_8d_json"],
+    )
+    out: dict[str, dict[str, Any]] = {}
+    for row in tbl.to_pylist():
+        cid = str(row.get("chart_id") or "")
+        if not cid or (chart_ids is not None and cid not in chart_ids):
+            continue
+        if not bool(row.get("mma_ok", False)):
+            continue
+        rec: dict[str, Any] = {}
+        for col, key in (
+            ("core_6d_json", "core_6d"),
+            ("subtype_20d_json", "subtype_20d"),
+            ("etterna_8d_json", "etterna_8d"),
+        ):
+            raw = row.get(col)
+            if isinstance(raw, str) and raw.strip():
+                try:
+                    parsed = _json.loads(raw)
+                    if isinstance(parsed, dict):
+                        rec[key] = parsed
+                except _json.JSONDecodeError:
+                    pass
+        if rec:
+            out[cid] = rec
+    return out
