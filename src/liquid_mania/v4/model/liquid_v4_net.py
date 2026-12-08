@@ -162,6 +162,7 @@ class V4GenerationRequest:
     audio_ssm: AudioSSMResult | None = None
     max_fast_jack_streak: int | None = None
     fast_jack_dt_ms: float = 95.0
+    max_active_skip_steps: int | None = 1
 
 
 @dataclass(frozen=True)
@@ -818,8 +819,28 @@ class LiquidManiaV4Net(nn.Module):
             )
         if float(req.fast_jack_dt_ms) <= 0.0:
             raise ValueError(f"fast_jack_dt_ms must be > 0, got {req.fast_jack_dt_ms}")
+        if req.max_active_skip_steps is not None and int(req.max_active_skip_steps) < 0:
+            raise ValueError(
+                f"max_active_skip_steps must be >= 0 or None, got {req.max_active_skip_steps}"
+            )
 
         mix = self._validate_and_extract_mix(req.waveform)
+
+        # Lightweight 10 Hz loudness envelope of mix for active-music <SKIP_BREAK> runaway protection
+        hop_10hz = max(1, int(self.config.sample_rate) // 10)
+        n_10hz = max(1, int(mix.size) // hop_10hz)
+        if int(mix.size) >= hop_10hz:
+            mix_blk = mix[: n_10hz * hop_10hz].reshape(n_10hz, hop_10hz)
+            rms_10hz_db = (10.0 * np.log10(np.mean(mix_blk.astype(np.float64) ** 2, axis=1) + 1e-12)).astype(
+                np.float32
+            )
+        else:
+            rms_10hz_db = np.array(
+                [10.0 * math.log10(float(np.mean(mix.astype(np.float64) ** 2)) + 1e-12)],
+                dtype=np.float32,
+            )
+        song_p90_db = float(np.percentile(rms_10hz_db, 90))
+        active_skip_thresh_db = float(min(-16.0, max(-26.0, song_p90_db - 14.0)))
 
         # Validate prefix tokens & CFG disjointness upfront (always pr_pol:pos at inference)
         cfg_pair = self.prefix_vocab.build_cfg_prefix_pair(
@@ -916,6 +937,8 @@ class LiquidManiaV4Net(nn.Module):
 
         steps_executed = 0
         skip_steps = 0
+        consec_active_skips = 0
+        active_skip_guard_triggers = 0
         eos_reason = "max_steps"
 
         t_enc_left = times_ms_np[:-1]
@@ -980,6 +1003,17 @@ class LiquidManiaV4Net(nn.Module):
             )
             scores_win = np.where(in_win, scores_win, ptr_mask_val)
             s_skip_val = float(dots_np[s_win]) if bool(np.any(in_win)) else ptr_mask_val
+            is_active_skip_win = False
+            if req.max_active_skip_steps is not None and bool(np.any(in_win)):
+                t_a0 = max(0.0, float(t_cur))
+                t_a1 = min(t_song_ms, t_a0 + w_stride_ms)
+                f0 = max(0, min(n_10hz - 1, int(t_a0 / 100.0)))
+                f1 = max(f0 + 1, min(n_10hz, int(math.ceil(t_a1 / 100.0))))
+                win_db = rms_10hz_db[f0:f1]
+                is_active_skip_win = bool(float(np.mean(win_db >= active_skip_thresh_db)) >= 0.65)
+                if is_active_skip_win and consec_active_skips >= int(req.max_active_skip_steps):
+                    s_skip_val = ptr_mask_val
+                    active_skip_guard_triggers += 1
             s_eos_val = float(dots_np[s_win + 1])
 
             ptr_logits_np = np.empty(s_win + 2, dtype=np.float32)
@@ -1002,7 +1036,9 @@ class LiquidManiaV4Net(nn.Module):
                 k_anchor = max(0, min(n_enc - 1, int(np.searchsorted(times_ms_np, t_cur, side="right")) - 1))
                 is_note = False
                 skip_steps += 1
+                consec_active_skips = (consec_active_skips + 1) if is_active_skip_win else 0
             else:
+                consec_active_skips = 0
                 k_star = k_lo + action
                 t_k_val = float(times_ms_np[k_star])
                 t_kn_val = float(times_ms_np[k_star + 1])
@@ -1259,6 +1295,7 @@ class LiquidManiaV4Net(nn.Module):
             metadata={
                 "steps_executed": steps_executed,
                 "skip_steps": skip_steps,
+                "active_skip_guard_triggers": active_skip_guard_triggers,
                 "eos_reason": eos_reason,
                 "cfg_two_pass": use_cfg,
                 "cfg_scale": float(req.cfg_scale),

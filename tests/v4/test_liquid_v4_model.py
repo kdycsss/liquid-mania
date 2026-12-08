@@ -5861,6 +5861,81 @@ def test_phase8_v42_high_bpm_sampling_and_sft_warm_start(tmp_path: Path) -> None
     assert fin_42.config.acoustic_dim == 220
 
 
+def test_active_music_skip_break_guard_stops_runaway_and_preserves_silence(monkeypatch) -> None:
+    """TDD regression: active-music <SKIP_BREAK> guard stops runaway skip loops while allowing genuine silence skips."""
+    from liquid_mania.v4.model.liquid_v4_net import LiquidManiaV4Net, V4GenerationRequest
+    from liquid_mania.v4.timing.interface import BeatGrid, RedLine
+
+    torch.manual_seed(77)
+    model = LiquidManiaV4Net(_make_small_v4_config(trigger_variant="A3", demucs_variant="D0")).eval()
+    # Force pointer queries to align strongly with ptr_k_skip so greedy decoding always wants <SKIP_BREAK>
+    with torch.no_grad():
+        model.decoder.ptr_k_skip.fill_(12.0)
+        model.decoder.ptr_k_eos.fill_(-20.0)
+        model.decoder.ptr_k.weight.zero_()
+        if model.decoder.ptr_k.bias is not None:
+            model.decoder.ptr_k.bias.zero_()
+    monkeypatch.setattr(
+        model.decoder,
+        "project_pointer_query",
+        lambda h: torch.ones((h.shape[0], model.decoder.d_ptr), device=h.device, dtype=h.dtype),
+    )
+
+    sr = 48000
+    bg = BeatGrid.from_red_lines([RedLine(time_ms=0.0, bpm=180.0, meter=4)])
+
+    # Case A: Full 15s loud active music -> guard MUST stop runaway skip cascade (<=1 active skip allowed!)
+    t = np.arange(int(15.0 * sr), dtype=np.float32) / float(sr)
+    loud_wav = (0.35 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+    req_guarded = V4GenerationRequest(
+        waveform=loud_wav,
+        beat_grid=bg,
+        diff_token="dan:gamma",
+        rc_ln_mode="pure_rice",
+        cfg_scale=1.0,
+        temperature=0.0,
+        seed=2026,
+        max_active_skip_steps=1,
+    )
+    ch_guarded = model.generate(req_guarded, max_steps=40)
+    assert ch_guarded.note_start_ms.size > 0, "Active-music guard must force note emission instead of skipping all 15s!"
+    assert float(ch_guarded.note_start_ms.min()) < 6500.0
+    assert int(ch_guarded.metadata["active_skip_guard_triggers"]) >= 1
+
+    # Case B: Opt-out (max_active_skip_steps=None) skips straight through loud music (proving bug reproduction!)
+    req_unguarded = V4GenerationRequest(
+        waveform=loud_wav,
+        beat_grid=bg,
+        diff_token="dan:gamma",
+        rc_ln_mode="pure_rice",
+        cfg_scale=1.0,
+        temperature=0.0,
+        seed=2026,
+        max_active_skip_steps=None,
+    )
+    ch_unguarded = model.generate(req_unguarded, max_steps=40)
+    assert ch_unguarded.note_start_ms.size == 0
+    assert int(ch_unguarded.metadata["skip_steps"]) >= 5
+
+    # Case C: 10s genuine silence + 5s active music -> silence skips freely, active music emits notes
+    sil_then_loud = np.zeros(int(15.0 * sr), dtype=np.float32)
+    sil_then_loud[int(10.0 * sr) :] = loud_wav[: int(5.0 * sr)]
+    req_sil = V4GenerationRequest(
+        waveform=sil_then_loud,
+        beat_grid=bg,
+        diff_token="dan:gamma",
+        rc_ln_mode="pure_rice",
+        cfg_scale=1.0,
+        temperature=0.0,
+        seed=2026,
+        max_active_skip_steps=1,
+    )
+    ch_sil = model.generate(req_sil, max_steps=40)
+    assert ch_sil.note_start_ms.size > 0
+    assert float(ch_sil.note_start_ms.min()) >= 8500.0
+
+
+
 
 
 

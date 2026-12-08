@@ -526,6 +526,8 @@ def _validate_calibration_config(cal: CalibrationConfig) -> None:
 def _compute_eval_badges(
     summary: EvalSummary,
     cal: CalibrationConfig | None,
+    *,
+    boundary_uncovered_beats: float | None = None,
 ) -> dict[str, Literal["ok", "warn"]] | None:
     if cal is None:
         return None
@@ -534,13 +536,93 @@ def _compute_eval_badges(
         val = float(getattr(summary, key))
         p10 = float(cal.layer_a_quantiles[key]["p10"])
         badges[key] = "ok" if val >= p10 else "warn"
-    badges["max_active_gap_beats"] = (
-        "ok" if summary.max_active_gap_beats <= cal.active_hole_p99_beats else "warn"
+    interior_ok = summary.max_active_gap_beats <= cal.active_hole_p99_beats
+    boundary_ok = (
+        boundary_uncovered_beats is None
+        or float(boundary_uncovered_beats) <= float(cal.boundary_uncovered_p99_beats)
     )
+    badges["max_active_gap_beats"] = "ok" if (interior_ok and boundary_ok) else "warn"
     badges["mechanical_loop_bars"] = (
         "ok" if summary.mechanical_loop_bars <= cal.mechanical_loop_p99_bars else "warn"
     )
     return badges
+
+
+_DEFAULT_DAN_SUNNY_SR: dict[str, float] = {
+    "1st": 1.8, "2nd": 2.3, "3rd": 2.8, "4th": 3.3, "5th": 3.8,
+    "6th": 4.3, "7th": 4.8, "8th": 5.3, "9th": 5.8, "10th": 6.3,
+    "alpha": 6.5, "beta": 6.8, "gamma": 7.2, "delta": 7.8,
+    "epsilon": 8.4, "zeta": 9.0, "eta": 9.8, "tachyon": 10.5,
+}
+
+
+def _find_uncovered_active_gaps(
+    starts: np.ndarray,
+    ends: np.ndarray,
+    salience: AudioSalience,
+    dur_ms: float,
+    *,
+    min_gap_ms: float = 6000.0,
+) -> list[tuple[float, float]]:
+    """Return sorted (largest-first) uncovered active-music spans >= min_gap_ms across leading/interior/tail."""
+    active_mask = np.asarray(salience.active_mask, dtype=bool)
+    frame_rms_db = np.asarray(salience.frame_rms_db, dtype=np.float32)
+    times_ms = np.asarray(salience.times_ms, dtype=np.float64)
+    effective_active = active_mask | (frame_rms_db > -32.0)
+    if effective_active.size == 0 or not bool(np.any(effective_active)):
+        return []
+
+    if starts.size == 0:
+        cand_gaps = [(0.0, float(dur_ms))]
+    else:
+        order = np.argsort(starts, kind="mergesort")
+        s_ord = starts[order]
+        e_ord = np.maximum(ends[order], s_ord)
+        cand_gaps: list[tuple[float, float]] = []
+        if float(s_ord[0]) >= min_gap_ms:
+            cand_gaps.append((0.0, float(s_ord[0])))
+        cur_end = float(e_ord[0])
+        for i in range(1, int(s_ord.size)):
+            s_i = float(s_ord[i])
+            if s_i - cur_end >= min_gap_ms:
+                cand_gaps.append((cur_end, s_i))
+            if float(e_ord[i]) > cur_end:
+                cur_end = float(e_ord[i])
+        if float(dur_ms) - cur_end >= min_gap_ms:
+            cand_gaps.append((cur_end, float(dur_ms)))
+
+    # 500 ms morphological dilation bridges inter-beat valleys in sparse percussion/click tracks
+    # while preserving genuine >= 0.6 s silent breaks.
+    dt_ms = float(np.median(np.diff(times_ms))) if times_ms.size > 1 else 10.0
+    bridge_radius = max(1, int(round(250.0 / max(dt_ms, 1.0))))
+    n_tot = int(effective_active.size)
+    dilated = effective_active.copy()
+    if n_tot > 1:
+        k_len = 2 * bridge_radius + 1
+        dilated = np.convolve(effective_active.astype(np.int32), np.ones(k_len, dtype=np.int32), mode="same") > 0
+
+    uncovered: list[tuple[float, float]] = []
+    for g0, g1 in cand_gaps:
+        lo_m = g0 if g0 <= 1.0 else (g0 + 400.0)
+        hi_m = g1 if g1 >= dur_ms - 1.0 else (g1 - 400.0)
+        if hi_m - lo_m < min_gap_ms:
+            continue
+        in_gap = (times_ms >= lo_m) & (times_ms <= hi_m)
+        if not bool(np.any(in_gap)):
+            continue
+        act_idx = np.flatnonzero(in_gap & effective_active)
+        if act_idx.size == 0:
+            continue
+        a_start = float(times_ms[act_idx[0]])
+        a_end = float(times_ms[act_idx[-1]])
+        if (a_end - a_start) < min_gap_ms:
+            continue
+        span_mask = (times_ms >= a_start) & (times_ms <= a_end)
+        if float(np.mean(dilated[span_mask])) >= 0.45:
+            uncovered.append((a_start, a_end))
+
+    uncovered.sort(key=lambda ab: ab[1] - ab[0], reverse=True)
+    return uncovered
 
 
 def _build_preview_data(
@@ -739,6 +821,7 @@ class V4InferenceEngine:
         ttl_sec: int = 86400,
         max_queued: int = 4,
         max_steps: int = 8000,
+        max_rerolls: int = 2,
         model: Any = None,
     ) -> None:
         self.work_dir = Path(work_dir)
@@ -750,6 +833,7 @@ class V4InferenceEngine:
         self.ttl_sec = int(ttl_sec)
         self.max_queued = int(max_queued)
         self.max_steps = int(max_steps)
+        self.max_rerolls = max(0, int(max_rerolls))
 
         # Device resolution (fail fast if explicit CUDA requested without CUDA availability)
         if str(device).strip().lower() == "auto":
@@ -1852,8 +1936,20 @@ class V4InferenceEngine:
             with amp_ctx:
                 raw_chart: V4GeneratedChart = model.generate(gen_req, max_steps=self.max_steps)
 
-            # 4b. Anti-Premature-<EOS> Active-Music Continuation (reuses cached model_waveform; 0 extra Demucs)
+            # 4b. Unified Active-Music Gap Healing (leading, interior & tail; 0 extra Demucs)
             raw_chart = self._continue_premature_eos_if_needed(
+                model=model,
+                raw_chart=raw_chart,
+                req=req,
+                gen_req=gen_req,
+                model_waveform=model_waveform,
+                beat_grid=beat_grid,
+                salience=salience,
+                amp_ctx=amp_ctx,
+            )
+
+            # 4c. Single-song zero-Demucs quality-gate reroll (auto-seed only, skipped on invalid/empty charts)
+            raw_chart = self._maybe_reroll_for_quality(
                 model=model,
                 raw_chart=raw_chart,
                 req=req,
@@ -1977,7 +2073,11 @@ class V4InferenceEngine:
                 primary_bpm=float(effective_timing.primary_bpm),
                 primary_offset_ms=float(effective_timing.primary_offset_ms),
                 eval_summary=eval_summary,
-                eval_badges=_compute_eval_badges(eval_summary, self.calibration),
+                eval_badges=_compute_eval_badges(
+                    eval_summary,
+                    self.calibration,
+                    boundary_uncovered_beats=float(diag.boundary_uncovered_beats),
+                ),
             )
 
             # 6. Eager Atomic Packaging (.osz, keysound_only.wav, stereo_ab.wav, preview_data.json)
@@ -2180,16 +2280,17 @@ class V4InferenceEngine:
         salience: AudioSalience,
         amp_ctx: Any,
         min_song_sec: float = 25.0,
-        min_tail_gap_ms: float = 10000.0,
-        max_hops: int = 3,
+        min_tail_gap_ms: float = 6000.0,
+        max_hops: int = 4,
     ) -> V4GeneratedChart:
-        """Automatically continue generation if <EOS> terminates early while active music remains.
+        """Heal leading (<SKIP_BREAK>), interior, and trailing (<EOS>) active-music gaps cleanly.
 
         Reuses the already-computed ``model_waveform`` (including cached D1 stems, 0 extra Demucs).
         Leaves empty or invalid charts untouched so strict fail-fast export invariants always fire.
         """
         n_samples = int(model_waveform.shape[-1])
         dur_sec = float(n_samples) / float(CANONICAL_SR)
+        dur_ms = dur_sec * 1000.0
         if dur_sec < min_song_sec:
             return raw_chart
 
@@ -2203,16 +2304,10 @@ class V4InferenceEngine:
         if not (bool(np.all(np.isfinite(starts))) and bool(np.all(np.isfinite(ends)))):
             return raw_chart
 
-        active_mask = np.asarray(salience.active_mask, dtype=bool)
-        frame_rms_db = np.asarray(salience.frame_rms_db, dtype=np.float32)
-        times_ms = np.asarray(salience.times_ms, dtype=np.float64)
-        effective_active = active_mask | (frame_rms_db > -36.0)
-        if effective_active.size == 0 or not bool(np.any(effective_active)):
-            return raw_chart
-        active_times = times_ms[effective_active]
-        last_active_ms = float(active_times[-1])
-        last_end_ms = float(np.max(np.maximum(starts, ends)))
-        if (last_active_ms - last_end_ms) < min_tail_gap_ms:
+        initial_gaps = _find_uncovered_active_gaps(
+            starts, ends, salience, dur_ms, min_gap_ms=min_tail_gap_ms
+        )
+        if not initial_gaps:
             return raw_chart
 
         all_s = starts.tolist()
@@ -2220,10 +2315,6 @@ class V4InferenceEngine:
         all_l = lanes.tolist()
         all_h = hs.tolist()
         all_v = vols.tolist()
-        lane_ends = [-1e9, -1e9, -1e9, -1e9]
-        for s_v, e_v, ln_v in zip(all_s, all_e, all_l):
-            if 0 <= int(ln_v) <= 3:
-                lane_ends[int(ln_v)] = max(lane_ends[int(ln_v)], max(float(s_v), float(e_v)))
 
         bl_primary_ms = float(beat_grid.red_lines[0].beat_length_ms)
         bpm_primary = float(beat_grid.red_lines[0].bpm)
@@ -2231,24 +2322,27 @@ class V4InferenceEngine:
         hops_done = 0
 
         for hop in range(1, max_hops + 1):
-            if (last_active_ms - last_end_ms) < min_tail_gap_ms:
+            gaps = _find_uncovered_active_gaps(
+                np.asarray(all_s, dtype=np.float64),
+                np.asarray(all_e, dtype=np.float64),
+                salience,
+                dur_ms,
+                min_gap_ms=min_tail_gap_ms,
+            )
+            if not gaps:
                 break
-            later_active = active_times[active_times >= (last_end_ms + 1200.0)]
-            if later_active.size == 0:
-                break
-            next_active_ms = float(later_active[0])
-            if (last_active_ms - next_active_ms) < 4000.0:
-                break
-
-            sub_start_ms = max(0.0, next_active_ms - 6000.0)
+            g_start_ms, g_end_ms = gaps[0]
+            sub_start_ms = max(0.0, g_start_ms - 6000.0)
+            sub_end_ms = min(dur_ms, g_end_ms + 4000.0)
             s0 = max(0, int(round((sub_start_ms / 1000.0) * float(CANONICAL_SR))))
-            if n_samples - s0 < CANONICAL_SR * 3:
+            s1 = min(n_samples, int(round((sub_end_ms / 1000.0) * float(CANONICAL_SR))))
+            if s1 - s0 < CANONICAL_SR * 3:
                 break
             actual_sub_start_ms = (float(s0) / float(CANONICAL_SR)) * 1000.0
             sub_wav = (
-                np.ascontiguousarray(model_waveform[:, s0:])
+                np.ascontiguousarray(model_waveform[:, s0:s1])
                 if model_waveform.ndim == 2
-                else np.ascontiguousarray(model_waveform[s0:])
+                else np.ascontiguousarray(model_waveform[s0:s1])
             )
 
             sub_off = off_primary_ms - actual_sub_start_ms
@@ -2273,6 +2367,7 @@ class V4InferenceEngine:
                 audio_ssm=None,
                 max_fast_jack_streak=gen_req.max_fast_jack_streak,
                 fast_jack_dt_ms=gen_req.fast_jack_dt_ms,
+                max_active_skip_steps=gen_req.max_active_skip_steps,
             )
             with amp_ctx:
                 sub_chart: V4GeneratedChart = model.generate(sub_req, max_steps=self.max_steps)
@@ -2283,7 +2378,14 @@ class V4InferenceEngine:
             h_sub = np.asarray(sub_chart.hitsound, dtype=np.uint8)
             v_sub = np.asarray(sub_chart.volume, dtype=np.uint8)
 
-            keep_from_ms = max(last_end_ms + 40.0, next_active_ms - 250.0)
+            # Build per-lane existing intervals so leading/interior/tail splices NEVER overlap!
+            lane_intervals: list[list[tuple[float, float]]] = [[], [], [], []]
+            for s_v, e_v, ln_v in zip(all_s, all_e, all_l):
+                if 0 <= int(ln_v) <= 3:
+                    lane_intervals[int(ln_v)].append((float(s_v), max(float(s_v), float(e_v))))
+
+            keep_lo_ms = max(0.0, g_start_ms - 250.0)
+            keep_hi_ms = min(dur_ms, g_end_ms + 250.0)
             added = 0
             for idx in range(int(s_sub.size)):
                 sv = float(s_sub[idx])
@@ -2292,23 +2394,27 @@ class V4InferenceEngine:
                     continue
                 sg = actual_sub_start_ms + sv
                 eg = actual_sub_start_ms + max(ev, sv)
-                if sg < keep_from_ms:
+                if sg < keep_lo_ms or sg > keep_hi_ms:
                     continue
                 ln = int(l_sub[idx])
                 if ln < 0 or ln > 3:
                     continue
-                if sg < lane_ends[ln] + 25.0:
-                    continue
                 if req.rc_ln_mode == "pure_rice" or (eg - sg) < bl_primary_ms:
                     eg = sg
-                lane_ends[ln] = eg
+                # Guard against overlapping any existing note on this lane (+/- 25 ms)
+                overlaps_lane = False
+                for es, ee in lane_intervals[ln]:
+                    if sg <= ee + 25.0 and eg >= es - 25.0:
+                        overlaps_lane = True
+                        break
+                if overlaps_lane:
+                    continue
+                lane_intervals[ln].append((sg, eg))
                 all_s.append(sg)
                 all_e.append(eg)
                 all_l.append(ln)
                 all_h.append(int(h_sub[idx]))
                 all_v.append(int(v_sub[idx]))
-                if eg > last_end_ms:
-                    last_end_ms = eg
                 added += 1
 
             if added == 0:
@@ -2329,6 +2435,113 @@ class V4InferenceEngine:
             volume=np.asarray(all_v, dtype=np.uint8)[order],
             metadata=merged_meta,
         )
+
+    def _target_sunny_sr_for_request(self, req: CreateGenerationJobInput) -> float | None:
+        if isinstance(req.difficulty, SunnySrTarget):
+            return float(req.difficulty.value)
+        if isinstance(req.difficulty, DanTarget):
+            tier = str(req.difficulty.tier).strip().lower()
+            if self.calibration is not None and tier in self.calibration.dan_median_sunny_sr:
+                return float(self.calibration.dan_median_sunny_sr[tier])
+            return _DEFAULT_DAN_SUNNY_SR.get(tier)
+        return None
+
+    def _maybe_reroll_for_quality(
+        self,
+        *,
+        model: Any,
+        raw_chart: V4GeneratedChart,
+        req: CreateGenerationJobInput,
+        gen_req: V4GenerationRequest,
+        model_waveform: np.ndarray,
+        beat_grid: BeatGrid,
+        salience: AudioSalience,
+        amp_ctx: Any,
+        min_song_sec: float = 25.0,
+        sr_tolerance: float = 1.25,
+    ) -> V4GeneratedChart:
+        """Zero-Demucs single-song quality-gate reroll (auto-seed only; skips invalid/empty charts)."""
+        if self.max_rerolls <= 0 or req.seed is not None:
+            return raw_chart
+        n_samples = int(model_waveform.shape[-1])
+        dur_sec = float(n_samples) / float(CANONICAL_SR)
+        dur_ms = dur_sec * 1000.0
+        if dur_sec < min_song_sec:
+            return raw_chart
+
+        target_sr = self._target_sunny_sr_for_request(req)
+        if target_sr is None:
+            return raw_chart
+
+        from liquid_mania.protocol.schema import ManiaNote
+        from liquid_mania.protocol.sunny_rebirth import analyze_sunny_rebirth
+
+        def _score_candidate(chart: V4GeneratedChart) -> tuple[float, float] | None:
+            s = np.asarray(chart.note_start_ms, dtype=np.float64)
+            e = np.asarray(chart.note_end_ms, dtype=np.float64)
+            l = np.asarray(chart.lanes, dtype=np.uint8)
+            if s.size == 0 or not (bool(np.all(np.isfinite(s))) and bool(np.all(np.isfinite(e)))):
+                return None
+            gaps = _find_uncovered_active_gaps(s, e, salience, dur_ms, min_gap_ms=6000.0)
+            gap_sec = sum((b - a) / 1000.0 for a, b in gaps)
+            sn = [
+                ManiaNote(int(lv), float(sv), float(ev), float(ev) > float(sv) + 1.0)
+                for lv, sv, ev in zip(l, s, e)
+                if 0 <= int(lv) <= 3
+            ]
+            if not sn:
+                return None
+            sr_res = analyze_sunny_rebirth(sn, keycount=4, od=8.0, speed_rate=1.0, with_interlude=False)
+            sr_val = float(sr_res.star_rating) if math.isfinite(sr_res.star_rating) else 0.0
+            sr_err = abs(sr_val - target_sr)
+            penalty = 10.0 * gap_sec + max(0.0, sr_err - sr_tolerance)
+            return penalty, sr_err
+
+        best_chart = raw_chart
+        best_score = _score_candidate(raw_chart)
+        if best_score is None or best_score[0] <= 0.0:
+            return raw_chart
+
+        base_temp = float(gen_req.temperature)
+        temp_offsets = (-0.05, 0.05, -0.08)
+        for rr in range(1, self.max_rerolls + 1):
+            cand_temp = float(min(1.05, max(0.70, base_temp + temp_offsets[(rr - 1) % len(temp_offsets)])))
+            rr_req = V4GenerationRequest(
+                waveform=gen_req.waveform,
+                beat_grid=gen_req.beat_grid,
+                diff_token=gen_req.diff_token,
+                rc_ln_mode=gen_req.rc_ln_mode,
+                style_tags=gen_req.style_tags,
+                negative_style_tags=gen_req.negative_style_tags,
+                cfg_scale=gen_req.cfg_scale,
+                temperature=cand_temp,
+                top_p=gen_req.top_p,
+                seed=None,
+                audio_ssm=gen_req.audio_ssm,
+                max_fast_jack_streak=gen_req.max_fast_jack_streak,
+                fast_jack_dt_ms=gen_req.fast_jack_dt_ms,
+                max_active_skip_steps=gen_req.max_active_skip_steps,
+            )
+            with amp_ctx:
+                cand_chart: V4GeneratedChart = model.generate(rr_req, max_steps=self.max_steps)
+            cand_chart = self._continue_premature_eos_if_needed(
+                model=model,
+                raw_chart=cand_chart,
+                req=req,
+                gen_req=rr_req,
+                model_waveform=model_waveform,
+                beat_grid=beat_grid,
+                salience=salience,
+                amp_ctx=amp_ctx,
+            )
+            cand_score = _score_candidate(cand_chart)
+            if cand_score is not None and cand_score < best_score:
+                best_chart = cand_chart
+                best_score = cand_score
+                if best_score[0] <= 0.0:
+                    break
+
+        return best_chart
 
 
 __all__ = [

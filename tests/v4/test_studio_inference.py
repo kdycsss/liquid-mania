@@ -3241,6 +3241,151 @@ def test_phase8_structure_aware_chunking_and_json_loader(tmp_path: Path) -> None
     assert summary["chunks"][0]["end_s"] == pytest.approx(47.5, abs=0.1)
 
 
+def test_phase8_studio_heals_leading_gaps_rerolls_weak_chart_and_warns_boundary_hole(tmp_path: Path) -> None:
+    """TDD regression for Fastest Crash: Studio heals leading/interior gaps, rerolls weak SR, and warns on boundary holes."""
+    import zipfile
+    import numpy as np
+
+    from liquid_mania.v4.dataset.osu_lossless import parse_osu_lossless
+    from liquid_mania.v4.eval.schema import LAYER_A_QUANTILE_KEYS, CalibrationConfig
+    from liquid_mania.v4.inference import V4InferenceEngine
+    from liquid_mania.v4.inference.schemas import CreateGenerationJobInput, EvalSummary
+    from liquid_mania.v4.inference.service import _compute_eval_badges
+    from liquid_mania.v4.model.liquid_v4_net import V4GeneratedChart
+
+    # 1. _compute_eval_badges MUST warn on huge boundary_uncovered_beats even if interior gap is tiny (1.49 beats)
+    cal = CalibrationConfig(
+        calibration_split="train",
+        active_hole_p99_beats=12.0,
+        boundary_uncovered_p99_beats=24.0,
+        mechanical_loop_p99_bars=4,
+        dan_median_sunny_sr={"gamma": 7.0},
+        layer_a_quantiles={k: {"p10": 0.1, "p50": 0.5, "p90": 0.9, "p99": 0.99} for k in LAYER_A_QUANTILE_KEYS},
+    )
+    es = EvalSummary(
+        prec_no_air=0.5,
+        recall_skeleton=0.15,
+        max_active_gap_beats=1.49,
+        accent_corr=0.55,
+        layer_consistency=0.14,
+        section_consistency=0.72,
+        pr_corr=0.0,
+        mechanical_loop_bars=1,
+    )
+    badges = _compute_eval_badges(es, cal, boundary_uncovered_beats=250.0)
+    assert badges is not None
+    assert badges["max_active_gap_beats"] == "warn"
+
+    # 2. Studio single-song engine heals a 35s leading <SKIP_BREAK> hole (0s..35s empty, 35s..48s mapped)
+    wav_p = _write_click_wav(tmp_path / "fastest_50s.wav", duration_sec=50.0, bpm=210.0)
+    call_counter = {"n": 0}
+
+    def _leading_hole_then_heal(req, _):
+        call_counter["n"] += 1
+        dur_ms = (float(req.waveform.shape[-1]) / 48000.0) * 1000.0
+        if call_counter["n"] == 1:
+            # First pass skips 0..35s completely (exact Fastest Crash bug!)
+            arr = np.arange(35000.0, dur_ms - 1000.0, 140.0, dtype=np.float64)
+        else:
+            # Sub-window healing pass fills the uncovered region cleanly
+            arr = np.arange(500.0, max(1000.0, dur_ms - 500.0), 140.0, dtype=np.float64)
+        return V4GeneratedChart(
+            note_start_ms=arr,
+            note_end_ms=arr.copy(),
+            lanes=np.array([i % 4 for i in range(arr.size)], dtype=np.uint8),
+            hitsound=np.zeros(arr.size, dtype=np.uint8),
+            volume=np.full(arr.size, 80, dtype=np.uint8),
+            metadata={},
+        )
+
+    eng = V4InferenceEngine(
+        checkpoint_path=None,
+        work_dir=tmp_path / "w_heal",
+        torch_home=tmp_path / "th",
+        device="cpu",
+        model=_StubV4Model(demucs_variant="D0", chart_fn=_leading_hole_then_heal),
+        max_rerolls=0,
+    )
+    try:
+        timing = eng.analyze_timing(wav_p, "fastest_50s.wav")
+        _, job = eng.submit_job(
+            CreateGenerationJobInput(
+                audio_token=timing.audio_token,
+                difficulty={"type": "dan", "tier": "gamma"},
+                rc_ln_mode="pure_rice",
+                seed=2026,
+            ),
+            idempotency_key=None,
+        )
+        done = _wait_for_job(eng, job.job_id)
+        assert done.status == "COMPLETED"
+        assert call_counter["n"] >= 2, "Studio must invoke leading-gap healing pass!"
+        osz_lease = eng.acquire_osz_lease(job.job_id)
+        try:
+            with zipfile.ZipFile(osz_lease.path, "r") as zf:
+                osu_name = [n for n in zf.namelist() if n.endswith(".osu")][0]
+                parsed = parse_osu_lossless(zf.read(osu_name))
+            ts = np.array([n.start_time_ms for n in parsed.notes])
+            assert float(ts.min()) < 4000.0, f"Leading 35s hole was not healed! first_ms={ts.min()}"
+            assert float(ts.max()) > 45000.0
+        finally:
+            osz_lease.release()
+    finally:
+        eng.shutdown()
+
+    # 3. Studio single-song quality-gate reroll upgrades a severely under-target chart (e.g. 2.5* vs dan:gamma)
+    reroll_calls = {"n": 0}
+
+    def _weak_then_strong(req, _):
+        reroll_calls["n"] += 1
+        dur_ms = (float(req.waveform.shape[-1]) / 48000.0) * 1000.0
+        if reroll_calls["n"] == 1:
+            # Very sparse ~2* chart
+            arr = np.arange(1000.0, dur_ms - 1000.0, 500.0, dtype=np.float64)
+            lanes = np.array([i % 4 for i in range(arr.size)], dtype=np.uint8)
+        else:
+            # Dense ~6-7* 2K chord stream matching dan:gamma much better
+            base = np.arange(1000.0, dur_ms - 1000.0, 95.0, dtype=np.float64)
+            arr = np.repeat(base, 2)
+            lanes = np.tile(np.array([0, 2, 1, 3], dtype=np.uint8), (base.size + 1) // 2)[: arr.size]
+        return V4GeneratedChart(
+            note_start_ms=arr,
+            note_end_ms=arr.copy(),
+            lanes=lanes,
+            hitsound=np.zeros(arr.size, dtype=np.uint8),
+            volume=np.full(arr.size, 80, dtype=np.uint8),
+            metadata={},
+        )
+
+    eng_rr = V4InferenceEngine(
+        checkpoint_path=None,
+        work_dir=tmp_path / "w_rr",
+        torch_home=tmp_path / "th",
+        device="cpu",
+        model=_StubV4Model(demucs_variant="D0", chart_fn=_weak_then_strong),
+        max_rerolls=2,
+    )
+    try:
+        timing = eng_rr.analyze_timing(wav_p, "fastest_50s_rr.wav")
+        _, job = eng_rr.submit_job(
+            CreateGenerationJobInput(
+                audio_token=timing.audio_token,
+                difficulty={"type": "dan", "tier": "gamma"},
+                rc_ln_mode="pure_rice",
+                seed=None,
+            ),
+            idempotency_key=None,
+        )
+        done = _wait_for_job(eng_rr, job.job_id)
+        assert done.status == "COMPLETED"
+        assert reroll_calls["n"] >= 2
+        assert done.measured_metrics is not None
+        assert done.measured_metrics.measured_sunny_sr >= 5.0
+    finally:
+        eng_rr.shutdown()
+
+
+
 
 
 
