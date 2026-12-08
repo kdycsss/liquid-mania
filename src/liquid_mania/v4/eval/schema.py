@@ -47,6 +47,13 @@ LAYER_A_QUANTILE_KEYS_V42: tuple[str, ...] = LAYER_A_QUANTILE_KEYS + (
     "drumless_4k_ratio",
 )
 
+LAYER_A_QUANTILE_KEYS_V43: tuple[str, ...] = LAYER_A_QUANTILE_KEYS_V42 + (
+    "fast_minijack_ratio",
+    "longjack_run_ratio",
+    "structure_boundary_alignment",
+    "rest_section_compliance",
+)
+
 
 @dataclass(frozen=True)
 class EvalChart:
@@ -65,6 +72,24 @@ class EvalChart:
     target_sunny_sr: float | None = None
     style_tags: tuple[str, ...] = ()
     has_nontrivial_hitsounds: bool = False
+    style_major: str | None = None
+    style_subtype: str | None = None
+    style_tech: bool = False
+    section_overrides: tuple[dict[str, Any], ...] = ()
+
+    @property
+    def effective_style_tokens(self) -> tuple[str, ...]:
+        """Return v4.3 hierarchical style tokens if set, else legacy style_tags."""
+        if self.style_major is not None or self.style_subtype is not None or self.style_tech:
+            out: list[str] = []
+            if self.style_major is not None:
+                out.append(f"major:{self.style_major}")
+            if self.style_subtype is not None:
+                out.append(f"sub:{self.style_subtype}")
+            if self.style_tech:
+                out.append("style:tech")
+            return tuple(out)
+        return self.style_tags
 
     def to_sunny_notes(self) -> list[Any]:
         """Sanitize via shared Wave-1 sanitize_notes_for_sunny and wrap as ManiaNote list."""
@@ -131,6 +156,19 @@ class OfflineDiagnostics:
     consec_jack_ratio: float = 0.0
     chord_1k_ratio: float = 0.0
     chord_2k_ratio: float = 0.0
+    # --- v4.3 Structure-Aware & Section/Style Diagnostics (defaults preserve v4.0/v4.2 constructors) ---
+    chord_3k_plus_ratio: float = 0.0
+    fast_minijack_ratio: float = 0.0
+    longjack_run_ratio: float = 0.0
+    structure_boundary_alignment: float = 0.5
+    rest_section_compliance: float = 1.0
+    active_consec_jack_ratio: float = 0.0
+    active_chord_1k_ratio: float = 0.0
+    active_chord_2k_ratio: float = 0.0
+    active_chord_3k_plus_ratio: float = 0.0
+    active_fast_minijack_ratio: float = 0.0
+    active_longjack_run_ratio: float = 0.0
+    tech_complexity_score: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -144,10 +182,13 @@ class CalibrationConfig:
     dan_median_sunny_sr: dict[str, float]
     layer_a_quantiles: dict[str, dict[str, float]]
     train_ref_lag_ms: float = 0.0
-    reward_version: Literal["v4.0", "v4.2"] = "v4.0"
+    reward_version: Literal["v4.0", "v4.2", "v4.3"] = "v4.0"
     fast_vibro_p99_streak_75: int = 3
     fast_vibro_p99_streak_95: int = 5
     drumless_4k_p99: float = 0.22
+    train_mj_p25: float = 0.08
+    train_lj_p25: float = 0.06
+    train_tech_p25: float = 0.35
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -167,6 +208,10 @@ class CalibrationConfig:
             out["fast_vibro_p99_streak_75"] = int(self.fast_vibro_p99_streak_75)
             out["fast_vibro_p99_streak_95"] = int(self.fast_vibro_p99_streak_95)
             out["drumless_4k_p99"] = float(self.drumless_4k_p99)
+        if self.reward_version == "v4.3":
+            out["train_mj_p25"] = float(self.train_mj_p25)
+            out["train_lj_p25"] = float(self.train_lj_p25)
+            out["train_tech_p25"] = float(self.train_tech_p25)
         return out
 
     def to_json(self, path: Path) -> None:
@@ -209,6 +254,9 @@ class CalibrationConfig:
             fast_vibro_p99_streak_75=int(raw.get("fast_vibro_p99_streak_75", 3)),
             fast_vibro_p99_streak_95=int(raw.get("fast_vibro_p99_streak_95", 5)),
             drumless_4k_p99=float(raw.get("drumless_4k_p99", 0.22)),
+            train_mj_p25=float(raw.get("train_mj_p25", 0.08)),
+            train_lj_p25=float(raw.get("train_lj_p25", 0.06)),
+            train_tech_p25=float(raw.get("train_tech_p25", 0.35)),
         )
 
 
@@ -222,3 +270,6 @@ class GrpoRewardOutput:
     r_env: float
     veto_flags: dict[str, float]
     diagnostics: OfflineDiagnostics
+    r_energy: float = 1.0
+    r_style: float = 1.0
+    r_struct: float = 0.5

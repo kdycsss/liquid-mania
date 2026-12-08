@@ -1,0 +1,95 @@
+# Liquid-Mania v4.3 Clean-Slate SFT Config (SPEC-v4_3 §2.3 & §2.4 #4)
+# Random init, A3_D1, frontend_version="v4.3" (354 Stage-1 + 12 dynamic SongFormer = 366 acoustic dims -> D_u=374),
+# 78-token hierarchical PrefixVocab + 14-entry Decoder per-section style/<SEC_REST> channel.
+
+model:
+  sample_rate: 48000
+  trigger_variant: "A3"
+  demucs_variant: "D1"
+  frontend_version: "v4.3"
+  use_section_channel: true
+  d_model: 384
+  enc_layers: 6
+  dec_layers: 3
+  d_ff: 1024
+  n_heads: 6
+  d_ptr: 128
+  q_chunk_size: 128
+  w_look_sec: 3.0
+  w_stride_sec: 2.5
+  m_max: 24000
+  m_max_a3: 42000
+  theta_trig: 0.15
+  theta_pitch: 0.35
+  d_z: 64
+  sustain_pos_weight: 4.0
+  residual_dropout: 0.10
+
+training:
+  seed: 2043
+  freeze_encoder: false
+  total_steps: 6000
+  warmup_steps: 300
+  log_every: 50
+  val_every: 750
+  early_stopping_patience: 0
+  lr: 3.0e-4
+  min_lr: 1.0e-5
+  weight_decay: 0.05
+  betas: [0.9, 0.95]
+  grad_clip: 1.0
+  eff_batch_size: 32
+  bucket_batch_size: 4
+  bucket_window_size: 64
+  max_n_budget: 18000
+  max_l_budget: 96000
+  w_time: 1.0
+  w_note: 1.0
+  w_hs: 0.3
+  chord_label_smoothing: 0.05
+  ema_decay: 0.997
+  ema_warmup_steps: 300
+  amp_dtype: "bf16"
+  grad_checkpoint_encoder: false
+  torch_compile: true
+  num_workers: 12
+  val_max_charts: 0
+  val_eval_ids: "configs/v4/val_eval_48.yaml"
+  eval_val_limit: 48
+  eval_cfg_scale: 1.0
+  eval_temperature: 0.85
+  eval_top_p: 0.92
+  eval_max_steps: 8000
+
+data:
+  sidecar_name: "sidecar_v4_3.parquet"
+  min_sunny_sr: 3.0
+  max_sunny_sr: 10.5
+  high_bpm_chordjack_mult: 1.5
+  rare_combo_boost: true
+  min_note_count: 100
+  max_grouped_rows: 8000
+  core_multiplier: 2.0
+  max_cluster_mult: 2.5
+  max_oversample_cap: 3.5
+  target_zero_lag_ms: 3.0
+  min_coverage: 0.50
+  max_offgrid_ratio: 0.50
+  min_sync_contrast: 3.0
+  p_varispeed: 0.50
+  p_mirror: 0.50
+  p_grid_jitter: 0.30
+  p_octave_relabel: 0.05
+  p_struct_drop: 0.15
+  p_sec_song_drop: 0.35
+  p_sec_item_drop: 0.50
+  cache_max_gb: 165
+  cache_storage_mode: "u8z"
+  drop_packs_all:
+    - "million master 2024 jack entrance test"
+    - "anto's neutral pack - dense chordjack edition"
+  drop_packs_lt_epsilon:
+    - "wds0 dan"
+    - "epsilon fragmented nexus"
+    - "epsilon eternal sonic eclipse"
+    - "beajek's epsilon speed practice pack"

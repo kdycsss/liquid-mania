@@ -52,6 +52,7 @@ from liquid_mania.v4.eval._corpus_io import (
     FeatureCache,
     atomic_write_text,
     configure_off_c_temp,
+    load_structure_for_audio,
 )
 from liquid_mania.v4.eval.audio_salience import attach_stem_envelopes_to_salience, compute_audio_salience
 from liquid_mania.v4.eval.critic import CraftCriticV4
@@ -65,6 +66,7 @@ from liquid_mania.v4.model.liquid_v4_net import (
     V4ModelConfig,
     expand_v40_state_dict_to_v42,
 )
+from liquid_mania.v4.structure import StructureFeatures
 from liquid_mania.v4.timing.interface import BeatGrid
 from liquid_mania.v4.training.dataset import (
     TARGET_ZERO_LAG_MS,
@@ -423,6 +425,10 @@ def generated_chart_to_eval_chart(
     dan_tier: str | None = None,
     target_sunny_sr: float | None = None,
     style_tags: Sequence[str] = (),
+    style_major: str | None = None,
+    style_subtype: str | None = None,
+    style_tech: bool = False,
+    section_overrides: Sequence[dict[str, Any]] = (),
 ) -> EvalChart:
     """Adapt Wave-3 ``V4GeneratedChart`` into Wave-2 ``EvalChart`` (strictly ``is_generated_v4_rc=True``)."""
     starts = np.asarray(gen.note_start_ms, dtype=np.float64)
@@ -463,6 +469,10 @@ def generated_chart_to_eval_chart(
         target_sunny_sr=target_sunny_sr,
         style_tags=tuple(str(t) for t in style_tags),
         has_nontrivial_hitsounds=has_hs,
+        style_major=style_major,
+        style_subtype=style_subtype,
+        style_tech=bool(style_tech),
+        section_overrides=tuple(dict(s) for s in section_overrides),
     )
 
 
@@ -474,16 +484,9 @@ def score_rollout_with_critic_bridge(
     calibration: CalibrationConfig,
     *,
     target_zero_lag_ms: float = TARGET_ZERO_LAG_MS,
+    structure: StructureFeatures | None = None,
 ) -> float:
-    """Thin Phase-4 Critic Zero-Point Offset Bridge aligning 0 ms rollouts to frozen Wave-2 Critic.
-
-    Matches ``validate_real_charts.py:613-621``:
-      - Resolves ``dan_tier`` via ``resolve_target_sunny_sr``;
-      - Shifts temporary ``EvalChart`` view & ``BeatGrid`` by
-        ``delta = -(calibration.train_ref_lag_ms - target_zero_lag_ms)``;
-      - Calls ``critic.score(shifted_chart, salience, audio_ssm,
-        ssm_beat_grid=eval_chart.beat_grid, ssm_crop_offset_ms=-delta)``.
-    """
+    """Thin Phase-4 Critic Zero-Point Offset Bridge aligning 0 ms rollouts to frozen Wave-2 Critic."""
     resolved_sr = resolve_target_sunny_sr(eval_chart, calibration)
     delta = -(float(calibration.train_ref_lag_ms) - float(target_zero_lag_ms))
 
@@ -506,14 +509,23 @@ def score_rollout_with_critic_bridge(
         target_sunny_sr=(resolved_sr if eval_chart.target_sunny_sr is None else eval_chart.target_sunny_sr),
         style_tags=eval_chart.style_tags,
         has_nontrivial_hitsounds=eval_chart.has_nontrivial_hitsounds,
+        style_major=eval_chart.style_major,
+        style_subtype=eval_chart.style_subtype,
+        style_tech=eval_chart.style_tech,
+        section_overrides=eval_chart.section_overrides,
     )
+    score_kwargs: dict[str, Any] = {
+        "ssm_beat_grid": eval_chart.beat_grid,
+        "ssm_crop_offset_ms": -delta,
+    }
+    if structure is not None:
+        score_kwargs["structure"] = structure
     return float(
         critic.score(
             shifted_chart,
             salience,
             audio_ssm,
-            ssm_beat_grid=eval_chart.beat_grid,
-            ssm_crop_offset_ms=-delta,
+            **score_kwargs,
         )
     )
 
@@ -581,7 +593,16 @@ def _sr_bin_label(sr: float) -> str:
     return RC_INVERTED_U_SR_BINS[0][0] if sr < RC_INVERTED_U_SR_BINS[0][1] else RC_INVERTED_U_SR_BINS[-1][0]
 
 
-def _primary_style_label(tags: Sequence[str]) -> str:
+def _primary_style_label(
+    tags: Sequence[str],
+    *,
+    style_major: str | None = None,
+    style_tech: bool = False,
+) -> str:
+    if style_major is not None and str(style_major).strip():
+        return str(style_major).strip().lower()
+    if style_tech:
+        return "tech"
     tag_set = set(tags)
     for st in ("tech", "chordjack", "handstream", "jumpstream", "stream"):
         if st in tag_set:
@@ -618,7 +639,10 @@ def select_deterministic_val_eval_subset(
 
     by_stratum: dict[str, list[V4ChartMeta]] = defaultdict(list)
     for rep in unique_reps:
-        sk = f"{_sr_bin_label(rep.sunny_sr)}:{_primary_style_label(rep.merged_style_tags)}"
+        sk = (
+            f"{_sr_bin_label(rep.sunny_sr)}:"
+            f"{_primary_style_label(rep.merged_style_tags, style_major=rep.style_major, style_tech=rep.style_tech)}"
+        )
         by_stratum[sk].append(rep)
     for rows in by_stratum.values():
         rows.sort(key=lambda r: r.chart_id)
@@ -895,21 +919,27 @@ def evaluate_val_rollouts(
                 mix = wav
 
             # Strictly read-only on Wave-2 --salience-cache-dir! Never write shifted aligned_grid .npz into it.
+            sf_v = (
+                load_structure_for_audio(val_ds.structure_dir, sha)
+                if model.config.frontend_version == "v4.3"
+                else None
+            )
             aligned_hash = aligned_grid.base_beat_grid_hash()
+            aligned_ssm_key = f"{aligned_hash}_sf" if sf_v is not None else aligned_hash
             sal = val_ds.feature_cache.load_salience(sha)
-            eval_ssm = val_ds.feature_cache.load_ssm(sha, aligned_hash)
+            eval_ssm = val_ds.feature_cache.load_ssm(sha, aligned_ssm_key)
             if eval_ssm is None and aligned_ssm_cache is not None:
-                eval_ssm = aligned_ssm_cache.load_ssm(sha, aligned_hash)
+                eval_ssm = aligned_ssm_cache.load_ssm(sha, aligned_ssm_key)
             if sal is None or eval_ssm is None:
                 spec = extract_shared_100hz_features(mix, sample_rate=model.config.sample_rate)
                 if sal is None:
                     sal = compute_audio_salience(None, sample_rate=model.config.sample_rate, spectral=spec)
                 if eval_ssm is None:
                     eval_ssm = compute_audio_ssm(
-                        mix, aligned_grid, sample_rate=model.config.sample_rate, spectral=spec
+                        mix, aligned_grid, sample_rate=model.config.sample_rate, spectral=spec, structure=sf_v
                     )
                     if aligned_ssm_cache is not None:
-                        aligned_ssm_cache.save_ssm(sha, aligned_hash, eval_ssm)
+                        aligned_ssm_cache.save_ssm(sha, aligned_ssm_key, eval_ssm)
             if wav.ndim == 2 and wav.shape[0] >= 5 and sal.drums_rms_db_10hz is None:
                 sal = attach_stem_envelopes_to_salience(sal, wav[1], wav[2], sample_rate=model.config.sample_rate)
 
@@ -918,13 +948,18 @@ def evaluate_val_rollouts(
                 if meta.dan_tier is not None
                 else model.prefix_vocab.format_sunny_token(meta.sunny_sr)
             )
+            is_v43_mod = model.prefix_vocab.is_hierarchical
             req = V4GenerationRequest(
                 waveform=wav,
                 beat_grid=aligned_grid,
                 diff_token=diff_tok,
                 rc_ln_mode=meta.rc_ln_mode,
-                style_tags=meta.merged_style_tags,
+                style_tags=() if is_v43_mod else meta.merged_style_tags,
                 negative_style_tags=(),
+                style_major=meta.style_major if is_v43_mod else None,
+                style_subtype=meta.style_subtype if is_v43_mod else None,
+                style_tech=bool(meta.style_tech) if is_v43_mod else False,
+                structure=sf_v,
                 cfg_scale=float(cfg_scale),
                 temperature=float(temperature),
                 top_p=float(top_p),
@@ -945,7 +980,10 @@ def evaluate_val_rollouts(
                 rc_ln_mode=meta.rc_ln_mode,
                 dan_tier=meta.dan_tier,
                 target_sunny_sr=meta.sunny_sr if meta.dan_tier is None else None,
-                style_tags=meta.merged_style_tags,
+                style_tags=() if is_v43_mod else meta.merged_style_tags,
+                style_major=meta.style_major if is_v43_mod else None,
+                style_subtype=meta.style_subtype if is_v43_mod else None,
+                style_tech=bool(meta.style_tech) if is_v43_mod else False,
             )
             diag = compute_offline_diagnostics(
                 eval_chart,
@@ -953,6 +991,7 @@ def evaluate_val_rollouts(
                 sample_rate=model.config.sample_rate,
                 audio_ssm=eval_ssm,
                 salience=sal,
+                structure=sf_v,
                 osu_text=None,
             )
             layer_a_timing, layer_a_comp = compute_layer_a_ablation_scores(diag)
@@ -981,6 +1020,8 @@ def evaluate_val_rollouts(
                 "LayerA_composite": float(layer_a_comp),
                 "split_jump_osc_rate": float(adv["split_jump_osc_rate"]),
                 "quad_4k_ratio": float(adv["quad_4k_ratio"]),
+                "fast_minijack_ratio": float(diag.fast_minijack_ratio),
+                "structure_boundary_alignment": float(diag.structure_boundary_alignment),
             }
 
             if critic is not None and calibration is not None:
@@ -991,6 +1032,7 @@ def evaluate_val_rollouts(
                     eval_ssm,
                     calibration,
                     target_zero_lag_ms=target_zero_lag_ms,
+                    structure=sf_v,
                 )
                 s_val = 0.5 * layer_a_comp + 0.5 * r_craft
                 grpo_out = compute_grpo_reward(
@@ -1003,6 +1045,9 @@ def evaluate_val_rollouts(
                 rec["r_craft"] = float(r_craft)
                 rec["S_val"] = float(s_val)
                 rec["r_diff"] = float(grpo_out.r_diff)
+                rec["r_energy"] = float(grpo_out.r_energy)
+                rec["r_style"] = float(grpo_out.r_style)
+                rec["r_struct"] = float(grpo_out.r_struct)
                 rec["r_env"] = float(grpo_out.r_env)
                 rec["p_floor"] = float(grpo_out.p_floor)
                 rec["veto_active_hole"] = float(grpo_out.veto_flags["active_hole"])
@@ -1034,6 +1079,8 @@ def evaluate_val_rollouts(
         "pr_corr": _mean("pr_corr"),
         "split_jump_osc_rate": _mean("split_jump_osc_rate"),
         "quad_4k_ratio": _mean("quad_4k_ratio"),
+        "fast_minijack_ratio": _mean("fast_minijack_ratio"),
+        "structure_boundary_alignment": _mean("structure_boundary_alignment"),
         "mean_note_count": _mean("note_count"),
         "mean_gen_sec": _mean("gen_sec"),
         "stub_ln_total": int(sum(int(r["stub_ln_count"]) for r in per_chart)),
@@ -1043,6 +1090,9 @@ def evaluate_val_rollouts(
         summary["r_craft"] = _mean("r_craft")
         summary["S_val"] = _mean("S_val")
         summary["r_diff"] = _mean("r_diff")
+        summary["r_energy"] = _mean("r_energy")
+        summary["r_style"] = _mean("r_style")
+        summary["r_struct"] = _mean("r_struct")
         summary["r_env"] = _mean("r_env")
         summary["p_floor"] = _mean("p_floor")
         summary["veto_active_hole_mean"] = _mean("veto_active_hole")
@@ -1135,6 +1185,12 @@ def run_sft_trainer(args: argparse.Namespace) -> dict[str, Any]:
 
     # Load Wave-3 RC eligible train & val metadata (benchmark_holdout stays 100% sealed!)
     splits_to_load: tuple[str, ...] = ("val",) if args.eval_only else ("train", "val")
+    eff_sidecar = getattr(args, "sidecar_name", None) or data_cfg.get("sidecar_name")
+    if eff_sidecar is None and model_cfg.frontend_version == "v4.3" and (canonical_dir / "sidecar_v4_3.parquet").is_file():
+        eff_sidecar = "sidecar_v4_3.parquet"
+    structure_dir_val = getattr(args, "structure_dir", None) or data_cfg.get("structure_dir")
+    structure_dir_path = Path(str(structure_dir_val)) if structure_dir_val else None
+
     all_meta = load_v4_rc_corpus_metadata(
         canonical_dir,
         splits=splits_to_load,
@@ -1146,6 +1202,7 @@ def run_sft_trainer(args: argparse.Namespace) -> dict[str, Any]:
         drop_packs_all=data_cfg.get("drop_packs_all"),
         drop_packs_le_epsilon=data_cfg.get("drop_packs_le_epsilon"),
         drop_packs_lt_epsilon=data_cfg.get("drop_packs_lt_epsilon"),
+        sidecar_filename=str(eff_sidecar) if eff_sidecar else None,
     )
 
     # Lazy <cache_dir>/sync_index_v4.parquet (never mutates Wave-2 audio_sidecar_v4.parquet!)
@@ -1195,6 +1252,7 @@ def run_sft_trainer(args: argparse.Namespace) -> dict[str, Any]:
             model_config=eval_model.config,
             is_train=False,
             cache_max_gb=cache_max_gb,
+            structure_dir=structure_dir_path,
             seed=seed + 1000,
         )
         if len(val_ds_eval) == 0:
@@ -1245,6 +1303,7 @@ def run_sft_trainer(args: argparse.Namespace) -> dict[str, Any]:
         model_config=model_cfg,
         is_train=False,
         cache_max_gb=cache_max_gb,
+        structure_dir=structure_dir_path,
         seed=seed + 1000,
     )
     train_ds = V4SFTDataset(
@@ -1262,6 +1321,10 @@ def run_sft_trainer(args: argparse.Namespace) -> dict[str, Any]:
         p_mirror=float(data_cfg.get("p_mirror", 0.50)),
         p_grid_jitter=float(data_cfg.get("p_grid_jitter", 0.30)),
         p_octave_relabel=float(data_cfg.get("p_octave_relabel", 0.05)),
+        structure_dir=structure_dir_path,
+        p_struct_drop=float(data_cfg.get("p_struct_drop", 0.15)),
+        p_sec_song_drop=float(data_cfg.get("p_sec_song_drop", 0.35)),
+        p_sec_item_drop=float(data_cfg.get("p_sec_item_drop", 0.50)),
         seed=seed,
         stage1_max_workers=(1 if num_workers > 0 else None),
     )
@@ -1274,6 +1337,7 @@ def run_sft_trainer(args: argparse.Namespace) -> dict[str, Any]:
         max_cluster_mult=float(data_cfg.get("max_cluster_mult", 2.5)),
         max_oversample_cap=float(data_cfg.get("max_oversample_cap", 3.5)),
         high_bpm_chordjack_mult=float(data_cfg.get("high_bpm_chordjack_mult", 1.0)),
+        rare_combo_boost=bool(data_cfg.get("rare_combo_boost", model_cfg.frontend_version == "v4.3")),
     )
     length_costs = train_ds.estimate_length_costs()
 
@@ -1791,6 +1855,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--webdataset-dir", type=str, default=None, help="WebDataset mix shards directory")
     parser.add_argument("--demucs-dir", type=str, default=None, help="Optional Demucs 4-stem shards directory (D1)")
     parser.add_argument("--salience-cache-dir", type=str, default=None, help="Wave-2 FeatureCache (salience + ssm) directory")
+    parser.add_argument("--structure-dir", type=str, default=None, help="Optional v4.3 SongFormer StructureFeatures .npz directory")
+    parser.add_argument("--sidecar-name", type=str, default=None, help="Optional sidecar parquet filename (e.g. sidecar_v4_3.parquet)")
     parser.add_argument("--cache-dir", type=str, default=None, help="Ephemeral Stage-1 + sync_index_v4 NVMe cache dir")
     parser.add_argument("--cache-max-gb", type=float, default=None, help="Write-once Stage-1 NVMe cache cap in GB")
     parser.add_argument("--critic-ckpt", type=str, default=None, help="Frozen Wave-2 CraftCriticV4 checkpoint path")

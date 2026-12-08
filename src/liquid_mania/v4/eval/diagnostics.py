@@ -24,6 +24,7 @@ from liquid_mania.v4.audio_ssm import (
 )
 from liquid_mania.v4.eval.audio_salience import compute_audio_salience
 from liquid_mania.v4.eval.schema import AudioSalience, EvalChart, OfflineDiagnostics
+from liquid_mania.v4.structure import StructureFeatures
 from liquid_mania.v4.timing.interface import BeatGrid
 
 
@@ -240,9 +241,28 @@ def _compute_active_gaps(
     rows: _GroupedRows,
     salience: AudioSalience,
     beat_grid: BeatGrid,
+    *,
+    section_overrides: tuple[dict[str, Any], ...] | list[dict[str, Any]] = (),
 ) -> tuple[float, float]:
-    """Return (max_active_gap_beats [interior], boundary_uncovered_beats [intro/outro])."""
-    segs = _active_segments_ms(salience.times_ms, salience.active_mask)
+    """Return (max_active_gap_beats [interior], boundary_uncovered_beats [intro/outro]).
+
+    Explicit ``mode == "rest"`` spans in ``section_overrides`` are excluded from ``active_mask``
+    so obeying user/GRPO ``<SEC_REST>`` instructions never triggers a contradictory active-hole veto.
+    """
+    eff_active = np.asarray(salience.active_mask, dtype=bool)
+    if section_overrides and eff_active.size > 0 and salience.times_ms.size == eff_active.size:
+        rest_spans = [
+            (float(ov["start_sec"]) * 1000.0, float(ov["end_sec"]) * 1000.0)
+            for ov in section_overrides
+            if str(ov.get("mode", "")).strip().lower() == "rest"
+            and float(ov.get("end_sec", 0.0)) > float(ov.get("start_sec", 0.0))
+        ]
+        if rest_spans:
+            eff_active = eff_active.copy()
+            t_arr = salience.times_ms
+            for s0_ms, s1_ms in rest_spans:
+                eff_active[(t_arr >= s0_ms) & (t_arr <= s1_ms)] = False
+    segs = _active_segments_ms(salience.times_ms, eff_active)
     if not segs:
         return 0.0, 0.0
 
@@ -555,9 +575,10 @@ def compute_offline_diagnostics(
     audio_ssm: AudioSSMResult | None = None,
     salience: AudioSalience | None = None,
     spectral: SharedSpectralFeatures | None = None,
+    structure: StructureFeatures | None = None,
     osu_text: str | None = None,
 ) -> OfflineDiagnostics:
-    """Compute all 14 Core + 5 Advisory Layer-A diagnostics (zero training gradients)."""
+    """Compute all Layer-A diagnostics (v4.0/v4.2/v4.3; zero training gradients)."""
     sal = salience
     ssm = audio_ssm
     spec = spectral
@@ -572,7 +593,9 @@ def compute_offline_diagnostics(
         if sal is None:
             sal = compute_audio_salience(None, sample_rate=sample_rate, spectral=spec)
         if ssm is None:
-            ssm = compute_audio_ssm(waveform, chart.beat_grid, sample_rate=sample_rate, spectral=spec)
+            ssm = compute_audio_ssm(
+                waveform, chart.beat_grid, sample_rate=sample_rate, spectral=spec, structure=structure
+            )
 
     beat_grid = chart.beat_grid
     start_ms, end_ms, lane, is_ln, hitsound, _ = _extract_valid_notes(chart)
@@ -635,8 +658,10 @@ def compute_offline_diagnostics(
         d_right = np.where(r_idx < r_count, np.abs(r_times[np.minimum(r_idx, r_count - 1)] - skel), np.inf)
         recall_skeleton = float(np.mean(np.minimum(d_left, d_right) <= 25.0))
 
-    # 3) Interior & boundary active gaps
-    max_active_gap_beats, boundary_uncovered_beats = _compute_active_gaps(rows, sal, beat_grid)
+    # 3) Interior & boundary active gaps (masking explicit <SEC_REST> spans)
+    max_active_gap_beats, boundary_uncovered_beats = _compute_active_gaps(
+        rows, sal, beat_grid, section_overrides=chart.section_overrides
+    )
 
     # 4) accent_corr & 5) layer_consistency (shared ±18 ms frame window lookup)
     t_frames = sal.times_ms
@@ -772,10 +797,25 @@ def compute_offline_diagnostics(
 
     # 10) v4.2 Anti-Collapse, Energy Alignment & Pattern Ratios
     fast_vibro_75, fast_jack_95 = _compute_fast_single_lane_streaks(start_ms, lane)
-    consec_jack_ratio, chord_1k_ratio, chord_2k_ratio = _compute_chord_and_jack_ratios(rows)
+    consec_jack_ratio, chord_1k_ratio, chord_2k_ratio, chord_3k_plus_ratio = _compute_chord_and_jack_ratios(rows)
     windowed_sr_p10 = _compute_windowed_sr_p10(sunny_notes, sal, sunny_sr_fallback=sunny_sr)
     drum_density_corr = _compute_drum_density_corr(rows, sal)
     drumless_4k_ratio = _compute_drumless_4k_ratio(rows, sal)
+
+    # 11) v4.3 Structure-Aware, Per-Section REST & Acoustic-Corroborated Style Metrics
+    fast_minijack_ratio = _compute_fast_minijack_ratio(rows, beat_grid)
+    longjack_run_ratio = _compute_longjack_run_ratio(start_ms, lane)
+    structure_boundary_alignment = _compute_structure_boundary_alignment(rows, beat_grid, sal, ssm, structure)
+    rest_section_compliance = _compute_rest_section_compliance(rows, sal, chart.section_overrides)
+    (
+        active_consec_jack_ratio,
+        active_chord_1k_ratio,
+        active_chord_2k_ratio,
+        active_chord_3k_plus_ratio,
+        active_fast_minijack_ratio,
+        active_longjack_run_ratio,
+        tech_complexity_score,
+    ) = _compute_active_style_metrics(rows, start_ms, lane, beat_grid, sal)
 
     return OfflineDiagnostics(
         prec_no_air=float(prec_no_air),
@@ -805,6 +845,18 @@ def compute_offline_diagnostics(
         consec_jack_ratio=float(consec_jack_ratio),
         chord_1k_ratio=float(chord_1k_ratio),
         chord_2k_ratio=float(chord_2k_ratio),
+        chord_3k_plus_ratio=float(chord_3k_plus_ratio),
+        fast_minijack_ratio=float(fast_minijack_ratio),
+        longjack_run_ratio=float(longjack_run_ratio),
+        structure_boundary_alignment=float(structure_boundary_alignment),
+        rest_section_compliance=float(rest_section_compliance),
+        active_consec_jack_ratio=float(active_consec_jack_ratio),
+        active_chord_1k_ratio=float(active_chord_1k_ratio),
+        active_chord_2k_ratio=float(active_chord_2k_ratio),
+        active_chord_3k_plus_ratio=float(active_chord_3k_plus_ratio),
+        active_fast_minijack_ratio=float(active_fast_minijack_ratio),
+        active_longjack_run_ratio=float(active_longjack_run_ratio),
+        tech_complexity_score=float(tech_complexity_score),
     )
 
 
@@ -836,19 +888,20 @@ def _compute_fast_single_lane_streaks(start_ms: np.ndarray, lane: np.ndarray) ->
     return int(worst_75), int(worst_95)
 
 
-def _compute_chord_and_jack_ratios(rows: _GroupedRows) -> tuple[float, float, float]:
-    """Return ``(consec_jack_ratio, chord_1k_ratio, chord_2k_ratio)`` in [0, 1]."""
+def _compute_chord_and_jack_ratios(rows: _GroupedRows) -> tuple[float, float, float, float]:
+    """Return ``(consec_jack_ratio, chord_1k_ratio, chord_2k_ratio, chord_3k_plus_ratio)`` in [0, 1]."""
     n_r = int(rows.times_ms.size)
     if n_r == 0:
-        return 0.0, 0.0, 0.0
+        return 0.0, 0.0, 0.0, 0.0
     c1 = float(np.mean(rows.chord_sizes == 1))
     c2 = float(np.mean(rows.chord_sizes == 2))
+    c3p = float(np.mean(rows.chord_sizes >= 3))
     if n_r < 2:
-        return 0.0, c1, c2
+        return 0.0, c1, c2, c3p
     dt = np.diff(rows.times_ms)
     overlap = (rows.lane_masks[:-1] & rows.lane_masks[1:]) != 0
     jacks = float(np.mean(overlap & (dt <= 220.0)))
-    return jacks, c1, c2
+    return jacks, c1, c2, c3p
 
 
 def _compute_windowed_sr_p10(
@@ -977,3 +1030,313 @@ def _compute_drumless_4k_ratio(rows: _GroupedRows, sal: AudioSalience) -> float:
                         worst_4k = ratio_4k
         w0 += 5000.0
     return float(worst_4k)
+
+
+def _compute_fast_minijack_ratio(rows: _GroupedRows, beat_grid: BeatGrid) -> float:
+    """Fraction of consecutive row transitions sharing a lane with dt <= min(115, max(75, 0.38*primary_bl_ms))."""
+    n_r = int(rows.times_ms.size)
+    if n_r < 2:
+        return 0.0
+    bl_arr = _local_beat_ms_array(beat_grid, rows.times_ms)
+    primary_bl_ms = float(np.median(bl_arr)) if bl_arr.size > 0 else 400.0
+    thr_ms = min(115.0, max(75.0, 0.38 * primary_bl_ms))
+    dt = np.diff(rows.times_ms)
+    overlap = (rows.lane_masks[:-1] & rows.lane_masks[1:]) != 0
+    return float(np.mean(overlap & (dt > 0.0) & (dt <= thr_ms)))
+
+
+def _compute_longjack_run_ratio(start_ms: np.ndarray, lane: np.ndarray) -> float:
+    """Fraction of notes participating in musical 3-6 hit single-lane runs with 95 ms < dt <= 185 ms."""
+    n_tot = int(start_ms.size)
+    if n_tot < 3:
+        return 0.0
+    participating = 0
+    for ln in range(4):
+        ts = start_ms[lane == ln]
+        m = int(ts.size)
+        if m < 3:
+            continue
+        run_len = 1
+        for i in range(1, m):
+            dt = float(ts[i] - ts[i - 1])
+            if 95.0 < dt <= 185.0:
+                run_len += 1
+            else:
+                if 3 <= run_len <= 6:
+                    participating += run_len
+                run_len = 1
+        if 3 <= run_len <= 6:
+            participating += run_len
+    return float(np.clip(float(participating) / float(n_tot), 0.0, 1.0))
+
+
+def _compute_structure_boundary_alignment(
+    rows: _GroupedRows,
+    beat_grid: BeatGrid,
+    sal: AudioSalience,
+    ssm: AudioSSMResult,
+    structure: StructureFeatures | None,
+) -> float:
+    """Normalized density step contrast across acoustic-corroborated barline-snapped SongFormer boundaries.
+
+    Returns 0.5 when ``structure is None`` or fewer than 4 bars exist.
+    """
+    n_bars = int(ssm.novelty.size)
+    if structure is None or n_bars < 4 or rows.times_ms.size == 0 or structure.section_probs.shape[0] == 0:
+        return 0.5
+
+    bar_notes = np.zeros(n_bars, dtype=np.float64)
+    bar_starts = np.empty(n_bars, dtype=np.float64)
+    bar_durs = np.empty(n_bars, dtype=np.float64)
+    for b in range(n_bars):
+        t0, t1 = beat_grid.bar_bounds_ms(b)
+        bar_starts[b] = float(t0)
+        bar_durs[b] = max(0.25, float(t1 - t0) / 1000.0)
+    r_bars = beat_grid.bar_index(rows.times_ms)
+    for b_i, cs in zip(r_bars, rows.chord_sizes):
+        bi = int(b_i)
+        if 0 <= bi < n_bars:
+            bar_notes[bi] += float(cs)
+    bar_dens = bar_notes / bar_durs
+    p90_d = float(np.percentile(bar_dens, 90))
+    if p90_d <= 1e-6:
+        return 0.5
+
+    # Per-bar pure acoustic RMS dB (+ optional drums RMS dB) & pre-fusion spectral dissimilarity (EDM drop-safe!)
+    t_f = sal.times_ms
+    lin_p = np.power(10.0, np.clip(sal.frame_rms_db.astype(np.float64), -120.0, 6.0) / 10.0)
+    bar_db = np.full(n_bars, -120.0, dtype=np.float64)
+    if t_f.size > 0:
+        for b in range(n_bars):
+            t0, t1 = beat_grid.bar_bounds_ms(b)
+            f0 = int(np.searchsorted(t_f, t0, side="left"))
+            f1 = int(np.searchsorted(t_f, t1, side="left"))
+            if f1 > f0:
+                bar_db[b] = 10.0 * math.log10(max(float(np.mean(lin_p[f0:f1])), 1e-12))
+
+    drums_10 = sal.drums_rms_db_10hz
+    has_drums = drums_10 is not None and drums_10.size > 0
+    bar_drums_db = np.full(n_bars, -120.0, dtype=np.float64)
+    if has_drums and drums_10 is not None:
+        dr_lin = np.power(10.0, np.clip(drums_10.astype(np.float64), -120.0, 6.0) / 10.0)
+        n_dr = int(dr_lin.size)
+        for b in range(n_bars):
+            t0, t1 = beat_grid.bar_bounds_ms(b)
+            d0 = max(0, min(n_dr, int(math.floor(t0 / 100.0))))
+            d1 = max(d0, min(n_dr, int(math.ceil(t1 / 100.0))))
+            if d1 > d0:
+                bar_drums_db[b] = 10.0 * math.log10(max(float(np.mean(dr_lin[d0:d1])), 1e-12))
+
+    # Pure acoustic bar-to-bar signals (untouched by SongFormer OR-fusion in ssm.novelty!)
+    rms_jump_arr = np.zeros(n_bars, dtype=np.float64)
+    drums_jump_arr = np.zeros(n_bars, dtype=np.float64)
+    ac_dissim_arr = np.zeros(n_bars, dtype=np.float64)
+    if n_bars > 1:
+        rms_jump_arr[1:] = np.abs(bar_db[1:] - bar_db[:-1])
+        if has_drums:
+            drums_jump_arr[1:] = np.abs(bar_drums_db[1:] - bar_drums_db[:-1])
+        if ssm.adjacent_bar_sim.size >= n_bars:
+            adj_s = np.asarray(ssm.adjacent_bar_sim[:n_bars], dtype=np.float64)
+            ac_dissim_arr[1:] = np.clip(1.0 - adj_s[1:], 0.0, 2.0)
+
+    # Snap SongFormer boundaries within ±1 bar / ±1.5 s onto pure acoustic transitions & require corroboration
+    sf_t_ms = structure.frame_times_sec * 1000.0
+    sf_bnd = np.asarray(structure.boundary_prob, dtype=np.float64)
+    cand_bnds_ms = [float(seg.start_sec) * 1000.0 for seg in structure.segments[1:]]
+    if sf_bnd.size >= 3:
+        for fi in range(1, sf_bnd.size - 1):
+            if sf_bnd[fi] >= 0.45 and sf_bnd[fi] >= sf_bnd[fi - 1] and sf_bnd[fi] >= sf_bnd[fi + 1]:
+                cand_bnds_ms.append(float(sf_t_ms[fi]))
+
+    med_bar_ms = float(np.median(bar_durs)) * 1000.0
+    snap_win_ms = min(1500.0, max(800.0, 1.05 * med_bar_ms))
+    bnd_bars: set[int] = set()
+    for bnd_ms in cand_bnds_ms:
+        dists = np.abs(bar_starts - bnd_ms)
+        cands = np.flatnonzero(dists <= snap_win_ms)
+        if cands.size == 0:
+            continue
+        ac_sal = ac_dissim_arr[cands] + 0.15 * np.maximum(rms_jump_arr[cands], drums_jump_arr[cands])
+        best_b = int(cands[int(np.argmax(ac_sal - 0.5 * dists[cands] / snap_win_ms))])
+        if best_b <= 0 or best_b >= n_bars:
+            continue
+        # Strict acoustic corroboration (never accept SF-only hallucinations on flat audio!)
+        if (
+            float(rms_jump_arr[best_b]) >= 1.8
+            or (has_drums and float(drums_jump_arr[best_b]) >= 2.5)
+            or float(ac_dissim_arr[best_b]) >= 0.25
+        ):
+            bnd_bars.add(best_b)
+
+    if not bnd_bars:
+        return 0.5
+
+    # Compare 2-bar local mean density transition across corroborated boundaries vs non-boundary barlines
+    bnd_steps: list[float] = []
+    other_steps: list[float] = []
+    for b in range(1, n_bars):
+        pre = float(np.mean(bar_dens[max(0, b - 2) : b]))
+        post = float(np.mean(bar_dens[b : min(n_bars, b + 2)]))
+        step = abs(post - pre) / p90_d
+        if b in bnd_bars:
+            bnd_steps.append(step)
+        elif (b - 1) not in bnd_bars and (b + 1) not in bnd_bars:
+            other_steps.append(step)
+
+    if not bnd_steps or not other_steps:
+        return 0.5
+    m_bnd = float(np.mean(bnd_steps))
+    m_oth = float(np.mean(other_steps))
+    if m_bnd + m_oth <= 1e-6:
+        return 0.5
+    return float(np.clip(m_bnd / (m_bnd + m_oth), 0.0, 1.0))
+
+
+def _compute_rest_section_compliance(
+    rows: _GroupedRows,
+    sal: AudioSalience,
+    section_overrides: tuple[dict[str, Any], ...] | list[dict[str, Any]],
+) -> float:
+    """Check explicit sec_mode=='rest' sections stay <= 35% of active climax density (1.0 if none)."""
+    rest_spans: list[tuple[float, float]] = []
+    for sec in section_overrides or ():
+        if str(sec.get("mode", "auto")).strip().lower() == "rest":
+            s0 = float(sec.get("start_sec", 0.0))
+            s1 = float(sec.get("end_sec", 0.0))
+            if math.isfinite(s0) and math.isfinite(s1) and (s1 - s0) >= 1.0:
+                rest_spans.append((s0, s1))
+    if not rest_spans:
+        return 1.0
+    if rows.times_ms.size == 0:
+        return 1.0
+
+    # Estimate active climax reference NPS from 2 s active bins outside REST spans
+    t_sec = rows.times_ms / 1000.0
+    dur_s = max(float(t_sec[-1]) + 1.0, float(sal.times_ms[-1] / 1000.0) if sal.times_ms.size > 0 else 1.0)
+    non_rest_nps: list[float] = []
+    w0 = 0.0
+    while w0 + 2.0 <= dur_s:
+        w1 = w0 + 2.0
+        mid = 0.5 * (w0 + w1)
+        if not any(s0 <= mid < s1 for s0, s1 in rest_spans):
+            r0 = int(np.searchsorted(t_sec, w0, side="left"))
+            r1 = int(np.searchsorted(t_sec, w1, side="left"))
+            if r1 > r0:
+                non_rest_nps.append(float(np.sum(rows.chord_sizes[r0:r1])) / 2.0)
+        w0 += 2.0
+    ref_nps = float(np.percentile(non_rest_nps, 75)) if non_rest_nps else max(float(np.sum(rows.chord_sizes)) / max(dur_s, 1.0), 1.0)
+    ref_nps = max(ref_nps, 1.0)
+
+    scores: list[float] = []
+    for s0, s1 in rest_spans:
+        r0 = int(np.searchsorted(t_sec, s0, side="left"))
+        r1 = int(np.searchsorted(t_sec, s1, side="left"))
+        n_rest = float(np.sum(rows.chord_sizes[r0:r1])) if r1 > r0 else 0.0
+        rest_nps = n_rest / max(s1 - s0, 1.0)
+        ratio = rest_nps / ref_nps
+        if ratio <= 0.35:
+            scores.append(1.0)
+        else:
+            scores.append(float(np.clip(1.0 - (ratio - 0.35) / 0.65, 0.0, 1.0)))
+    return float(np.mean(scores)) if scores else 1.0
+
+
+def _compute_active_style_metrics(
+    rows: _GroupedRows,
+    start_ms: np.ndarray,
+    lane: np.ndarray,
+    beat_grid: BeatGrid,
+    sal: AudioSalience,
+) -> tuple[float, float, float, float, float, float, float]:
+    """Compute acoustic-corroborated active-window style metrics + orthogonal tech complexity score.
+
+    Active windows are gated by ``mix_rms > -14 dBFS`` AND (when Demucs stems exist)
+    ``drums_rms > -16 dBFS`` (falling back to ``active_mask`` / all rows if < 16 active rows).
+    """
+    n_r = int(rows.times_ms.size)
+    if n_r == 0:
+        return 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
+
+    t_f = sal.times_ms
+    keep_r = np.ones(n_r, dtype=bool)
+    if t_f.size > 0:
+        f_idx = np.clip(np.searchsorted(t_f, rows.times_ms, side="left"), 0, t_f.size - 1)
+        mix_ok = sal.frame_rms_db[f_idx] > -14.0
+        drums_10 = sal.drums_rms_db_10hz
+        if drums_10 is not None and drums_10.size > 0:
+            d_idx = np.clip((rows.times_ms / 100.0).astype(np.int64), 0, drums_10.size - 1)
+            dr_ok = drums_10[d_idx] > -16.0
+            cand = mix_ok & dr_ok
+        else:
+            cand = mix_ok & sal.active_mask[f_idx]
+        if int(np.sum(cand)) >= 16:
+            keep_r = cand
+        elif int(np.sum(sal.active_mask[f_idx])) >= 16:
+            keep_r = sal.active_mask[f_idx]
+
+    sub_rows = _GroupedRows(
+        times_ms=rows.times_ms[keep_r],
+        lane_masks=rows.lane_masks[keep_r],
+        lanes_per_row=tuple(r for r, k in zip(rows.lanes_per_row, keep_r) if k),
+        chord_sizes=rows.chord_sizes[keep_r],
+        lane_centroids=rows.lane_centroids[keep_r],
+        has_accent_hs=rows.has_accent_hs[keep_r],
+    )
+    a_jack, a_c1, a_c2, a_c3p = _compute_chord_and_jack_ratios(sub_rows)
+    a_mj = _compute_fast_minijack_ratio(sub_rows, beat_grid)
+
+    # Filter notes to matching active mask for active longjack run ratio
+    if start_ms.size > 0 and t_f.size > 0:
+        nf_idx = np.clip(np.searchsorted(t_f, start_ms, side="left"), 0, t_f.size - 1)
+        n_mix_ok = sal.frame_rms_db[nf_idx] > -14.0
+        drums_10 = sal.drums_rms_db_10hz
+        if drums_10 is not None and drums_10.size > 0:
+            nd_idx = np.clip((start_ms / 100.0).astype(np.int64), 0, drums_10.size - 1)
+            n_keep = n_mix_ok & (drums_10[nd_idx] > -16.0)
+        else:
+            n_keep = n_mix_ok & sal.active_mask[nf_idx]
+        if int(np.sum(n_keep)) >= 16:
+            a_lj = _compute_longjack_run_ratio(start_ms[n_keep], lane[n_keep])
+        else:
+            a_lj = _compute_longjack_run_ratio(start_ms, lane)
+    else:
+        a_lj = _compute_longjack_run_ratio(start_ms, lane)
+
+    # Orthogonal Tech complexity index in [0, 1] (rhythm variety + pattern transition entropy + chord-size modulation)
+    m_sub = int(sub_rows.times_ms.size)
+    if m_sub < 8:
+        return a_jack, a_c1, a_c2, a_c3p, a_mj, a_lj, 0.0
+
+    # 1) Rhythmic subdivision entropy across quantized beat deltas (1/8, 1/6, 1/4, 1/3, 1/2, 3/4, 1/1+)
+    b_sub = beat_grid.ms_to_beat(sub_rows.times_ms)
+    db = np.diff(b_sub)
+    db_pos = db[(db > 0.02) & (db <= 2.0)]
+    if db_pos.size >= 6:
+        snap_centers = np.array([0.125, 0.1667, 0.25, 0.3333, 0.375, 0.5, 0.75, 1.0], dtype=np.float64)
+        q_idx = np.argmin(np.abs(db_pos[:, None] - snap_centers[None, :]), axis=1)
+        counts = np.bincount(q_idx, minlength=snap_centers.size).astype(np.float64)
+        probs = counts[counts > 0] / float(np.sum(counts))
+        rhythm_ent = float(-np.sum(probs * np.log(probs)) / math.log(float(snap_centers.size)))
+        non_std = float(np.mean((q_idx == 0) | (q_idx == 1) | (q_idx == 3) | (q_idx == 4) | (q_idx == 6)))
+        rhythm_score = float(np.clip(0.65 * rhythm_ent + 0.35 * min(1.0, non_std / 0.30), 0.0, 1.0))
+    else:
+        rhythm_score = 0.0
+
+    # 2) Pattern transition entropy over consecutive (lane_mask[i], lane_mask[i+1]) pairs
+    dt_sub = np.diff(sub_rows.times_ms)
+    close_tr = dt_sub <= 350.0
+    if int(np.sum(close_tr)) >= 6:
+        pair_ids = (sub_rows.lane_masks[:-1][close_tr].astype(np.int64) << 4) | sub_rows.lane_masks[1:][close_tr].astype(np.int64)
+        _, p_cnts = np.unique(pair_ids, return_counts=True)
+        p_probs = p_cnts.astype(np.float64) / float(np.sum(p_cnts))
+        trans_ent = float(np.clip(-np.sum(p_probs * np.log(p_probs)) / math.log(32.0), 0.0, 1.0))
+    else:
+        trans_ent = 0.0
+
+    # 3) Chord-size modulation entropy (mixing 1K/2K/3K accents rather than flat uniform chord size)
+    cs_cnts = np.bincount(np.clip(sub_rows.chord_sizes, 1, 4) - 1, minlength=4).astype(np.float64)
+    cs_probs = cs_cnts[cs_cnts > 0] / float(np.sum(cs_cnts))
+    chord_mod = float(np.clip(-np.sum(cs_probs * np.log(cs_probs)) / math.log(4.0), 0.0, 1.0))
+
+    tech_score = float(np.clip(0.45 * rhythm_score + 0.35 * trans_ent + 0.20 * chord_mod, 0.0, 1.0))
+    return a_jack, a_c1, a_c2, a_c3p, a_mj, a_lj, tech_score

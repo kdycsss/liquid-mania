@@ -7,12 +7,14 @@ from legacy scripts/eval_playability.py or tests/test_eval_corruption_sanity.py)
 from __future__ import annotations
 
 import ast
+from dataclasses import replace
 import math
 from pathlib import Path
 import tracemalloc
 
 import numpy as np
 import pytest
+import torch
 
 from liquid_mania.v4.timing.interface import BeatGrid, RedLine
 
@@ -2446,6 +2448,619 @@ def test_phase8_v42_grpo_reward_vetoes_and_real_chart_gate(tmp_path: Path) -> No
     assert cal_loaded.fast_vibro_p99_streak_75 >= 3
     assert cal_loaded.drumless_4k_p99 >= 0.22
     assert set(LAYER_A_QUANTILE_KEYS_V42).issubset(set(cal_loaded.layer_a_quantiles.keys()))
+
+
+# ===========================================================================
+# Pillar D v4.3 Tests: Diagnostics, 34-ch 13-Family Critic, Gate v4.3, Reward v4.3 & Training
+# ===========================================================================
+
+
+def _mk_rc_eval(starts: list[float], lanes: list[int], bg: BeatGrid):
+    return make_eval_chart([(float(s), float(s), int(l), False, 0, 80) for s, l in zip(starts, lanes)], bg)
+
+
+def test_v43_layer_a_diagnostics_minijack_longjack_boundary_rest_and_tech() -> None:
+    from liquid_mania.v4.audio_ssm import compute_audio_ssm, extract_shared_100hz_features
+    from liquid_mania.v4.eval.audio_salience import compute_audio_salience
+    from liquid_mania.v4.eval.diagnostics import compute_offline_diagnostics
+    from liquid_mania.v4.structure import StructureFeatures, StructureSegment
+    from liquid_mania.v4.timing.interface import BeatGrid, RedLine
+
+    bg = BeatGrid.from_red_lines([RedLine(time_ms=0.0, bpm=150.0, meter=4)])  # 400 ms/beat, 1600 ms/bar
+    wav, _, _, _ = synth_verse_drop_track(bpm=150.0, n_verse_bars=4, n_drop_bars=4, n_reprise_bars=4)
+    spec = extract_shared_100hz_features(wav, sample_rate=SR)
+    sal = compute_audio_salience(None, sample_rate=SR, spectral=spec)
+    dur_s = float(wav.size) / float(SR)
+    fps = 8.333
+    n_f = int(round(dur_s * fps))
+    probs = np.zeros((n_f, 8), dtype=np.float32)
+    bprob = np.zeros(n_f, dtype=np.float32)
+    t_b1, t_b2 = 4 * 1.6, 8 * 1.6  # exact bar 4 & bar 8 boundaries (6.4s, 12.8s)
+    for fi in range(n_f):
+        ts = fi / fps
+        probs[fi, 1 if (ts < t_b1 or ts >= t_b2) else 3] = 1.0
+    bprob[int(round(t_b1 * fps))] = 0.92
+    bprob[int(round(t_b2 * fps))] = 0.92
+    sf = StructureFeatures(
+        duration_sec=dur_s,
+        frame_rate_hz=fps,
+        section_probs=probs,
+        boundary_prob=bprob,
+        segments=(
+            StructureSegment(0.0, t_b1, "verse"),
+            StructureSegment(t_b1, t_b2, "chorus"),
+            StructureSegment(t_b2, dur_s, "verse"),
+        ),
+    )
+    ssm = compute_audio_ssm(wav, bg, sample_rate=SR, spectral=spec, structure=sf)
+
+    # Chart A: rapid 95ms minijacks during chorus [6.4..12.8s] + sparse verse + explicit REST on [0..6.4s]
+    s_mj, l_mj = [], []
+    # Sparse 2 notes in REST [0..6.4s]
+    s_mj.extend([1000.0, 4000.0])
+    l_mj.extend([0, 3])
+    # Dense minijacks in chorus [6.4..12.8s] (dt = 95ms pairs on alternating lanes)
+    t_cur = t_b1 * 1000.0
+    step_i = 0
+    while t_cur < t_b2 * 1000.0 - 100.0:
+        ln_base = (step_i // 2) % 4
+        s_mj.append(t_cur)
+        l_mj.append(ln_base)
+        t_cur += 95.0
+        step_i += 1
+    ch_mj = _mk_rc_eval(s_mj, l_mj, bg)
+    ch_mj = replace(ch_mj, section_overrides=({"start_sec": 0.0, "end_sec": t_b1, "mode": "rest"},))
+    d_mj = compute_offline_diagnostics(ch_mj, None, audio_ssm=ssm, salience=sal, structure=sf)
+    assert d_mj.fast_minijack_ratio >= 0.40
+    assert d_mj.structure_boundary_alignment > 0.60
+    assert d_mj.rest_section_compliance >= 0.95
+
+    # None structure fallback returns exact 0.5 boundary alignment
+    d_none = compute_offline_diagnostics(ch_mj, None, audio_ssm=ssm, salience=sal, structure=None)
+    assert d_none.structure_boundary_alignment == 0.5
+
+    # Blasted REST section fails rest_section_compliance
+    s_blast = list(s_mj) + [500.0 + 80.0 * k for k in range(60)]
+    l_blast = list(l_mj) + [k % 4 for k in range(60)]
+    ch_blast = replace(_mk_rc_eval(s_blast, l_blast, bg), section_overrides=({"start_sec": 0.0, "end_sec": t_b1, "mode": "rest"},))
+    d_blast = compute_offline_diagnostics(ch_blast, None, audio_ssm=ssm, salience=sal, structure=sf)
+    assert d_blast.rest_section_compliance < 0.50
+
+    # Chart B: musical 4-hit longjack runs at 130 ms (> 95 ms, <= 185 ms) -> high longjack_run_ratio, zero vibro!
+    s_lj, l_lj = [], []
+    t_cur = 1000.0
+    for block in range(12):
+        ln_b = block % 4
+        for hit in range(4):
+            s_lj.append(t_cur + hit * 130.0)
+            l_lj.append(ln_b)
+        t_cur += 700.0
+    ch_lj = _mk_rc_eval(s_lj, l_lj, bg)
+    d_lj = compute_offline_diagnostics(ch_lj, None, audio_ssm=ssm, salience=sal, structure=sf)
+    assert d_lj.longjack_run_ratio >= 0.85
+    assert d_lj.fast_vibro_max_streak <= 1
+
+
+def test_v43_critic_34ch_13_families_and_gate_roundtrip(tmp_path: Path) -> None:
+    import wave as std_wave
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from liquid_mania.v4.audio_ssm import compute_audio_ssm, extract_shared_100hz_features
+    from liquid_mania.v4.dataset.schema import (
+        charts_pa_schema,
+        events_pa_schema,
+        sidecar_pa_schema,
+        songs_pa_schema,
+        timing_points_pa_schema,
+    )
+    from liquid_mania.v4.eval.audio_salience import compute_audio_salience
+    from liquid_mania.v4.eval.build_audio_sidecar import build_audio_sidecar
+    from liquid_mania.v4.eval.critic import (
+        CORRUPTION_FAMILIES_V43,
+        CRITIC_IN_CHANNELS_V43,
+        NUM_STYLE_TOKENS_V43,
+        CraftCriticV4,
+        _GLOBAL_ALIGN_DIM_V43,
+        build_critic_frame_features,
+        corrupt_chart,
+        expand_critic_to_v43,
+    )
+    from liquid_mania.v4.eval.schema import CalibrationConfig, LAYER_A_QUANTILE_KEYS_V43
+    from liquid_mania.v4.eval.validate_real_charts import run_real_chart_validation_gate
+    from liquid_mania.v4.structure import StructureFeatures, StructureSegment
+    from liquid_mania.v4.timing.interface import BeatGrid, RedLine
+
+    assert len(CORRUPTION_FAMILIES_V43) == 13
+    assert CRITIC_IN_CHANNELS_V43 == 34
+    assert _GLOBAL_ALIGN_DIM_V43 == 35
+
+    # Warm-start expand v4.2 -> v4.3 + checkpoint weights_only=True roundtrip
+    c42 = CraftCriticV4(in_channels=25, global_align_dim=32, d_model=32, d_ff=64, cond_dim=16, dilations=(1, 2), dropout=0.0, grad_checkpoint=False)
+    c43 = CraftCriticV4(
+        in_channels=34,
+        global_align_dim=35,
+        num_style_tokens=NUM_STYLE_TOKENS_V43,
+        style_vocab_version="v4.3",
+        d_model=32,
+        d_ff=64,
+        cond_dim=16,
+        dilations=(1, 2),
+        dropout=0.0,
+        grad_checkpoint=False,
+    )
+    c43.load_state_dict(expand_critic_to_v43(c42.state_dict()), strict=True)
+    ck43 = tmp_path / "critic_v43.pt"
+    c43.save_checkpoint(ck43)
+    c43_reloaded = CraftCriticV4.from_checkpoint(ck43, device="cpu", weights_only=True)
+    assert c43_reloaded.in_channels == 34
+    assert c43_reloaded.global_align_dim == 35
+    assert c43_reloaded.style_vocab_version == "v4.3"
+    assert c43_reloaded.num_style_tokens == NUM_STYLE_TOKENS_V43
+
+    # Verify all 13 corruption families produce collision-free charts & valid 34-ch features
+    bg = BeatGrid.from_red_lines([RedLine(time_ms=0.0, bpm=160.0, meter=4)])
+    wav, _, _, _ = synth_verse_drop_track(bpm=160.0, n_verse_bars=4, n_drop_bars=4, n_reprise_bars=4)
+    spec = extract_shared_100hz_features(wav, sample_rate=SR)
+    sal = compute_audio_salience(None, sample_rate=SR, spectral=spec)
+    dur_s = float(wav.size) / float(SR)
+    n_f = int(round(dur_s * 8.333))
+    probs = np.zeros((n_f, 8), dtype=np.float32)
+    probs[: n_f // 2, 1] = 1.0
+    probs[n_f // 2 :, 3] = 1.0
+    bprob = np.zeros(n_f, dtype=np.float32)
+    bprob[n_f // 2] = 0.90
+    sf = StructureFeatures(
+        duration_sec=dur_s,
+        frame_rate_hz=8.333,
+        section_probs=probs,
+        boundary_prob=bprob,
+        segments=(StructureSegment(0.0, dur_s / 2.0, "verse"), StructureSegment(dur_s / 2.0, dur_s, "chorus")),
+    )
+    ssm = compute_audio_ssm(wav, bg, sample_rate=SR, spectral=spec, structure=sf)
+    s_base = [500.0 + 100.0 * k for k in range(140)]
+    l_base = [k % 4 for k in range(140)]
+    ch = replace(
+        _mk_rc_eval(s_base, l_base, bg),
+        style_major="stream",
+        style_subtype="rolls",
+        style_tech=True,
+        style_tags=("major:stream", "sub:rolls", "style:tech"),
+    )
+    feat34 = build_critic_frame_features(ch, sal, ssm, structure=sf, in_channels=34)
+    assert feat34.shape[1] == 34
+    assert float(feat34[:, 25:33].sum()) > 0.0
+    score_v = c43_reloaded.score(ch, sal, ssm, structure=sf)
+    assert 0.0 <= score_v <= 1.0
+
+    rng = np.random.default_rng(43)
+    for fam in CORRUPTION_FAMILIES_V43:
+        cor = corrupt_chart(
+            fam,
+            ch,
+            sal,
+            ssm,
+            rng=rng,
+            cluster_id="cl_0",
+            wrong_song_pool=[{"cluster_id": "cl_1", "salience": sal, "audio_ssm": ssm, "beat_grid": bg}],
+            structure=sf,
+            style_vocab_version="v4.3",
+        )
+        _assert_collision_free_chart(cor.chart)
+        if fam == "style_minijack_collapse":
+            # Pure alternating stream chart triggers minijack style mismatch fallback!
+            assert cor.chart.style_subtype == "minijacks"
+            assert cor.disable_dropout_slot == "style"
+
+    # Full Gate v4.3 run on synthetic canonical corpus with structure_dir
+    cdir = tmp_path / "canon_v43"
+    blobs = cdir / "extra_blobs"
+    sf_dir = tmp_path / "sf_v43"
+    blobs.mkdir(parents=True)
+    sf_dir.mkdir(parents=True)
+    song_rows, chart_rows, sidecar_rows, tp_rows = [], [], [], []
+    ev_by_split: dict[str, list[tuple]] = {"train": [], "val": []}
+    for sp, n_c in (("train", 4), ("val", 2)):
+        for i in range(n_c):
+            idx_g = i if sp == "train" else i + 50
+            sha = f"{idx_g + 430:064x}"
+            bpm = 155.0 + i * 5.0
+            w_d, _, _, _ = synth_verse_drop_track(bpm=bpm, n_verse_bars=3, n_drop_bars=3, n_reprise_bars=3)
+            wav_path = blobs / f"{sha}.wav"
+            pcm16 = np.clip(np.round(w_d * 32767.0), -32767, 32767).astype(np.int16)
+            with std_wave.open(str(wav_path), "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(SR)
+                wf.writeframes(pcm16.tobytes())
+            d_s = float(w_d.size) / float(SR)
+            # Save matching StructureFeatures .npz
+            nf_i = int(round(d_s * 8.333))
+            pr_i = np.zeros((nf_i, 8), dtype=np.float32)
+            pr_i[: nf_i // 2, 1] = 1.0
+            pr_i[nf_i // 2 :, 3] = 1.0
+            bp_i = np.zeros(nf_i, dtype=np.float32)
+            bp_i[nf_i // 2] = 0.88
+            StructureFeatures(
+                duration_sec=d_s,
+                frame_rate_hz=8.333,
+                section_probs=pr_i,
+                boundary_prob=bp_i,
+                segments=(StructureSegment(0.0, d_s / 2.0, "verse"), StructureSegment(d_s / 2.0, d_s, "chorus")),
+            ).save_npz(sf_dir / sha[:2] / f"{sha}.npz")
+
+            song_rows.append((sha, "extra_blobs", f"extra_blobs/{sha}.wav", d_s))
+            cid = f"g43_{sp}_{i}"
+            chart_rows.append(
+                (
+                    cid, sha, f"clg_{idx_g}", f"fpg_{idx_g}", sp, "dan_single", 4, d_s, 140, 120, 0.0,
+                    8.0, 8.0, 0, f"g{idx_g}.wav", "Hard", False, f"T{idx_g}", f"T{idx_g}", "A", "A", "C", "V",
+                    idx_g + 1, idx_g + 1, "lazer",
+                )
+            )
+            sidecar_rows.append((cid, 6.5 + 0.3 * i, [6.5] * 6, "8th", False, 0.0, 0.0, "PURE_RC", ["chordjack"]))
+            tp_rows.append((cid, 0, 0.0, 60000.0 / bpm, 4, 1, 0, 80, True, 0))
+            for k in range(140):
+                t_ms = 200.0 + k * 85.0
+                ev_by_split[sp].append((cid, t_ms, t_ms, k % 4, False, 0, 1, 1, 0, 80, None))
+
+    pq.write_table(pa.table(dict(zip(songs_pa_schema().names, zip(*song_rows))), schema=songs_pa_schema()), cdir / "songs.parquet")
+    pq.write_table(pa.table(dict(zip(charts_pa_schema().names, zip(*chart_rows))), schema=charts_pa_schema()), cdir / "charts.parquet")
+    pq.write_table(pa.table(dict(zip(sidecar_pa_schema().names, zip(*sidecar_rows))), schema=sidecar_pa_schema()), cdir / "sidecar_v4.parquet")
+    pq.write_table(pa.table(dict(zip(timing_points_pa_schema().names, zip(*tp_rows))), schema=timing_points_pa_schema()), cdir / "timing_points.parquet")
+    for sp, rows_sp in ev_by_split.items():
+        pq.write_table(pa.table(dict(zip(events_pa_schema().names, zip(*rows_sp))), schema=events_pa_schema()), cdir / f"events_{sp}.parquet")
+
+    build_audio_sidecar(canonical_dir=cdir, audio_mode="local_ref", splits=("train", "val"), salience_cache_dir=tmp_path / "gcache43")
+    out_cal = tmp_path / "cal_v43.json"
+    out_rep = tmp_path / "gate_v43.json"
+    rep = run_real_chart_validation_gate(
+        canonical_dir=cdir,
+        critic_ckpt=ck43,
+        v3_manifest=None,
+        out_calibration=out_cal,
+        out_report=out_rep,
+        audio_mode="local_ref",
+        salience_cache_dir=tmp_path / "gcache43",
+        structure_dir=sf_dir,
+        reward_version="v4.3",
+        seed=43,
+        min_val_positives=2,
+        min_v3_pairs=0,
+        min_ood_pairs=0,
+        device="cpu",
+    )
+    assert rep["reward_version"] == "v4.3"
+    assert set(rep["per_corruption_win_rates"].keys()) == set(CORRUPTION_FAMILIES_V43)
+    cal43 = CalibrationConfig.from_json(out_cal)
+    assert cal43.reward_version == "v4.3"
+    assert set(LAYER_A_QUANTILE_KEYS_V43).issubset(set(cal43.layer_a_quantiles.keys()))
+    assert cal43.train_mj_p25 >= 0.05 and cal43.train_lj_p25 >= 0.04 and cal43.train_tech_p25 >= 0.30
+
+
+def test_v43_grpo_reward_all_majors_subtypes_orthogonal_tech_and_rest() -> None:
+    from liquid_mania.v4.eval.grpo_reward import compute_grpo_reward
+    from liquid_mania.v4.eval.schema import CalibrationConfig
+    from liquid_mania.v4.timing.interface import BeatGrid, RedLine
+
+    cal43 = replace(_sample_calibration(), reward_version="v4.3", train_mj_p25=0.10, train_lj_p25=0.08, train_tech_p25=0.40)
+    bg = BeatGrid.from_red_lines([RedLine(time_ms=0.0, bpm=160.0, meter=4)])
+    base_ch = _mk_rc_eval([100.0, 200.0, 300.0], [0, 1, 2], bg)
+
+    # 1) Stream vs Jacks distinction
+    d_stream = replace(_make_diag(sunny_sr=7.0), active_consec_jack_ratio=0.05, active_chord_1k_ratio=0.85, active_fast_minijack_ratio=0.02, tech_complexity_score=0.20, structure_boundary_alignment=0.80)
+    d_mj_tech = replace(_make_diag(sunny_sr=7.0), active_consec_jack_ratio=0.42, active_chord_1k_ratio=0.35, active_fast_minijack_ratio=0.14, minijack_spacing_ok=0.70, tech_complexity_score=0.55, structure_boundary_alignment=0.80)
+    d_mj_plain = replace(d_mj_tech, tech_complexity_score=0.15)
+    d_lj = replace(_make_diag(sunny_sr=7.0), active_consec_jack_ratio=0.40, active_longjack_run_ratio=0.12, fast_vibro_max_streak=1, fast_jack_95_max_streak=2)
+    d_hs = replace(_make_diag(sunny_sr=7.0), active_consec_jack_ratio=0.20, active_chord_2k_ratio=0.32, active_chord_3k_plus_ratio=0.18)
+
+    r_st_ok = compute_grpo_reward(replace(base_ch, target_sunny_sr=7.0, style_major="stream", style_subtype="rolls"), d_stream, 0.90, cal43)
+    r_st_bad = compute_grpo_reward(replace(base_ch, target_sunny_sr=7.0, style_major="stream", style_subtype="rolls"), d_mj_tech, 0.90, cal43)
+    assert r_st_ok.r_style > r_st_bad.r_style + 0.40
+
+    # 2) Orthogonal +tech: complex minijacks beats plain minijacks AND beats stream when jacks/minijacks+tech requested!
+    r_mjt_ok = compute_grpo_reward(replace(base_ch, target_sunny_sr=7.0, style_major="jacks", style_subtype="minijacks", style_tech=True), d_mj_tech, 0.90, cal43)
+    r_mjt_plain = compute_grpo_reward(replace(base_ch, target_sunny_sr=7.0, style_major="jacks", style_subtype="minijacks", style_tech=True), d_mj_plain, 0.90, cal43)
+    r_mjt_stream = compute_grpo_reward(replace(base_ch, target_sunny_sr=7.0, style_major="jacks", style_subtype="minijacks", style_tech=True), d_stream, 0.90, cal43)
+    assert r_mjt_ok.r_style > r_mjt_plain.r_style + 0.15
+    assert r_mjt_ok.r_style > r_mjt_stream.r_style + 0.35
+
+    # 3) Longjacks rewarded with zero vibro veto; Handstream rewarded on 2K+3K
+    r_lj = compute_grpo_reward(replace(base_ch, target_sunny_sr=7.0, style_major="jacks", style_subtype="longjacks"), d_lj, 0.90, cal43)
+    assert r_lj.r_style >= 0.95 and r_lj.veto_flags["fast_vibro"] == 0.0
+    r_hs = compute_grpo_reward(replace(base_ch, target_sunny_sr=7.0, style_major="chordstream", style_subtype="handstream"), d_hs, 0.90, cal43)
+    assert r_hs.r_style >= 0.95
+
+    # 4) Explicit REST section compliance penalty
+    ch_rest = replace(base_ch, target_sunny_sr=7.0, section_overrides=({"start_sec": 0.0, "end_sec": 10.0, "mode": "rest"},))
+    r_rest_ok = compute_grpo_reward(ch_rest, replace(d_stream, rest_section_compliance=1.0), 0.90, cal43)
+    r_rest_bad = compute_grpo_reward(ch_rest, replace(d_stream, rest_section_compliance=0.1), 0.90, cal43)
+    assert r_rest_ok.r_style > r_rest_bad.r_style + 0.80
+
+
+def test_v43_rare_combo_weights_configs_and_grpo_section_replay_parity() -> None:
+    import yaml
+    from liquid_mania.v4.audio_ssm import compute_audio_ssm
+    from liquid_mania.v4.model.cochlear_async import extract_cochlear_events
+    from liquid_mania.v4.model.liquid_v4_net import LiquidManiaV4Net, V4ModelConfig
+    from liquid_mania.v4.structure import evaluate_structure_at_events
+    from liquid_mania.v4.timing.interface import BeatGrid, RedLine
+    from liquid_mania.v4.training.dataset import V4ChartMeta, compute_v4_sampling_weights
+    from liquid_mania.v4.training.trainer_grpo import collate_grpo_trajectories, evaluate_grpo_policy_and_kl
+
+    # 1) Validate all 3 v4.3 YAML configs parse cleanly
+    c_crit = yaml.safe_load(Path("configs/v4/critic_v4_3.yaml").read_text(encoding="utf-8"))
+    c_sft = yaml.safe_load(Path("configs/v4/train_v4_3_sft.yaml").read_text(encoding="utf-8"))
+    c_grpo = yaml.safe_load(Path("configs/v4/train_v4_3_grpo.yaml").read_text(encoding="utf-8"))
+    assert c_crit["critic_version"] == "v4.3" and c_crit["in_channels"] == 34 and c_crit["global_align_dim"] == 35
+    m_cfg = V4ModelConfig(**c_sft["model"])
+    assert m_cfg.frontend_version == "v4.3" and m_cfg.acoustic_dim == 366 and m_cfg.has_section_channel is True
+    assert c_grpo["grpo"]["total_steps"] == 80 and c_grpo["data"]["rare_combo_boost"] is True
+
+    # 2) Rare-combo oversampling boosts jacks/minijacks+tech & handstream+tech while obeying cap=3.5
+    metas = []
+    for i in range(40):
+        is_rare = i < 4
+        metas.append(
+            V4ChartMeta(
+                chart_id=f"rc_{i}",
+                audio_sha256=f"{i:064x}",
+                cluster_id=f"cl_{i}",
+                split="train",
+                source_tier="graveyard",
+                note_count=500,
+                grouped_rows_1ms=300,
+                duration_sec=100.0,
+                audio_filename="a.mp3",
+                has_nontrivial_hitsounds=False,
+                chart_mode_v4="PURE_RC",
+                is_vibro_spam=False,
+                sunny_sr=6.5,
+                sunny_sr_rates=(6.5,) * 6,
+                dan_tier=None,
+                tags=(),
+                style_major="chordstream" if is_rare else "jacks",
+                style_subtype="handstream" if is_rare else "chordjacks",
+                style_tech=is_rare,
+            )
+        )
+    w_base = compute_v4_sampling_weights(metas, rare_combo_boost=False, max_oversample_cap=3.5)
+    w_boost = compute_v4_sampling_weights(metas, rare_combo_boost=True, max_oversample_cap=3.5)
+    assert float(w_boost[:4].mean()) > float(w_base[:4].mean()) * 2.0
+    assert float(w_boost.max()) <= 3.5 / len(metas) + 1e-6
+
+    # 3) GRPO collate_grpo_trajectories + evaluate_grpo_policy_and_kl exact fp32 parity with step_section_ids
+    torch.manual_seed(433)
+    cfg = V4ModelConfig(
+        trigger_variant="A3",
+        demucs_variant="D0",
+        frontend_version="v4.3",
+        d_model=64,
+        enc_layers=2,
+        dec_layers=2,
+        d_ff=128,
+        n_heads=4,
+        d_ptr=32,
+        d_z=16,
+        q_chunk_size=16,
+    )
+    pol = LiquidManiaV4Net(cfg).eval()
+    wav = synth_click_train([300.0 * i for i in range(1, 18)], duration_sec=6.0)
+    bg = BeatGrid.from_red_lines([RedLine(time_ms=0.0, bpm=150.0, meter=4)])
+    coch = extract_cochlear_events(wav, cfg.to_frontend_config())
+    u_full = np.concatenate([coch.acoustic_u, evaluate_structure_at_events(None, coch.times_ms, bg)], axis=1)
+    beats_np = bg.ms_to_beat(coch.times_ms).astype(np.float64)
+    ssm = compute_audio_ssm(wav, bg, sample_rate=SR)
+    overrides = (
+        {"start_sec": 0.0, "end_sec": 2.5, "mode": "rest"},
+        {"start_sec": 2.5, "end_sec": 6.0, "mode": "style", "major": "jacks", "subtype": "minijacks", "tech": True},
+    )
+    with torch.no_grad():
+        enc_out = pol.encode(
+            torch.from_numpy(u_full).unsqueeze(0),
+            torch.from_numpy(coch.times_ms).unsqueeze(0),
+            torch.from_numpy(beats_np).unsqueeze(0),
+            torch.tensor([coch.times_ms.size], dtype=torch.long),
+        )
+        trajs = pol.rollout_from_encoded(
+            enc_out=enc_out,
+            times_ms_np=coch.times_ms,
+            beats_np=beats_np,
+            t_song_ms=coch.duration_ms,
+            beat_grid=bg,
+            audio_ssm=ssm,
+            diff_token="sunny:6.50",
+            rc_ln_mode="pure_rice",
+            style_major="jacks",
+            style_subtype="minijacks",
+            style_tech=True,
+            section_overrides=overrides,
+            num_rollouts=2,
+            temperature=0.9,
+            max_steps=30,
+            use_cuda_graphs=False,
+        )
+        batch = collate_grpo_trajectories(
+            trajs,
+            times_ms_np=coch.times_ms,
+            beats_np=beats_np,
+            beat_grid=bg,
+            audio_ssm=ssm,
+            prefix_vocab=pol.prefix_vocab,
+            diff_token="sunny:6.50",
+            rc_ln_mode="pure_rice",
+            style_major="jacks",
+            style_subtype="minijacks",
+            style_tech=True,
+            q_chunk_size=cfg.q_chunk_size,
+            w_look_ms=cfg.w_look_sec * 1000.0,
+        )
+        assert "step_section_ids" in batch
+        ev = evaluate_grpo_policy_and_kl(
+            pol.decoder,
+            pol.decoder,
+            enc_out.expand(2, -1, -1),
+            batch,
+            temperature=0.9,
+        )
+        is_note = batch["step_type"] == 1
+        max_chord_diff = float((ev["logp_chord"][is_note] - batch["old_logp_chord"][is_note]).abs().max().item())
+        assert max_chord_diff < 1e-4, f"GRPO section replay parity drift: {max_chord_diff}"
+
+
+def test_v43_review_regressions_section_json_acoustic_bnd_rest_gap_wrong_sf_and_dropout(tmp_path: Path) -> None:
+    """Regression tests for Pillar D code-review blockers & warnings."""
+    import json
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from liquid_mania.v4.audio_ssm import compute_audio_ssm, extract_shared_100hz_features
+    from liquid_mania.v4.dataset.build_structure_cache import section_labels_v43_pa_schema
+    from liquid_mania.v4.eval.audio_salience import compute_audio_salience
+    from liquid_mania.v4.eval.critic import (
+        STYLE_TO_IDX_V43,
+        _V43_MAJOR_IDS,
+        _V43_SUB_IDS,
+        _apply_hierarchical_style_dropout_v43,
+        corrupt_chart,
+    )
+    from liquid_mania.v4.eval.diagnostics import compute_offline_diagnostics
+    from liquid_mania.v4.eval.grpo_reward import compute_grpo_reward
+    from liquid_mania.v4.structure import StructureFeatures, StructureSegment
+    from liquid_mania.v4.timing.interface import BeatGrid, RedLine
+    from liquid_mania.v4.training.dataset import load_section_labels_map
+
+    # 1) Blocker #1: section_labels_v4_3.parquet canonical sections_json roundtrip
+    sec_payload = [
+        {"start_sec": 0.0, "end_sec": 8.0, "sf_label": "intro", "mode": "rest", "major": None, "subtype": None, "tech": False},
+        {"start_sec": 8.0, "end_sec": 24.0, "sf_label": "chorus", "mode": "style", "major": "jacks", "subtype": "minijacks", "tech": True},
+    ]
+    tbl = pa.Table.from_pylist(
+        [
+            {
+                "chart_id": "chart_json_1",
+                "audio_sha256": "a" * 64,
+                "n_sections": 2,
+                "n_rest": 1,
+                "n_edm_subsplit": 0,
+                "sections_json": json.dumps(sec_payload),
+            }
+        ],
+        schema=section_labels_v43_pa_schema(),
+    )
+    pq.write_table(tbl, tmp_path / "section_labels_v4_3.parquet")
+    sec_map = load_section_labels_map(tmp_path)
+    assert "chart_json_1" in sec_map and len(sec_map["chart_json_1"]) == 2
+    assert sec_map["chart_json_1"][0]["mode"] == "rest"
+    assert sec_map["chart_json_1"][1]["major"] == "jacks"
+    assert sec_map["chart_json_1"][1]["subtype"] == "minijacks"
+    assert sec_map["chart_json_1"][1]["tech"] is True
+
+    # 2) Blocker #4 & Warning #1: hallucinated SF boundary on flat audio -> 0.5; explicit <SEC_REST> masks active_hole
+    bg = BeatGrid.from_red_lines([RedLine(time_ms=0.0, bpm=150.0, meter=4)])  # 1600 ms/bar
+    bar_wav = synth_bar_pattern(1.6, sr=SR, base_freq=220.0, noise_seed=11, noise_gain=0.04, amp=0.5)
+    flat_wav = np.tile(bar_wav, 12).astype(np.float32)  # 19.2 s identical bars (zero acoustic boundary!)
+    spec_flat = extract_shared_100hz_features(flat_wav, sample_rate=SR)
+    sal_flat = compute_audio_salience(None, sample_rate=SR, spectral=spec_flat)
+    dur_s = float(flat_wav.size) / float(SR)
+    n_f = int(round(dur_s * 8.333))
+    probs_flat = np.zeros((n_f, 8), dtype=np.float32)
+    probs_flat[: n_f // 2, 1] = 1.0
+    probs_flat[n_f // 2 :, 3] = 1.0
+    bprob_flat = np.zeros(n_f, dtype=np.float32)
+    bprob_flat[n_f // 2] = 0.95  # high-confidence hallucinated boundary on flat audio!
+    sf_flat = StructureFeatures(
+        duration_sec=dur_s,
+        frame_rate_hz=8.333,
+        section_probs=probs_flat,
+        boundary_prob=bprob_flat,
+        segments=(StructureSegment(0.0, dur_s / 2.0, "verse"), StructureSegment(dur_s / 2.0, dur_s, "chorus")),
+    )
+    ssm_flat = compute_audio_ssm(flat_wav, bg, sample_rate=SR, spectral=spec_flat, structure=sf_flat)
+    # Leave a big 8-second rest [3.2..11.2s] over loud music, marked explicitly as <SEC_REST>
+    s_rest = [400.0 + 200.0 * k for k in range(12)] + [11600.0 + 200.0 * k for k in range(32)]
+    l_rest = [k % 4 for k in range(len(s_rest))]
+    ch_no_ov = _mk_rc_eval(s_rest, l_rest, bg)
+    ch_rest_ov = replace(ch_no_ov, section_overrides=({"start_sec": 3.0, "end_sec": 11.4, "mode": "rest"},))
+    d_no_ov = compute_offline_diagnostics(ch_no_ov, None, audio_ssm=ssm_flat, salience=sal_flat, structure=sf_flat)
+    d_rest_ov = compute_offline_diagnostics(ch_rest_ov, None, audio_ssm=ssm_flat, salience=sal_flat, structure=sf_flat)
+    assert d_no_ov.structure_boundary_alignment == pytest.approx(0.5, abs=1e-6)
+    assert d_no_ov.max_active_gap_beats >= 15.0
+    assert d_rest_ov.max_active_gap_beats < 3.0
+
+    # 3) Blocker #2: non-minijack stream chart with 10 incidental minijacks forces minijacks style & disable_dropout_slot='style'
+    s_inc = []
+    l_inc = []
+    for k in range(160):
+        t_k = 400.0 + 100.0 * k
+        s_inc.append(t_k)
+        l_inc.append(0 if (k in (10, 11, 20, 21, 30, 31, 40, 41, 50, 51, 60, 61, 70, 71, 80, 81, 90, 91, 100, 101)) else (k % 4))
+    ch_stream = replace(_mk_rc_eval(s_inc, l_inc, bg), style_major="stream", style_subtype="rolls", style_tech=False)
+    cor_mj = corrupt_chart(
+        "style_minijack_collapse",
+        ch_stream,
+        sal_flat,
+        ssm_flat,
+        rng=np.random.default_rng(7),
+        style_vocab_version="v4.3",
+    )
+    assert cor_mj.meta["forced_minijack_style"] is True
+    assert cor_mj.disable_dropout_slot == "style"
+    assert cor_mj.chart.style_major == "jacks" and cor_mj.chart.style_subtype == "minijacks"
+    assert cor_mj.chart.style_tech is False
+
+    # 4) Blocker #5: wrong_song swaps Song B StructureFeatures (consistent with Audio B)
+    sf_b = StructureFeatures(
+        duration_sec=dur_s,
+        frame_rate_hz=8.333,
+        section_probs=np.eye(8, dtype=np.float32)[np.full(n_f, 5)],
+        boundary_prob=np.zeros(n_f, dtype=np.float32),
+        segments=(StructureSegment(0.0, dur_s, "inst"),),
+    )
+    cor_ws = corrupt_chart(
+        "wrong_song",
+        ch_stream,
+        sal_flat,
+        ssm_flat,
+        rng=np.random.default_rng(11),
+        cluster_id="cl_A",
+        wrong_song_pool=[
+            {"cluster_id": "cl_B", "salience": sal_flat, "audio_ssm": ssm_flat, "beat_grid": bg, "structure": sf_b}
+        ],
+        structure=sf_flat,
+        style_vocab_version="v4.3",
+    )
+    assert cor_ws.structure is not None
+    assert float(cor_ws.structure.section_probs[:, 5].mean()) > 0.99
+
+    # 5) Warning #2: hierarchical v4.3 Critic style dropout NEVER emits orphan sub:* without major:*
+    rng_d = np.random.default_rng(43)
+    full_ids = [
+        STYLE_TO_IDX_V43["major:jacks"],
+        STYLE_TO_IDX_V43["sub:minijacks"],
+        STYLE_TO_IDX_V43["style:tech"],
+    ]
+    seen_standalone_tech = False
+    for _ in range(250):
+        out_ids = _apply_hierarchical_style_dropout_v43(full_ids, rng_d)
+        has_sub = any(t in _V43_SUB_IDS for t in out_ids)
+        has_maj = any(t in _V43_MAJOR_IDS for t in out_ids)
+        assert not (has_sub and not has_maj), f"Orphan subtype emitted: {out_ids}"
+        if out_ids == [STYLE_TO_IDX_V43["style:tech"]]:
+            seen_standalone_tech = True
+    assert seen_standalone_tech
+
+    # 6) Nit #4: standalone style_tech=True (style_major=None) rewards tech complexity in v4.3 GRPO reward
+    cal43 = replace(_sample_calibration(), reward_version="v4.3", train_mj_p25=0.10, train_lj_p25=0.08, train_tech_p25=0.40)
+    ch_tech_only = replace(ch_stream, style_major=None, style_subtype=None, style_tech=True, style_tags=())
+    d_base = compute_offline_diagnostics(ch_tech_only, None, audio_ssm=ssm_flat, salience=sal_flat, structure=sf_flat)
+    d_lo_tech = replace(d_base, tech_complexity_score=0.15)
+    d_hi_tech = replace(d_base, tech_complexity_score=0.75)
+    r_lo = compute_grpo_reward(ch_tech_only, d_lo_tech, 0.85, cal43, has_active_audio=True)
+    r_hi = compute_grpo_reward(ch_tech_only, d_hi_tech, 0.85, cal43, has_active_audio=True)
+    assert r_hi.r_style > r_lo.r_style + 0.25
+
+
 
 
 

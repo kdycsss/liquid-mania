@@ -26,6 +26,7 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
+import json
 import math
 import os
 from pathlib import Path
@@ -55,6 +56,7 @@ from liquid_mania.v4.eval._corpus_io import (
     load_beat_grids_for_charts,
     load_corpus_metadata,
     load_eval_charts,
+    load_structure_for_audio,
 )
 from liquid_mania.v4.eval.schema import AudioSalience, EvalChart
 from liquid_mania.v4.model.cochlear_async import (
@@ -74,6 +76,7 @@ from liquid_mania.v4.model.liquid_decoder import (
     lanes_to_chord_class,
     precompute_pointer_chunk_spans,
     precompute_ssm_recall_plan,
+    resolve_step_section_ids,
     sanitize_deco_ln_targets,
 )
 from liquid_mania.v4.model.liquid_v4_net import V4ModelConfig
@@ -85,6 +88,7 @@ from liquid_mania.v4.model.prefix_cond import (
     PR_POL_POS,
     PrefixVocab,
 )
+from liquid_mania.v4.structure import StructureFeatures, evaluate_structure_at_events
 from liquid_mania.v4.timing.interface import BeatGrid
 
 # ---------------------------------------------------------------------------
@@ -159,6 +163,9 @@ class V4ChartMeta:
     pr_corr: float | None = None
     is_pitch_relevant: bool = False
     dominant_bpm: float | None = None
+    style_major: str | None = None
+    style_subtype: str | None = None
+    style_tech: bool = False
 
     @property
     def rc_ln_mode(self) -> Literal["deco_ln_only", "pure_rice"]:
@@ -195,6 +202,9 @@ class V4ChartMeta:
             tags=self.tags,
             pr_corr=self.pr_corr,
             is_pitch_relevant=self.is_pitch_relevant,
+            style_major=self.style_major,
+            style_subtype=self.style_subtype,
+            style_tech=self.style_tech,
         )
 
 
@@ -244,6 +254,7 @@ def load_v4_rc_corpus_metadata(
     drop_packs_all: Sequence[str] | None = None,
     drop_packs_le_epsilon: Sequence[str] | None = None,
     drop_packs_lt_epsilon: Sequence[str] | None = None,
+    sidecar_filename: str | None = None,
 ) -> list[V4ChartMeta]:
     """Load Wave-3 eligible RC metadata (left-joining read-only ``audio_sidecar_v4.parquet``)."""
     cdir = Path(canonical_dir)
@@ -252,6 +263,7 @@ def load_v4_rc_corpus_metadata(
         splits=splits,
         require_audio_sidecar=False,
         rc_only=False,
+        sidecar_filename=sidecar_filename,
     )
 
     drop_all_pats = tuple(str(p).strip().lower() for p in (drop_packs_all or ()) if str(p).strip())
@@ -283,7 +295,8 @@ def load_v4_rc_corpus_metadata(
         ):
             pack_text_map[str(cid)] = f"{art or ''} {tit or ''} {ver or ''} {cre or ''}".lower()
 
-    sc_tbl = pq.read_table(cdir / "sidecar_v4.parquet", columns=["chart_id", "sunny_sr_rates"])
+    sc_path_rates = cdir / (sidecar_filename if sidecar_filename is not None else "sidecar_v4.parquet")
+    sc_tbl = pq.read_table(sc_path_rates, columns=["chart_id", "sunny_sr_rates"])
     rates_map: dict[str, tuple[float, ...]] = {}
     for cid, rates in zip(
         sc_tbl["chart_id"].to_pylist(),
@@ -367,9 +380,92 @@ def load_v4_rc_corpus_metadata(
                 pr_corr=r.pr_corr,
                 is_pitch_relevant=r.is_pitch_relevant,
                 dominant_bpm=bpm_map.get(r.chart_id),
+                style_major=r.style_major,
+                style_subtype=r.style_subtype,
+                style_tech=r.style_tech,
             )
         )
     return out
+
+
+def load_section_labels_map(
+    canonical_dir: Path | str,
+    *,
+    filename: str = "section_labels_v4_3.parquet",
+) -> dict[str, list[dict[str, Any]]]:
+    """Load per-section refined MMA/REST labels grouped by chart_id (returns {} if absent).
+
+    Supports the canonical 1-row-per-chart ``sections_json`` schema written by
+    ``build_structure_cache.py`` (``section_labels_v43_pa_schema()``), plus an
+    optional legacy flat-row fallback if ``start_sec`` / ``sec_mode`` columns are used.
+    """
+    path = Path(canonical_dir) / filename
+    if not path.is_file():
+        return {}
+    schema_names = set(pq.read_schema(path).names)
+    out: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    if "sections_json" in schema_names:
+        tbl = pq.read_table(path, columns=["chart_id", "sections_json"])
+        for cid, raw_json in zip(
+            tbl["chart_id"].to_pylist(),
+            tbl["sections_json"].to_pylist(),
+        ):
+            if not raw_json:
+                continue
+            try:
+                sec_list = json.loads(raw_json) if isinstance(raw_json, str) else raw_json
+            except Exception:
+                continue
+            if not isinstance(sec_list, list):
+                continue
+            cid_s = str(cid)
+            for item in sec_list:
+                if not isinstance(item, Mapping):
+                    continue
+                s0 = item.get("start_sec")
+                s1 = item.get("end_sec")
+                if s0 is None or s1 is None:
+                    continue
+                mode = item.get("mode", item.get("sec_mode", "auto"))
+                maj = item.get("major", item.get("sec_major"))
+                sub = item.get("subtype", item.get("sec_subtype"))
+                tech = item.get("tech", item.get("sec_tech", False))
+                out[cid_s].append(
+                    {
+                        "start_sec": float(s0),
+                        "end_sec": float(s1),
+                        "mode": str(mode or "auto"),
+                        "major": str(maj) if maj is not None else None,
+                        "subtype": str(sub) if sub is not None else None,
+                        "tech": bool(tech),
+                    }
+                )
+        return dict(out)
+
+    tbl = pq.read_table(
+        path,
+        columns=["chart_id", "start_sec", "end_sec", "sec_mode", "sec_major", "sec_subtype", "sec_tech"],
+    )
+    for cid, s0, s1, mode, maj, sub, tech in zip(
+        tbl["chart_id"].to_pylist(),
+        tbl["start_sec"].to_pylist(),
+        tbl["end_sec"].to_pylist(),
+        tbl["sec_mode"].to_pylist(),
+        tbl["sec_major"].to_pylist(),
+        tbl["sec_subtype"].to_pylist(),
+        tbl["sec_tech"].to_pylist(),
+    ):
+        out[str(cid)].append(
+            {
+                "start_sec": float(s0),
+                "end_sec": float(s1),
+                "mode": str(mode or "auto"),
+                "major": str(maj) if maj is not None else None,
+                "subtype": str(sub) if sub is not None else None,
+                "tech": bool(tech),
+            }
+        )
+    return dict(out)
 
 
 def compute_v4_sampling_weights(
@@ -380,6 +476,7 @@ def compute_v4_sampling_weights(
     max_oversample_cap: float = 3.5,
     high_bpm_chordjack_mult: float = 1.0,
     high_bpm_threshold: float = 195.0,
+    rare_combo_boost: bool = False,
 ) -> np.ndarray:
     """Compute non-contradictory dual-capped sampling probabilities summing to 1.0.
 
@@ -413,9 +510,20 @@ def compute_v4_sampling_weights(
             and r.dominant_bpm is not None
             and math.isfinite(float(r.dominant_bpm))
             and float(r.dominant_bpm) >= float(high_bpm_threshold)
-            and ("chordjack" in r.tags)
+            and ("chordjack" in r.tags or r.style_subtype == "chordjacks")
         ):
             w_i *= float(high_bpm_chordjack_mult)
+        if rare_combo_boost:
+            # Gate G0 anti-tech-dilution cell-balanced rare-combo oversampling (still capped by max_oversample_cap=3.5!)
+            if r.style_tech:
+                if r.style_major == "jacks" and r.style_subtype == "minijacks":
+                    w_i *= 2.0
+                elif r.style_major == "jacks" and r.style_subtype in ("chordjacks", "longjacks"):
+                    w_i *= 2.5
+                elif r.style_subtype in ("handstream", "jumptrill", "rolls"):
+                    w_i *= 3.0
+            elif r.style_subtype in ("jumptrill", "longjacks"):
+                w_i *= 1.5
         qual_w[i] = w_i
 
     present = [(k, RC_INVERTED_U_SR_BINS[k][3]) for k in sorted(bin_members)]
@@ -1257,6 +1365,11 @@ class V4SFTDataset(Dataset[dict[str, Any]]):
         p_diff_drop: float = DEFAULT_P_DIFF_DROP,
         p_style_drop_all: float = DEFAULT_P_STYLE_DROP_ALL,
         p_style_drop_each: float = DEFAULT_P_STYLE_DROP_EACH,
+        structure_dir: Path | str | None = None,
+        p_struct_drop: float = 0.15,
+        p_sec_song_drop: float = 0.35,
+        p_sec_item_drop: float = 0.50,
+        section_labels_filename: str = "section_labels_v4_3.parquet",
         seed: int = 42,
         stage1_max_workers: int | None = None,
         grids: Mapping[str, BeatGrid] | None = None,
@@ -1267,7 +1380,8 @@ class V4SFTDataset(Dataset[dict[str, Any]]):
         self.model_config = model_config
         self.frontend_cfg: CochlearFrontendConfig = model_config.to_frontend_config()
         self.cfg_hash: str = frontend_cfg_hash(self.frontend_cfg)
-        self.prefix_vocab = PrefixVocab()
+        self.prefix_vocab = PrefixVocab.for_version(model_config.frontend_version)
+        self.structure_dir: Path | None = Path(structure_dir) if structure_dir is not None else None
         self.stage1_max_workers: int | None = (
             None if stage1_max_workers is None else max(1, int(stage1_max_workers))
         )
@@ -1280,8 +1394,16 @@ class V4SFTDataset(Dataset[dict[str, Any]]):
         self.p_diff_drop = float(p_diff_drop) if self.is_train else 0.0
         self.p_style_drop_all = float(p_style_drop_all) if self.is_train else 0.0
         self.p_style_drop_each = float(p_style_drop_each) if self.is_train else 0.0
+        self.p_struct_drop = float(p_struct_drop) if self.is_train else 0.0
+        self.p_sec_song_drop = float(p_sec_song_drop) if self.is_train else 1.0
+        self.p_sec_item_drop = float(p_sec_item_drop) if self.is_train else 1.0
         self.seed = int(seed)
         self._call_counter = 0
+        self._section_labels: dict[str, list[dict[str, Any]]] = (
+            load_section_labels_map(self.canonical_dir, filename=section_labels_filename)
+            if model_config.has_section_channel
+            else {}
+        )
 
         eff_cache_mode: Literal["fp16", "u8", "u8z"] = cache_storage_mode if self.is_train else "fp16"
         self.stage1_cache = Stage1FeatureCache(cache_dir, max_gb=cache_max_gb, storage_mode=eff_cache_mode)
@@ -1386,12 +1508,21 @@ class V4SFTDataset(Dataset[dict[str, Any]]):
         )
         return out.times_ms, out.acoustic_u, out.duration_ms
 
-    def _get_or_compute_ssm(self, audio_sha256: str, raw_grid: BeatGrid) -> AudioSSMResult:
+    def _get_or_compute_ssm(
+        self,
+        audio_sha256: str,
+        raw_grid: BeatGrid,
+        *,
+        structure: StructureFeatures | None = None,
+    ) -> AudioSSMResult:
         g_hash = raw_grid.base_beat_grid_hash()
-        ssm = self.feature_cache.load_ssm(audio_sha256, g_hash)
+        ssm_key = f"{g_hash}_sf" if structure is not None else g_hash
+        ssm = self.feature_cache.load_ssm(audio_sha256, ssm_key)
         if ssm is not None:
             return ssm
-        _, ssm = self.feature_cache.get_or_compute(audio_sha256, raw_grid, self.audio_loader)
+        _, ssm = self.feature_cache.get_or_compute(
+            audio_sha256, raw_grid, self.audio_loader, structure=structure
+        )
         return ssm
 
     def __getitem__(self, idx: int) -> dict[str, Any]:
@@ -1481,14 +1612,49 @@ class V4SFTDataset(Dataset[dict[str, Any]]):
         )
         ln_end_beats_rows = grid.ms_to_beat(end_times).astype(np.float64)
 
-        # Step 7: Trailing-note extension, Wave-2 raw_grid SSM lookup, prefix tokens & decoder targets
+        # Step 7: Trailing-note extension, dynamic v4.3 12-dim StructureFeatures, SSM lookup, prefix & targets
         if row_times.size > 0 and float(row_times[-1]) >= float(times_ms[-1]):
             times_ms[-1] = float(row_times[-1]) + 1.0
         enc_beats = grid.ms_to_beat(times_ms).astype(np.float64)
 
-        ssm = self._get_or_compute_ssm(meta.audio_sha256, raw_grid)
+        sf_raw: StructureFeatures | None = None
+        if self.model_config.frontend_version == "v4.3":
+            sf_raw = load_structure_for_audio(self.structure_dir, meta.audio_sha256)
+            sf_use: StructureFeatures | None = None
+            if sf_raw is not None and not (self.is_train and float(rng.random()) < self.p_struct_drop):
+                # SongFormer is anchored to audio time (0 ms); only varispeed `rate` scales audio timeline!
+                sf_use = sf_raw.remap_time(rate=rate, shift_ms=0.0) if abs(rate - 1.0) > 1e-6 else sf_raw
+            struct_12 = evaluate_structure_at_events(sf_use, times_ms, beat_grid=grid)
+            acoustic_u = np.concatenate([acoustic_u, struct_12], axis=1)
 
-        if self.is_train:
+        ssm = self._get_or_compute_ssm(
+            meta.audio_sha256,
+            raw_grid,
+            structure=(sf_raw if self.model_config.frontend_version == "v4.3" else None),
+        )
+
+        if self.prefix_vocab.is_hierarchical:
+            if self.is_train:
+                prefix_toks = self.prefix_vocab.apply_hierarchical_training_dropout(
+                    diff_tok,
+                    meta.rc_ln_mode,
+                    pr_polarity=pr_polarity,
+                    style_major=meta.style_major,
+                    style_subtype=meta.style_subtype,
+                    style_tech=meta.style_tech,
+                    rng=rng,
+                    p_diff_drop=self.p_diff_drop,
+                )
+            else:
+                prefix_toks = self.prefix_vocab.build_hierarchical_prefix_tokens(
+                    diff_tok,
+                    meta.rc_ln_mode,
+                    style_major=meta.style_major,
+                    style_subtype=meta.style_subtype,
+                    style_tech=meta.style_tech,
+                    pr_polarity=pr_polarity,
+                )
+        elif self.is_train:
             prefix_toks = self.prefix_vocab.apply_training_dropout(
                 diff_tok,
                 meta.rc_ln_mode,
@@ -1526,6 +1692,41 @@ class V4SFTDataset(Dataset[dict[str, Any]]):
         n_steps = int(step_type.size)
         note_pos = np.flatnonzero(step_type == STEP_NOTE)
 
+        step_section_ids: np.ndarray | None = None
+        if self.model_config.has_section_channel:
+            raw_secs = self._section_labels.get(meta.chart_id, ())
+            if (not self.is_train) or (not raw_secs) or (float(rng.random()) < self.p_sec_song_drop):
+                step_section_ids = np.zeros((n_steps, 3), dtype=np.int64)
+            else:
+                kept_secs: list[dict[str, Any]] = []
+                shift_s = float(shift_ms) / 1000.0
+                for sec in raw_secs:
+                    if float(rng.random()) < self.p_sec_item_drop:
+                        continue
+                    s_mode = str(sec.get("mode", "auto"))
+                    s_maj = sec.get("major")
+                    s_sub = sec.get("subtype")
+                    s_tech = bool(sec.get("tech", False))
+                    if s_mode == "style":
+                        if s_maj is None:
+                            s_sub = None
+                        else:
+                            if s_sub is not None and float(rng.random()) < 0.30:
+                                s_sub = None
+                            if s_tech and float(rng.random()) < 0.30:
+                                s_tech = False
+                    kept_secs.append(
+                        {
+                            "start_sec": max(0.0, (float(sec["start_sec"]) + shift_s) / float(rate)),
+                            "end_sec": max(0.0, (float(sec["end_sec"]) + shift_s) / float(rate)),
+                            "mode": s_mode,
+                            "major": s_maj,
+                            "subtype": s_sub,
+                            "tech": s_tech,
+                        }
+                    )
+                step_section_ids = resolve_step_section_ids(targets["t_after_ms"], kept_secs)
+
         step_hs = np.zeros(n_steps, dtype=np.int64)
         step_vol = np.zeros(n_steps, dtype=np.int64)
         step_active = np.zeros((n_steps, N_LANES), dtype=bool)
@@ -1536,7 +1737,7 @@ class V4SFTDataset(Dataset[dict[str, Any]]):
             step_active[note_pos] = active_lanes
             step_ln_end_beats[note_pos] = np.where(sustain_gate, ln_end_beats_rows, -math.inf)
 
-        return {
+        item_out: dict[str, Any] = {
             "chart_id": meta.chart_id,
             "enc_len": int(times_ms.size),
             "dec_len": n_steps,
@@ -1572,6 +1773,9 @@ class V4SFTDataset(Dataset[dict[str, Any]]):
             "shift_ms": float(shift_ms),
             "duration_ms": float(duration_ms),
         }
+        if step_section_ids is not None:
+            item_out["step_section_ids"] = step_section_ids
+        return item_out
 
 
 # ---------------------------------------------------------------------------
@@ -1622,6 +1826,9 @@ def split_batch_to_token_budget(
     return _split(ordered)
 
 
+_COLLATE_PAD_VOCAB: PrefixVocab = PrefixVocab()
+
+
 def collate_v4_sft_batch(
     items: Sequence[Mapping[str, Any]],
     *,
@@ -1659,6 +1866,8 @@ def collate_v4_sft_batch(
     step_bars = torch.zeros((bsz, max_n), dtype=torch.long)
     step_beat_in_bar = torch.zeros((bsz, max_n), dtype=torch.float32)
     step_meter = torch.full((bsz, max_n), 4.0, dtype=torch.float32)
+    has_section_ids = any("step_section_ids" in it for it in items)
+    step_section_ids_t = torch.zeros((bsz, max_n, 3), dtype=torch.long) if has_section_ids else None
 
     target_hitsound = torch.zeros((bsz, max_n), dtype=torch.long)
     target_volume = torch.zeros((bsz, max_n), dtype=torch.long)
@@ -1703,6 +1912,8 @@ def collate_v4_sft_batch(
         target_hitsound[b, :n_b] = torch.from_numpy(np.asarray(it["target_hitsound"], dtype=np.int64))
         target_volume[b, :n_b] = torch.from_numpy(np.asarray(it["target_volume"], dtype=np.int64))
         active_lanes[b, :n_b] = torch.from_numpy(np.asarray(it["active_lanes"], dtype=bool))
+        if step_section_ids_t is not None and "step_section_ids" in it and n_b > 0:
+            step_section_ids_t[b, :n_b] = torch.from_numpy(np.asarray(it["step_section_ids"], dtype=np.int64))
 
         if n_b < max_n and n_b > 0:
             k_anchor[b, n_b:] = int(k_anchor[b, n_b - 1].item())
@@ -1727,8 +1938,7 @@ def collate_v4_sft_batch(
             )
             ssm_novelty[b, :nb] = torch.from_numpy(np.asarray(it["ssm_novelty"], dtype=np.float32))
 
-    prefix_vocab = PrefixVocab()
-    prefix_ids, prefix_mask = prefix_vocab.pad_prefix_batch([it["prefix_ids"] for it in items])
+    prefix_ids, prefix_mask = _COLLATE_PAD_VOCAB.pad_prefix_batch([it["prefix_ids"] for it in items])
 
     # Precompute pointer chunk spans, crossed-bar novelty, and bar-grouped SSM plan on CPU
     # (0 GPU->CPU syncs and 0 Dynamo graph breaks during CUDA forward!)
@@ -1756,7 +1966,7 @@ def collate_v4_sft_batch(
         max_notes_per_chunk=SSM_MAX_NOTES_PER_CHUNK,
     )
 
-    return {
+    out_batch: dict[str, Any] = {
         "acoustic_u": acoustic_u,
         "times_ms": times_ms,
         "beats": beats,
@@ -1800,6 +2010,9 @@ def collate_v4_sft_batch(
         "active_lanes": active_lanes,
         "chart_ids": [str(it["chart_id"]) for it in items],
     }
+    if step_section_ids_t is not None:
+        out_batch["step_section_ids"] = step_section_ids_t
+    return out_batch
 
 
 class V4MicroBatchCollator:

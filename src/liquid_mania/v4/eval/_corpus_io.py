@@ -33,6 +33,7 @@ from liquid_mania.v4.eval.audio_salience import (
     compute_audio_salience,
 )
 from liquid_mania.v4.eval.schema import AudioSalience, EvalChart
+from liquid_mania.v4.structure import StructureFeatures
 from liquid_mania.v4.timing.interface import BeatGrid
 
 CACHE_VERSION: str = "v4.0"
@@ -334,6 +335,26 @@ def _atomic_savez_compressed(dest: Path, **arrays: Any) -> None:
                 pass
 
 
+def load_structure_for_audio(
+    structure_dir: Path | str | None,
+    audio_sha256: str,
+) -> StructureFeatures | None:
+    """Load cached SongFormer StructureFeatures (.npz) for audio_sha256, returning None if unavailable."""
+    if structure_dir is None:
+        return None
+    root = Path(structure_dir)
+    sha = str(audio_sha256).strip().lower()
+    if not sha:
+        return None
+    p_sharded = root / sha[:2] / f"{sha}.npz"
+    if p_sharded.is_file():
+        return StructureFeatures.load_npz(p_sharded)
+    p_flat = root / f"{sha}.npz"
+    if p_flat.is_file():
+        return StructureFeatures.load_npz(p_flat)
+    return None
+
+
 class FeatureCache:
     """Shared read-through disk cache for AudioSalience and AudioSSMResult (.npz, versioned v4.0)."""
 
@@ -452,12 +473,14 @@ class FeatureCache:
         waveform: np.ndarray | None = None,
         spectral: SharedSpectralFeatures | None = None,
         need_stems: bool = False,
+        structure: StructureFeatures | None = None,
     ) -> tuple[AudioSalience, AudioSSMResult]:
         """Load cached AudioSalience & AudioSSMResult, computing SharedSpectralFeatures at most once on miss."""
         sha = audio_sha256.lower()
         grid_hash = beat_grid.base_beat_grid_hash()
+        ssm_key = f"{grid_hash}_sf" if structure is not None else grid_hash
         sal = self.load_salience(sha)
-        ssm = self.load_ssm(sha, grid_hash)
+        ssm = self.load_ssm(sha, ssm_key)
         if sal is not None and need_stems and sal.drums_rms_db_10hz is None:
             wav5 = None
             if waveform is not None and np.asarray(waveform).ndim == 2 and np.asarray(waveform).shape[0] >= 3:
@@ -482,7 +505,7 @@ class FeatureCache:
         if spec is None:
             if wav is None:
                 if audio_loader is None:
-                    raise RuntimeError(f"Cache miss for {sha}/{grid_hash} and no audio_loader provided")
+                    raise RuntimeError(f"Cache miss for {sha}/{ssm_key} and no audio_loader provided")
                 if need_stems and getattr(audio_loader, "demucs_dir", None) is not None:
                     try:
                         wav5_for_stems = audio_loader.load_5ch_48k(sha)
@@ -501,8 +524,10 @@ class FeatureCache:
                 )
             self.save_salience(sha, sal)
         if ssm is None:
-            ssm = compute_audio_ssm(wav, beat_grid, sample_rate=sample_rate, spectral=spec)
-            self.save_ssm(sha, grid_hash, ssm)
+            ssm = compute_audio_ssm(
+                wav, beat_grid, sample_rate=sample_rate, spectral=spec, structure=structure
+            )
+            self.save_ssm(sha, ssm_key, ssm)
         return sal, ssm
 
 
@@ -526,6 +551,9 @@ class CorpusChartMetaRow:
     tags: tuple[str, ...]
     pr_corr: float | None = None
     is_pitch_relevant: bool = False
+    style_major: str | None = None
+    style_subtype: str | None = None
+    style_tech: bool = False
 
     @property
     def rc_ln_mode(self) -> Literal["deco_ln_only", "pure_rice"]:
@@ -537,6 +565,17 @@ class CorpusChartMetaRow:
             return tuple((*self.tags, "pitch_relevant"))
         return self.tags
 
+    @property
+    def hierarchical_style_tokens(self) -> tuple[str, ...]:
+        out: list[str] = []
+        if self.style_major is not None:
+            out.append(f"major:{self.style_major}")
+        if self.style_subtype is not None:
+            out.append(f"sub:{self.style_subtype}")
+        if self.style_tech:
+            out.append("style:tech")
+        return tuple(out)
+
 
 def load_corpus_metadata(
     canonical_dir: Path,
@@ -544,17 +583,21 @@ def load_corpus_metadata(
     splits: Sequence[str] | None = None,
     require_audio_sidecar: bool = False,
     rc_only: bool = True,
+    sidecar_filename: str | None = None,
 ) -> list[CorpusChartMetaRow]:
-    """Load merged charts.parquet + sidecar_v4.parquet (+ optional audio_sidecar_v4.parquet)."""
+    """Load merged charts.parquet + sidecar_v4[_3].parquet (+ optional audio_sidecar_v4.parquet)."""
     cdir = Path(canonical_dir)
     charts_path = cdir / "charts.parquet"
-    sidecar_path = cdir / "sidecar_v4.parquet"
+    if sidecar_filename is not None:
+        sidecar_path = cdir / sidecar_filename
+    else:
+        sidecar_path = cdir / "sidecar_v4.parquet"
     audio_sidecar_path = cdir / "audio_sidecar_v4.parquet"
 
     if not charts_path.is_file():
         raise FileNotFoundError(f"Missing charts.parquet: {charts_path}")
     if not sidecar_path.is_file():
-        raise FileNotFoundError(f"Missing sidecar_v4.parquet: {sidecar_path}")
+        raise FileNotFoundError(f"Missing sidecar parquet: {sidecar_path}")
     if require_audio_sidecar and not audio_sidecar_path.is_file():
         raise FileNotFoundError(
             f"Missing audio_sidecar_v4.parquet: {audio_sidecar_path}. "
@@ -562,18 +605,26 @@ def load_corpus_metadata(
         )
 
     split_set = set(splits) if splits is not None else None
-    sc_tbl = pq.read_table(
-        sidecar_path,
-        columns=["chart_id", "sunny_sr", "dan_tier", "is_vibro_spam", "chart_mode_v4", "tags"],
-    )
-    sc_map: dict[str, tuple[float, str | None, bool, str, tuple[str, ...]]] = {}
-    for cid, sr, dan, vibro, mode, tags in zip(
+    sc_schema_names = set(pq.read_schema(sidecar_path).names)
+    has_v43_cols = {"style_major", "style_subtype", "style_tech"}.issubset(sc_schema_names)
+    sc_cols = ["chart_id", "sunny_sr", "dan_tier", "is_vibro_spam", "chart_mode_v4", "tags"]
+    if has_v43_cols:
+        sc_cols.extend(["style_major", "style_subtype", "style_tech"])
+    sc_tbl = pq.read_table(sidecar_path, columns=sc_cols)
+    sc_map: dict[str, tuple[float, str | None, bool, str, tuple[str, ...], str | None, str | None, bool]] = {}
+    maj_col = sc_tbl["style_major"].to_pylist() if has_v43_cols else [None] * sc_tbl.num_rows
+    sub_col = sc_tbl["style_subtype"].to_pylist() if has_v43_cols else [None] * sc_tbl.num_rows
+    tech_col = sc_tbl["style_tech"].to_pylist() if has_v43_cols else [False] * sc_tbl.num_rows
+    for cid, sr, dan, vibro, mode, tags, smaj, ssub, stech in zip(
         sc_tbl["chart_id"].to_pylist(),
         sc_tbl["sunny_sr"].to_pylist(),
         sc_tbl["dan_tier"].to_pylist(),
         sc_tbl["is_vibro_spam"].to_pylist(),
         sc_tbl["chart_mode_v4"].to_pylist(),
         sc_tbl["tags"].to_pylist(),
+        maj_col,
+        sub_col,
+        tech_col,
     ):
         sc_map[str(cid)] = (
             float(sr),
@@ -581,6 +632,9 @@ def load_corpus_metadata(
             bool(vibro),
             str(mode),
             tuple(str(t) for t in (tags or ())),
+            str(smaj) if smaj is not None else None,
+            str(ssub) if ssub is not None else None,
+            bool(stech),
         )
 
     audio_sc_map: dict[str, tuple[float, bool]] = {}
@@ -629,7 +683,7 @@ def load_corpus_metadata(
         sc_entry = sc_map.get(cid_s)
         if sc_entry is None:
             continue
-        sr, dan, vibro, mode, tags = sc_entry
+        sr, dan, vibro, mode, tags, smaj, ssub, stech = sc_entry
         tier_s = str(tier)
         nc_i = int(nc)
         if rc_only and not is_eligible_rc_row(
@@ -665,6 +719,9 @@ def load_corpus_metadata(
                 tags=tags,
                 pr_corr=pr_info[0] if pr_info is not None else None,
                 is_pitch_relevant=pr_info[1] if pr_info is not None else False,
+                style_major=smaj,
+                style_subtype=ssub,
+                style_tech=stech,
             )
         )
     return rows
@@ -825,5 +882,8 @@ def load_eval_charts(
                 target_sunny_sr=meta.sunny_sr,
                 style_tags=meta.merged_style_tags,
                 has_nontrivial_hitsounds=meta.has_nontrivial_hitsounds,
+                style_major=meta.style_major,
+                style_subtype=meta.style_subtype,
+                style_tech=meta.style_tech,
             )
     return charts_out

@@ -38,11 +38,13 @@ from liquid_mania.v4.eval._corpus_io import (
     load_beat_grids_for_charts,
     load_corpus_metadata,
     load_eval_charts,
+    load_structure_for_audio,
     sha256_file,
 )
 from liquid_mania.v4.eval.critic import (
     CORRUPTION_FAMILIES,
     CORRUPTION_FAMILIES_V42,
+    CORRUPTION_FAMILIES_V43,
     CraftCriticV4,
     compute_roc_auc,
     corrupt_chart,
@@ -52,11 +54,13 @@ from liquid_mania.v4.eval.grpo_reward import compute_grpo_reward, compute_hard_v
 from liquid_mania.v4.eval.schema import (
     LAYER_A_QUANTILE_KEYS,
     LAYER_A_QUANTILE_KEYS_V42,
+    LAYER_A_QUANTILE_KEYS_V43,
     AudioSalience,
     CalibrationConfig,
     EvalChart,
     OfflineDiagnostics,
 )
+from liquid_mania.v4.structure import StructureFeatures
 
 
 def _compute_dan_median_sunny_sr(train_meta: Sequence[CorpusChartMetaRow]) -> dict[str, float]:
@@ -161,6 +165,9 @@ def _load_v3_osu_as_eval_chart(
     target_sunny_sr: float | None,
     rc_ln_mode: Literal["deco_ln_only", "pure_rice"],
     style_tags: Sequence[str],
+    style_major: str | None = None,
+    style_subtype: str | None = None,
+    style_tech: bool = False,
 ) -> EvalChart:
     parsed = parse_osu_lossless(osu_path.read_bytes())
     ordered = sorted(parsed.notes, key=lambda n: (n.start_time_ms, n.lane, n.end_time_ms))
@@ -193,6 +200,9 @@ def _load_v3_osu_as_eval_chart(
         target_sunny_sr=target_sunny_sr,
         style_tags=tuple(str(t) for t in style_tags),
         has_nontrivial_hitsounds=compute_has_nontrivial_hitsounds(ordered),
+        style_major=style_major,
+        style_subtype=style_subtype,
+        style_tech=bool(style_tech),
     )
 
 
@@ -205,6 +215,7 @@ def _score_critic_with_dan_mapping(
     *,
     ssm_beat_grid=None,
     ssm_crop_offset_ms: float = 0.0,
+    structure: StructureFeatures | None = None,
 ) -> float:
     resolved_sr = resolve_target_sunny_sr(chart, calibration)
     c_in = (
@@ -218,6 +229,7 @@ def _score_critic_with_dan_mapping(
         audio_ssm,
         ssm_beat_grid=ssm_beat_grid,
         ssm_crop_offset_ms=ssm_crop_offset_ms,
+        structure=structure,
     )
 
 
@@ -233,7 +245,9 @@ def run_real_chart_validation_gate(
     webdataset_dir: Path | None = None,
     demucs_dir: Path | None = None,
     salience_cache_dir: Path | None = None,
-    reward_version: Literal["v4.0", "v4.2"] = "v4.0",
+    structure_dir: Path | None = None,
+    sidecar_filename: str | None = None,
+    reward_version: Literal["v4.0", "v4.2", "v4.3"] = "v4.0",
     seed: int = 42,
     calibration_limit: int | None = None,
     min_val_positives: int = 80,
@@ -245,9 +259,15 @@ def run_real_chart_validation_gate(
     cdir = Path(canonical_dir)
     configure_off_c_temp(cdir)
     rng = np.random.default_rng(int(seed))
-    is_v42 = str(reward_version) == "v4.2"
-    active_families: tuple[str, ...] = CORRUPTION_FAMILIES_V42 if is_v42 else CORRUPTION_FAMILIES
+    is_v43 = str(reward_version) == "v4.3"
+    is_v42 = str(reward_version) in ("v4.2", "v4.3")
+    active_families: tuple[str, ...] = (
+        CORRUPTION_FAMILIES_V43 if is_v43 else (CORRUPTION_FAMILIES_V42 if is_v42 else CORRUPTION_FAMILIES)
+    )
     need_stems = is_v42 and demucs_dir is not None
+    eff_sidecar = sidecar_filename
+    if eff_sidecar is None and is_v43 and (cdir / "sidecar_v4_3.parquet").is_file():
+        eff_sidecar = "sidecar_v4_3.parquet"
 
     cache = FeatureCache(salience_cache_dir)
     loader = AudioLoader(
@@ -261,7 +281,9 @@ def run_real_chart_validation_gate(
     # ------------------------------------------------------------------
     # Step 1: Calibration strictly on split == "train"
     # ------------------------------------------------------------------
-    train_meta = load_corpus_metadata(cdir, splits=("train",), require_audio_sidecar=True, rc_only=True)
+    train_meta = load_corpus_metadata(
+        cdir, splits=("train",), require_audio_sidecar=True, rc_only=True, sidecar_filename=eff_sidecar
+    )
     if not train_meta:
         raise RuntimeError(f"No eligible train RC charts found in {cdir}")
 
@@ -285,42 +307,51 @@ def run_real_chart_validation_gate(
     cal_grids = load_beat_grids_for_charts(cdir, {r.chart_id for r in cal_subset})
     cal_charts = load_eval_charts(cdir, cal_subset, grids=cal_grids)
 
-    cal_loaded: list[tuple[CorpusChartMetaRow, EvalChart, AudioSalience, AudioSSMResult]] = []
+    cal_loaded: list[tuple[CorpusChartMetaRow, EvalChart, AudioSalience, AudioSSMResult, StructureFeatures | None]] = []
+    sf_cache_mem: dict[str, StructureFeatures | None] = {}
     for meta in cal_subset:
         chart = cal_charts.get(meta.chart_id)
         if chart is None:
             continue
-        sal, ssm = cache.get_or_compute(meta.audio_sha256, chart.beat_grid, loader, need_stems=need_stems)
-        cal_loaded.append((meta, chart, sal, ssm))
+        if meta.audio_sha256 not in sf_cache_mem:
+            sf_cache_mem[meta.audio_sha256] = load_structure_for_audio(structure_dir, meta.audio_sha256) if is_v43 else None
+        sf_m = sf_cache_mem[meta.audio_sha256]
+        sal, ssm = cache.get_or_compute(
+            meta.audio_sha256, chart.beat_grid, loader, need_stems=need_stems, structure=sf_m
+        )
+        cal_loaded.append((meta, chart, sal, ssm, sf_m))
 
     # Objective audio-sync & beatmap completeness hygiene fit STRICTLY on train (zero val leakage!)
     apply_sync_hygiene = len(cal_loaded) >= 20
     train_lags: list[float] = []
-    cal_struct_ok: list[tuple[CorpusChartMetaRow, EvalChart, AudioSalience, AudioSSMResult, float | None]] = []
-    for meta, chart, sal, ssm in cal_loaded:
+    cal_struct_ok: list[tuple[CorpusChartMetaRow, EvalChart, AudioSalience, AudioSSMResult, StructureFeatures | None, float | None]] = []
+    for meta, chart, sal, ssm, sf_m in cal_loaded:
         if apply_sync_hygiene:
             ok_s, lag_t = is_chart_sync_healthy(chart, sal, ref_lag_ms=None)
             if not ok_s:
                 continue
         else:
             lag_t = compute_chart_beat_lag_ms(chart, sal)
-        cal_struct_ok.append((meta, chart, sal, ssm, lag_t))
+        cal_struct_ok.append((meta, chart, sal, ssm, sf_m, lag_t))
         if lag_t is not None:
             train_lags.append(lag_t)
     train_ref_lag_ms = float(np.median(train_lags)) if train_lags else 0.0
 
     train_diags: list[OfflineDiagnostics] = []
-    for meta, chart, sal, ssm, lag_t in cal_struct_ok:
+    train_diag_metas: list[CorpusChartMetaRow] = []
+    for meta, chart, sal, ssm, sf_m, lag_t in cal_struct_ok:
         if apply_sync_hygiene and lag_t is not None and abs(lag_t - train_ref_lag_ms) > 20.0:
             continue
         train_diags.append(
-            compute_offline_diagnostics(chart, None, audio_ssm=ssm, salience=sal, osu_text=None)
+            compute_offline_diagnostics(chart, None, audio_ssm=ssm, salience=sal, structure=sf_m, osu_text=None)
         )
+        train_diag_metas.append(meta)
     if not train_diags:
-        for _, chart, sal, ssm in cal_loaded:
+        for meta, chart, sal, ssm, sf_m in cal_loaded:
             train_diags.append(
-                compute_offline_diagnostics(chart, None, audio_ssm=ssm, salience=sal, osu_text=None)
+                compute_offline_diagnostics(chart, None, audio_ssm=ssm, salience=sal, structure=sf_m, osu_text=None)
             )
+            train_diag_metas.append(meta)
 
     if not train_diags:
         raise RuntimeError("Failed to compute any train diagnostics during calibration")
@@ -329,7 +360,9 @@ def run_real_chart_validation_gate(
     boundary_p99 = float(np.percentile([d.boundary_uncovered_beats for d in train_diags], 99))
     mech_loop_p99 = max(3, int(math.ceil(float(np.percentile([d.mechanical_loop_bars for d in train_diags], 99)))))
 
-    quantile_keys = LAYER_A_QUANTILE_KEYS_V42 if is_v42 else LAYER_A_QUANTILE_KEYS
+    quantile_keys = (
+        LAYER_A_QUANTILE_KEYS_V43 if is_v43 else (LAYER_A_QUANTILE_KEYS_V42 if is_v42 else LAYER_A_QUANTILE_KEYS)
+    )
     layer_a_quantiles: dict[str, dict[str, float]] = {}
     for key in quantile_keys:
         vals = np.array([float(getattr(d, key)) for d in train_diags], dtype=np.float64)
@@ -344,6 +377,12 @@ def run_real_chart_validation_gate(
         vibro_p99_75 = max(3, int(math.ceil(float(np.percentile([d.fast_vibro_max_streak for d in train_diags], 99)))))
         vibro_p99_95 = max(5, int(math.ceil(float(np.percentile([d.fast_jack_95_max_streak for d in train_diags], 99)))))
         drumless_4k_p99 = max(0.22, float(np.percentile([d.drumless_4k_ratio for d in train_diags], 99)))
+        mj_vals = [d.active_fast_minijack_ratio for d, m in zip(train_diags, train_diag_metas) if m.style_subtype == "minijacks"]
+        lj_vals = [d.active_longjack_run_ratio for d, m in zip(train_diags, train_diag_metas) if m.style_subtype == "longjacks"]
+        tc_vals = [d.tech_complexity_score for d, m in zip(train_diags, train_diag_metas) if m.style_tech]
+        train_mj_p25 = max(0.05, float(np.percentile(mj_vals, 25))) if len(mj_vals) >= 4 else 0.08
+        train_lj_p25 = max(0.04, float(np.percentile(lj_vals, 25))) if len(lj_vals) >= 4 else 0.06
+        train_tech_p25 = max(0.30, float(np.percentile(tc_vals, 25))) if len(tc_vals) >= 4 else 0.35
         calibration = CalibrationConfig(
             calibration_split="train",
             active_hole_p99_beats=active_hole_p99,
@@ -352,10 +391,13 @@ def run_real_chart_validation_gate(
             dan_median_sunny_sr=dan_median_sr,
             layer_a_quantiles=layer_a_quantiles,
             train_ref_lag_ms=train_ref_lag_ms,
-            reward_version="v4.2",
+            reward_version="v4.3" if is_v43 else "v4.2",
             fast_vibro_p99_streak_75=vibro_p99_75,
             fast_vibro_p99_streak_95=vibro_p99_95,
             drumless_4k_p99=drumless_4k_p99,
+            train_mj_p25=train_mj_p25,
+            train_lj_p25=train_lj_p25,
+            train_tech_p25=train_tech_p25,
         )
     else:
         calibration = CalibrationConfig(
@@ -376,7 +418,9 @@ def run_real_chart_validation_gate(
     dev_sel = ("cuda" if __import__("torch").cuda.is_available() else "cpu") if device == "auto" else device
     critic = CraftCriticV4.from_checkpoint(Path(critic_ckpt), device=dev_sel, weights_only=True)
 
-    val_meta_all = load_corpus_metadata(cdir, splits=("val",), require_audio_sidecar=True, rc_only=True)
+    val_meta_all = load_corpus_metadata(
+        cdir, splits=("val",), require_audio_sidecar=True, rc_only=True, sidecar_filename=eff_sidecar
+    )
     # Deterministic deduplication by audio_sha256: SOURCE_TIER_PRIORITY -> highest sunny_sr -> lexicographic chart_id
     by_sha: dict[str, CorpusChartMetaRow] = {}
     for r in val_meta_all:
@@ -392,7 +436,9 @@ def run_real_chart_validation_gate(
         )
 
     # Also keep ALL val charts indexable by chart_id for v3_manifest pairing (strict split=="val" check!)
-    val_all_unfiltered = load_corpus_metadata(cdir, splits=("val",), require_audio_sidecar=False, rc_only=False)
+    val_all_unfiltered = load_corpus_metadata(
+        cdir, splits=("val",), require_audio_sidecar=False, rc_only=False, sidecar_filename=eff_sidecar
+    )
     val_meta_by_id = {r.chart_id: r for r in val_all_unfiltered}
 
     # Pre-validate v3_manifest split=="val" invariant BEFORE heavy scoring!
@@ -418,8 +464,8 @@ def run_real_chart_validation_gate(
     val_meta_to_load = [val_meta_by_id[cid] for cid in sorted(needed_val_ids) if cid in val_meta_by_id]
     val_charts = load_eval_charts(cdir, val_meta_to_load, grids=val_grids)
 
-    # Cache val (salience, ssm) per deduplicated val song
-    val_feats: dict[str, tuple[AudioSalience, AudioSSMResult]] = {}
+    # Cache val (salience, ssm, optional structure) per deduplicated val song
+    val_feats: dict[str, tuple[AudioSalience, AudioSSMResult, StructureFeatures | None]] = {}
     val_diags_all: dict[str, OfflineDiagnostics] = {}
 
     # Gate #1: Union veto FPR over ALL healthy deduplicated eligible val RC charts (using train_ref_lag_ms only!)
@@ -429,13 +475,18 @@ def run_real_chart_validation_gate(
         chart = val_charts.get(meta.chart_id)
         if chart is None:
             continue
-        sal, ssm = cache.get_or_compute(meta.audio_sha256, chart.beat_grid, loader, need_stems=need_stems)
+        if meta.audio_sha256 not in sf_cache_mem:
+            sf_cache_mem[meta.audio_sha256] = load_structure_for_audio(structure_dir, meta.audio_sha256) if is_v43 else None
+        sf_v = sf_cache_mem[meta.audio_sha256]
+        sal, ssm = cache.get_or_compute(
+            meta.audio_sha256, chart.beat_grid, loader, need_stems=need_stems, structure=sf_v
+        )
         if apply_sync_hygiene and len(val_dedup) >= 20:
             ok_v, _ = is_chart_sync_healthy(chart, sal, ref_lag_ms=train_ref_lag_ms)
             if not ok_v:
                 continue
-        val_feats[meta.chart_id] = (sal, ssm)
-        diag = compute_offline_diagnostics(chart, None, audio_ssm=ssm, salience=sal, osu_text=None)
+        val_feats[meta.chart_id] = (sal, ssm, sf_v)
+        diag = compute_offline_diagnostics(chart, None, audio_ssm=ssm, salience=sal, structure=sf_v, osu_text=None)
         val_diags_all[meta.chart_id] = diag
         vetos = compute_hard_vetoes(diag, chart, calibration, has_active_audio=bool(np.any(sal.active_mask)))
         veto_total += 1
@@ -468,19 +519,20 @@ def run_real_chart_validation_gate(
             "salience": val_feats[m.chart_id][0],
             "audio_ssm": val_feats[m.chart_id][1],
             "beat_grid": val_charts[m.chart_id].beat_grid,
+            "structure": val_feats[m.chart_id][2],
         }
         for m in valid_val_dedup
     ]
 
-    # Gates #2 & #3: Score sampled val positives & deterministic corruptions per positive (8 in v4.0, 11 in v4.2)
+    # Gates #2 & #3: Score sampled val positives & deterministic corruptions per positive (8/11/13 families)
     pos_scores: list[float] = []
     cor_neg_scores: list[float] = []
     fam_wins: dict[str, list[int]] = {f: [] for f in active_families}
 
     for idx_m, meta in enumerate(sampled_val):
         chart = val_charts[meta.chart_id]
-        sal, ssm = val_feats[meta.chart_id]
-        r_pos = _score_critic_with_dan_mapping(critic, chart, sal, ssm, calibration)
+        sal, ssm, sf_v = val_feats[meta.chart_id]
+        r_pos = _score_critic_with_dan_mapping(critic, chart, sal, ssm, calibration, structure=sf_v)
         pos_scores.append(r_pos)
         for idx_f, fam in enumerate(active_families):
             rng_c = np.random.default_rng(int(seed) * 100_003 + idx_m * 31 + idx_f)
@@ -496,6 +548,8 @@ def run_real_chart_validation_gate(
                 source_tier=meta.source_tier,
                 tag_frequencies=tag_frequencies,
                 wrong_song_pool=wrong_pool_val,
+                structure=sf_v,
+                style_vocab_version=critic.style_vocab_version,
             )
             r_neg = _score_critic_with_dan_mapping(
                 critic,
@@ -505,6 +559,7 @@ def run_real_chart_validation_gate(
                 calibration,
                 ssm_beat_grid=cor.ssm_beat_grid,
                 ssm_crop_offset_ms=cor.ssm_crop_offset_ms,
+                structure=(cor.structure if fam == "wrong_song" else sf_v),
             )
             cor_neg_scores.append(r_neg)
             fam_wins[fam].append(1 if r_pos > r_neg else 0)
@@ -530,9 +585,13 @@ def run_real_chart_validation_gate(
                 )
             h_meta = val_meta_by_id[p_cid]
             h_base = val_charts[p_cid]
-            sal_h, ssm_h = val_feats.get(p_cid) or cache.get_or_compute(
-                h_meta.audio_sha256, h_base.beat_grid, loader, need_stems=need_stems
-            )
+            if p_cid in val_feats:
+                sal_h, ssm_h, sf_h = val_feats[p_cid]
+            else:
+                sf_h = load_structure_for_audio(structure_dir, h_meta.audio_sha256) if is_v43 else None
+                sal_h, ssm_h = cache.get_or_compute(
+                    h_meta.audio_sha256, h_base.beat_grid, loader, need_stems=need_stems, structure=sf_h
+                )
 
             t_dan = entry.get("target_dan_tier")
             t_sr = float(entry["target_sunny_sr"]) if entry.get("target_sunny_sr") is not None else None
@@ -540,6 +599,14 @@ def run_real_chart_validation_gate(
                 "pure_rice" if entry.get("rc_ln_mode") == "pure_rice" else "deco_ln_only"
             )
             s_tags = tuple(str(t) for t in entry.get("style_tags", ()))
+            s_maj = (
+                str(entry["style_major"]) if entry.get("style_major") is not None else h_base.style_major
+            ) if is_v43 else None
+            s_sub = (
+                str(entry["style_subtype"]) if entry.get("style_subtype") is not None else h_base.style_subtype
+            ) if is_v43 else None
+            s_tech = bool(entry.get("style_tech", h_base.style_tech)) if is_v43 else False
+            s_tags_eff = () if is_v43 else s_tags
 
             # Shared condition applied identically to BOTH; is_generated_v4_rc=False on human, True on v3!
             h_chart = replace(
@@ -548,7 +615,10 @@ def run_real_chart_validation_gate(
                 is_generated_v4_rc=False,
                 dan_tier=t_dan,
                 target_sunny_sr=t_sr,
-                style_tags=s_tags,
+                style_tags=s_tags_eff,
+                style_major=s_maj,
+                style_subtype=s_sub,
+                style_tech=s_tech,
             )
             v3_osu_path = (manifest_dir / str(entry["v3_osu_path"])).resolve()
             v3_chart = _load_v3_osu_as_eval_chart(
@@ -557,13 +627,17 @@ def run_real_chart_validation_gate(
                 target_dan_tier=t_dan,
                 target_sunny_sr=t_sr,
                 rc_ln_mode=rc_mode,
-                style_tags=s_tags,
+                style_tags=s_tags_eff,
+                style_major=s_maj,
+                style_subtype=s_sub,
+                style_tech=s_tech,
             )
+            assert h_chart.effective_style_tokens == v3_chart.effective_style_tokens
 
-            diag_h = compute_offline_diagnostics(h_chart, None, audio_ssm=ssm_h, salience=sal_h, osu_text=None)
-            diag_v3 = compute_offline_diagnostics(v3_chart, None, audio_ssm=ssm_h, salience=sal_h, osu_text=None)
-            rc_h = _score_critic_with_dan_mapping(critic, h_chart, sal_h, ssm_h, calibration)
-            rc_v3 = _score_critic_with_dan_mapping(critic, v3_chart, sal_h, ssm_h, calibration)
+            diag_h = compute_offline_diagnostics(h_chart, None, audio_ssm=ssm_h, salience=sal_h, structure=sf_h, osu_text=None)
+            diag_v3 = compute_offline_diagnostics(v3_chart, None, audio_ssm=ssm_h, salience=sal_h, structure=sf_h, osu_text=None)
+            rc_h = _score_critic_with_dan_mapping(critic, h_chart, sal_h, ssm_h, calibration, structure=sf_h)
+            rc_v3 = _score_critic_with_dan_mapping(critic, v3_chart, sal_h, ssm_h, calibration, structure=sf_h)
             has_act = bool(np.any(sal_h.active_mask))
             rew_h = compute_grpo_reward(h_chart, diag_h, rc_h, calibration, has_active_audio=has_act)
             rew_v3 = compute_grpo_reward(v3_chart, diag_v3, rc_v3, calibration, has_active_audio=has_act)
@@ -596,7 +670,7 @@ def run_real_chart_validation_gate(
 
     for meta in valid_val_dedup:
         chart = val_charts[meta.chart_id]
-        sal, _ = val_feats[meta.chart_id]
+        sal, _, _ = val_feats[meta.chart_id]
         val_lag = compute_chart_beat_lag_ms(chart, sal)
         if val_lag is None:
             continue
@@ -618,8 +692,8 @@ def run_real_chart_validation_gate(
 
     for meta in ood_selected:
         chart = val_charts[meta.chart_id]
-        sal, ssm = val_feats[meta.chart_id]
-        r_pos = _score_critic_with_dan_mapping(critic, chart, sal, ssm, calibration)
+        sal, ssm, sf_o = val_feats[meta.chart_id]
+        r_pos = _score_critic_with_dan_mapping(critic, chart, sal, ssm, calibration, structure=sf_o)
 
         sign = 1.0 if float(rng_ood.random()) < 0.5 else -1.0
         delta = sign * 20.0
@@ -641,6 +715,9 @@ def run_real_chart_validation_gate(
             target_sunny_sr=chart.target_sunny_sr,
             style_tags=chart.style_tags,
             has_nontrivial_hitsounds=chart.has_nontrivial_hitsounds,
+            style_major=chart.style_major,
+            style_subtype=chart.style_subtype,
+            style_tech=chart.style_tech,
         )
         # Reuse cached audio_ssm on chart.beat_grid shifted by -delta so bar transitions
         # align strictly with neg_chart.beat_grid without BeatGrid t_bar0 +/-1 bar-index wrap!
@@ -652,6 +729,7 @@ def run_real_chart_validation_gate(
             calibration,
             ssm_beat_grid=chart.beat_grid,
             ssm_crop_offset_ms=-delta,
+            structure=sf_o,
         )
         win = 1 if r_pos > r_neg else 0
         ood_wins.append(win)
@@ -720,7 +798,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--webdataset-dir", type=Path, default=None)
     parser.add_argument("--demucs-dir", type=Path, default=None)
     parser.add_argument("--salience-cache-dir", type=Path, default=None)
-    parser.add_argument("--reward-version", choices=("v4.0", "v4.2"), default="v4.0")
+    parser.add_argument("--structure-dir", type=Path, default=None)
+    parser.add_argument("--sidecar-name", type=str, default=None)
+    parser.add_argument("--reward-version", choices=("v4.0", "v4.2", "v4.3"), default="v4.0")
     parser.add_argument("--critic-ckpt", type=Path, required=True)
     parser.add_argument("--v3-manifest", type=Path, default=None)
     parser.add_argument("--out-calibration", type=Path, required=True)
@@ -744,6 +824,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         webdataset_dir=args.webdataset_dir,
         demucs_dir=args.demucs_dir,
         salience_cache_dir=args.salience_cache_dir,
+        structure_dir=args.structure_dir,
+        sidecar_filename=args.sidecar_name,
         reward_version=args.reward_version,
         seed=args.seed,
         calibration_limit=args.calibration_limit,

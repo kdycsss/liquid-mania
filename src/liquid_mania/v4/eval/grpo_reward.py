@@ -30,6 +30,7 @@ from liquid_mania.v4.eval.schema import (
     GrpoRewardOutput,
     OfflineDiagnostics,
 )
+from liquid_mania.v4.structure import StructureFeatures
 
 
 def min_soft(a: float, b: float, eps: float = 1e-4) -> float:
@@ -85,7 +86,7 @@ def compute_hard_vetoes(
         "mechanical_loop": float(veto_mechanical_loop),
     }
 
-    if getattr(calibration, "reward_version", "v4.0") == "v4.2":
+    if getattr(calibration, "reward_version", "v4.0") in ("v4.2", "v4.3"):
         thr75 = max(3, int(calibration.fast_vibro_p99_streak_75))
         thr95 = max(5, int(calibration.fast_vibro_p99_streak_95))
         v75 = (float(int(diag.fast_vibro_max_streak) - thr75)) / 3.0
@@ -132,7 +133,8 @@ def compute_grpo_reward(
     veto_flags = compute_hard_vetoes(diag, chart, calibration, has_active_audio=has_active_audio)
     p_floor = float(sum(veto_flags.values()))
 
-    if getattr(calibration, "reward_version", "v4.0") != "v4.2":
+    rev = str(getattr(calibration, "reward_version", "v4.0"))
+    if rev not in ("v4.2", "v4.3"):
         if target_sr is None:
             r_diff = 1.0
         else:
@@ -147,7 +149,7 @@ def compute_grpo_reward(
             diagnostics=diag,
         )
 
-    # v4.2 Composite Reward (SPEC-v4_2 §2.2.4, zero NPS inputs!)
+    # v4.2 / v4.3 Difficulty & Energy components (zero NPS inputs!)
     if target_sr is None:
         r_diff_v42 = 1.0
     else:
@@ -158,21 +160,125 @@ def compute_grpo_reward(
 
     r_energy = float(np.clip(0.5 + 0.5 * float(diag.drum_density_corr), 0.0, 1.0))
 
-    r_style = 1.0
-    if target_sr is not None and target_sr >= 6.0 and chart.style_tags:
-        tags = {str(t).strip().lower() for t in chart.style_tags}
-        if "chordjack" in tags and "stream" not in tags:
-            jack_ok = float(np.clip(float(diag.consec_jack_ratio) / 0.42, 0.0, 1.0))
-            no_light = float(np.clip(1.0 - max(0.0, float(diag.chord_1k_ratio) - 0.45) / 0.35, 0.0, 1.0))
-            r_style = float(0.60 * jack_ok + 0.40 * no_light)
-        elif "stream" in tags and "chordjack" not in tags:
-            low_jack = float(np.clip(1.0 - max(0.0, float(diag.consec_jack_ratio) - 0.20) / 0.35, 0.0, 1.0))
-            light_ch = float(
-                np.clip((float(diag.chord_1k_ratio) + float(diag.chord_2k_ratio)) / 0.70, 0.0, 1.0)
-            )
-            r_style = float(0.50 * low_jack + 0.50 * light_ch)
+    if rev == "v4.2":
+        r_style = 1.0
+        if target_sr is not None and target_sr >= 6.0 and chart.style_tags:
+            tags = {str(t).strip().lower() for t in chart.style_tags}
+            if "chordjack" in tags and "stream" not in tags:
+                jack_ok = float(np.clip(float(diag.consec_jack_ratio) / 0.42, 0.0, 1.0))
+                no_light = float(np.clip(1.0 - max(0.0, float(diag.chord_1k_ratio) - 0.45) / 0.35, 0.0, 1.0))
+                r_style = float(0.60 * jack_ok + 0.40 * no_light)
+            elif "stream" in tags and "chordjack" not in tags:
+                low_jack = float(np.clip(1.0 - max(0.0, float(diag.consec_jack_ratio) - 0.20) / 0.35, 0.0, 1.0))
+                light_ch = float(
+                    np.clip((float(diag.chord_1k_ratio) + float(diag.chord_2k_ratio)) / 0.70, 0.0, 1.0)
+                )
+                r_style = float(0.50 * low_jack + 0.50 * light_ch)
 
-    r_quality = float(np.clip(0.75 * r_craft_c + 0.15 * r_energy + 0.10 * r_style, 0.0, 1.0))
+        r_quality = float(np.clip(0.75 * r_craft_c + 0.15 * r_energy + 0.10 * r_style, 0.0, 1.0))
+        r_env = float(min_soft(r_quality, r_diff_v42) - p_floor)
+        return GrpoRewardOutput(
+            r_craft=r_craft_c,
+            r_diff=r_diff_v42,
+            p_floor=p_floor,
+            r_env=r_env,
+            veto_flags=veto_flags,
+            diagnostics=diag,
+            r_energy=r_energy,
+            r_style=r_style,
+            r_struct=0.5,
+        )
+
+    # v4.3 Section-Aware Hierarchical r_style (acoustic-corroborated active windows + orthogonal +tech) + r_struct
+    s_major = chart.style_major
+    s_sub = chart.style_subtype
+    s_tech = bool(chart.style_tech)
+    if s_major is None and s_sub is None and (not s_tech) and chart.style_tags:
+        for raw_t in chart.style_tags:
+            t_l = str(raw_t).strip().lower()
+            if t_l.startswith("major:"):
+                s_major = t_l[6:]
+            elif t_l.startswith("sub:"):
+                s_sub = t_l[4:]
+            elif t_l in ("style:tech", "tech"):
+                s_tech = True
+
+    a_jack = float(diag.active_consec_jack_ratio)
+    a_c1 = float(diag.active_chord_1k_ratio)
+    a_c2 = float(diag.active_chord_2k_ratio)
+    a_c3p = float(diag.active_chord_3k_plus_ratio)
+    a_mj = float(diag.active_fast_minijack_ratio)
+    a_lj = float(diag.active_longjack_run_ratio)
+
+    r_pattern = 1.0
+    if s_major == "stream":
+        low_jack = float(np.clip(1.0 - max(0.0, a_jack - 0.15) / 0.30, 0.0, 1.0))
+        high_1k = float(np.clip(a_c1 / 0.72, 0.0, 1.0))
+        if s_sub == "rolls":
+            low_mj = float(np.clip(1.0 - max(0.0, a_mj - 0.10) / 0.25, 0.0, 1.0))
+            r_pattern = float(0.45 * low_jack + 0.35 * high_1k + 0.20 * low_mj)
+        elif s_sub == "minitrills":
+            low_jack_mt = float(np.clip(1.0 - max(0.0, a_jack - 0.18) / 0.30, 0.0, 1.0))
+            r_pattern = float(0.50 * low_jack_mt + 0.50 * high_1k)
+        else:
+            r_pattern = float(0.55 * low_jack + 0.45 * high_1k)
+    elif s_major == "chordstream":
+        low_mod_jack = float(np.clip(1.0 - max(0.0, a_jack - 0.28) / 0.30, 0.0, 1.0))
+        if s_sub == "jumpstream":
+            js_2k = float(np.clip(a_c2 / 0.28, 0.0, 1.0))
+            js_12 = float(np.clip((a_c1 + a_c2) / 0.75, 0.0, 1.0))
+            r_pattern = float(0.45 * js_2k + 0.25 * js_12 + 0.30 * low_mod_jack)
+        elif s_sub == "handstream":
+            hs_23 = float(np.clip((a_c2 + a_c3p) / 0.38, 0.0, 1.0))
+            hs_3 = float(np.clip(a_c3p / 0.10, 0.0, 1.0))
+            r_pattern = float(0.45 * hs_23 + 0.30 * hs_3 + 0.25 * low_mod_jack)
+        elif s_sub == "jumptrill":
+            jt_2 = float(np.clip(a_c2 / 0.20, 0.0, 1.0))
+            jt_tr = float(np.clip(float(diag.tech_complexity_score) / 0.40, 0.0, 1.0))
+            r_pattern = float(0.40 * jt_2 + 0.30 * jt_tr + 0.30 * low_mod_jack)
+        else:
+            cs_23 = float(np.clip((a_c2 + a_c3p) / 0.30, 0.0, 1.0))
+            r_pattern = float(0.55 * cs_23 + 0.45 * low_mod_jack)
+    elif s_major == "jacks":
+        if s_sub == "minijacks":
+            mj_ok = float(np.clip(a_mj / max(float(calibration.train_mj_p25), 0.05), 0.0, 1.0))
+            sp_ok = float(np.clip(float(diag.minijack_spacing_ok) / 0.45, 0.0, 1.0))
+            r_pattern = float(0.65 * mj_ok + 0.35 * sp_ok)
+        elif s_sub == "longjacks":
+            lj_ok = float(np.clip(a_lj / max(float(calibration.train_lj_p25), 0.04), 0.0, 1.0))
+            jk_ok = float(np.clip(a_jack / 0.32, 0.0, 1.0))
+            r_pattern = float(0.70 * lj_ok + 0.30 * jk_ok)
+        else:
+            # chordjacks or major-only jacks
+            jk_ok = float(np.clip(a_jack / 0.38, 0.0, 1.0))
+            no_light = float(np.clip(1.0 - max(0.0, a_c1 - 0.45) / 0.35, 0.0, 1.0))
+            r_pattern = float(0.60 * jk_ok + 0.40 * no_light)
+
+    r_tech = float(np.clip(float(diag.tech_complexity_score) / max(float(calibration.train_tech_p25), 0.30), 0.0, 1.0))
+    if s_major is not None and s_tech:
+        r_style_base = float(0.70 * r_pattern + 0.30 * r_tech)
+    elif s_major is None and s_tech:
+        r_style_base = r_tech
+    else:
+        r_style_base = r_pattern
+
+    has_rest_override = any(
+        str(sec.get("mode", "auto")).strip().lower() == "rest" for sec in (chart.section_overrides or ())
+    )
+    if has_rest_override:
+        if s_major is None and not s_tech:
+            r_style = float(diag.rest_section_compliance)
+        else:
+            r_style = float(0.75 * r_style_base + 0.25 * float(diag.rest_section_compliance))
+    else:
+        r_style = r_style_base
+
+    r_struct = float(
+        np.clip(0.55 * float(diag.structure_boundary_alignment) + 0.45 * float(diag.section_consistency), 0.0, 1.0)
+    )
+    r_quality = float(
+        np.clip(0.65 * r_craft_c + 0.10 * r_energy + 0.17 * r_style + 0.08 * r_struct, 0.0, 1.0)
+    )
     r_env = float(min_soft(r_quality, r_diff_v42) - p_floor)
 
     return GrpoRewardOutput(
@@ -182,6 +288,9 @@ def compute_grpo_reward(
         r_env=r_env,
         veto_flags=veto_flags,
         diagnostics=diag,
+        r_energy=r_energy,
+        r_style=r_style,
+        r_struct=r_struct,
     )
 
 
@@ -262,6 +371,7 @@ class GrpoRewardEngine:
         spectral: SharedSpectralFeatures | None = None,
         audio_ssm: AudioSSMResult | None = None,
         salience: AudioSalience | None = None,
+        structure: StructureFeatures | None = None,
     ) -> GrpoRewardOutput:
         """Score a generated v4-RC rollout (< 0.4 s cached; osu_text=None -> zero rosu_pp overhead)."""
         if chart.is_generated_v4_rc is not True:
@@ -278,7 +388,9 @@ class GrpoRewardEngine:
             if sal is None:
                 sal = compute_audio_salience(None, sample_rate=sample_rate, spectral=spec)
             if ssm is None:
-                ssm = compute_audio_ssm(waveform, chart.beat_grid, sample_rate=sample_rate, spectral=spec)
+                ssm = compute_audio_ssm(
+                    waveform, chart.beat_grid, sample_rate=sample_rate, spectral=spec, structure=structure
+                )
 
         diag = compute_offline_diagnostics(
             chart,
@@ -286,6 +398,7 @@ class GrpoRewardEngine:
             sample_rate=sample_rate,
             audio_ssm=ssm,
             salience=sal,
+            structure=structure,
             osu_text=None,
         )
 
@@ -296,6 +409,6 @@ class GrpoRewardEngine:
             if (chart.target_sunny_sr is None and resolved_sr is not None)
             else chart
         )
-        r_craft = self._critic.score(critic_chart, sal, ssm)
+        r_craft = self._critic.score(critic_chart, sal, ssm, structure=structure)
         has_active = bool(np.any(sal.active_mask))
         return compute_grpo_reward(chart, diag, r_craft, self._calibration, has_active_audio=has_active)

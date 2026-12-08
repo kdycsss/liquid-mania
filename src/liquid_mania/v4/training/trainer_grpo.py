@@ -45,7 +45,12 @@ from liquid_mania.v4.audio_ssm import (
     extract_shared_100hz_features,
 )
 from liquid_mania.v4.dataset.audio_loader import AudioLoader
-from liquid_mania.v4.eval._corpus_io import FeatureCache, atomic_write_text, configure_off_c_temp
+from liquid_mania.v4.eval._corpus_io import (
+    FeatureCache,
+    atomic_write_text,
+    configure_off_c_temp,
+    load_structure_for_audio,
+)
 from liquid_mania.v4.eval.audio_salience import attach_stem_envelopes_to_salience, compute_audio_salience
 from liquid_mania.v4.eval.diagnostics import compute_offline_diagnostics
 from liquid_mania.v4.eval.grpo_reward import GrpoRewardEngine, compute_grpo_reward
@@ -69,6 +74,7 @@ from liquid_mania.v4.model.liquid_decoder import (
 )
 from liquid_mania.v4.model.liquid_v4_net import LiquidManiaV4Net, V4RolloutTrajectory
 from liquid_mania.v4.model.prefix_cond import PR_POL_POS, PrefixVocab, apply_legality_mask, dtype_mask_value
+from liquid_mania.v4.structure import StructureFeatures, evaluate_structure_at_events
 from liquid_mania.v4.timing.interface import BeatGrid
 from liquid_mania.v4.training.dataset import (
     TARGET_ZERO_LAG_MS,
@@ -76,6 +82,7 @@ from liquid_mania.v4.training.dataset import (
     V4SFTDataset,
     build_or_load_sync_index,
     compute_v4_sampling_weights,
+    load_section_labels_map,
     load_v4_rc_corpus_metadata,
 )
 from liquid_mania.v4.training.trainer_sft import (
@@ -188,6 +195,9 @@ def collate_grpo_trajectories(
     diff_token: str,
     rc_ln_mode: Literal["pure_rice", "deco_ln_only"],
     style_tags: tuple[str, ...] = (),
+    style_major: str | None = None,
+    style_subtype: str | None = None,
+    style_tech: bool = False,
     q_chunk_size: int = 128,
     w_look_ms: float = 3000.0,
 ) -> dict[str, Any]:
@@ -201,9 +211,21 @@ def collate_grpo_trajectories(
     seq_l = int(t_enc.size)
     max_n = max(int(tr.step_type.size) for tr in trajectories)
 
-    cfg_pair = prefix_vocab.build_cfg_prefix_pair(
-        diff_token, rc_ln_mode, style_tags, negative_style_tags=(), pr_polarity=PR_POL_POS
-    )
+    if prefix_vocab.is_hierarchical and (
+        style_major is not None or style_subtype is not None or style_tech or not style_tags
+    ):
+        cfg_pair = prefix_vocab.build_hierarchical_cfg_prefix_pair(
+            diff_token,
+            rc_ln_mode,
+            style_major=style_major,
+            style_subtype=style_subtype,
+            style_tech=style_tech,
+            pr_polarity=PR_POL_POS,
+        )
+    else:
+        cfg_pair = prefix_vocab.build_cfg_prefix_pair(
+            diff_token, rc_ln_mode, style_tags, negative_style_tags=(), pr_polarity=PR_POL_POS
+        )
     prefix_ids_1, prefix_mask_1 = prefix_vocab.pad_prefix_batch([cfg_pair.pos_ids], device=torch.device("cpu"))
     prefix_ids = prefix_ids_1.expand(bsz, -1).contiguous()
     prefix_mask = prefix_mask_1.expand(bsz, -1).contiguous()
@@ -233,6 +255,8 @@ def collate_grpo_trajectories(
     step_beat_in_bar = torch.zeros((bsz, max_n), dtype=torch.float32)
     step_meter = torch.full((bsz, max_n), 4.0, dtype=torch.float32)
     dec_lengths = torch.zeros((bsz,), dtype=torch.long)
+    has_sec_ids = any(tr.step_section_ids is not None for tr in trajectories)
+    step_section_ids = torch.zeros((bsz, max_n, 3), dtype=torch.long) if has_sec_ids else None
 
     for i, tr in enumerate(trajectories):
         n_i = int(tr.step_type.size)
@@ -266,6 +290,8 @@ def collate_grpo_trajectories(
         step_bars[i, :n_i] = torch.from_numpy(bars_arr)
         step_beat_in_bar[i, :n_i] = torch.from_numpy(bib_arr)
         step_meter[i, :n_i] = torch.from_numpy(met_arr)
+        if step_section_ids is not None and tr.step_section_ids is not None:
+            step_section_ids[i, :n_i] = torch.from_numpy(np.asarray(tr.step_section_ids, dtype=np.int64))
 
     n_bars = int(audio_ssm.novelty.size)
     ssm_nov_1 = torch.from_numpy(np.asarray(audio_ssm.novelty, dtype=np.float32)).unsqueeze(0)
@@ -296,7 +322,7 @@ def collate_grpo_trajectories(
         w_look_ms=w_look_ms,
     )
 
-    return {
+    out_batch: dict[str, Any] = {
         "times_ms": times_ms,
         "beats": beats,
         "enc_lengths": enc_lengths,
@@ -336,6 +362,9 @@ def collate_grpo_trajectories(
         "old_logp_hs": old_logp_hs,
         "old_logp_vol": old_logp_vol,
     }
+    if step_section_ids is not None:
+        out_batch["step_section_ids"] = step_section_ids
+    return out_batch
 
 
 def _slice_grpo_batch(batch: Mapping[str, Any], indices: Sequence[int]) -> dict[str, Any]:
@@ -862,6 +891,7 @@ def score_grpo_rollout_bridged(
     *,
     sample_rate: int = 48000,
     target_zero_lag_ms: float = TARGET_ZERO_LAG_MS,
+    structure: StructureFeatures | None = None,
 ) -> GrpoRewardOutput:
     """Score a 0 ms-aligned GRPO rollout with Wave-2 diagnostics + bridged CraftCriticV4."""
     diag = compute_offline_diagnostics(
@@ -870,6 +900,7 @@ def score_grpo_rollout_bridged(
         sample_rate=sample_rate,
         audio_ssm=audio_ssm,
         salience=salience,
+        structure=structure,
         osu_text=None,
     )
     r_craft = score_rollout_with_critic_bridge(
@@ -879,6 +910,7 @@ def score_grpo_rollout_bridged(
         audio_ssm,
         engine.calibration,
         target_zero_lag_ms=target_zero_lag_ms,
+        structure=structure,
     )
     has_active = bool(np.any(salience.active_mask))
     return compute_grpo_reward(eval_chart, diag, r_craft, engine.calibration, has_active_audio=has_active)
@@ -898,7 +930,12 @@ def collect_song_grpo_group(
     dan_tier: str | None,
     target_sunny_sr: float | None,
     rc_ln_mode: Literal["pure_rice", "deco_ln_only"],
-    style_tags: tuple[str, ...],
+    style_tags: tuple[str, ...] = (),
+    style_major: str | None = None,
+    style_subtype: str | None = None,
+    style_tech: bool = False,
+    section_overrides: Sequence[dict[str, Any]] | None = None,
+    structure: StructureFeatures | None = None,
     group_size: int = 6,
     temperature: float = 0.9,
     max_steps: int = 8000,
@@ -936,6 +973,10 @@ def collect_song_grpo_group(
             diff_token=diff_token,
             rc_ln_mode=rc_ln_mode,
             style_tags=style_tags,
+            style_major=style_major,
+            style_subtype=style_subtype,
+            style_tech=style_tech,
+            section_overrides=section_overrides,
             num_rollouts=int(group_size),
             temperature=float(temperature),
             seeds=[int(seed) + i for i in range(int(group_size))],
@@ -952,6 +993,10 @@ def collect_song_grpo_group(
             dan_tier=dan_tier,
             target_sunny_sr=(target_sunny_sr if dan_tier is None else None),
             style_tags=style_tags,
+            style_major=style_major,
+            style_subtype=style_subtype,
+            style_tech=style_tech,
+            section_overrides=tuple(section_overrides or ()),
         )
         outputs.append(
             score_grpo_rollout_bridged(
@@ -961,6 +1006,7 @@ def collect_song_grpo_group(
                 audio_ssm,
                 sample_rate=policy.config.sample_rate,
                 target_zero_lag_ms=target_zero_lag_ms,
+                structure=structure,
             )
         )
 
@@ -982,6 +1028,9 @@ def collect_song_grpo_group(
             diff_token=diff_token,
             rc_ln_mode=rc_ln_mode,
             style_tags=style_tags,
+            style_major=style_major,
+            style_subtype=style_subtype,
+            style_tech=style_tech,
             q_chunk_size=policy.config.q_chunk_size,
             w_look_ms=policy.config.w_look_sec * 1000.0,
         )
@@ -1086,6 +1135,9 @@ def apply_grpo_ppo_updates(
         "std_r_env": float(np.std([o.r_env for o in all_outputs])),
         "mean_r_craft": float(np.mean([o.r_craft for o in all_outputs])),
         "mean_r_diff": float(np.mean([o.r_diff for o in all_outputs])),
+        "mean_r_style": float(np.mean([o.r_style for o in all_outputs])),
+        "mean_r_struct": float(np.mean([o.r_struct for o in all_outputs])),
+        "mean_r_energy": float(np.mean([o.r_energy for o in all_outputs])),
         "mean_p_floor": float(np.mean([o.p_floor for o in all_outputs])),
         "mean_notes": float(np.mean([o.diagnostics.note_count for o in all_outputs])),
         "mean_prec_no_air": float(np.mean([o.diagnostics.prec_no_air for o in all_outputs])),
@@ -1109,7 +1161,12 @@ def run_grpo_step_on_song(
     dan_tier: str | None,
     target_sunny_sr: float | None,
     rc_ln_mode: Literal["pure_rice", "deco_ln_only"],
-    style_tags: tuple[str, ...],
+    style_tags: tuple[str, ...] = (),
+    style_major: str | None = None,
+    style_subtype: str | None = None,
+    style_tech: bool = False,
+    section_overrides: Sequence[dict[str, Any]] | None = None,
+    structure: StructureFeatures | None = None,
     group_size: int = 6,
     temperature: float = 0.9,
     ppo_epochs: int = 2,
@@ -1139,6 +1196,11 @@ def run_grpo_step_on_song(
         target_sunny_sr=target_sunny_sr,
         rc_ln_mode=rc_ln_mode,
         style_tags=style_tags,
+        style_major=style_major,
+        style_subtype=style_subtype,
+        style_tech=style_tech,
+        section_overrides=section_overrides,
+        structure=structure,
         group_size=group_size,
         temperature=temperature,
         max_steps=max_steps,
@@ -1224,6 +1286,25 @@ def run_grpo_trainer(args: argparse.Namespace) -> dict[str, Any]:
         webdataset_dir=Path(args.webdataset_dir) if args.webdataset_dir else None,
         demucs_dir=Path(args.demucs_dir) if args.demucs_dir else None,
     )
+    is_v43 = policy.config.frontend_version == "v4.3"
+    if is_v43:
+        if engine.calibration.reward_version != "v4.3":
+            raise RuntimeError(
+                f"v4.3 SFT policy requires v4.3 calibration (reward_version='v4.3'), "
+                f"got {engine.calibration.reward_version!r}"
+            )
+        if getattr(engine._critic, "style_vocab_version", "v4.2") != "v4.3":
+            raise RuntimeError(
+                f"v4.3 SFT policy requires v4.3 Critic (style_vocab_version='v4.3'), "
+                f"got {getattr(engine._critic, 'style_vocab_version', None)!r}"
+            )
+    eff_sidecar = getattr(args, "sidecar_name", None) or dcfg.get("sidecar_name")
+    if eff_sidecar is None and is_v43 and (canonical_dir / "sidecar_v4_3.parquet").is_file():
+        eff_sidecar = "sidecar_v4_3.parquet"
+    structure_dir_val = getattr(args, "structure_dir", None) or dcfg.get("structure_dir")
+    structure_dir_path = Path(str(structure_dir_val)) if structure_dir_val else None
+    section_labels_map = load_section_labels_map(canonical_dir) if is_v43 else {}
+
     all_meta = load_v4_rc_corpus_metadata(
         canonical_dir,
         splits=("train", "val"),
@@ -1234,6 +1315,7 @@ def run_grpo_trainer(args: argparse.Namespace) -> dict[str, Any]:
         drop_packs_all=dcfg.get("drop_packs_all"),
         drop_packs_le_epsilon=dcfg.get("drop_packs_le_epsilon"),
         drop_packs_lt_epsilon=dcfg.get("drop_packs_lt_epsilon"),
+        sidecar_filename=str(eff_sidecar) if eff_sidecar else None,
     )
     sync_index = build_or_load_sync_index(
         all_meta,
@@ -1264,6 +1346,7 @@ def run_grpo_trainer(args: argparse.Namespace) -> dict[str, Any]:
         p_mirror=0.0,
         p_grid_jitter=0.0,
         p_octave_relabel=0.0,
+        structure_dir=structure_dir_path,
         seed=seed,
     )
     val_ds = V4SFTDataset(
@@ -1276,6 +1359,7 @@ def run_grpo_trainer(args: argparse.Namespace) -> dict[str, Any]:
         model_config=policy.config,
         is_train=False,
         cache_max_gb=cache_max_gb,
+        structure_dir=structure_dir_path,
         seed=seed + 1000,
     )
 
@@ -1293,6 +1377,7 @@ def run_grpo_trainer(args: argparse.Namespace) -> dict[str, Any]:
         max_cluster_mult=float(dcfg.get("max_cluster_mult", 2.5)),
         max_oversample_cap=float(dcfg.get("max_oversample_cap", 3.5)),
         high_bpm_chordjack_mult=float(dcfg.get("high_bpm_chordjack_mult", 1.0)),
+        rare_combo_boost=bool(dcfg.get("rare_combo_boost", is_v43)),
     )
     probs = weights / float(np.sum(weights))
 
@@ -1328,7 +1413,7 @@ def run_grpo_trainer(args: argparse.Namespace) -> dict[str, Any]:
 
     aligned_ssm_cache = FeatureCache(cache_dir / "aligned_ssm")
     need_stems = (
-        getattr(engine.calibration, "reward_version", "v4.0") == "v4.2"
+        getattr(engine.calibration, "reward_version", "v4.0") in ("v4.2", "v4.3")
         or int(getattr(engine._critic, "in_channels", 23)) >= 25
     ) and (args.demucs_dir is not None)
     rng = np.random.default_rng(seed)
@@ -1369,8 +1454,25 @@ def run_grpo_trainer(args: argparse.Namespace) -> dict[str, Any]:
     t_start = time.perf_counter()
     aborted = False
     abort_reason = ""
+    _MILESTONE_KEYS = (
+        "S_val",
+        "r_craft",
+        "r_env",
+        "r_diff",
+        "r_energy",
+        "r_style",
+        "r_struct",
+        "p_floor",
+        "LayerA_timing",
+        "LayerA_composite",
+        "quad_4k_ratio",
+        "fast_minijack_ratio",
+        "structure_boundary_alignment",
+        "veto_active_hole_mean",
+        "veto_mechanical_loop_mean",
+    )
     milestones: dict[str, Any] = {
-        "step_0": {k: eval0[k] for k in ("S_val", "r_craft", "r_env", "r_diff", "p_floor", "LayerA_timing", "LayerA_composite", "quad_4k_ratio", "veto_active_hole_mean", "veto_mechanical_loop_mean") if k in eval0}
+        "step_0": {k: eval0[k] for k in _MILESTONE_KEYS if k in eval0}
     }
 
     for step in range(1, total_steps + 1):
@@ -1390,16 +1492,21 @@ def run_grpo_trainer(args: argparse.Namespace) -> dict[str, Any]:
             raw_grid = train_ds.get_raw_grid(meta.chart_id)
             aligned_grid = raw_grid.shift_offset(sync_entry.shift_ms)
 
-            # Fast 100%-cached Stage-1 load (zero ffmpeg/cochlear DSP!)
+            # Fast 100%-cached Stage-1 load (+ dynamic 12-dim v4.3 StructureFeatures when v4.3!)
             times_ms_np, acoustic_u_np, duration_ms = train_ds._get_or_compute_stage1(sha, 1.0)
+            sf_p = load_structure_for_audio(structure_dir_path, sha) if is_v43 else None
+            if is_v43:
+                struct_12 = evaluate_structure_at_events(sf_p, times_ms_np, beat_grid=aligned_grid)
+                acoustic_u_np = np.concatenate([acoustic_u_np, struct_12], axis=1)
 
-            # Cached salience & aligned Audio-SSM (computed once per song across all G rollouts; attaches D1 stems in v4.2!)
+            # Cached salience & aligned Audio-SSM (computed once per song across all G rollouts; attaches D1 stems!)
             aligned_hash = aligned_grid.base_beat_grid_hash()
+            aligned_ssm_key = f"{aligned_hash}_sf" if sf_p is not None else aligned_hash
             if need_stems:
                 sal = aligned_ssm_cache.load_salience(sha) or train_ds.feature_cache.load_salience(sha)
             else:
                 sal = train_ds.feature_cache.load_salience(sha) or aligned_ssm_cache.load_salience(sha)
-            ssm = train_ds.feature_cache.load_ssm(sha, aligned_hash) or aligned_ssm_cache.load_ssm(sha, aligned_hash)
+            ssm = train_ds.feature_cache.load_ssm(sha, aligned_ssm_key) or aligned_ssm_cache.load_ssm(sha, aligned_ssm_key)
             need_sal_upgrade = need_stems and (sal is not None) and (sal.drums_rms_db_10hz is None)
             if sal is None or ssm is None or need_sal_upgrade:
                 if need_stems:
@@ -1418,8 +1525,10 @@ def run_grpo_trainer(args: argparse.Namespace) -> dict[str, Any]:
                         )
                         aligned_ssm_cache.save_salience(sha, sal)
                     if ssm is None:
-                        ssm = compute_audio_ssm(mix, aligned_grid, sample_rate=policy.config.sample_rate, spectral=spec)
-                        aligned_ssm_cache.save_ssm(sha, aligned_hash, ssm)
+                        ssm = compute_audio_ssm(
+                            mix, aligned_grid, sample_rate=policy.config.sample_rate, spectral=spec, structure=sf_p
+                        )
+                        aligned_ssm_cache.save_ssm(sha, aligned_ssm_key, ssm)
                 if wav5 is not None and sal.drums_rms_db_10hz is None:
                     sal = attach_stem_envelopes_to_salience(
                         sal, wav5[1], wav5[2], sample_rate=policy.config.sample_rate
@@ -1431,6 +1540,29 @@ def run_grpo_trainer(args: argparse.Namespace) -> dict[str, Any]:
                 if meta.dan_tier is not None
                 else policy.prefix_vocab.format_sunny_token(meta.sunny_sr)
             )
+            p_major = meta.style_major if is_v43 else None
+            p_sub = meta.style_subtype if is_v43 else None
+            p_tech = bool(meta.style_tech) if is_v43 else False
+            p_sec_overrides: list[dict[str, Any]] = []
+            if is_v43:
+                # Reinforce all user selection modes in GRPO (full combo, major-only, standalone Tech, explicit <SEC_REST>)
+                if p_tech and p_major is not None and float(rng.random()) < 0.15:
+                    p_major, p_sub = None, None
+                elif p_sub is not None and float(rng.random()) < 0.15:
+                    p_sub = None
+                chart_secs = section_labels_map.get(meta.chart_id, ())
+                rest_secs = [s for s in chart_secs if s.get("mode") == "rest" and (s["end_sec"] - s["start_sec"]) >= 2.0]
+                if rest_secs and float(rng.random()) < 0.25:
+                    shift_s = float(sync_entry.shift_ms) / 1000.0
+                    p_sec_overrides = [
+                        {
+                            "start_sec": max(0.0, float(rs["start_sec"]) + shift_s),
+                            "end_sec": max(0.0, float(rs["end_sec"]) + shift_s),
+                            "mode": "rest",
+                        }
+                        for rs in rest_secs[:2]
+                    ]
+
             song_groups.append(
                 collect_song_grpo_group(
                     policy=policy,
@@ -1445,7 +1577,12 @@ def run_grpo_trainer(args: argparse.Namespace) -> dict[str, Any]:
                     dan_tier=meta.dan_tier,
                     target_sunny_sr=(meta.sunny_sr if meta.dan_tier is None else None),
                     rc_ln_mode=meta.rc_ln_mode,
-                    style_tags=meta.merged_style_tags,
+                    style_tags=() if is_v43 else meta.merged_style_tags,
+                    style_major=p_major,
+                    style_subtype=p_sub,
+                    style_tech=p_tech,
+                    section_overrides=p_sec_overrides,
+                    structure=sf_p,
                     group_size=group_size,
                     temperature=temperature,
                     max_steps=max_steps,
@@ -1486,6 +1623,8 @@ def run_grpo_trainer(args: argparse.Namespace) -> dict[str, Any]:
             "std_r_env": float(step_m["std_r_env"]),
             "mean_r_craft": float(step_m["mean_r_craft"]),
             "mean_r_diff": float(step_m["mean_r_diff"]),
+            "mean_r_style": float(step_m["mean_r_style"]),
+            "mean_r_struct": float(step_m["mean_r_struct"]),
             "mean_p_floor": float(step_m["mean_p_floor"]),
             "mean_notes": float(step_m["mean_notes"]),
             "mean_prec_no_air": float(step_m["mean_prec_no_air"]),
@@ -1533,7 +1672,7 @@ def run_grpo_trainer(args: argparse.Namespace) -> dict[str, Any]:
             r_env_v = float(ev_rep.get("r_env", -99.0))
             milestones[f"step_{step}"] = {
                 k: ev_rep[k]
-                for k in ("S_val", "r_craft", "r_env", "r_diff", "p_floor", "LayerA_timing", "LayerA_composite", "quad_4k_ratio", "veto_active_hole_mean", "veto_mechanical_loop_mean")
+                for k in _MILESTONE_KEYS
                 if k in ev_rep
             }
             print(
@@ -1585,6 +1724,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--webdataset-dir", type=str, default=None)
     parser.add_argument("--demucs-dir", type=str, default=None)
     parser.add_argument("--salience-cache-dir", type=str, default=None)
+    parser.add_argument("--structure-dir", type=str, default=None)
+    parser.add_argument("--sidecar-name", type=str, default=None)
     parser.add_argument("--cache-dir", type=str, default=None)
     parser.add_argument("--cache-max-gb", type=float, default=None)
     parser.add_argument("--val-eval-ids", type=str, default=None)
