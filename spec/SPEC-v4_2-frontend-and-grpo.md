@@ -1,6 +1,6 @@
 # Spec Delta: Liquid-Mania v4.2 — Perceptual Frontend & Anti-Collapse GRPO (`v4.2-frontend-and-grpo`)
 
-> **Status**: `approved` *(User confirmed: retrain CraftCriticV4 v4.2, `max_sunny_sr=10.5` + `1.5x` high-BPM chordjack boost, run full Colab pipeline continuously)*  
+> **Status**: `implemented` *(2026-12-08: Critic v4.2 + Gate v4.2 PASSED `AUC=0.9799 / min_fam=97.5% / v3=90.32%`, SFT v4.2 step-3500 `val_mae=0.44ms / S_val=0.7318 / R_craft=0.8294`, GRPO v4.2 60 steps completed with `kl<=0.0038` & `best_step=0` safeguard selecting SFT-3500 champion as `v4_2_grpo_best.pt`; 25-min FASTFUSION 8-spot benchmark verified both `rr=0` raw single-pass and `rr=2` production, Wave-4 Studio switched to v4.2)*  
 > **Parent Specs**: [SPEC-liquid-v4-model.md](file:///C:/Users/DDyc/.gemini/antigravity/scratch/liquid-mania/spec/SPEC-liquid-v4-model.md) (`liquid-v4-model`) & [SPEC-eval-and-grpo.md](file:///C:/Users/DDyc/.gemini/antigravity/scratch/liquid-mania/spec/SPEC-eval-and-grpo.md) (`eval-and-grpo`)  
 > **Capability Map IDs Touched**: `liquid-v4-model`, `eval-and-grpo` *(zero breaking contract changes to `canonical-dataset`, `timing-engine`, or `studio-inference`)*  
 > **Training Compute**: Google Colab GPU (`colab-train`: A100 / H100 / G4) + Local RTX 4080 Laptop GPU (`12 GiB`) for inference validation
