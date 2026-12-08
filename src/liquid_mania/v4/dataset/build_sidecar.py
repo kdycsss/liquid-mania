@@ -496,6 +496,17 @@ def compute_etterna_z_tech(etterna_8d: Mapping[str, Any] | None) -> float | None
     return (tech_rel - mu) / max(sd, 1e-6)
 
 
+_V43_TECH_KW_RE = re.compile(
+    r"(?:\btech\b|stream\s*tech|jack\s*tech|minijack\s*tech|burst\s*tech|dan[- ]?tech|\[tech\]|\(tech\))",
+    re.IGNORECASE,
+)
+_V43_TECH_FP_RE = re.compile(
+    r"techno|technorch|hitech|hi-tech|biotech|pyrotech|cybrotech",
+    re.IGNORECASE,
+)
+_V43_MJ_KW_RE = re.compile(r"mini\s*[- ]?jack|light\s+jack", re.IGNORECASE)
+
+
 def derive_v43_hierarchical_style_with_reason(
     *,
     rc_major: str | None = None,
@@ -505,11 +516,14 @@ def derive_v43_hierarchical_style_with_reason(
     rc_category: str | None = None,
     source_tier: str = "",
     etterna_8d: Mapping[str, Any] | None = None,
+    subtype_20d: Mapping[str, Any] | None = None,
+    title: str = "",
+    version: str = "",
 ) -> tuple[StyleCondition, str]:
-    """Derive v4.3 MMA-native hierarchical StyleCondition + tech provenance tag (SPEC-v4_3 §2.1).
+    """Derive v4.3 MMA-native hierarchical StyleCondition + provenance tag (SPEC-v4_3 §2.1, Gate G0 finalized).
 
     Returns ``(StyleCondition, tech_source)`` where ``tech_source`` is one of:
-    ``"none"``, ``"mma_mixed"``, or ``"jack_tech_pack_zett"``.
+    ``"none"``, ``"mma_mixed"``, ``"jack_tech_pack_zett"``, or ``"kw_tech_zett"``.
     """
     cat_clean = str(rc_category or "").strip()
     cat_has_tech = False
@@ -541,17 +555,35 @@ def derive_v43_hierarchical_style_with_reason(
     else:
         return StyleCondition(), "none"
 
+    # Minijack rescue (Gate G0 finalized): MMA's CORE_JACKS requires >=2-lane simultaneous jacks,
+    # so 1K minijack-tech charts get drowned by background JS/Minitrills. Rescue explicit minijack
+    # keyword charts (or non-jack charts with P90+ raw subtype_20d["Minijacks"] >= 0.22).
+    tv = f"{title or ''} {version or ''}"
+    raw_mj = _safe_float_map(subtype_20d, "Minijacks")
+    if subtype != "minijacks":
+        if tv.strip() and _V43_MJ_KW_RE.search(tv) and (major != "jacks" or raw_mj >= 0.12):
+            major, subtype = "jacks", "minijacks"
+        elif major != "jacks" and raw_mj >= 0.22:
+            major, subtype = "jacks", "minijacks"
+
     # Primary tech anchor: MMA native primary-cluster Mixed (interval spread >= 5 ms)
     tech = bool(rc_mixed) or cat_has_tech
     tech_source = "mma_mixed" if tech else "none"
 
-    # Jack-family tech_pack supplement (SPEC-v4_3 §2.1, Gate G0 finalized):
-    # jack_secondary_mixed removed per user Gate G0 audit to prevent pure chordjack stamina packs from getting +tech.
+    # Supplement 1: jacks + tech_pack + z_tech >= 0.45
+    z_tech = compute_etterna_z_tech(etterna_8d)
     if major == "jacks" and not tech and str(source_tier or "").strip().lower() == "tech_pack":
-        z_tech = compute_etterna_z_tech(etterna_8d)
         if z_tech is not None and z_tech >= 0.45:
             tech = True
             tech_source = "jack_tech_pack_zett"
+
+    # Supplement 2 (Gate G0 finalized): explicit mapper/contest Tech keyword + z_tech >= 0.45
+    # Recovers 1/4-grid coordination Tech charts missed by MMA's interval-spread-only Mixed check.
+    if not tech and tv.strip() and z_tech is not None and z_tech >= 0.45:
+        tv_clean = _V43_TECH_FP_RE.sub(" ", tv)
+        if _V43_TECH_KW_RE.search(tv_clean):
+            tech = True
+            tech_source = "kw_tech_zett"
 
     # Defensive guard against any unexpected subtype mismatch
     if subtype is not None and subtype not in STYLE_SUBTYPES_BY_MAJOR[major]:
@@ -576,6 +608,9 @@ def derive_v43_hierarchical_style(
     rc_category: str | None = None,
     source_tier: str = "",
     etterna_8d: Mapping[str, Any] | None = None,
+    subtype_20d: Mapping[str, Any] | None = None,
+    title: str = "",
+    version: str = "",
 ) -> StyleCondition:
     """Derive v4.3 MMA-native hierarchical StyleCondition (SPEC-v4_3 §2.1)."""
     cond, _ = derive_v43_hierarchical_style_with_reason(
@@ -586,6 +621,9 @@ def derive_v43_hierarchical_style(
         rc_category=rc_category,
         source_tier=source_tier,
         etterna_8d=etterna_8d,
+        subtype_20d=subtype_20d,
+        title=title,
+        version=version,
     )
     return cond
 

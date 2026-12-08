@@ -2279,6 +2279,41 @@ def test_derive_v43_hierarchical_style_mma_mapping_and_jack_tech_supplement() ->
         etterna_8d=high_tech_ett,
     ) == StyleCondition(major="jacks", subtype="chordjacks", tech=False)
 
+    # Gate G0 finalized rescues: explicit Tech keyword + z_tech >= 0.45 (excluding techno/technorch!)
+    assert derive_v43_hierarchical_style(
+        rc_major="Chordstream",
+        rc_subtype="Handstream",
+        rc_mixed=False,
+        source_tier="dan_single",
+        etterna_8d=high_tech_ett,
+        title="Geovanni's EPSILON PRACTICE PACK",
+        version="(BOSS TECH) Heki",
+    ) == StyleCondition(major="chordstream", subtype="handstream", tech=True)
+    assert derive_v43_hierarchical_style(
+        rc_major="Chordstream",
+        rc_subtype="Jumpstream",
+        rc_mixed=False,
+        source_tier="graveyard",
+        etterna_8d=high_tech_ett,
+        title="DJ TECHNORCH - Boss",
+        version="Hi-Tech Remix",
+    ) == StyleCondition(major="chordstream", subtype="jumpstream", tech=False)
+
+    # Minijack rescue: explicit Minijack pack keyword or high raw subtype_20d["Minijacks"] >= 0.22
+    assert derive_v43_hierarchical_style(
+        rc_major="Chordstream",
+        rc_subtype="Jumpstream",
+        rc_mixed=True,
+        title="4K Contest Minijacktech Pack 1",
+        version="Stage 1",
+    ) == StyleCondition(major="jacks", subtype="minijacks", tech=True)
+    assert derive_v43_hierarchical_style(
+        rc_major="Stream",
+        rc_subtype="Minitrills",
+        rc_mixed=True,
+        subtype_20d={"Minijacks": 0.25, "Minitrills": 0.30},
+    ) == StyleCondition(major="jacks", subtype="minijacks", tech=True)
+
 
 def test_mma_bridge_patterns_only_strips_deco_ln_and_survives_stacked_ln(tmp_path: Path) -> None:
     """analyze_batch.mjs --patterns-only must strip LN tails to rice-equiv and survive stacked notes."""

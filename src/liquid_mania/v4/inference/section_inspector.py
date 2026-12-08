@@ -192,7 +192,7 @@ class SectionInspectorService:
             str(r["chart_id"]): r
             for r in pq.read_table(
                 self.canonical_dir / "mma_raw_v4.parquet",
-                columns=["chart_id", "dominant_bpm", "etterna_8d_json"],
+                columns=["chart_id", "dominant_bpm", "subtype_20d_json", "etterna_8d_json"],
             ).to_pylist()
         }
         pat_path = self.canonical_dir / "mma_patterns_v4_3.parquet"
@@ -226,6 +226,13 @@ class SectionInspectorService:
                 except json.JSONDecodeError:
                     ett_8d = None
 
+            sub_20d = None
+            if isinstance(mr.get("subtype_20d_json"), str) and mr["subtype_20d_json"].strip():
+                try:
+                    sub_20d = json.loads(mr["subtype_20d_json"])
+                except json.JSONDecodeError:
+                    sub_20d = None
+
             if pt.get("ok"):
                 cond, _ = derive_v43_hierarchical_style_with_reason(
                     rc_major=pt.get("rc_major"),
@@ -234,6 +241,9 @@ class SectionInspectorService:
                     rc_category=pt.get("rc_category"),
                     source_tier=str(ch["source_tier"]),
                     etterna_8d=ett_8d,
+                    subtype_20d=sub_20d,
+                    title=str(ch["title"]),
+                    version=str(ch["version"]),
                 )
             else:
                 from liquid_mania.v4.dataset.schema import StyleCondition

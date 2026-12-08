@@ -693,7 +693,7 @@ def run_v43_tag_audit(
     )
     mma_raw_tbl = pq.read_table(
         canonical_dir / "mma_raw_v4.parquet",
-        columns=["chart_id", "dominant_bpm", "etterna_8d_json"],
+        columns=["chart_id", "dominant_bpm", "subtype_20d_json", "etterna_8d_json"],
     )
     pat_tbl = pq.read_table(patterns_path)
 
@@ -750,6 +750,16 @@ def run_v43_tag_audit(
             except json.JSONDecodeError:
                 imp_clusters = []
 
+        sub_20d: Mapping[str, Any] | None = None
+        raw_sub_s = mr.get("subtype_20d_json")
+        if isinstance(raw_sub_s, str) and raw_sub_s.strip():
+            try:
+                parsed_sub = json.loads(raw_sub_s)
+                if isinstance(parsed_sub, Mapping):
+                    sub_20d = parsed_sub
+            except json.JSONDecodeError:
+                sub_20d = None
+
         if pat_ok:
             cond, tech_src = derive_v43_hierarchical_style_with_reason(
                 rc_major=pt.get("rc_major"),
@@ -759,6 +769,9 @@ def run_v43_tag_audit(
                 rc_category=pt.get("rc_category"),
                 source_tier=str(ch["source_tier"]),
                 etterna_8d=ett_8d,
+                subtype_20d=sub_20d,
+                title=str(ch["title"]),
+                version=str(ch["version"]),
             )
         else:
             cond, tech_src = StyleCondition(), "none"

@@ -81,9 +81,11 @@ SECTION_SPECIAL_MODES: tuple[str, ...] = ("auto", "rest")
      - `Stream` major: `Rolls → rolls`, `Minitrills → minitrills`, `Trills / Stream → None` (major-only `stream`)
      - `Chordstream` major: `Jumpstream → jumpstream`, `Handstream → handstream`, `Jumptrill / Split Trill → jumptrill`, `Chordstream → None`
      - `Jacks` major: `Chordjacks / Gluts / Quadstream → chordjacks`, `Minijacks → minijacks`, `Longjacks → longjacks`, `Jacks → None`
-   - `style_tech` derivation (Gate G0 finalized):
-     - Primary anchor: MMA native **`rc_mixed == True`** (`cluster1.Mixed`, window interval spread `>= 5 ms` — rhythmic snap-switching / irregular-interval tech).
-     - Jack-family tech supplement: for `jacks` major charts, ALSO set `style_tech = True` iff `source_tier == "tech_pack"` AND `z_tech >= 0.45` (`jack_secondary_mixed` removed per Gate G0 user review to avoid mislabeling pure stamina Chordjack packs).
+   - `style_tech` & `minijacks` rescues (Gate G0 finalized):
+     - **Minijack rescue**: MMA `CORE_JACKS` requires `>=2`-lane simultaneous jacks, so 1K minijack-tech charts are frequently drowned by background Jumpstream/Minitrills. Rescue to `("jacks", "minijacks")` when pack/diff matches `minijack|light jack` (and `major != "jacks"` or `subtype_20d["Minijacks"] >= 0.12`), OR when `major != "jacks"` and `subtype_20d["Minijacks"] >= 0.22` (~P90+).
+     - **Primary `tech` anchor**: MMA native **`rc_mixed == True`** (`cluster1.Mixed`, window interval spread `>= 5 ms`).
+     - **`tech` supplements**: ALSO set `style_tech = True` iff (`major == "jacks"` AND `source_tier == "tech_pack"` AND `z_tech >= 0.45`), OR (explicit mapper/contest Tech keyword in title/version excluding `techno/technorch/hitech` AND `z_tech >= 0.45`). `jack_secondary_mixed` is intentionally excluded to avoid mislabeling pure stamina Chordjack packs.
+     - **Anti-dilution SFT/GRPO safeguards**: cell-balanced rare-combo oversampling (`2.0–3.0×`, capped at `3.5×`) for `jacks+tech`, `handstream+tech`, `jumptrill+tech`, `rolls+tech`; asymmetric `p_tech_only` (`0.08` for `stream/minitrills+tech`, `0.25` for `jacks+tech` / `handstream+tech`, `0.15` others); and orthogonal joint `(major/subtype + tech)` GRPO prompts & rewards.
 2. **Per-Section MMA + Explicit `rest` Labeling (EDM-Robust, Acoustic + Chart-Density Sub-Split)**:
    - Start from barline-snapped SongFormer sections (`±1 bar / ±1.5 s` snapped to strongest local 4/4 barline or Audio-SSM novelty peak).
    - **EDM Mixed-Segment Sub-Split Safeguard**: If any single SongFormer section internally contains BOTH a sustained sparse/quiet run (`>= 4.0 s` where real human chart 2 s local density `< 25%` of song median OR `>= 3.0 s` empty gap) AND a dense active drop (`>= 4.0 s`), split that section automatically at the nearest barline/energy step so a merged `Breakdown + EDM Drop` NEVER leaks `Chordjacks` onto the quiet Breakdown or hides `<SEC_REST>`!
