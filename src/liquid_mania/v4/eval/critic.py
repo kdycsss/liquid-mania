@@ -3845,9 +3845,21 @@ def train_craft_critic(
             slot_roll = float(rng.random())
             if slot_roll < 0.65:
                 sat_fams = (
-                    ("wrong_song", "air_stuffing", "chorus_hole", "single_lane_vibro", "drumless_interlude_4k")
-                    if is_v42
-                    else ("wrong_song", "air_stuffing", "chorus_hole")
+                    (
+                        "wrong_song",
+                        "air_stuffing",
+                        "chorus_hole",
+                        "single_lane_vibro",
+                        "drumless_interlude_4k",
+                        "climax_light_stream_collapse",
+                        "style_minijack_collapse",
+                    )
+                    if is_v43
+                    else (
+                        ("wrong_song", "air_stuffing", "chorus_hole", "single_lane_vibro", "drumless_interlude_4k")
+                        if is_v42
+                        else ("wrong_song", "air_stuffing", "chorus_hole")
+                    )
                 )
                 drop_fam = sat_fams[int(rng.integers(0, len(sat_fams)))]
                 if slot_roll < 0.30:
