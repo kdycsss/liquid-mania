@@ -3385,6 +3385,159 @@ def test_phase8_studio_heals_leading_gaps_rerolls_weak_chart_and_warns_boundary_
         eng_rr.shutdown()
 
 
+def test_phase9_style_presets_negative_contrast_and_minijack_reroll(tmp_path: Path) -> None:
+    """TDD regression for Fastest Crash minijack tech: presets supply contrast neg tags & reroll rejects stream collapse."""
+    import re
+    import numpy as np
+    from fastapi.testclient import TestClient
+
+    from liquid_mania.v4.dataset.schema import STYLE_TAGS
+    from liquid_mania.v4.inference import V4InferenceEngine, create_app
+    from liquid_mania.v4.inference.schemas import CreateGenerationJobInput
+    from liquid_mania.v4.model.liquid_v4_net import V4GeneratedChart
+
+    # 1. Verify studio.js STYLE_PRESETS include explicit negative contrast tags matching v4.1 steering benchmarks
+    studio_js = (
+        Path(__file__).resolve().parents[2]
+        / "src"
+        / "liquid_mania"
+        / "v4"
+        / "inference"
+        / "static"
+        / "studio.js"
+    ).read_text(encoding="utf-8")
+    m_presets = re.search(r"const\s+STYLE_PRESETS\s*=\s*\[(.*?)\];", studio_js, flags=re.S)
+    assert m_presets is not None, "STYLE_PRESETS block not found in studio.js"
+    block = m_presets.group(1)
+
+    def _extract_preset(preset_id: str) -> tuple[list[str], list[str], float | None]:
+        m_obj = re.search(
+            rf"id:\s*'{re.escape(preset_id)}'.*?pos:\s*\[([^\]]*)\].*?neg:\s*\[([^\]]*)\].*?cfg:\s*([0-9.]+|null)",
+            block,
+            flags=re.S,
+        )
+        assert m_obj is not None, f"Preset {preset_id!r} missing from studio.js STYLE_PRESETS"
+        pos = re.findall(r"'([^']+)'", m_obj.group(1))
+        neg = re.findall(r"'([^']+)'", m_obj.group(2))
+        cfg = None if m_obj.group(3) == "null" else float(m_obj.group(3))
+        return pos, neg, cfg
+
+    valid_tags = set(STYLE_TAGS)
+    expected_neg = {
+        "tech_mj": {"stream", "speed"},
+        "tech_poly": {"chordjack", "minijack"},
+        "cj_mj": {"stream", "speed"},
+        "speed_stream": {"chordjack", "minijack", "tech"},
+    }
+    for pid, req_neg in expected_neg.items():
+        pos, neg, cfg = _extract_preset(pid)
+        assert pos, f"Preset {pid} must have positive tags"
+        assert req_neg.issubset(set(neg)), f"Preset {pid} missing contrast negative tags {req_neg}: got {neg}"
+        assert set(pos).isdisjoint(set(neg)), f"Preset {pid} pos/neg overlap: {pos} vs {neg}"
+        assert set(pos).issubset(valid_tags) and set(neg).issubset(valid_tags)
+        assert len(pos) <= 4 and len(neg) <= 4
+        assert cfg is not None and 1.5 <= cfg <= 2.2
+
+    # 2. Verify /static/studio.js sends Cache-Control: no-cache so browsers never keep stale presets
+    eng_web = V4InferenceEngine(
+        checkpoint_path=None,
+        work_dir=tmp_path / "w_web",
+        torch_home=tmp_path / "th",
+        device="cpu",
+        model=_StubV4Model(demucs_variant="D0"),
+    )
+    try:
+        client = TestClient(create_app(eng_web))
+        resp = client.get("/static/studio.js", headers={"Host": "127.0.0.1:7860"})
+        assert resp.status_code == 200
+        assert "no-cache" in resp.headers.get("cache-control", "").lower()
+    finally:
+        eng_web.shutdown()
+
+    # 3. Backend quality-gate reroll MUST reject a ~5.8-6.2* pure-stream collapse when user requests tech+minijack
+    #    even if negative_style_tags was left empty, and escalate with implicit ("stream", "speed") contrast!
+    wav_p = _write_click_wav(tmp_path / "fastest_mj_40s.wav", duration_sec=40.0, bpm=210.0)
+    seen_reqs: list[tuple[tuple[str, ...], float]] = []
+
+    def _stream_collapse_then_minijack_tech(req, _):
+        seen_reqs.append((tuple(req.negative_style_tags), float(req.cfg_scale)))
+        dur_ms = (float(req.waveform.shape[-1]) / 48000.0) * 1000.0
+        if len(seen_reqs) == 1:
+            # First roll mimics broken neg=() roll: ~5.5-6.1* 1K alternating stream with ZERO minijacks!
+            arr = np.arange(500.0, dur_ms - 500.0, 71.4, dtype=np.float64)
+            lanes = np.array([i % 4 for i in range(arr.size)], dtype=np.uint8)
+        elif len(seen_reqs) == 2:
+            # Second roll mimics half-beat 8th-note-only chordjack (high 143ms jacks, ZERO 16th-note minijacks!)
+            rows_t = np.arange(500.0, dur_ms - 500.0, 142.8, dtype=np.float64)
+            masks_8th = [0b0111, 0b1101, 0b1011, 0b1110]
+            s_list = []
+            l_list = []
+            for idx, t in enumerate(rows_t):
+                m = masks_8th[idx % len(masks_8th)]
+                for ln in range(4):
+                    if m & (1 << ln):
+                        s_list.append(float(t))
+                        l_list.append(ln)
+            arr = np.asarray(s_list, dtype=np.float64)
+            lanes = np.asarray(l_list, dtype=np.uint8)
+        else:
+            # Escalated roll with contrast neg tags produces authentic ~7.5* 16th-note minijack tech (2K/3K + 71ms jacks)
+            rows_t = np.arange(500.0, dur_ms - 500.0, 71.4, dtype=np.float64)
+            masks = [0b0111, 0b0011, 0b1110, 0b1100, 0b1011, 0b0010, 0b1101, 0b0100]
+            s_list = []
+            l_list = []
+            for idx, t in enumerate(rows_t):
+                m = masks[idx % len(masks)]
+                for ln in range(4):
+                    if m & (1 << ln):
+                        s_list.append(float(t))
+                        l_list.append(ln)
+            arr = np.asarray(s_list, dtype=np.float64)
+            lanes = np.asarray(l_list, dtype=np.uint8)
+        return V4GeneratedChart(
+            note_start_ms=arr,
+            note_end_ms=arr.copy(),
+            lanes=lanes,
+            hitsound=np.zeros(arr.size, dtype=np.uint8),
+            volume=np.full(arr.size, 80, dtype=np.uint8),
+            metadata={},
+        )
+
+    eng_mj = V4InferenceEngine(
+        checkpoint_path=None,
+        work_dir=tmp_path / "w_mj",
+        torch_home=tmp_path / "th",
+        device="cpu",
+        model=_StubV4Model(demucs_variant="D0", chart_fn=_stream_collapse_then_minijack_tech),
+        max_rerolls=2,
+    )
+    try:
+        timing = eng_mj.analyze_timing(wav_p, "fastest_mj_40s.wav")
+        _, job = eng_mj.submit_job(
+            CreateGenerationJobInput(
+                audio_token=timing.audio_token,
+                difficulty={"type": "dan", "tier": "gamma"},
+                rc_ln_mode="pure_rice",
+                style_tags=["tech", "minijack"],
+                negative_style_tags=[],
+                cfg_scale=1.6,
+                seed=None,
+            ),
+            idempotency_key=None,
+        )
+        done = _wait_for_job(eng_mj, job.job_id)
+        assert done.status == "COMPLETED"
+        assert len(seen_reqs) == 3, f"Expected rerolls past stream & 8th-only collapse, saw {seen_reqs}"
+        # Escalated reroll must inject anti-stream contrast tags when negative_style_tags started empty
+        assert "stream" in seen_reqs[1][0], f"Expected implicit 'stream' contrast on reroll, got {seen_reqs[1]}"
+        assert seen_reqs[2][1] > seen_reqs[1][1] >= 1.6
+        assert done.measured_metrics is not None
+        assert done.measured_metrics.measured_sunny_sr >= 6.8
+    finally:
+        eng_mj.shutdown()
+
+
+
 
 
 

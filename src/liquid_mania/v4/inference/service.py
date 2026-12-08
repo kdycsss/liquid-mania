@@ -2001,7 +2001,11 @@ class V4InferenceEngine:
                 artist_unicode=artist,
                 creator="Liquid-Mania v4",
                 version=version,
-                tags="liquid-mania v4",
+                tags=(
+                    "liquid-mania v4 " + " ".join(req.style_tags)
+                    if req.style_tags
+                    else "liquid-mania v4"
+                ),
                 beatmap_id=None,
                 beatmapset_id=None,
                 audio_filename=audio_member_name,
@@ -2458,9 +2462,9 @@ class V4InferenceEngine:
         salience: AudioSalience,
         amp_ctx: Any,
         min_song_sec: float = 25.0,
-        sr_tolerance: float = 1.25,
+        sr_tolerance: float = 0.75,
     ) -> V4GeneratedChart:
-        """Zero-Demucs single-song quality-gate reroll (auto-seed only; skips invalid/empty charts)."""
+        """Zero-Demucs single-song quality-gate reroll (auto-seed only; checks gaps, SR, and style adherence)."""
         if self.max_rerolls <= 0 or req.seed is not None:
             return raw_chart
         n_samples = int(model_waveform.shape[-1])
@@ -2476,7 +2480,57 @@ class V4InferenceEngine:
         from liquid_mania.protocol.schema import ManiaNote
         from liquid_mania.protocol.sunny_rebirth import analyze_sunny_rebirth
 
-        def _score_candidate(chart: V4GeneratedChart) -> tuple[float, float] | None:
+        pos_tags = {str(t).strip().lower() for t in gen_req.style_tags}
+        want_minijack = ("minijack" in pos_tags) and ("stream" not in pos_tags)
+        want_chordjack = ("chordjack" in pos_tags) and ("stream" not in pos_tags)
+        want_stream = (
+            (("stream" in pos_tags) or ("speed" in pos_tags))
+            and ("chordjack" not in pos_tags)
+            and ("minijack" not in pos_tags)
+        )
+
+        primary_bl_ms = (
+            float(beat_grid.red_lines[0].beat_length_ms)
+            if beat_grid.red_lines
+            else 333.333
+        )
+        fast_mj_dt_ms = float(min(115.0, max(75.0, 0.38 * primary_bl_ms)))
+
+        def _row_pattern_ratios(starts_arr: np.ndarray, lanes_arr: np.ndarray) -> tuple[float, float, float]:
+            order = np.argsort(starts_arr, kind="mergesort")
+            st = starts_arr[order]
+            ln = lanes_arr[order]
+            row_t: list[float] = []
+            row_m: list[int] = []
+            for tv, lv in zip(st, ln):
+                li = int(lv)
+                if li < 0 or li > 3:
+                    continue
+                tf = float(tv)
+                if row_t and (tf - row_t[-1]) <= 2.0:
+                    row_m[-1] |= 1 << li
+                else:
+                    row_t.append(tf)
+                    row_m.append(1 << li)
+            n_r = len(row_t)
+            if n_r == 0:
+                return 0.0, 0.0, 0.0
+            c1 = sum(1 for m in row_m if (m & (m - 1)) == 0) / float(n_r)
+            if n_r < 2:
+                return 0.0, 0.0, float(c1)
+            jacks = 0
+            fast_mj = 0
+            for i in range(n_r - 1):
+                if (row_m[i] & row_m[i + 1]) != 0:
+                    dt = row_t[i + 1] - row_t[i]
+                    if dt <= 220.0:
+                        jacks += 1
+                    if dt <= fast_mj_dt_ms:
+                        fast_mj += 1
+            denom = float(n_r - 1)
+            return float(jacks) / denom, float(fast_mj) / denom, float(c1)
+
+        def _score_candidate(chart: V4GeneratedChart) -> tuple[float, float, str] | None:
             s = np.asarray(chart.note_start_ms, dtype=np.float64)
             e = np.asarray(chart.note_end_ms, dtype=np.float64)
             l = np.asarray(chart.lanes, dtype=np.uint8)
@@ -2494,26 +2548,64 @@ class V4InferenceEngine:
             sr_res = analyze_sunny_rebirth(sn, keycount=4, od=8.0, speed_rate=1.0, with_interlude=False)
             sr_val = float(sr_res.star_rating) if math.isfinite(sr_res.star_rating) else 0.0
             sr_err = abs(sr_val - target_sr)
-            penalty = 10.0 * gap_sec + max(0.0, sr_err - sr_tolerance)
-            return penalty, sr_err
+
+            style_penalty = 0.0
+            hint = "resample"
+            consec_jack_ratio, fast_mj_ratio, chord_1k_ratio = _row_pattern_ratios(s, l)
+            if want_minijack and target_sr >= 5.5:
+                if consec_jack_ratio < 0.18:
+                    style_penalty += 2.0 + (0.18 - consec_jack_ratio) * 10.0
+                    hint = "boost_jack"
+                if fast_mj_ratio < 0.08:
+                    style_penalty += 2.0 + (0.08 - fast_mj_ratio) * 20.0
+                    hint = "boost_jack"
+            if want_chordjack and target_sr >= 6.0:
+                if consec_jack_ratio < 0.25:
+                    style_penalty += 2.0 + (0.25 - consec_jack_ratio) * 10.0
+                    hint = "boost_jack"
+                if chord_1k_ratio > 0.55:
+                    style_penalty += 1.0 + (chord_1k_ratio - 0.55) * 5.0
+                    hint = "boost_jack"
+            if want_stream and target_sr >= 5.0 and consec_jack_ratio > 0.30:
+                style_penalty += 2.0 + (consec_jack_ratio - 0.30) * 10.0
+                hint = "boost_stream"
+            if hint == "resample" and (sr_val < target_sr - sr_tolerance) and (want_minijack or want_chordjack):
+                hint = "boost_jack"
+
+            penalty = 10.0 * gap_sec + max(0.0, sr_err - sr_tolerance) + style_penalty
+            return penalty, sr_err, hint
 
         best_chart = raw_chart
-        best_score = _score_candidate(raw_chart)
-        if best_score is None or best_score[0] <= 0.0:
+        best_eval = _score_candidate(raw_chart)
+        if best_eval is None or best_eval[0] <= 0.0:
             return raw_chart
 
         base_temp = float(gen_req.temperature)
+        base_cfg = float(gen_req.cfg_scale)
+        base_neg = tuple(gen_req.negative_style_tags)
         temp_offsets = (-0.05, 0.05, -0.08)
         for rr in range(1, self.max_rerolls + 1):
             cand_temp = float(min(1.05, max(0.70, base_temp + temp_offsets[(rr - 1) % len(temp_offsets)])))
+            cand_neg = base_neg
+            cand_cfg = base_cfg
+            hint = best_eval[2]
+            if hint == "boost_jack":
+                if not cand_neg:
+                    cand_neg = tuple(t for t in ("stream", "speed") if t not in pos_tags)
+                cand_cfg = float(min(2.4, max(base_cfg, 1.6) + 0.20 * rr))
+            elif hint == "boost_stream":
+                if not cand_neg:
+                    cand_neg = tuple(t for t in ("chordjack", "minijack") if t not in pos_tags)
+                cand_cfg = float(min(2.4, max(base_cfg, 1.6) + 0.20 * rr))
+
             rr_req = V4GenerationRequest(
                 waveform=gen_req.waveform,
                 beat_grid=gen_req.beat_grid,
                 diff_token=gen_req.diff_token,
                 rc_ln_mode=gen_req.rc_ln_mode,
                 style_tags=gen_req.style_tags,
-                negative_style_tags=gen_req.negative_style_tags,
-                cfg_scale=gen_req.cfg_scale,
+                negative_style_tags=cand_neg,
+                cfg_scale=cand_cfg,
                 temperature=cand_temp,
                 top_p=gen_req.top_p,
                 seed=None,
@@ -2534,11 +2626,11 @@ class V4InferenceEngine:
                 salience=salience,
                 amp_ctx=amp_ctx,
             )
-            cand_score = _score_candidate(cand_chart)
-            if cand_score is not None and cand_score < best_score:
+            cand_eval = _score_candidate(cand_chart)
+            if cand_eval is not None and (cand_eval[0], cand_eval[1]) < (best_eval[0], best_eval[1]):
                 best_chart = cand_chart
-                best_score = cand_score
-                if best_score[0] <= 0.0:
+                best_eval = cand_eval
+                if best_eval[0] <= 0.0:
                     break
 
         return best_chart

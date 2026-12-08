@@ -459,7 +459,10 @@ def create_app(
         return FileResponse(
             path=index_path,
             media_type="text/html; charset=utf-8",
-            headers={"X-Content-Type-Options": "nosniff"},
+            headers={
+                "X-Content-Type-Options": "nosniff",
+                "Cache-Control": "no-cache",
+            },
         )
 
     @app.get("/static/{asset:path}", include_in_schema=False)
@@ -473,7 +476,10 @@ def create_app(
         return FileResponse(
             path=asset_path,
             media_type=media_type,
-            headers={"X-Content-Type-Options": "nosniff"},
+            headers={
+                "X-Content-Type-Options": "nosniff",
+                "Cache-Control": "no-cache",
+            },
         )
 
     # --- REST API v4 Routes ---
