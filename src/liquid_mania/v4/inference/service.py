@@ -55,7 +55,11 @@ from liquid_mania.v4.dataset.osu_lossless import (
     parse_osu_lossless,
     serialize_osu_lossless,
 )
-from liquid_mania.v4.dataset.schema import DAN_TIERS, STYLE_TAGS
+from liquid_mania.v4.dataset.schema import (
+    DAN_TIERS,
+    STYLE_MAJORS,
+    STYLE_SUBTYPES_BY_MAJOR,
+)
 from liquid_mania.v4.eval.audio_salience import compute_audio_salience
 from liquid_mania.v4.eval.diagnostics import compute_offline_diagnostics, is_rosu_pp_available
 from liquid_mania.v4.eval.keysound_render import render_keysound_wav
@@ -76,6 +80,8 @@ from liquid_mania.v4.inference.schemas import (
     PostGenerationMetrics,
     PreviewDataResponse,
     PreviewRedLine,
+    SectionPreviewItem,
+    SectionStyleOverride,
     SunnySrTarget,
     SystemInfoResponse,
     TimingCandidateResponse,
@@ -88,6 +94,7 @@ from liquid_mania.v4.model.liquid_v4_net import (
     V4GenerationRequest,
 )
 from liquid_mania.v4.model.prefix_cond import PrefixVocab
+from liquid_mania.v4.structure import StructureFeatures
 from liquid_mania.v4.timing.arrowvortex import ArrowVortexTimingEngine
 from liquid_mania.v4.timing.interface import BeatGrid, RedLine, TimingResult
 
@@ -187,25 +194,190 @@ def configure_runtime_dirs(work_dir: Path, torch_home: Path) -> None:
             hf_const.HUGGINGFACE_HUB_CACHE = str(hf_hub_cache)
 
 
+def _legacy_v42_tags_from_hierarchical(
+    style_major: str | None,
+    style_subtype: str | None,
+    style_tech: bool,
+) -> tuple[str, ...]:
+    """Best-effort mapping when a legacy v4.0/v4.1/v4.2 checkpoint is hot-switched in Studio."""
+    tags: list[str] = []
+    if style_subtype == "chordjacks":
+        tags.append("chordjack")
+    elif style_subtype == "minijacks":
+        tags.append("minijack")
+    elif style_subtype == "longjacks":
+        tags.append("chordjack")
+    elif style_subtype == "jumpstream":
+        tags.append("jumpstream")
+    elif style_subtype == "handstream":
+        tags.append("handstream")
+    elif style_subtype == "jumptrill":
+        tags.append("broken")
+    elif style_major == "stream":
+        tags.append("stream")
+    elif style_major == "chordstream":
+        tags.append("jumpstream")
+    elif style_major == "jacks":
+        tags.append("chordjack")
+    if style_tech and "tech" not in tags:
+        tags.append("tech")
+    return tuple(tags)
+
+
+def _format_v43_osu_tags(req: CreateGenerationJobInput, *, supports_v43: bool = True) -> str:
+    parts = ["liquid-mania", "v4.3" if supports_v43 else "v4"]
+    if req.style_major is not None:
+        parts.append(req.style_major)
+    if req.style_subtype is not None:
+        parts.append(req.style_subtype)
+    if req.style_tech:
+        parts.append("tech")
+    return " ".join(parts)
+
+
+def _serialize_section_overrides(
+    overrides: list[SectionStyleOverride],
+) -> tuple[dict[str, Any], ...]:
+    out: list[dict[str, Any]] = []
+    for ov in overrides:
+        if ov.mode == "auto":
+            continue
+        out.append(
+            {
+                "section_index": int(ov.section_index),
+                "start_sec": float(ov.start_sec),
+                "end_sec": float(ov.end_sec),
+                "mode": ov.mode,
+                "major": ov.major,
+                "subtype": ov.subtype,
+                "tech": bool(ov.tech),
+            }
+        )
+    return tuple(out)
+
+
+def _collect_protected_rest_spans_ms(
+    req: CreateGenerationJobInput,
+    structure: StructureFeatures | None,
+) -> tuple[tuple[float, float], ...]:
+    """Return sorted (start_ms, end_ms) spans protected from gap healing (explicit REST + SongFormer silence)."""
+    spans: list[tuple[float, float]] = []
+    for ov in req.section_overrides:
+        if ov.mode == "rest" and ov.end_sec > ov.start_sec:
+            spans.append((float(ov.start_sec) * 1000.0, float(ov.end_sec) * 1000.0))
+    if structure is not None:
+        for seg in structure.segments:
+            if seg.label == "silence" and seg.end_sec > seg.start_sec:
+                spans.append((float(seg.start_sec) * 1000.0, float(seg.end_sec) * 1000.0))
+    spans.sort(key=lambda ab: ab[0])
+    return tuple(spans)
+
+
+def _compute_waveform_peaks(wav_1d: np.ndarray, n_bins: int = 640) -> list[float]:
+    n_samples = int(wav_1d.shape[0])
+    if n_samples == 0:
+        return [0.0] * n_bins
+    edges = np.linspace(0, n_samples, n_bins + 1, dtype=np.int64)
+    raw_peaks = np.zeros(n_bins, dtype=np.float32)
+    abs_wav = np.abs(wav_1d)
+    for i in range(n_bins):
+        lo = int(edges[i])
+        hi = int(edges[i + 1])
+        if hi > lo:
+            raw_peaks[i] = float(np.max(abs_wav[lo:hi]))
+        elif lo < n_samples:
+            raw_peaks[i] = float(abs_wav[lo])
+    gmax = float(np.max(raw_peaks))
+    if gmax > 1e-6:
+        raw_peaks = raw_peaks / gmax
+    return [round(float(np.clip(v, 0.0, 1.0)), 4) for v in raw_peaks]
+
+
+def _build_section_preview_items(
+    structure: StructureFeatures | None,
+    waveform_48k: np.ndarray | None = None,
+    overrides: list[SectionStyleOverride] | None = None,
+) -> list[SectionPreviewItem]:
+    if structure is None or not structure.segments:
+        return []
+    ov_by_idx = {int(ov.section_index): ov for ov in (overrides or ())}
+    wav_1d = None
+    if waveform_48k is not None:
+        wav_1d = waveform_48k[0] if waveform_48k.ndim == 2 else waveform_48k
+    n_s = int(wav_1d.shape[0]) if wav_1d is not None else 0
+    items: list[SectionPreviewItem] = []
+    for idx, seg in enumerate(structure.segments):
+        is_rest_sugg = seg.label == "silence"
+        if not is_rest_sugg and wav_1d is not None and n_s > 0 and seg.label in ("intro", "outro", "bridge"):
+            i0 = max(0, min(n_s, int(round(seg.start_sec * CANONICAL_SR))))
+            i1 = max(i0, min(n_s, int(round(seg.end_sec * CANONICAL_SR))))
+            if i1 - i0 >= CANONICAL_SR // 4:
+                rms = float(np.sqrt(np.mean(np.square(wav_1d[i0:i1], dtype=np.float32)) + 1e-12))
+                db = 20.0 * math.log10(max(rms, 1e-6))
+                if db < -22.0:
+                    is_rest_sugg = True
+        ov = ov_by_idx.get(idx)
+        items.append(
+            SectionPreviewItem(
+                index=idx,
+                start_sec=round(float(seg.start_sec), 3),
+                end_sec=round(float(seg.end_sec), 3),
+                label=str(seg.label),
+                is_rest_suggested=is_rest_sugg,
+                override_mode=ov.mode if ov is not None else "auto",
+                override_major=ov.major if ov is not None else None,
+                override_subtype=ov.subtype if ov is not None else None,
+                override_tech=bool(ov.tech) if ov is not None else False,
+            )
+        )
+    return items
+
+
 def build_generation_request(
     req: CreateGenerationJobInput,
     waveform: np.ndarray,
     beat_grid: BeatGrid,
     *,
     audio_ssm: AudioSSMResult | None = None,
+    structure: StructureFeatures | None = None,
+    model_supports_v43: bool = True,
 ) -> V4GenerationRequest:
-    """Pure converter mapping Studio API request to Wave-3 V4GenerationRequest."""
+    """Pure converter mapping Studio API v4.3 request to Wave-3/v4.3 V4GenerationRequest."""
     if isinstance(req.difficulty, DanTarget):
         diff_token = PrefixVocab.format_dan_token(req.difficulty.tier)
     else:
         diff_token = PrefixVocab.format_sunny_token(req.difficulty.value)
+    if model_supports_v43:
+        return V4GenerationRequest(
+            waveform=waveform,
+            beat_grid=beat_grid,
+            diff_token=diff_token,
+            rc_ln_mode=req.rc_ln_mode,
+            style_tags=(),
+            negative_style_tags=(),
+            style_major=req.style_major,
+            style_subtype=req.style_subtype,
+            style_tech=bool(req.style_tech),
+            structure=structure,
+            section_overrides=_serialize_section_overrides(req.section_overrides),
+            cfg_scale=float(req.cfg_scale),
+            temperature=float(req.temperature),
+            top_p=0.92,
+            seed=req.seed,
+            audio_ssm=audio_ssm,
+            max_fast_jack_streak=3,
+            fast_jack_dt_ms=95.0,
+        )
+    legacy_tags = _legacy_v42_tags_from_hierarchical(
+        req.style_major, req.style_subtype, bool(req.style_tech)
+    )
     return V4GenerationRequest(
         waveform=waveform,
         beat_grid=beat_grid,
         diff_token=diff_token,
         rc_ln_mode=req.rc_ln_mode,
-        style_tags=tuple(req.style_tags),
-        negative_style_tags=tuple(req.negative_style_tags),
+        style_tags=legacy_tags,
+        negative_style_tags=(),
         cfg_scale=float(req.cfg_scale),
         temperature=float(req.temperature),
         top_p=0.92,
@@ -563,33 +735,56 @@ def _find_uncovered_active_gaps(
     dur_ms: float,
     *,
     min_gap_ms: float = 6000.0,
+    protected_spans_ms: tuple[tuple[float, float], ...] = (),
 ) -> list[tuple[float, float]]:
-    """Return sorted (largest-first) uncovered active-music spans >= min_gap_ms across leading/interior/tail."""
+    """Return sorted (largest-first) uncovered active-music spans >= min_gap_ms across leading/interior/tail.
+
+    Respects ``protected_spans_ms`` (explicit ``<SEC_REST>`` overrides & SongFormer ``silence`` spans)
+    so gap healing NEVER overwrites user-designated rest sections.
+    """
     active_mask = np.asarray(salience.active_mask, dtype=bool)
     frame_rms_db = np.asarray(salience.frame_rms_db, dtype=np.float32)
     times_ms = np.asarray(salience.times_ms, dtype=np.float64)
     effective_active = active_mask | (frame_rms_db > -32.0)
+    if protected_spans_ms and effective_active.size > 0 and times_ms.size == effective_active.size:
+        effective_active = effective_active.copy()
+        for p0, p1 in protected_spans_ms:
+            if p1 > p0:
+                effective_active[(times_ms >= p0) & (times_ms <= p1)] = False
     if effective_active.size == 0 or not bool(np.any(effective_active)):
         return []
 
-    if starts.size == 0:
-        cand_gaps = [(0.0, float(dur_ms))]
-    else:
+    # Merge note coverage spans AND protected REST/silence spans BEFORE finding candidate gaps
+    # so an active gap straddling a protected span splits cleanly into two non-overlapping sides!
+    cov_spans: list[tuple[float, float]] = []
+    if starts.size > 0:
         order = np.argsort(starts, kind="mergesort")
         s_ord = starts[order]
         e_ord = np.maximum(ends[order], s_ord)
+        for sv, ev in zip(s_ord.tolist(), e_ord.tolist()):
+            cov_spans.append((max(0.0, float(sv)), min(float(dur_ms), float(ev))))
+    for p0, p1 in protected_spans_ms:
+        if p1 > p0:
+            cov_spans.append((max(0.0, float(p0)), min(float(dur_ms), float(p1))))
+
+    if not cov_spans:
+        cand_gaps = [(0.0, float(dur_ms))]
+    else:
+        cov_spans.sort(key=lambda ab: ab[0])
+        merged_cov: list[tuple[float, float]] = []
+        for s_c, e_c in cov_spans:
+            if not merged_cov or s_c > merged_cov[-1][1]:
+                merged_cov.append((s_c, e_c))
+            else:
+                merged_cov[-1] = (merged_cov[-1][0], max(merged_cov[-1][1], e_c))
         cand_gaps: list[tuple[float, float]] = []
-        if float(s_ord[0]) >= min_gap_ms:
-            cand_gaps.append((0.0, float(s_ord[0])))
-        cur_end = float(e_ord[0])
-        for i in range(1, int(s_ord.size)):
-            s_i = float(s_ord[i])
-            if s_i - cur_end >= min_gap_ms:
-                cand_gaps.append((cur_end, s_i))
-            if float(e_ord[i]) > cur_end:
-                cur_end = float(e_ord[i])
-        if float(dur_ms) - cur_end >= min_gap_ms:
-            cand_gaps.append((cur_end, float(dur_ms)))
+        if merged_cov[0][0] >= min_gap_ms:
+            cand_gaps.append((0.0, merged_cov[0][0]))
+        for i in range(1, len(merged_cov)):
+            if merged_cov[i][0] - merged_cov[i - 1][1] >= min_gap_ms:
+                cand_gaps.append((merged_cov[i - 1][1], merged_cov[i][0]))
+        if float(dur_ms) - merged_cov[-1][1] >= min_gap_ms:
+            cand_gaps.append((merged_cov[-1][1], float(dur_ms)))
 
     # 500 ms morphological dilation bridges inter-beat valleys in sparse percussion/click tracks
     # while preserving genuine >= 0.6 s silent breaks.
@@ -608,18 +803,28 @@ def _find_uncovered_active_gaps(
         if hi_m - lo_m < min_gap_ms:
             continue
         in_gap = (times_ms >= lo_m) & (times_ms <= hi_m)
-        if not bool(np.any(in_gap)):
+        gap_idx = np.flatnonzero(in_gap)
+        if gap_idx.size == 0:
             continue
-        act_idx = np.flatnonzero(in_gap & effective_active)
-        if act_idx.size == 0:
+        sub_dil = dilated[gap_idx]
+        sub_eff = effective_active[gap_idx]
+        if not bool(np.any(sub_eff)):
             continue
-        a_start = float(times_ms[act_idx[0]])
-        a_end = float(times_ms[act_idx[-1]])
-        if (a_end - a_start) < min_gap_ms:
-            continue
-        span_mask = (times_ms >= a_start) & (times_ms <= a_end)
-        if float(np.mean(dilated[span_mask])) >= 0.45:
-            uncovered.append((a_start, a_end))
+        # Extract contiguous dilated active runs instead of taking a convex hull across quiet/protected valleys
+        n_sub = int(sub_dil.size)
+        padded = np.empty(n_sub + 2, dtype=bool)
+        padded[0] = False
+        padded[1:-1] = sub_dil
+        padded[-1] = False
+        diff = np.diff(padded.astype(np.int8))
+        for r0, r1 in zip(np.flatnonzero(diff == 1).tolist(), np.flatnonzero(diff == -1).tolist()):
+            raw_in_run = np.flatnonzero(sub_eff[r0:r1])
+            if raw_in_run.size == 0:
+                continue
+            a_start = float(times_ms[gap_idx[r0 + int(raw_in_run[0])]])
+            a_end = float(times_ms[gap_idx[r0 + int(raw_in_run[-1])]])
+            if (a_end - a_start) >= min_gap_ms:
+                uncovered.append((a_start, a_end))
 
     uncovered.sort(key=lambda ab: ab[1] - ab[0], reverse=True)
     return uncovered
@@ -629,30 +834,14 @@ def _build_preview_data(
     mix_waveform: np.ndarray,
     timing: TimingResult,
     notes: tuple[LosslessNote, ...],
+    *,
+    sections: list[SectionPreviewItem] | None = None,
 ) -> PreviewDataResponse:
-    """Build compact preview_data.json payload from 1D mix_waveform and rounded integer-ms notes."""
+    """Build compact preview_data.json payload from 1D mix_waveform, notes, and SongFormer sections."""
     wav_1d = mix_waveform[0] if mix_waveform.ndim == 2 else mix_waveform
     n_samples = int(wav_1d.shape[0])
     duration_sec = round(float(n_samples) / float(CANONICAL_SR), 4)
-
-    n_peak_bins = 640
-    if n_samples == 0:
-        peaks = [0.0] * n_peak_bins
-    else:
-        edges = np.linspace(0, n_samples, n_peak_bins + 1, dtype=np.int64)
-        raw_peaks = np.zeros(n_peak_bins, dtype=np.float32)
-        abs_wav = np.abs(wav_1d)
-        for i in range(n_peak_bins):
-            lo = int(edges[i])
-            hi = int(edges[i + 1])
-            if hi > lo:
-                raw_peaks[i] = float(np.max(abs_wav[lo:hi]))
-            elif lo < n_samples:
-                raw_peaks[i] = float(abs_wav[lo])
-        gmax = float(np.max(raw_peaks))
-        if gmax > 1e-6:
-            raw_peaks = raw_peaks / gmax
-        peaks = [round(float(np.clip(v, 0.0, 1.0)), 4) for v in raw_peaks]
+    peaks = _compute_waveform_peaks(wav_1d, n_bins=640)
 
     n_heat_bins = 160
     dur_ms = max(duration_sec * 1000.0, 1.0)
@@ -681,6 +870,7 @@ def _build_preview_data(
         density_heatmap=heatmap,
         red_lines=red_lines,
         notes=note_tuples,
+        sections=list(sections or ()),
     )
 
 
@@ -696,6 +886,7 @@ class _CachedAudioEntry:
     salience: AudioSalience | None = None
     ssm_by_grid_hash: OrderedDict[str, AudioSSMResult] = field(default_factory=OrderedDict)
     stems_4ch_fp16: np.ndarray | None = None  # (4, S) float16 when D1
+    structure: StructureFeatures | None = None
 
 
 @dataclass
@@ -714,6 +905,8 @@ class _AudioSession:
     created_mono: float
     last_accessed_mono: float
     in_flight_analyze: int = 0
+    structure: StructureFeatures | None = None
+    sections: tuple[SectionPreviewItem, ...] = ()
 
 
 @dataclass
@@ -817,12 +1010,14 @@ class V4InferenceEngine:
         device: str = "auto",
         calibration_path: Path | None = None,
         checkpoint_dir: Path | None = None,
+        songformer_dir: Path | None = None,
         max_work_dir_bytes: int = 4 * 1024**3,
         ttl_sec: int = 86400,
         max_queued: int = 4,
         max_steps: int = 8000,
         max_rerolls: int = 2,
         model: Any = None,
+        structure_extractor: Any = None,
     ) -> None:
         self.work_dir = Path(work_dir)
         self.torch_home = Path(torch_home)
@@ -893,6 +1088,9 @@ class V4InferenceEngine:
                         child.unlink(missing_ok=True)
 
         self._lock = threading.Lock()
+        self._gpu_lock = threading.Lock()
+        self.songformer_dir: Path | None = Path(songformer_dir) if songformer_dir is not None else None
+        self._structure_extractor: Any = structure_extractor
         self._sessions: dict[str, _AudioSession] = {}
         self._jobs: dict[str, _JobState] = {}
         self._idempotency: dict[str, tuple[dict[str, Any], str]] = {}
@@ -954,11 +1152,77 @@ class V4InferenceEngine:
     # Public API Methods
     # -----------------------------------------------------------------------
 
+    def _is_songformer_available(self) -> bool:
+        if self._structure_extractor is not None:
+            return True
+        if self.songformer_dir is None:
+            return False
+        try:
+            from liquid_mania.v4.structure_songformer import is_songformer_available
+
+            return bool(is_songformer_available(self.songformer_dir))
+        except Exception:
+            return False
+
+    def _model_supports_v43(self, mdl: Any) -> bool:
+        cfg = getattr(mdl, "config", None)
+        return getattr(cfg, "frontend_version", "v4.0") == "v4.3"
+
+    def _extract_structure_offloaded(self, waveform_48k: np.ndarray) -> StructureFeatures | None:
+        """Run optional SongFormer once per uploaded audio with strict CPU VRAM offload (< 3.0 GiB)."""
+        if not self._is_songformer_available():
+            return None
+        with self._gpu_lock:
+            extractor = self._structure_extractor
+            if extractor is None and self.songformer_dir is not None:
+                try:
+                    from liquid_mania.v4.structure_songformer import SongFormerExtractor
+
+                    extractor = SongFormerExtractor(self.songformer_dir, device=str(self.device))
+                    self._structure_extractor = extractor
+                except Exception as exc:
+                    logger.warning("SongFormer initialization failed; falling back to structure=None: %s", exc)
+                    return None
+            if extractor is None:
+                return None
+
+            with self._lock:
+                mdl = self.model
+            did_offload_model = False
+            if self.device.type == "cuda" and mdl is not None and hasattr(mdl, "to"):
+                with contextlib.suppress(Exception):
+                    mdl.to("cpu")
+                    did_offload_model = True
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            try:
+                return extractor.extract_from_waveform_48k(waveform_48k)
+            except Exception as exc:
+                logger.warning("SongFormer extraction failed; falling back to structure=None: %s", exc)
+                return None
+            finally:
+                if hasattr(extractor, "offload_to_cpu"):
+                    with contextlib.suppress(Exception):
+                        extractor.offload_to_cpu()
+                gc.collect()
+                if self.device.type == "cuda" and torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                if did_offload_model and mdl is not None and hasattr(mdl, "to"):
+                    try:
+                        mdl.to(self.device)
+                    except torch.cuda.OutOfMemoryError:
+                        with contextlib.suppress(Exception):
+                            mdl.to("cpu")
+                        gc.collect()
+                        if torch.cuda.is_available():
+                            torch.cuda.empty_cache()
+
     def get_info(self) -> SystemInfoResponse:
         with self._lock:
             mdl = self.model
             ckpt_name = self.checkpoint_name
         loaded = mdl is not None
+        supports_v43 = self._model_supports_v43(mdl) if loaded else False
         demucs_variant: Literal["D0", "D1"] | None = None
         if loaded:
             cfg = getattr(mdl, "config", None)
@@ -968,7 +1232,7 @@ class V4InferenceEngine:
         switching_enabled = bool(self.checkpoint_dir is not None and self.checkpoint_dir.is_dir())
         return SystemInfoResponse(
             model_loaded=loaded,
-            model_variant="v4-RC" if loaded else None,
+            model_variant=("v4.3-RC" if supports_v43 else "v4-RC") if loaded else None,
             demucs_variant=demucs_variant,
             demucs_available=is_demucs_available(),
             calibration_loaded=self.calibration is not None,
@@ -977,7 +1241,10 @@ class V4InferenceEngine:
             max_upload_mb=MAX_UPLOAD_MB,
             max_duration_sec=MAX_DURATION_SEC,
             dan_tiers=list(DAN_TIERS),
-            style_tags=list(STYLE_TAGS),
+            style_majors=list(STYLE_MAJORS),
+            style_subtypes_by_major={k: list(v) for k, v in STYLE_SUBTYPES_BY_MAJOR.items()},
+            supports_v43=supports_v43,
+            songformer_available=self._is_songformer_available(),
             checkpoint_name=ckpt_name,
             available_checkpoints=available_ckpts,
             checkpoint_switching_enabled=switching_enabled,
@@ -1027,38 +1294,39 @@ class V4InferenceEngine:
             old_model = self.model
 
         try:
-            # Unload old model off CUDA BEFORE loading the new checkpoint (avoids 2x VRAM spike)
-            if old_model is not None and hasattr(old_model, "to"):
-                old_model.to("cpu")
-            with self._lock:
-                self.model = None
-            gc.collect()
-            if self.device.type == "cuda" and torch.cuda.is_available():
-                torch.cuda.empty_cache()
+            with self._gpu_lock:
+                # Unload old model off CUDA BEFORE loading the new checkpoint (avoids 2x VRAM spike)
+                if old_model is not None and hasattr(old_model, "to"):
+                    old_model.to("cpu")
+                with self._lock:
+                    self.model = None
+                gc.collect()
+                if self.device.type == "cuda" and torch.cuda.is_available():
+                    torch.cuda.empty_cache()
 
-            new_model = LiquidManiaV4Net.from_checkpoint(target, device="cpu", use_ema=True)
-            cfg = getattr(new_model, "config", None)
-            if getattr(cfg, "demucs_variant", "D0") == "D1" and not is_demucs_available():
-                raise RuntimeError("D1 checkpoint requires the 'demucs' package.")
+                new_model = LiquidManiaV4Net.from_checkpoint(target, device="cpu", use_ema=True)
+                cfg = getattr(new_model, "config", None)
+                if getattr(cfg, "demucs_variant", "D0") == "D1" and not is_demucs_available():
+                    raise RuntimeError("D1 checkpoint requires the 'demucs' package.")
 
-            # Release old model reference completely before moving new model to CUDA
-            old_model = None
-            gc.collect()
-            if self.device.type == "cuda" and torch.cuda.is_available():
-                torch.cuda.empty_cache()
+                # Release old model reference completely before moving new model to CUDA
+                old_model = None
+                gc.collect()
+                if self.device.type == "cuda" and torch.cuda.is_available():
+                    torch.cuda.empty_cache()
 
-            self._validate_and_place_model(new_model)
-            with self._lock:
-                self.model = new_model
-                self.checkpoint_path = target
-                self.checkpoint_name = target.name
+                self._validate_and_place_model(new_model)
+                with self._lock:
+                    self.model = new_model
+                    self.checkpoint_path = target
+                    self.checkpoint_name = target.name
         except APIError:
             raise
         except Exception as exc:
             logger.exception("Checkpoint switch failed for %s", checkpoint_name)
-            # Restore prior model if still held
+            # Restore prior model under _gpu_lock so concurrent SongFormer never races on VRAM!
             if old_model is not None:
-                with contextlib.suppress(Exception):
+                with self._gpu_lock, contextlib.suppress(Exception):
                     self._validate_and_place_model(old_model)
                     with self._lock:
                         self.model = old_model
@@ -1143,6 +1411,9 @@ class V4InferenceEngine:
             bpm_range=(b_min, b_max),
             max_duration_sec=float(MAX_DURATION_SEC),
         )
+        structure = self._extract_structure_offloaded(waveform)
+        section_items = _build_section_preview_items(structure, waveform)
+        timing_peaks = _compute_waveform_peaks(waveform, n_bins=320)
 
         audio_token = str(uuid.uuid4())
         upload_dir = self.uploads_dir / audio_token
@@ -1169,11 +1440,15 @@ class V4InferenceEngine:
             timing=timing,
             created_mono=now,
             last_accessed_mono=now,
+            structure=structure,
+            sections=tuple(section_items),
         )
 
         with self._lock:
             self._sessions[audio_token] = session
-            self._put_audio_cache_locked(audio_token, _CachedAudioEntry(waveform_48k=waveform))
+            self._put_audio_cache_locked(
+                audio_token, _CachedAudioEntry(waveform_48k=waveform, structure=structure)
+            )
             to_delete = self._collect_evictions_locked(
                 now=now,
                 check_bytes=True,
@@ -1200,6 +1475,8 @@ class V4InferenceEngine:
             ],
             audio_format=session.audio_format,
             mp3_priming_ms=mp3_priming_ms,
+            sections=section_items,
+            waveform_peaks=timing_peaks,
         )
 
     def import_osu_timing(
@@ -1798,6 +2075,7 @@ class V4InferenceEngine:
                 session_bpm_min = session.bpm_min
                 session_bpm_max = session.bpm_max
                 cached_timing = session.timing
+                cached_structure = session.structure
 
             self._set_job_stage(job_id, "timing", status="RUNNING")
 
@@ -1807,6 +2085,10 @@ class V4InferenceEngine:
                 raw_wav[0] if raw_wav.ndim == 2 else raw_wav,
                 dtype=np.float32,
             )
+            with self._lock:
+                structure = entry.structure if entry.structure is not None else cached_structure
+                if entry.structure is None and structure is not None:
+                    entry.structure = structure
 
             # 1. Timing reuse vs override re-run
             if req.bpm_override is None and req.offset_ms_override is None:
@@ -1822,12 +2104,13 @@ class V4InferenceEngine:
                 )
             beat_grid = effective_timing.to_beat_grid()
             grid_hash = beat_grid.base_beat_grid_hash()
+            ssm_cache_key = f"{grid_hash}_sf" if structure is not None else grid_hash
 
             # 2. Cached shared 100 Hz spectral, AudioSalience & AudioSSM (strictly 1D mix_waveform!)
             with self._lock:
                 spectral = entry.spectral
                 salience = entry.salience
-                audio_ssm = entry.ssm_by_grid_hash.get(grid_hash)
+                audio_ssm = entry.ssm_by_grid_hash.get(ssm_cache_key)
 
             if spectral is None:
                 spectral = extract_shared_100hz_features(mix_waveform, sample_rate=CANONICAL_SR)
@@ -1843,122 +2126,136 @@ class V4InferenceEngine:
                     beat_grid,
                     sample_rate=CANONICAL_SR,
                     spectral=spectral,
+                    structure=structure,
                 )
                 with self._lock:
-                    entry.ssm_by_grid_hash[grid_hash] = audio_ssm
-                    entry.ssm_by_grid_hash.move_to_end(grid_hash)
+                    entry.ssm_by_grid_hash[ssm_cache_key] = audio_ssm
+                    entry.ssm_by_grid_hash.move_to_end(ssm_cache_key)
                     while len(entry.ssm_by_grid_hash) > 16:
                         entry.ssm_by_grid_hash.popitem(last=False)
 
-            # 3. Conditional D1 4-stem Demucs VRAM offload & fp16 stem cache
+            # 3. Conditional D1 4-stem Demucs VRAM offload & fp16 stem cache + 4. Autoregressive generation
             cfg = getattr(model, "config", None)
             demucs_variant = getattr(cfg, "demucs_variant", "D0")
-            if demucs_variant == "D1":
-                self._set_job_stage(job_id, "demucs")
-                with self._lock:
-                    stems_fp16 = entry.stems_4ch_fp16
-                if stems_fp16 is None:
-                    if hasattr(model, "to"):
-                        model.to("cpu")
-                    if self.device.type == "cuda" and torch.cuda.is_available():
-                        torch.cuda.empty_cache()
-                    upstream_exc: BaseException | None = None
-                    try:
-                        sep_5ch = separate_file_5ch_48k(
-                            session_audio_path,
-                            device=str(self.device),
-                            torch_home=self.torch_home,
-                            timeout_sec=60.0,
-                            max_duration_sec=float(MAX_DURATION_SEC + 1),
-                        )
-                        stems_fp16 = np.asarray(sep_5ch[1:], dtype=np.float16).copy()
-                        with self._lock:
-                            entry.stems_4ch_fp16 = stems_fp16
-                            if token in self._audio_cache:
-                                self._audio_cache.move_to_end(token)
-                    except BaseException as exc:
-                        upstream_exc = exc
-                        raise
-                    finally:
-                        gc.collect()
+            supports_v43 = self._model_supports_v43(model)
+            protected_spans_ms = _collect_protected_rest_spans_ms(req, structure)
+            with self._gpu_lock:
+                if demucs_variant == "D1":
+                    self._set_job_stage(job_id, "demucs")
+                    with self._lock:
+                        stems_fp16 = entry.stems_4ch_fp16
+                    if stems_fp16 is None:
+                        if hasattr(model, "to"):
+                            model.to("cpu")
                         if self.device.type == "cuda" and torch.cuda.is_available():
                             torch.cuda.empty_cache()
+                        upstream_exc: BaseException | None = None
                         try:
-                            if hasattr(model, "to"):
-                                model.to(self.device)
-                        except torch.cuda.OutOfMemoryError:
-                            if hasattr(model, "to"):
-                                model.to("cpu")
+                            sep_5ch = separate_file_5ch_48k(
+                                session_audio_path,
+                                device=str(self.device),
+                                torch_home=self.torch_home,
+                                timeout_sec=60.0,
+                                max_duration_sec=float(MAX_DURATION_SEC + 1),
+                            )
+                            stems_fp16 = np.asarray(sep_5ch[1:], dtype=np.float16).copy()
+                            with self._lock:
+                                entry.stems_4ch_fp16 = stems_fp16
+                                if token in self._audio_cache:
+                                    self._audio_cache.move_to_end(token)
+                        except BaseException as exc:
+                            upstream_exc = exc
+                            raise
+                        finally:
                             gc.collect()
                             if self.device.type == "cuda" and torch.cuda.is_available():
                                 torch.cuda.empty_cache()
-                            if upstream_exc is None:
-                                raise
+                            try:
+                                if hasattr(model, "to"):
+                                    model.to(self.device)
+                            except torch.cuda.OutOfMemoryError:
+                                if hasattr(model, "to"):
+                                    model.to("cpu")
+                                gc.collect()
+                                if self.device.type == "cuda" and torch.cuda.is_available():
+                                    torch.cuda.empty_cache()
+                                if upstream_exc is None:
+                                    raise
 
-                # Pre-allocate (5, S) float32 on cache hit/miss for V4GenerationRequest
-                n_s = int(mix_waveform.shape[0])
-                wav_5ch = np.empty((5, n_s), dtype=np.float32)
-                wav_5ch[0] = mix_waveform
-                s_len = min(n_s, int(stems_fp16.shape[1]))
-                wav_5ch[1:, :s_len] = stems_fp16[:, :s_len]
-                if s_len < n_s:
-                    wav_5ch[1:, s_len:] = 0.0
-                model_waveform: np.ndarray = wav_5ch
-            else:
-                model_waveform = mix_waveform
+                    # Pre-allocate (5, S) float32 on cache hit/miss for V4GenerationRequest
+                    n_s = int(mix_waveform.shape[0])
+                    wav_5ch = np.empty((5, n_s), dtype=np.float32)
+                    wav_5ch[0] = mix_waveform
+                    s_len = min(n_s, int(stems_fp16.shape[1]))
+                    wav_5ch[1:, :s_len] = stems_fp16[:, :s_len]
+                    if s_len < n_s:
+                        wav_5ch[1:, s_len:] = 0.0
+                    model_waveform: np.ndarray = wav_5ch
+                else:
+                    model_waveform = mix_waveform
 
-            # Post-separation device reconcile (ensures Job #2 after a Job #1 restore-OOM reconciles cleanly!)
-            first_param = next(model.parameters(), None) if hasattr(model, "parameters") else None
-            if first_param is not None and first_param.device != self.device:
-                try:
-                    if hasattr(model, "to"):
-                        model.to(self.device)
-                except torch.cuda.OutOfMemoryError:
-                    if hasattr(model, "to"):
-                        model.to("cpu")
-                    gc.collect()
-                    if self.device.type == "cuda" and torch.cuda.is_available():
-                        torch.cuda.empty_cache()
-                    raise
+                # Post-separation device reconcile (ensures Job #2 after a Job #1 restore-OOM reconciles cleanly!)
+                first_param = next(model.parameters(), None) if hasattr(model, "parameters") else None
+                if first_param is not None and first_param.device != self.device:
+                    try:
+                        if hasattr(model, "to"):
+                            model.to(self.device)
+                    except torch.cuda.OutOfMemoryError:
+                        if hasattr(model, "to"):
+                            model.to("cpu")
+                        gc.collect()
+                        if self.device.type == "cuda" and torch.cuda.is_available():
+                            torch.cuda.empty_cache()
+                        raise
 
-            # 4. Autoregressive v4-RC generation with Ampere+ bf16 / fp16 / CPU fp32 autocast
-            self._set_job_stage(job_id, "generating")
-            gen_req = build_generation_request(req, model_waveform, beat_grid, audio_ssm=audio_ssm)
-            first_param = next(model.parameters(), None) if hasattr(model, "parameters") else None
-            active_device = first_param.device if first_param is not None else self.device
-            if active_device.type == "cuda" and torch.cuda.is_available():
-                major, _ = torch.cuda.get_device_capability(active_device)
-                amp_dtype = torch.bfloat16 if major >= 8 else torch.float16
-                amp_ctx: Any = torch.autocast(device_type="cuda", dtype=amp_dtype)
-            else:
-                amp_ctx = contextlib.nullcontext()
+                # 4. Autoregressive v4-RC generation with Ampere+ bf16 / fp16 / CPU fp32 autocast
+                self._set_job_stage(job_id, "generating")
+                gen_req = build_generation_request(
+                    req,
+                    model_waveform,
+                    beat_grid,
+                    audio_ssm=audio_ssm,
+                    structure=structure,
+                    model_supports_v43=supports_v43,
+                )
+                first_param = next(model.parameters(), None) if hasattr(model, "parameters") else None
+                active_device = first_param.device if first_param is not None else self.device
+                if active_device.type == "cuda" and torch.cuda.is_available():
+                    major, _ = torch.cuda.get_device_capability(active_device)
+                    amp_dtype = torch.bfloat16 if major >= 8 else torch.float16
+                    amp_ctx: Any = torch.autocast(device_type="cuda", dtype=amp_dtype)
+                else:
+                    amp_ctx = contextlib.nullcontext()
 
-            with amp_ctx:
-                raw_chart: V4GeneratedChart = model.generate(gen_req, max_steps=self.max_steps)
+                with amp_ctx:
+                    raw_chart: V4GeneratedChart = model.generate(gen_req, max_steps=self.max_steps)
 
-            # 4b. Unified Active-Music Gap Healing (leading, interior & tail; 0 extra Demucs)
-            raw_chart = self._continue_premature_eos_if_needed(
-                model=model,
-                raw_chart=raw_chart,
-                req=req,
-                gen_req=gen_req,
-                model_waveform=model_waveform,
-                beat_grid=beat_grid,
-                salience=salience,
-                amp_ctx=amp_ctx,
-            )
+                # 4b. Unified Active-Music Gap Healing (leading, interior & tail; respects REST & silence!)
+                raw_chart = self._continue_premature_eos_if_needed(
+                    model=model,
+                    raw_chart=raw_chart,
+                    req=req,
+                    gen_req=gen_req,
+                    model_waveform=model_waveform,
+                    beat_grid=beat_grid,
+                    salience=salience,
+                    amp_ctx=amp_ctx,
+                    protected_spans_ms=protected_spans_ms,
+                )
 
-            # 4c. Single-song zero-Demucs quality-gate reroll (auto-seed only, skipped on invalid/empty charts)
-            raw_chart = self._maybe_reroll_for_quality(
-                model=model,
-                raw_chart=raw_chart,
-                req=req,
-                gen_req=gen_req,
-                model_waveform=model_waveform,
-                beat_grid=beat_grid,
-                salience=salience,
-                amp_ctx=amp_ctx,
-            )
+                # 4c. Single-song zero-Demucs quality-gate reroll (auto-seed only, skipped on invalid/empty charts)
+                raw_chart = self._maybe_reroll_for_quality(
+                    model=model,
+                    raw_chart=raw_chart,
+                    req=req,
+                    gen_req=gen_req,
+                    model_waveform=model_waveform,
+                    beat_grid=beat_grid,
+                    salience=salience,
+                    amp_ctx=amp_ctx,
+                    protected_spans_ms=protected_spans_ms,
+                    supports_v43=supports_v43,
+                )
 
             # 5. Strict Export Invariants + Integer-ms Adapter (Zero Silent Mutation)
             self._set_job_stage(job_id, "evaluating")
@@ -2001,11 +2298,7 @@ class V4InferenceEngine:
                 artist_unicode=artist,
                 creator="Liquid-Mania v4",
                 version=version,
-                tags=(
-                    "liquid-mania v4 " + " ".join(req.style_tags)
-                    if req.style_tags
-                    else "liquid-mania v4"
-                ),
+                tags=_format_v43_osu_tags(req, supports_v43=supports_v43),
                 beatmap_id=None,
                 beatmapset_id=None,
                 audio_filename=audio_member_name,
@@ -2034,7 +2327,11 @@ class V4InferenceEngine:
                 target_sunny_sr=(
                     float(req.difficulty.value) if isinstance(req.difficulty, SunnySrTarget) else None
                 ),
-                style_tags=tuple(req.style_tags),
+                style_tags=(),
+                style_major=req.style_major,
+                style_subtype=req.style_subtype,
+                style_tech=bool(req.style_tech),
+                section_overrides=_serialize_section_overrides(req.section_overrides),
                 has_nontrivial_hitsounds=compute_has_nontrivial_hitsounds(rounded_notes),
             )
 
@@ -2045,6 +2342,7 @@ class V4InferenceEngine:
                 audio_ssm=audio_ssm,
                 salience=salience,
                 spectral=spectral,
+                structure=structure,
                 osu_text=osu_text,
             )
             if diag.note_count < 1:
@@ -2135,7 +2433,12 @@ class V4InferenceEngine:
             )
             stereo_ab_path = _atomic_write_bytes(job_dir / "stereo_ab.wav", stereo_ab_bytes)
 
-            preview_payload = _build_preview_data(mix_waveform, effective_timing, rounded_notes)
+            preview_sections = _build_section_preview_items(
+                structure, mix_waveform, overrides=req.section_overrides
+            )
+            preview_payload = _build_preview_data(
+                mix_waveform, effective_timing, rounded_notes, sections=preview_sections
+            )
             preview_json_bytes = preview_payload.model_dump_json().encode("utf-8")
             preview_data_path = _atomic_write_bytes(
                 job_dir / "preview_data.json", preview_json_bytes
@@ -2283,6 +2586,7 @@ class V4InferenceEngine:
         beat_grid: BeatGrid,
         salience: AudioSalience,
         amp_ctx: Any,
+        protected_spans_ms: tuple[tuple[float, float], ...] = (),
         min_song_sec: float = 25.0,
         min_tail_gap_ms: float = 6000.0,
         max_hops: int = 4,
@@ -2290,6 +2594,7 @@ class V4InferenceEngine:
         """Heal leading (<SKIP_BREAK>), interior, and trailing (<EOS>) active-music gaps cleanly.
 
         Reuses the already-computed ``model_waveform`` (including cached D1 stems, 0 extra Demucs).
+        Strictly respects explicit ``<SEC_REST>`` overrides and SongFormer ``silence`` spans.
         Leaves empty or invalid charts untouched so strict fail-fast export invariants always fire.
         """
         n_samples = int(model_waveform.shape[-1])
@@ -2309,7 +2614,12 @@ class V4InferenceEngine:
             return raw_chart
 
         initial_gaps = _find_uncovered_active_gaps(
-            starts, ends, salience, dur_ms, min_gap_ms=min_tail_gap_ms
+            starts,
+            ends,
+            salience,
+            dur_ms,
+            min_gap_ms=min_tail_gap_ms,
+            protected_spans_ms=protected_spans_ms,
         )
         if not initial_gaps:
             return raw_chart
@@ -2332,6 +2642,7 @@ class V4InferenceEngine:
                 salience,
                 dur_ms,
                 min_gap_ms=min_tail_gap_ms,
+                protected_spans_ms=protected_spans_ms,
             )
             if not gaps:
                 break
@@ -2343,6 +2654,7 @@ class V4InferenceEngine:
             if s1 - s0 < CANONICAL_SR * 3:
                 break
             actual_sub_start_ms = (float(s0) / float(CANONICAL_SR)) * 1000.0
+            actual_sub_end_ms = (float(s1) / float(CANONICAL_SR)) * 1000.0
             sub_wav = (
                 np.ascontiguousarray(model_waveform[:, s0:s1])
                 if model_waveform.ndim == 2
@@ -2356,6 +2668,26 @@ class V4InferenceEngine:
                 sub_off += bl_primary_ms
             sub_grid = BeatGrid(red_lines=(RedLine(time_ms=sub_off, bpm=bpm_primary, meter=4),))
 
+            sub_struct = (
+                gen_req.structure.slice_time(actual_sub_start_ms / 1000.0, actual_sub_end_ms / 1000.0)
+                if gen_req.structure is not None
+                else None
+            )
+            sub_s0_s = actual_sub_start_ms / 1000.0
+            sub_s1_s = actual_sub_end_ms / 1000.0
+            sub_ov: list[dict[str, Any]] = []
+            for ov_d in gen_req.section_overrides:
+                o0 = max(sub_s0_s, float(ov_d["start_sec"]))
+                o1 = min(sub_s1_s, float(ov_d["end_sec"]))
+                if o1 > o0 + 1e-3:
+                    sub_ov.append(
+                        {
+                            **ov_d,
+                            "start_sec": o0 - sub_s0_s,
+                            "end_sec": o1 - sub_s0_s,
+                        }
+                    )
+
             sub_seed = (int(req.seed) + 1000 * hop) % (2**32) if req.seed is not None else None
             sub_req = V4GenerationRequest(
                 waveform=sub_wav,
@@ -2364,6 +2696,11 @@ class V4InferenceEngine:
                 rc_ln_mode=gen_req.rc_ln_mode,
                 style_tags=gen_req.style_tags,
                 negative_style_tags=gen_req.negative_style_tags,
+                style_major=gen_req.style_major,
+                style_subtype=gen_req.style_subtype,
+                style_tech=gen_req.style_tech,
+                structure=sub_struct,
+                section_overrides=tuple(sub_ov),
                 cfg_scale=gen_req.cfg_scale,
                 temperature=gen_req.temperature,
                 top_p=gen_req.top_p,
@@ -2390,6 +2727,12 @@ class V4InferenceEngine:
 
             keep_lo_ms = max(0.0, g_start_ms - 250.0)
             keep_hi_ms = min(dur_ms, g_end_ms + 250.0)
+            # Clamp splice bounds strictly outside any adjacent protected REST/silence span
+            for p0, p1 in protected_spans_ms:
+                if p1 <= g_start_ms and p1 > keep_lo_ms:
+                    keep_lo_ms = p1
+                if p0 >= g_end_ms and p0 < keep_hi_ms:
+                    keep_hi_ms = p0
             added = 0
             for idx in range(int(s_sub.size)):
                 sv = float(s_sub[idx])
@@ -2399,6 +2742,17 @@ class V4InferenceEngine:
                 sg = actual_sub_start_ms + sv
                 eg = actual_sub_start_ms + max(ev, sv)
                 if sg < keep_lo_ms or sg > keep_hi_ms:
+                    continue
+                # Hard guard: never splice a note starting inside a protected REST/silence span,
+                # and truncate any LN tail that would extend into a protected span.
+                in_protected = False
+                for p0, p1 in protected_spans_ms:
+                    if p0 <= sg < p1:
+                        in_protected = True
+                        break
+                    if eg > p0 > sg:
+                        eg = max(sg, p0 - 25.0)
+                if in_protected:
                     continue
                 ln = int(l_sub[idx])
                 if ln < 0 or ln > 3:
@@ -2461,6 +2815,8 @@ class V4InferenceEngine:
         beat_grid: BeatGrid,
         salience: AudioSalience,
         amp_ctx: Any,
+        protected_spans_ms: tuple[tuple[float, float], ...] = (),
+        supports_v43: bool = True,
         min_song_sec: float = 25.0,
         sr_tolerance: float = 0.75,
     ) -> V4GeneratedChart:
@@ -2480,14 +2836,10 @@ class V4InferenceEngine:
         from liquid_mania.protocol.schema import ManiaNote
         from liquid_mania.protocol.sunny_rebirth import analyze_sunny_rebirth
 
+        want_minijack = req.style_major == "jacks" and req.style_subtype == "minijacks"
+        want_chordjack = req.style_major == "jacks" and req.style_subtype in (None, "chordjacks")
+        want_stream = req.style_major == "stream"
         pos_tags = {str(t).strip().lower() for t in gen_req.style_tags}
-        want_minijack = ("minijack" in pos_tags) and ("stream" not in pos_tags)
-        want_chordjack = ("chordjack" in pos_tags) and ("stream" not in pos_tags)
-        want_stream = (
-            (("stream" in pos_tags) or ("speed" in pos_tags))
-            and ("chordjack" not in pos_tags)
-            and ("minijack" not in pos_tags)
-        )
 
         primary_bl_ms = (
             float(beat_grid.red_lines[0].beat_length_ms)
@@ -2536,7 +2888,14 @@ class V4InferenceEngine:
             l = np.asarray(chart.lanes, dtype=np.uint8)
             if s.size == 0 or not (bool(np.all(np.isfinite(s))) and bool(np.all(np.isfinite(e)))):
                 return None
-            gaps = _find_uncovered_active_gaps(s, e, salience, dur_ms, min_gap_ms=6000.0)
+            gaps = _find_uncovered_active_gaps(
+                s,
+                e,
+                salience,
+                dur_ms,
+                min_gap_ms=6000.0,
+                protected_spans_ms=protected_spans_ms,
+            )
             gap_sec = sum((b - a) / 1000.0 for a, b in gaps)
             sn = [
                 ManiaNote(int(lv), float(sv), float(ev), float(ev) > float(sv) + 1.0)
@@ -2551,24 +2910,39 @@ class V4InferenceEngine:
 
             style_penalty = 0.0
             hint = "resample"
-            consec_jack_ratio, fast_mj_ratio, chord_1k_ratio = _row_pattern_ratios(s, l)
-            if want_minijack and target_sr >= 5.5:
-                if consec_jack_ratio < 0.18:
-                    style_penalty += 2.0 + (0.18 - consec_jack_ratio) * 10.0
-                    hint = "boost_jack"
-                if fast_mj_ratio < 0.08:
-                    style_penalty += 2.0 + (0.08 - fast_mj_ratio) * 20.0
-                    hint = "boost_jack"
-            if want_chordjack and target_sr >= 6.0:
-                if consec_jack_ratio < 0.25:
-                    style_penalty += 2.0 + (0.25 - consec_jack_ratio) * 10.0
-                    hint = "boost_jack"
-                if chord_1k_ratio > 0.55:
-                    style_penalty += 1.0 + (chord_1k_ratio - 0.55) * 5.0
-                    hint = "boost_jack"
-            if want_stream and target_sr >= 5.0 and consec_jack_ratio > 0.30:
-                style_penalty += 2.0 + (consec_jack_ratio - 0.30) * 10.0
-                hint = "boost_stream"
+            # Exclude protected REST/silence spans and conflicting per-section style overrides before global style audit
+            excl_spans: list[tuple[float, float]] = list(protected_spans_ms)
+            for ov in req.section_overrides:
+                if ov.mode == "style" and ov.major != req.style_major:
+                    excl_spans.append((float(ov.start_sec) * 1000.0, float(ov.end_sec) * 1000.0))
+            if excl_spans:
+                style_mask = np.ones(s.size, dtype=bool)
+                for x0, x1 in excl_spans:
+                    if x1 > x0:
+                        style_mask &= ~((s >= x0) & (s <= x1))
+                s_style = s[style_mask]
+                l_style = l[style_mask]
+            else:
+                s_style, l_style = s, l
+            if s_style.size >= max(24, int(0.35 * s.size)):
+                consec_jack_ratio, fast_mj_ratio, chord_1k_ratio = _row_pattern_ratios(s_style, l_style)
+                if want_minijack and target_sr >= 5.5:
+                    if consec_jack_ratio < 0.18:
+                        style_penalty += 2.0 + (0.18 - consec_jack_ratio) * 10.0
+                        hint = "boost_jack"
+                    if fast_mj_ratio < 0.08:
+                        style_penalty += 2.0 + (0.08 - fast_mj_ratio) * 20.0
+                        hint = "boost_jack"
+                if want_chordjack and target_sr >= 6.0:
+                    if consec_jack_ratio < 0.25:
+                        style_penalty += 2.0 + (0.25 - consec_jack_ratio) * 10.0
+                        hint = "boost_jack"
+                    if chord_1k_ratio > 0.55:
+                        style_penalty += 1.0 + (chord_1k_ratio - 0.55) * 5.0
+                        hint = "boost_jack"
+                if want_stream and target_sr >= 5.0 and consec_jack_ratio > 0.30:
+                    style_penalty += 2.0 + (consec_jack_ratio - 0.30) * 10.0
+                    hint = "boost_stream"
             if hint == "resample" and (sr_val < target_sr - sr_tolerance) and (want_minijack or want_chordjack):
                 hint = "boost_jack"
 
@@ -2590,13 +2964,13 @@ class V4InferenceEngine:
             cand_cfg = base_cfg
             hint = best_eval[2]
             if hint == "boost_jack":
-                if not cand_neg:
+                if not supports_v43 and not cand_neg:
                     cand_neg = tuple(t for t in ("stream", "speed") if t not in pos_tags)
-                cand_cfg = float(min(2.4, max(base_cfg, 1.6) + 0.20 * rr))
+                cand_cfg = float(min(2.2 if supports_v43 else 2.4, max(base_cfg, 1.35 if supports_v43 else 1.6) + 0.15 * rr))
             elif hint == "boost_stream":
-                if not cand_neg:
+                if not supports_v43 and not cand_neg:
                     cand_neg = tuple(t for t in ("chordjack", "minijack") if t not in pos_tags)
-                cand_cfg = float(min(2.4, max(base_cfg, 1.6) + 0.20 * rr))
+                cand_cfg = float(min(2.2 if supports_v43 else 2.4, max(base_cfg, 1.35 if supports_v43 else 1.6) + 0.15 * rr))
 
             rr_req = V4GenerationRequest(
                 waveform=gen_req.waveform,
@@ -2605,6 +2979,11 @@ class V4InferenceEngine:
                 rc_ln_mode=gen_req.rc_ln_mode,
                 style_tags=gen_req.style_tags,
                 negative_style_tags=cand_neg,
+                style_major=gen_req.style_major,
+                style_subtype=gen_req.style_subtype,
+                style_tech=gen_req.style_tech,
+                structure=gen_req.structure,
+                section_overrides=gen_req.section_overrides,
                 cfg_scale=cand_cfg,
                 temperature=cand_temp,
                 top_p=gen_req.top_p,
@@ -2625,6 +3004,7 @@ class V4InferenceEngine:
                 beat_grid=beat_grid,
                 salience=salience,
                 amp_ctx=amp_ctx,
+                protected_spans_ms=protected_spans_ms,
             )
             cand_eval = _score_candidate(cand_chart)
             if cand_eval is not None and (cand_eval[0], cand_eval[1]) < (best_eval[0], best_eval[1]):

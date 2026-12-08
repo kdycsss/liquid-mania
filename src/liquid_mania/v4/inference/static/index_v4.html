@@ -361,12 +361,12 @@
           </div>
         </section>
 
-        <!-- STEP 2: v4.1 Intent & Style Matrix Console -->
+        <!-- STEP 2: v4.3 Hierarchical Style, Intent & Section Director Console -->
         <section id="step-2-panel" class="studio-card step-card" aria-labelledby="step-2-heading">
           <header class="card-header">
             <div class="card-title-group">
               <span class="card-kicker">Step 02</span>
-              <h2 id="step-2-heading" tabindex="-1" class="card-title">v4.1 Intent &amp; Style Matrix</h2>
+              <h2 id="step-2-heading" tabindex="-1" class="card-title">v4.3 Style &amp; Section Director</h2>
             </div>
             <span class="meta-chip">Truthful Post-Gen Measurement Only</span>
           </header>
@@ -415,32 +415,74 @@
               </div>
             </fieldset>
 
-            <!-- v4.1 Style Steering Matrix -->
-            <div class="control-block style-matrix">
+            <!-- v4.3 Clean Hierarchical Style Selector (Major -> Subtype + Independent Tech) -->
+            <div class="control-block style-matrix" id="v43-style-console">
               <div class="sub-block-head">
-                <span class="field-label">v4.1 Style Steering Presets</span>
-                <span id="style-selection-count" class="micro-hint mono">0 / 4 positive &middot; UNK mode</span>
+                <span class="field-label">Pattern Style (Hierarchical MMA)</span>
+                <span id="style-selection-count" class="micro-hint mono">Auto</span>
               </div>
-              <div id="style-presets-strip" class="preset-strip" role="group" aria-label="Quick v4.1 style presets"></div>
 
-              <div class="style-lanes">
-                <div class="style-group">
-                  <div class="sub-block-head">
-                    <span class="field-label">Positive Style Tags (max 4 &middot; 1&ndash;2 recommended)</span>
-                  </div>
-                  <div id="positive-style-chips" class="chip-grid" role="group" aria-label="Positive style tags"></div>
+              <!-- Row 1: Single-select Major -->
+              <div class="style-tier">
+                <span class="micro-hint">1. Major Family (Single Select)</span>
+                <div id="style-major-group" class="segmented-control segmented-4" role="radiogroup" aria-label="Pattern major family">
+                  <label class="segment-option">
+                    <input id="style-major-auto" type="radio" name="style_major" value="" checked>
+                    <span>Auto</span>
+                  </label>
+                  <label class="segment-option">
+                    <input id="style-major-stream" type="radio" name="style_major" value="stream">
+                    <span>Stream</span>
+                  </label>
+                  <label class="segment-option">
+                    <input id="style-major-chordstream" type="radio" name="style_major" value="chordstream">
+                    <span>Chordstream</span>
+                  </label>
+                  <label class="segment-option">
+                    <input id="style-major-jacks" type="radio" name="style_major" value="jacks">
+                    <span>Jacks</span>
+                  </label>
                 </div>
+              </div>
 
-                <div class="style-group">
-                  <div class="sub-block-head">
-                    <span class="field-label">Negative Exclusion Tags (max 4)</span>
-                  </div>
-                  <div id="negative-style-chips" class="chip-grid" role="group" aria-label="Negative exclusion tags"></div>
+              <!-- Row 2: Optional Dynamic Subtype (visible only when a Major is selected) -->
+              <div id="style-subtype-row" class="style-tier" hidden>
+                <span class="micro-hint">2. Subtype (Optional &middot; None = Major Only)</span>
+                <div id="style-subtype-chips" class="chip-grid" role="group" aria-label="Pattern subtype"></div>
+              </div>
+
+              <!-- Row 3: Independent Tech Toggle -->
+              <div class="style-tier style-tech-row">
+                <div class="style-tech-copy">
+                  <span class="field-label">3. Tech Modifier</span>
+                  <span class="micro-hint">Independent &mdash; usable standalone or combined with any Major/Subtype</span>
                 </div>
+                <button
+                  id="style-tech-toggle"
+                  type="button"
+                  class="tag-chip tech-toggle-btn"
+                  data-polarity="positive"
+                  aria-pressed="false"
+                >
+                  Tech: Off
+                </button>
               </div>
             </div>
 
-            <!-- CFG Scale (Disabled with Accessible [popover="hint"] when Style Tags Empty) -->
+            <!-- SongFormer Section Timeline Ribbon & Section Director (Step 2) -->
+            <div id="director-ribbon-card" class="control-block section-director-card" hidden>
+              <div class="sub-block-head">
+                <span class="field-label">SongFormer Section Director</span>
+                <div class="director-head-actions">
+                  <span id="director-override-summary" class="micro-hint mono">All Auto</span>
+                  <button id="director-reset-all-btn" type="button" class="link-btn" hidden>Reset All</button>
+                </div>
+              </div>
+              <p class="micro-hint">Click any detected section to assign Auto, Rest (休息段), or a section-specific pattern style.</p>
+              <div id="director-section-ribbon" class="section-ribbon" role="group" aria-label="SongFormer musical sections"></div>
+            </div>
+
+            <!-- CFG Scale (Disabled with Accessible [popover="hint"] when Auto) -->
             <div class="control-block cfg-control">
               <div class="slider-header">
                 <div class="label-with-tip">
@@ -458,13 +500,13 @@
                     <svg class="icon icon-xs" aria-hidden="true"><use href="#icon-info"></use></svg>
                   </button>
                   <div id="tip-cfg-scale" class="studio-popover" popover="hint" role="tooltip">
-                    <p class="popover-title">CFG Activation Rule</p>
-                    <p>Select a positive or negative style tag to activate CFG. When both tag lists are empty, the model runs unconstrained (UNK) so CFG has zero effect and stays locked.</p>
+                    <p class="popover-title">v4.3 Native Style CFG</p>
+                    <p>Select a Major family or toggle Tech to activate CFG (1.0&ndash;1.5 recommended; zero negative tags needed). In Auto mode, CFG stays locked.</p>
                   </div>
                 </div>
                 <span id="cfg-status-badge" class="cfg-badge" data-locked="true">
                   <svg class="icon icon-xs" aria-hidden="true"><use href="#icon-lock"></use></svg>
-                  <output id="cfg-scale-output" class="mono" for="cfg-scale-slider">Locked (UNK)</output>
+                  <output id="cfg-scale-output" class="mono" for="cfg-scale-slider">Locked (Auto)</output>
                 </span>
               </div>
               <input
@@ -474,12 +516,12 @@
                 min="1"
                 max="4"
                 step="0.1"
-                value="1.6"
+                value="1.2"
                 disabled
                 aria-describedby="cfg-disabled-note"
-                aria-valuetext="Disabled: select a positive or negative style tag to activate CFG"
+                aria-valuetext="Disabled: select a major family or Tech to activate CFG"
               >
-              <p id="cfg-disabled-note" class="micro-hint">Select a positive or negative style tag to activate CFG (recommended 1.6).</p>
+              <p id="cfg-disabled-note" class="micro-hint">Select a Major family or Tech to activate CFG (recommended 1.2).</p>
             </div>
 
             <!-- RC LN Mode 2-Way Toggle -->
@@ -729,8 +771,9 @@
             <div class="waveform-module">
               <div class="waveform-header">
                 <span class="field-label">Waveform &middot; Live FFT Spectrum &middot; Density Heatmap Scrubber</span>
-                <span class="micro-hint mono">Space Play/Pause &middot; &larr;/&rarr; &plusmn;5s &middot; Click Heatmap to Jump</span>
+                <span class="micro-hint mono">Space Play/Pause &middot; &larr;/&rarr; &plusmn;5s &middot; Click Section to Direct or Jump</span>
               </div>
+              <div id="stage-section-ribbon" class="section-ribbon section-ribbon-compact" role="group" aria-label="SongFormer section timeline" hidden></div>
               <div class="waveform-canvas-wrap">
                 <canvas
                   id="waveform-canvas"
@@ -1004,6 +1047,43 @@
         </div>
       </section>
     </main>
+
+    <!-- Viewport-Aware Native Section Director Popover (popover="auto") -->
+    <div id="section-director-popover" class="section-director-popover" popover="auto" aria-labelledby="sec-dir-title">
+      <div class="sec-dir-head">
+        <div>
+          <strong id="sec-dir-title" class="sec-dir-title">Section</strong>
+          <span id="sec-dir-span" class="micro-hint mono">00:00 &ndash; 00:00</span>
+        </div>
+        <button id="sec-dir-close-btn" type="button" class="btn btn-ghost btn-sm" aria-label="Close section director">&times;</button>
+      </div>
+
+      <div class="sec-dir-modes" role="group" aria-label="Section directive mode">
+        <button id="sec-dir-mode-auto" type="button" class="chip-btn" data-sec-mode="auto" aria-pressed="true">Auto</button>
+        <button id="sec-dir-mode-rest" type="button" class="chip-btn" data-sec-mode="rest" aria-pressed="false">Rest (休息段)</button>
+        <button id="sec-dir-mode-style" type="button" class="chip-btn" data-sec-mode="style" aria-pressed="false">Custom Style</button>
+      </div>
+
+      <div id="sec-dir-style-pane" class="sec-dir-style-pane" hidden>
+        <div class="style-tier">
+          <span class="micro-hint">Major Family</span>
+          <div id="sec-dir-major-chips" class="chip-grid" role="group" aria-label="Section major family"></div>
+        </div>
+        <div id="sec-dir-subtype-wrap" class="style-tier" hidden>
+          <span class="micro-hint">Subtype (Optional)</span>
+          <div id="sec-dir-subtype-chips" class="chip-grid" role="group" aria-label="Section subtype"></div>
+        </div>
+        <div class="sec-dir-tech-row">
+          <span class="micro-hint">Tech Modifier</span>
+          <button id="sec-dir-tech-btn" type="button" class="tag-chip" data-polarity="positive" aria-pressed="false">Tech: Off</button>
+        </div>
+      </div>
+
+      <div class="sec-dir-actions">
+        <button id="sec-dir-jump-btn" type="button" class="btn btn-surface btn-sm" hidden>Jump Here</button>
+        <button id="sec-dir-apply-btn" type="button" class="btn btn-primary btn-sm">Apply</button>
+      </div>
+    </div>
 
     <!-- Top-Layer <dialog> Session History Drawer (Scroll-Snap Swipe-to-Dismiss + Scroll-Driven Backdrop) -->
     <dialog id="history-drawer" class="history-drawer" aria-labelledby="history-drawer-title">

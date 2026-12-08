@@ -1451,6 +1451,199 @@
     gap: 10px;
   }
 
+  .style-tier {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .segmented-4 {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+
+  .style-tech-row {
+    align-items: center;
+    border-top: 1px solid var(--border-subtle);
+    flex-direction: row;
+    justify-content: space-between;
+    padding-block-start: 10px;
+  }
+
+  .style-tech-copy {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .tech-toggle-btn {
+    flex-shrink: 0;
+    min-inline-size: 92px;
+    text-align: center;
+  }
+
+  /* SongFormer Section Timeline Ribbon & Viewport-Aware Section Director */
+  .section-director-card {
+    gap: 8px;
+  }
+
+  .director-head-actions {
+    align-items: center;
+    display: inline-flex;
+    gap: 8px;
+  }
+
+  .section-ribbon {
+    background: #060913;
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-sm);
+    display: flex;
+    gap: 2px;
+    min-block-size: 36px;
+    overflow: hidden;
+    padding: 3px;
+  }
+
+  .section-ribbon-compact {
+    min-block-size: 28px;
+  }
+
+  .section-pill {
+    align-items: center;
+    background: color-mix(in oklab, var(--sec-color, #64748b) 24%, #0f1628);
+    border: 1px solid color-mix(in oklab, var(--sec-color, #64748b) 55%, transparent);
+    border-radius: 4px;
+    color: var(--text-primary);
+    cursor: pointer;
+    display: inline-flex;
+    flex-basis: 0;
+    flex-shrink: 1;
+    font-size: 0.7rem;
+    font-weight: 600;
+    gap: 4px;
+    justify-content: center;
+    min-inline-size: 24px;
+    overflow: hidden;
+    padding-block: 3px;
+    padding-inline: 4px;
+    text-overflow: ellipsis;
+    transition: filter 120ms ease, border-color 120ms ease;
+    white-space: nowrap;
+
+    &:hover {
+      border-color: var(--text-primary);
+      filter: brightness(1.16);
+    }
+
+    &[data-sf-label='intro'] { --sec-color: #38bdf8; }
+    &[data-sf-label='verse'] { --sec-color: #3b82f6; }
+    &[data-sf-label='pre-chorus'] { --sec-color: #f59e0b; }
+    &[data-sf-label='chorus'] { --sec-color: #f43f5e; }
+    &[data-sf-label='bridge'] { --sec-color: #a855f7; }
+    &[data-sf-label='inst'] { --sec-color: #10b981; }
+    &[data-sf-label='outro'] { --sec-color: #6366f1; }
+    &[data-sf-label='silence'] { --sec-color: #64748b; }
+
+    &[data-override='rest'] {
+      background: repeating-linear-gradient(
+        -45deg,
+        rgba(100, 116, 139, 0.28),
+        rgba(100, 116, 139, 0.28) 5px,
+        rgba(15, 23, 42, 0.72) 5px,
+        rgba(15, 23, 42, 0.72) 10px
+      );
+      border-style: dashed;
+      border-color: #94a3b8;
+    }
+
+    &[data-override='style'] {
+      border-color: var(--accent-cyan);
+      box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--accent-cyan) 48%, transparent);
+    }
+  }
+
+  .section-pill-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .section-pill-badge {
+    background: rgba(5, 8, 18, 0.78);
+    border-radius: 3px;
+    color: #67e8f9;
+    font-size: 0.64rem;
+    padding-block: 1px;
+    padding-inline: 4px;
+  }
+
+  .section-director-popover {
+    background: color-mix(in oklab, #11162a 97%, var(--surface-void));
+    border: 1px solid color-mix(in oklab, var(--accent-cyan) 46%, var(--border-subtle));
+    border-radius: var(--radius-md);
+    box-shadow: 0 20px 44px rgba(0, 0, 0, 0.76);
+    color: var(--text-primary);
+    display: none;
+    flex-direction: column;
+    gap: 12px;
+    inline-size: min(340px, calc(100vw - 24px));
+    margin: auto;
+    padding: 14px;
+  }
+
+  .section-director-popover:is(:popover-open, .\:popover-open, .is-open) {
+    display: flex;
+  }
+
+  @supports (position-area: block-end) {
+    .section-director-popover {
+      inset: auto;
+      margin: 6px 0 0 0;
+      position-anchor: --active-section-pill;
+      position-area: block-end span-inline-end;
+      position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline;
+    }
+  }
+
+  .sec-dir-head {
+    align-items: flex-start;
+    display: flex;
+    gap: 8px;
+    justify-content: space-between;
+  }
+
+  .sec-dir-title {
+    display: block;
+    font-size: 0.88rem;
+  }
+
+  .sec-dir-modes {
+    display: grid;
+    gap: 6px;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  .sec-dir-style-pane {
+    border-top: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding-block-start: 10px;
+  }
+
+  .sec-dir-tech-row {
+    align-items: center;
+    display: flex;
+    justify-content: space-between;
+  }
+
+  .sec-dir-actions {
+    border-top: 1px solid var(--border-subtle);
+    display: flex;
+    gap: 8px;
+    justify-content: flex-end;
+    padding-block-start: 10px;
+  }
+
   .style-group {
     display: flex;
     flex-direction: column;
@@ -2513,6 +2706,10 @@
       grid-template-columns: 1fr;
     }
 
+    .segmented-4 {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+
     .checkpoint-select {
       max-inline-size: 100%;
     }
@@ -2544,6 +2741,7 @@
     .upload-zone,
     .tag-chip,
     .preset-chip,
+    .section-pill,
     .chip-btn,
     .chevron-icon,
     .radar-poly,
@@ -2583,6 +2781,8 @@
     .playfield-viewport,
     .playfield-controls,
     .studio-popover,
+    .section-director-popover,
+    .section-ribbon,
     .drawer-sheet,
     .history-row,
     .advisory-banner,
@@ -2598,6 +2798,8 @@
     .chip-btn,
     .tag-chip,
     .preset-chip,
+    .section-pill,
+    .section-pill-badge,
     .step-tab,
     .candidate-btn,
     .ab-btn {
@@ -2611,6 +2813,8 @@
     .chip-btn[aria-pressed='true'],
     .tag-chip[aria-pressed='true'],
     .preset-chip[aria-pressed='true'],
+    .section-pill[data-override='rest'],
+    .section-pill[data-override='style'],
     .step-tab[aria-current='step'],
     .segment-option:has(input:checked) {
       background: Highlight;

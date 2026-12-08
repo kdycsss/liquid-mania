@@ -10,7 +10,11 @@ import uuid
 from pydantic import ValidationError
 import pytest
 
-from liquid_mania.v4.dataset.schema import DAN_TIERS, STYLE_TAGS
+from liquid_mania.v4.dataset.schema import (
+    DAN_TIERS,
+    STYLE_MAJORS,
+    STYLE_SUBTYPES_BY_MAJOR,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -39,13 +43,15 @@ def test_group1_dynamic_vocab_parity_and_valid_requests() -> None:
         PostGenerationMetrics,
         PreviewDataResponse,
         PreviewRedLine,
+        SectionPreviewItem,
+        SectionStyleOverride,
         SunnySrTarget,
         SystemInfoResponse,
         validate_idempotency_key,
     )
 
     tok = str(uuid.uuid4())
-    # Default cfg_scale=1.6, temperature=0.85, rc_ln_mode="deco_ln_only"
+    # Default cfg_scale=1.2, temperature=0.85, rc_ln_mode="deco_ln_only", Auto style
     req_dan = CreateGenerationJobInput(
         audio_token=tok,
         difficulty={"type": "dan", "tier": DAN_TIERS[-1]},
@@ -53,19 +59,34 @@ def test_group1_dynamic_vocab_parity_and_valid_requests() -> None:
     assert str(req_dan.audio_token) == tok
     assert isinstance(req_dan.difficulty, DanTarget)
     assert req_dan.difficulty.tier == DAN_TIERS[-1]
-    assert req_dan.cfg_scale == pytest.approx(1.6)
+    assert req_dan.cfg_scale == pytest.approx(1.2)
     assert req_dan.temperature == pytest.approx(0.85)
     assert req_dan.rc_ln_mode == "deco_ln_only"
-    assert req_dan.style_tags == []
-    assert req_dan.negative_style_tags == []
+    assert req_dan.style_major is None
+    assert req_dan.style_subtype is None
+    assert req_dan.style_tech is False
+    assert req_dan.section_overrides == []
 
     req_sunny = CreateGenerationJobInput(
         audio_token=tok,
         rc_ln_mode="pure_rice",
         difficulty={"type": "sunny", "value": 7.63},
-        style_tags=[STYLE_TAGS[0], STYLE_TAGS[1]],
-        negative_style_tags=[STYLE_TAGS[-1]],
-        cfg_scale=2.2,
+        style_major="jacks",
+        style_subtype="minijacks",
+        style_tech=True,
+        section_overrides=[
+            SectionStyleOverride(section_index=0, start_sec=0.0, end_sec=12.0, mode="rest"),
+            SectionStyleOverride(
+                section_index=1,
+                start_sec=12.0,
+                end_sec=36.0,
+                mode="style",
+                major="stream",
+                subtype="rolls",
+                tech=False,
+            ),
+        ],
+        cfg_scale=1.5,
         temperature=1.0,
         bpm_override=180.0,
         offset_ms_override=-50.5,
@@ -76,18 +97,35 @@ def test_group1_dynamic_vocab_parity_and_valid_requests() -> None:
     assert isinstance(req_sunny.difficulty, SunnySrTarget)
     assert req_sunny.title == "My Title Line"
     assert req_sunny.artist is None
+    assert len(req_sunny.section_overrides) == 2
 
-    # Every canonical DAN_TIER and STYLE_TAG accepted dynamically
+    # Standalone Tech (no major) & every canonical DAN_TIER + Major/Subtype combination accepted
+    req_tech_only = CreateGenerationJobInput(
+        audio_token=tok,
+        difficulty={"type": "dan", "tier": "gamma"},
+        style_tech=True,
+    )
+    assert req_tech_only.style_major is None and req_tech_only.style_tech is True
+
     for tier in DAN_TIERS:
         m = CreateGenerationJobInput(audio_token=tok, difficulty={"type": "dan", "tier": tier})
         assert isinstance(m.difficulty, DanTarget) and m.difficulty.tier == tier
-    for tag in STYLE_TAGS:
-        m = CreateGenerationJobInput(
+    for maj in STYLE_MAJORS:
+        m_only = CreateGenerationJobInput(
             audio_token=tok,
             difficulty={"type": "sunny", "value": 5.0},
-            style_tags=[tag],
+            style_major=maj,
         )
-        assert m.style_tags == [tag]
+        assert m_only.style_major == maj and m_only.style_subtype is None
+        for sub in STYLE_SUBTYPES_BY_MAJOR[maj]:
+            m_sub = CreateGenerationJobInput(
+                audio_token=tok,
+                difficulty={"type": "sunny", "value": 5.0},
+                style_major=maj,
+                style_subtype=sub,
+                style_tech=True,
+            )
+            assert m_sub.style_major == maj and m_sub.style_subtype == sub
 
     # Idempotency-Key validation helper
     assert validate_idempotency_key(None) is None
@@ -182,12 +220,16 @@ def test_group1_dynamic_vocab_parity_and_valid_requests() -> None:
         max_upload_mb=50,
         max_duration_sec=360,
         dan_tiers=list(DAN_TIERS),
-        style_tags=list(STYLE_TAGS),
+        style_majors=list(STYLE_MAJORS),
+        style_subtypes_by_major={k: list(v) for k, v in STYLE_SUBTYPES_BY_MAJOR.items()},
+        supports_v43=True,
+        songformer_available=False,
         checkpoint_name=None,
         available_checkpoints=[],
         checkpoint_switching_enabled=False,
     )
     assert info.checkpoint_switching_enabled is False
+    assert info.supports_v43 is True
 
 
 def test_group1_schema_rejections() -> None:
@@ -229,37 +271,57 @@ def test_group1_schema_rejections() -> None:
             difficulty={"type": "dan", "tier": "alpha"},
         )
 
-    # Rejects unknown, duplicate, overlapping, and >4 style tags
+    # Clean-break v4.3: rejects legacy flat style_tags/negative_style_tags, orphan subtype, cross-major subtype, invalid overrides
     with pytest.raises(ValidationError):
         CreateGenerationJobInput(
             audio_token=tok,
             difficulty={"type": "dan", "tier": "alpha"},
-            style_tags=["not_a_real_style"],
+            style_tags=["tech"],  # type: ignore[call-arg]
         )
     with pytest.raises(ValidationError):
         CreateGenerationJobInput(
             audio_token=tok,
             difficulty={"type": "dan", "tier": "alpha"},
-            style_tags=["tech", "tech"],
+            negative_style_tags=["stream"],  # type: ignore[call-arg]
         )
     with pytest.raises(ValidationError):
         CreateGenerationJobInput(
             audio_token=tok,
             difficulty={"type": "dan", "tier": "alpha"},
-            negative_style_tags=["speed", "speed"],
+            style_major=None,
+            style_subtype="minijacks",
         )
     with pytest.raises(ValidationError):
         CreateGenerationJobInput(
             audio_token=tok,
             difficulty={"type": "dan", "tier": "alpha"},
-            style_tags=["tech"],
-            negative_style_tags=["tech"],
+            style_major="stream",
+            style_subtype="chordjacks",
         )
     with pytest.raises(ValidationError):
         CreateGenerationJobInput(
             audio_token=tok,
             difficulty={"type": "dan", "tier": "alpha"},
-            style_tags=list(STYLE_TAGS[:5]),
+            section_overrides=[
+                {"section_index": 0, "start_sec": 0.0, "end_sec": 10.0, "mode": "rest", "major": "jacks"}
+            ],
+        )
+    with pytest.raises(ValidationError):
+        CreateGenerationJobInput(
+            audio_token=tok,
+            difficulty={"type": "dan", "tier": "alpha"},
+            section_overrides=[
+                {"section_index": 0, "start_sec": 0.0, "end_sec": 10.0, "mode": "style"}
+            ],
+        )
+    with pytest.raises(ValidationError):
+        CreateGenerationJobInput(
+            audio_token=tok,
+            difficulty={"type": "dan", "tier": "alpha"},
+            section_overrides=[
+                {"section_index": 1, "start_sec": 0.0, "end_sec": 8.0, "mode": "rest"},
+                {"section_index": 1, "start_sec": 8.0, "end_sec": 16.0, "mode": "rest"},
+            ],
         )
 
     # Rejects out-of-range seed, cfg_scale, temperature, sunny value
@@ -361,13 +423,17 @@ class _StubV4Model:
         self,
         *,
         demucs_variant: str = "D0",
+        frontend_version: str = "v4.0",
         chart_fn=None,
         device_str: str = "cpu",
     ) -> None:
         import torch
         from liquid_mania.v4.model.liquid_v4_net import V4ModelConfig
 
-        self.config = V4ModelConfig(demucs_variant=demucs_variant)  # type: ignore[arg-type]
+        self.config = V4ModelConfig(
+            demucs_variant=demucs_variant,  # type: ignore[arg-type]
+            frontend_version=frontend_version,  # type: ignore[arg-type]
+        )
         self._param = torch.nn.Parameter(torch.zeros(1, device=device_str))
         self.to_calls: list[str] = []
         self.generate_calls: list = []
@@ -506,30 +572,38 @@ def test_phase2_build_generation_request_mapping() -> None:
     req_sunny = CreateGenerationJobInput(
         audio_token=str(uuid.uuid4()),
         difficulty={"type": "sunny", "value": 7.63},
-        style_tags=[],
-        negative_style_tags=[],
     )
-    gen_req = build_generation_request(req_sunny, wav, grid)
+    gen_req = build_generation_request(req_sunny, wav, grid, model_supports_v43=True)
     assert gen_req.diff_token == "sunny:7.75"
-    assert gen_req.style_tags == ()
-    assert gen_req.negative_style_tags == ()
+    assert gen_req.style_major is None
+    assert gen_req.style_subtype is None
+    assert gen_req.style_tech is False
     assert gen_req.top_p == pytest.approx(0.92)
-    assert gen_req.cfg_scale == pytest.approx(1.6)
+    assert gen_req.cfg_scale == pytest.approx(1.2)
 
     req_dan = CreateGenerationJobInput(
         audio_token=str(uuid.uuid4()),
         difficulty={"type": "dan", "tier": "gamma"},
-        style_tags=["tech", "minijack"],
-        negative_style_tags=["speed"],
+        style_major="jacks",
+        style_subtype="minijacks",
+        style_tech=True,
+        section_overrides=[{"section_index": 0, "start_sec": 0.0, "end_sec": 10.0, "mode": "rest"}],
         rc_ln_mode="pure_rice",
         seed=7,
     )
-    gen_dan = build_generation_request(req_dan, wav, grid)
+    gen_dan = build_generation_request(req_dan, wav, grid, model_supports_v43=True)
     assert gen_dan.diff_token == "dan:gamma"
-    assert gen_dan.style_tags == ("tech", "minijack")
-    assert gen_dan.negative_style_tags == ("speed",)
+    assert gen_dan.style_major == "jacks"
+    assert gen_dan.style_subtype == "minijacks"
+    assert gen_dan.style_tech is True
+    assert len(gen_dan.section_overrides) == 1 and gen_dan.section_overrides[0]["mode"] == "rest"
     assert gen_dan.rc_ln_mode == "pure_rice"
     assert gen_dan.seed == 7
+
+    # Legacy v4.2 checkpoint fallback preserves best-effort tags cleanly
+    gen_legacy = build_generation_request(req_dan, wav, grid, model_supports_v43=False)
+    assert gen_legacy.style_tags == ("minijack", "tech")
+    assert gen_legacy.style_major is None
 
 
 def test_phase2_calibration_validation_and_badges(tmp_path: Path) -> None:
@@ -1113,14 +1187,14 @@ def test_group1_api_422_model_validator_never_500(tmp_path: Path) -> None:
     )
     app = create_app(eng)
     with TestClient(app, base_url="http://127.0.0.1", raise_server_exceptions=False) as client:
-        # Overlapping positive & negative style triggers @model_validator ValueError -> must return 422 JSON, NEVER 500!
+        # Cross-major subtype triggers @model_validator ValueError -> must return 422 JSON, NEVER 500!
         resp = client.post(
             "/api/v4/jobs",
             json={
                 "audio_token": str(uuid.uuid4()),
                 "difficulty": {"type": "dan", "tier": "alpha"},
-                "style_tags": ["tech"],
-                "negative_style_tags": ["tech"],
+                "style_major": "stream",
+                "style_subtype": "chordjacks",
             },
         )
         assert resp.status_code == 422
@@ -1192,7 +1266,9 @@ def test_group2_upload_limits_audio_validation_override_and_info(
         assert data["demucs_variant"] is None
         assert data["calibration_loaded"] is False
         assert data["dan_tiers"] == list(DAN_TIERS)
-        assert data["style_tags"] == list(STYLE_TAGS)
+        assert data["style_majors"] == list(STYLE_MAJORS)
+        assert data["style_subtypes_by_major"] == {k: list(v) for k, v in STYLE_SUBTYPES_BY_MAJOR.items()}
+        assert data["supports_v43"] is False
         assert data["checkpoint_switching_enabled"] is False
 
         # Switching when disabled -> 400 BAD_REQUEST
@@ -1740,13 +1816,23 @@ def test_group5_localhost_security_asgi_guard_and_ast_isolation(tmp_path: Path) 
     assert anyio.run(_call_asgi, []) == 403
     assert anyio.run(_call_asgi, [(b"host", b"127.0.0.1"), (b"host", b"localhost")]) == 403
 
-    # Static AST check: ZERO liquid_mania.inference, ncps, beat_this, torchaudio imports in src/liquid_mania/v4/inference/
+    # Static AST check: ZERO legacy/SongFormer-ML imports in src/liquid_mania/v4/inference/,
+    # and structure_songformer is strictly lazy inside service.py only!
     inf_dir = Path(__file__).resolve().parents[2] / "src" / "liquid_mania" / "v4" / "inference"
-    forbidden_prefixes = ("liquid_mania.inference", "ncps", "beat_this", "torchaudio")
+    forbidden_prefixes = (
+        "liquid_mania.inference",
+        "ncps",
+        "beat_this",
+        "torchaudio",
+        "transformers",
+        "muq",
+        "musicfm",
+    )
     py_files = sorted(inf_dir.glob("*.py"))
     assert len(py_files) >= 4
     for py_path in py_files:
         tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
+        top_level_nodes = set(tree.body)
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
@@ -1754,11 +1840,19 @@ def test_group5_localhost_security_asgi_guard_and_ast_isolation(tmp_path: Path) 
                         assert not (alias.name == bad or alias.name.startswith(f"{bad}.")), (
                             f"Forbidden import {alias.name!r} in {py_path.name}"
                         )
+                    if "structure_songformer" in alias.name:
+                        assert py_path.name == "service.py" and node not in top_level_nodes, (
+                            f"structure_songformer must be lazy inside service.py only (found in {py_path.name})"
+                        )
             elif isinstance(node, ast.ImportFrom):
                 mod = node.module or ""
                 for bad in forbidden_prefixes:
                     assert not (mod == bad or mod.startswith(f"{bad}.")), (
                         f"Forbidden from-import {mod!r} in {py_path.name}"
+                    )
+                if "structure_songformer" in mod:
+                    assert py_path.name == "service.py" and node not in top_level_nodes, (
+                        f"structure_songformer must be lazy inside service.py only (found in {py_path.name})"
                     )
 
 
@@ -3385,93 +3479,78 @@ def test_phase8_studio_heals_leading_gaps_rerolls_weak_chart_and_warns_boundary_
         eng_rr.shutdown()
 
 
-def test_phase9_style_presets_negative_contrast_and_minijack_reroll(tmp_path: Path) -> None:
-    """TDD regression for Fastest Crash minijack tech: presets supply contrast neg tags & reroll rejects stream collapse."""
-    import re
+def test_phase9_v43_hierarchical_ui_and_minijack_reroll(tmp_path: Path) -> None:
+    """v4.3 Studio UI has clean hierarchical Major->Subtype+Tech + Section Director (zero neg-tag clutter) and quality-gate reroll."""
     import numpy as np
     from fastapi.testclient import TestClient
 
-    from liquid_mania.v4.dataset.schema import STYLE_TAGS
     from liquid_mania.v4.inference import V4InferenceEngine, create_app
     from liquid_mania.v4.inference.schemas import CreateGenerationJobInput
     from liquid_mania.v4.model.liquid_v4_net import V4GeneratedChart
 
-    # 1. Verify studio.js STYLE_PRESETS include explicit negative contrast tags matching v4.1 steering benchmarks
-    studio_js = (
+    static_dir = (
         Path(__file__).resolve().parents[2]
         / "src"
         / "liquid_mania"
         / "v4"
         / "inference"
         / "static"
-        / "studio.js"
-    ).read_text(encoding="utf-8")
-    m_presets = re.search(r"const\s+STYLE_PRESETS\s*=\s*\[(.*?)\];", studio_js, flags=re.S)
-    assert m_presets is not None, "STYLE_PRESETS block not found in studio.js"
-    block = m_presets.group(1)
+    )
+    index_html = (static_dir / "index_v4.html").read_text(encoding="utf-8")
+    studio_js = (static_dir / "studio.js").read_text(encoding="utf-8")
 
-    def _extract_preset(preset_id: str) -> tuple[list[str], list[str], float | None]:
-        m_obj = re.search(
-            rf"id:\s*'{re.escape(preset_id)}'.*?pos:\s*\[([^\]]*)\].*?neg:\s*\[([^\]]*)\].*?cfg:\s*([0-9.]+|null)",
-            block,
-            flags=re.S,
-        )
-        assert m_obj is not None, f"Preset {preset_id!r} missing from studio.js STYLE_PRESETS"
-        pos = re.findall(r"'([^']+)'", m_obj.group(1))
-        neg = re.findall(r"'([^']+)'", m_obj.group(2))
-        cfg = None if m_obj.group(3) == "null" else float(m_obj.group(3))
-        return pos, neg, cfg
+    # 1. Clean v4.3 hierarchical UI + Section Director (zero legacy STYLE_PRESETS or negative-style-chips clutter!)
+    assert 'id="style-major-group"' in index_html
+    assert 'id="style-subtype-chips"' in index_html
+    assert 'id="style-tech-toggle"' in index_html
+    assert 'id="director-section-ribbon"' in index_html
+    assert 'id="stage-section-ribbon"' in index_html
+    assert 'id="section-director-popover"' in index_html
+    assert 'id="negative-style-chips"' not in index_html
+    assert "STYLE_PRESETS" not in studio_js
+    assert "section_overrides:" in studio_js or "section_overrides," in studio_js
 
-    valid_tags = set(STYLE_TAGS)
-    expected_neg = {
-        "tech_mj": {"stream", "speed"},
-        "tech_poly": {"chordjack", "minijack"},
-        "cj_mj": {"stream", "speed"},
-        "speed_stream": {"chordjack", "minijack", "tech"},
-    }
-    for pid, req_neg in expected_neg.items():
-        pos, neg, cfg = _extract_preset(pid)
-        assert pos, f"Preset {pid} must have positive tags"
-        assert req_neg.issubset(set(neg)), f"Preset {pid} missing contrast negative tags {req_neg}: got {neg}"
-        assert set(pos).isdisjoint(set(neg)), f"Preset {pid} pos/neg overlap: {pos} vs {neg}"
-        assert set(pos).issubset(valid_tags) and set(neg).issubset(valid_tags)
-        assert len(pos) <= 4 and len(neg) <= 4
-        assert cfg is not None and 1.5 <= cfg <= 2.2
-
-    # 2. Verify /static/studio.js sends Cache-Control: no-cache so browsers never keep stale presets
+    # 2. Verify /static/studio.js sends Cache-Control: no-cache
     eng_web = V4InferenceEngine(
         checkpoint_path=None,
         work_dir=tmp_path / "w_web",
         torch_home=tmp_path / "th",
         device="cpu",
-        model=_StubV4Model(demucs_variant="D0"),
+        model=_StubV4Model(demucs_variant="D0", frontend_version="v4.3"),
     )
     try:
         client = TestClient(create_app(eng_web))
         resp = client.get("/static/studio.js", headers={"Host": "127.0.0.1:7860"})
         assert resp.status_code == 200
         assert "no-cache" in resp.headers.get("cache-control", "").lower()
+        info = client.get("/api/v4/info", headers={"Host": "127.0.0.1:7860"}).json()
+        assert info["supports_v43"] is True
+        assert info["model_variant"] == "v4.3-RC"
     finally:
         eng_web.shutdown()
 
-    # 3. Backend quality-gate reroll MUST reject a ~5.8-6.2* pure-stream collapse when user requests tech+minijack
-    #    even if negative_style_tags was left empty, and escalate with implicit ("stream", "speed") contrast!
+    # 3. Quality-gate reroll rejects pure-stream collapse on v4.3 jacks+minijacks+tech with ZERO negative tags!
     wav_p = _write_click_wav(tmp_path / "fastest_mj_40s.wav", duration_sec=40.0, bpm=210.0)
-    seen_reqs: list[tuple[tuple[str, ...], float]] = []
+    seen_reqs: list[tuple[tuple[str, ...], float, str | None, str | None, bool]] = []
 
     def _stream_collapse_then_minijack_tech(req, _):
-        seen_reqs.append((tuple(req.negative_style_tags), float(req.cfg_scale)))
+        seen_reqs.append(
+            (
+                tuple(req.negative_style_tags),
+                float(req.cfg_scale),
+                req.style_major,
+                req.style_subtype,
+                bool(req.style_tech),
+            )
+        )
         dur_ms = (float(req.waveform.shape[-1]) / 48000.0) * 1000.0
         if len(seen_reqs) == 1:
-            # First roll mimics broken neg=() roll: ~5.5-6.1* 1K alternating stream with ZERO minijacks!
             arr = np.arange(500.0, dur_ms - 500.0, 71.4, dtype=np.float64)
             lanes = np.array([i % 4 for i in range(arr.size)], dtype=np.uint8)
         elif len(seen_reqs) == 2:
-            # Second roll mimics half-beat 8th-note-only chordjack (high 143ms jacks, ZERO 16th-note minijacks!)
             rows_t = np.arange(500.0, dur_ms - 500.0, 142.8, dtype=np.float64)
             masks_8th = [0b0111, 0b1101, 0b1011, 0b1110]
-            s_list = []
-            l_list = []
+            s_list, l_list = [], []
             for idx, t in enumerate(rows_t):
                 m = masks_8th[idx % len(masks_8th)]
                 for ln in range(4):
@@ -3481,11 +3560,9 @@ def test_phase9_style_presets_negative_contrast_and_minijack_reroll(tmp_path: Pa
             arr = np.asarray(s_list, dtype=np.float64)
             lanes = np.asarray(l_list, dtype=np.uint8)
         else:
-            # Escalated roll with contrast neg tags produces authentic ~7.5* 16th-note minijack tech (2K/3K + 71ms jacks)
             rows_t = np.arange(500.0, dur_ms - 500.0, 71.4, dtype=np.float64)
             masks = [0b0111, 0b0011, 0b1110, 0b1100, 0b1011, 0b0010, 0b1101, 0b0100]
-            s_list = []
-            l_list = []
+            s_list, l_list = [], []
             for idx, t in enumerate(rows_t):
                 m = masks[idx % len(masks)]
                 for ln in range(4):
@@ -3508,7 +3585,11 @@ def test_phase9_style_presets_negative_contrast_and_minijack_reroll(tmp_path: Pa
         work_dir=tmp_path / "w_mj",
         torch_home=tmp_path / "th",
         device="cpu",
-        model=_StubV4Model(demucs_variant="D0", chart_fn=_stream_collapse_then_minijack_tech),
+        model=_StubV4Model(
+            demucs_variant="D0",
+            frontend_version="v4.3",
+            chart_fn=_stream_collapse_then_minijack_tech,
+        ),
         max_rerolls=2,
     )
     try:
@@ -3518,23 +3599,441 @@ def test_phase9_style_presets_negative_contrast_and_minijack_reroll(tmp_path: Pa
                 audio_token=timing.audio_token,
                 difficulty={"type": "dan", "tier": "gamma"},
                 rc_ln_mode="pure_rice",
-                style_tags=["tech", "minijack"],
-                negative_style_tags=[],
-                cfg_scale=1.6,
+                style_major="jacks",
+                style_subtype="minijacks",
+                style_tech=True,
+                cfg_scale=1.2,
                 seed=None,
             ),
             idempotency_key=None,
         )
         done = _wait_for_job(eng_mj, job.job_id)
         assert done.status == "COMPLETED"
-        assert len(seen_reqs) == 3, f"Expected rerolls past stream & 8th-only collapse, saw {seen_reqs}"
-        # Escalated reroll must inject anti-stream contrast tags when negative_style_tags started empty
-        assert "stream" in seen_reqs[1][0], f"Expected implicit 'stream' contrast on reroll, got {seen_reqs[1]}"
-        assert seen_reqs[2][1] > seen_reqs[1][1] >= 1.6
+        assert len(seen_reqs) == 3
+        # v4.3 reroll keeps zero negative tags while escalating native CFG cleanly
+        assert all(r[0] == () for r in seen_reqs)
+        assert seen_reqs[2][1] > seen_reqs[1][1] >= 1.35
+        assert seen_reqs[0][2:] == ("jacks", "minijacks", True)
         assert done.measured_metrics is not None
         assert done.measured_metrics.measured_sunny_sr >= 6.8
     finally:
         eng_mj.shutdown()
+
+
+def test_pillar_e_songformer_offload_fallback_rest_protection_and_label_aware_long_mix(tmp_path: Path) -> None:
+    """Pillar E (SPEC-v4_3 §2.5): SongFormer 1x offload, graceful fallback, REST gap protection & label-aware Long-Mix."""
+    import json
+    import numpy as np
+
+    from liquid_mania.v4.dataset.osu_lossless import LosslessNote
+    from liquid_mania.v4.inference import V4InferenceEngine
+    from liquid_mania.v4.inference.long_mix import (
+        LongMixConfig,
+        evaluate_segment_quality,
+        generate_long_mix,
+        plan_label_aware_segments,
+    )
+    from liquid_mania.v4.inference.schemas import CreateGenerationJobInput
+    from liquid_mania.v4.model.liquid_v4_net import V4GeneratedChart
+    from liquid_mania.v4.structure import StructureFeatures, StructureSegment
+
+    wav_30s = _write_click_wav(tmp_path / "song_30s.wav", duration_sec=30.0, bpm=150.0)
+
+    def _make_sf(dur_s: float) -> StructureFeatures:
+        n_f = max(4, int(round(dur_s * 8.333)))
+        probs = np.zeros((n_f, 8), dtype=np.float32)
+        probs[: n_f // 3, 0] = 1.0
+        probs[n_f // 3 : (2 * n_f) // 3, 3] = 1.0
+        probs[(2 * n_f) // 3 :, 6] = 1.0
+        bprob = np.zeros((n_f,), dtype=np.float32)
+        bprob[n_f // 3] = 0.9
+        bprob[(2 * n_f) // 3] = 0.9
+        return StructureFeatures(
+            duration_sec=dur_s,
+            frame_rate_hz=8.333,
+            section_probs=probs,
+            boundary_prob=bprob,
+            segments=(
+                StructureSegment(0.0, 10.0, "intro"),
+                StructureSegment(10.0, 20.0, "chorus"),
+                StructureSegment(20.0, dur_s, "outro"),
+            ),
+        )
+
+    class _SpySongFormer:
+        def __init__(self) -> None:
+            self.extract_calls = 0
+            self.offload_calls = 0
+
+        def extract_from_waveform_48k(self, wav_48k: np.ndarray) -> StructureFeatures:
+            self.extract_calls += 1
+            return _make_sf(float(wav_48k.shape[0]) / 48000.0)
+
+        def offload_to_cpu(self) -> None:
+            self.offload_calls += 1
+
+    # 1) SongFormer runs 1x per upload, offloads to CPU, exposes sections on TimingResponse & PreviewDataResponse,
+    #    AND explicit <SEC_REST> on [10..20s] prevents gap-healer from filling that rest span!
+    spy_sf = _SpySongFormer()
+    gen_calls: list[dict] = []
+
+    def _chart_with_rest_gap(req, _):
+        gen_calls.append({"dur_s": float(req.waveform.shape[-1]) / 48000.0, "has_sf": req.structure is not None})
+        # Map 0..10s and 20..29.5s, intentionally leaving 10..20s empty (obeying REST!)
+        s1 = np.arange(400.0, 9600.0, 200.0, dtype=np.float64)
+        s2 = np.arange(20400.0, 29400.0, 200.0, dtype=np.float64)
+        arr = np.concatenate([s1, s2])
+        lanes = np.array([i % 4 for i in range(arr.size)], dtype=np.uint8)
+        return V4GeneratedChart(
+            note_start_ms=arr,
+            note_end_ms=arr.copy(),
+            lanes=lanes,
+            hitsound=np.zeros(arr.size, dtype=np.uint8),
+            volume=np.full(arr.size, 80, dtype=np.uint8),
+            metadata={},
+        )
+
+    eng = V4InferenceEngine(
+        checkpoint_path=None,
+        work_dir=tmp_path / "w_sf",
+        torch_home=tmp_path / "th",
+        device="cpu",
+        model=_StubV4Model(demucs_variant="D0", frontend_version="v4.3", chart_fn=_chart_with_rest_gap),
+        structure_extractor=spy_sf,
+        max_rerolls=0,
+    )
+    try:
+        t_res = eng.analyze_timing(wav_30s, "song_30s.wav")
+        assert spy_sf.extract_calls == 1 and spy_sf.offload_calls == 1
+        assert len(t_res.sections) == 3 and [s.label for s in t_res.sections] == ["intro", "chorus", "outro"]
+        assert len(t_res.waveform_peaks) == 320
+
+        _, job = eng.submit_job(
+            CreateGenerationJobInput(
+                audio_token=t_res.audio_token,
+                difficulty={"type": "dan", "tier": "8th"},
+                rc_ln_mode="pure_rice",
+                style_major="stream",
+                section_overrides=[
+                    {"section_index": 1, "start_sec": 10.0, "end_sec": 20.0, "mode": "rest"}
+                ],
+                seed=7,
+            ),
+            idempotency_key=None,
+        )
+        done = _wait_for_job(eng, job.job_id)
+        assert done.status == "COMPLETED"
+        # SongFormer NOT re-run during generation; gap healer did NOT run continuation hop over protected REST!
+        assert spy_sf.extract_calls == 1
+        assert len(gen_calls) == 1 and gen_calls[0]["has_sf"] is True
+
+        lease = eng.acquire_preview_data_lease(job.job_id)
+        try:
+            prev = json.loads(lease.path.read_text(encoding="utf-8"))
+        finally:
+            lease.release()
+        assert len(prev["sections"]) == 3
+        assert prev["sections"][1]["override_mode"] == "rest"
+        # Verify zero notes were force-healed inside the protected 10..20s REST span
+        notes_in_rest = [n for n in prev["notes"] if 10200 <= n[0] <= 19800]
+        assert len(notes_in_rest) == 0
+    finally:
+        eng.shutdown()
+
+    # 2) Graceful fallback to structure=None when SongFormer weights dir is absent
+    eng_fb = V4InferenceEngine(
+        checkpoint_path=None,
+        work_dir=tmp_path / "w_fb",
+        torch_home=tmp_path / "th",
+        songformer_dir=tmp_path / "missing_songformer_dir",
+        device="cpu",
+        model=_StubV4Model(demucs_variant="D0", frontend_version="v4.3"),
+    )
+    try:
+        assert eng_fb.get_info().songformer_available is False
+        t_fb = eng_fb.analyze_timing(wav_30s, "song_30s.wav")
+        assert t_fb.sections == []
+    finally:
+        eng_fb.shutdown()
+
+    # 3) Label-aware Long-Mix prefers outro->intro over pre-chorus->chorus, slices StructureFeatures, and respects silence
+    dur_long = 200.0
+    n_fl = int(round(dur_long * 8.333))
+    sf_long = StructureFeatures(
+        duration_sec=dur_long,
+        frame_rate_hz=8.333,
+        section_probs=np.full((n_fl, 8), 0.125, dtype=np.float32),
+        boundary_prob=np.zeros((n_fl,), dtype=np.float32),
+        segments=(
+            StructureSegment(0.0, 75.0, "verse"),
+            StructureSegment(75.0, 90.0, "pre-chorus"),
+            StructureSegment(90.0, 98.0, "chorus"),
+            StructureSegment(98.0, 102.0, "outro"),
+            StructureSegment(102.0, 160.0, "intro"),
+            StructureSegment(160.0, dur_long, "outro"),
+        ),
+    )
+    rms_flat = np.full(int(dur_long * 10), -8.0, dtype=np.float32)
+    segs = plan_label_aware_segments(sf_long, rms_flat, dur_long, target_seg_sec=90.0, search_half_sec=20.0)
+    # Must choose outro->intro at 102.0s instead of pre-chorus->chorus at 90.0s!
+    assert len(segs) >= 2 and abs(segs[0][2] - 102.0) < 0.5, f"Expected cut near 102s outro->intro, got {segs}"
+
+    # Silence/intro break respected in evaluate_segment_quality (zero false loud_window_nps_collapse on silence!)
+    sf_sil = StructureFeatures(
+        duration_sec=30.0,
+        frame_rate_hz=8.333,
+        section_probs=np.full((250, 8), 0.125, dtype=np.float32),
+        boundary_prob=np.zeros((250,), dtype=np.float32),
+        segments=(
+            StructureSegment(0.0, 15.0, "silence"),
+            StructureSegment(15.0, 30.0, "chorus"),
+        ),
+    )
+    notes_after_sil = [
+        LosslessNote(15000.0 + 70.0 * k, 15000.0 + 70.0 * k, k % 4, False, 0, 1, 1, 0, 80, None)
+        for k in range(200)
+    ]
+    q_res = evaluate_segment_quality(
+        notes_after_sil,
+        rms_db_10hz=np.full(300, -6.0, dtype=np.float32),
+        core_start_ms=0.0,
+        core_end_ms=30000.0,
+        diff_token="dan:8th",
+        style_major="stream",
+        structure=sf_sil,
+    )
+    assert "loud_window_nps_collapse" not in q_res.reasons
+
+    # generate_long_mix passes sliced StructureFeatures into v4.3 model
+    seen_chunk_sf: list[StructureFeatures | None] = []
+
+    def _lm_chart_fn(req, _):
+        seen_chunk_sf.append(req.structure)
+        dur_ms = (float(req.waveform.shape[-1]) / 48000.0) * 1000.0
+        arr = np.arange(300.0, dur_ms - 300.0, 200.0, dtype=np.float64)
+        return V4GeneratedChart(
+            note_start_ms=arr,
+            note_end_ms=arr.copy(),
+            lanes=np.array([i % 4 for i in range(arr.size)], dtype=np.uint8),
+            hitsound=np.zeros(arr.size, dtype=np.uint8),
+            volume=np.full(arr.size, 80, dtype=np.uint8),
+            metadata={},
+        )
+
+    lm_res = generate_long_mix(
+        audio_path=wav_30s,
+        out_dir=tmp_path / "lm_out",
+        work_dir=tmp_path / "lm_work",
+        torch_home=tmp_path / "th",
+        config=LongMixConfig(
+            target_seg_sec=25.0,
+            min_tail_sec=10.0,
+            pad_sec=2.0,
+            diff_token="dan:8th",
+            style_major="stream",
+            style_tech=True,
+            max_rerolls=0,
+            enable_tempo_phase_split=False,
+        ),
+        model=_StubV4Model(demucs_variant="D0", frontend_version="v4.3", chart_fn=_lm_chart_fn),
+        structure=_make_sf(30.0),
+        device="cpu",
+        verbose=False,
+    )
+    assert lm_res["global_chart_metrics"]["total_notes"] > 0
+    assert seen_chunk_sf and all(sf is not None for sf in seen_chunk_sf)
+
+
+def test_pillar_e_review_regressions_straddling_rest_v43_heal_and_auto_long_mix(tmp_path: Path) -> None:
+    """Regression tests for Pillar E code-review blockers B1, B2, B3, W3."""
+    import json
+    import numpy as np
+
+    from liquid_mania.v4.dataset.osu_lossless import (
+        LosslessNote,
+        LosslessOsuChart,
+        LosslessTimingPoint,
+        serialize_osu_lossless,
+    )
+    from liquid_mania.v4.inference import V4InferenceEngine
+    from liquid_mania.v4.inference.long_mix import (
+        LongMixConfig,
+        generate_long_mix,
+        heal_active_gaps_in_osu,
+    )
+    from liquid_mania.v4.inference.schemas import CreateGenerationJobInput
+    from liquid_mania.v4.model.liquid_v4_net import LiquidManiaV4Net, V4GeneratedChart, V4ModelConfig
+    from liquid_mania.v4.structure import StructureFeatures, StructureSegment
+
+    # B1: Premature EOS at 10s straddling [10..18s] active, [18..28s] explicit REST, [28..45s] active
+    #     -> gap healer MUST heal BOTH [10..18s] and [28..45s] while placing ZERO notes inside [18..28s]!
+    wav_45s = _write_click_wav(tmp_path / "straddle_45s.wav", duration_sec=45.0, bpm=150.0)
+
+    def _eos_then_full_fill(req, _):
+        dur_ms = (float(req.waveform.shape[-1]) / 48000.0) * 1000.0
+        if dur_ms > 40000.0:
+            # Initial pass stops early at 10s (leaving active audio straddling REST [18..28s]!)
+            arr = np.arange(400.0, 9600.0, 200.0, dtype=np.float64)
+        else:
+            # Continuation model fills its entire sub-window (even overlapping into REST edges)
+            arr = np.arange(200.0, dur_ms - 200.0, 200.0, dtype=np.float64)
+        return V4GeneratedChart(
+            note_start_ms=arr,
+            note_end_ms=arr.copy(),
+            lanes=np.array([i % 4 for i in range(arr.size)], dtype=np.uint8),
+            hitsound=np.zeros(arr.size, dtype=np.uint8),
+            volume=np.full(arr.size, 80, dtype=np.uint8),
+            metadata={},
+        )
+
+    eng_b1 = V4InferenceEngine(
+        checkpoint_path=None,
+        work_dir=tmp_path / "w_b1",
+        torch_home=tmp_path / "th",
+        device="cpu",
+        model=_StubV4Model(demucs_variant="D0", frontend_version="v4.3", chart_fn=_eos_then_full_fill),
+        max_rerolls=0,
+    )
+    try:
+        t_b1 = eng_b1.analyze_timing(wav_45s, "straddle_45s.wav")
+        _, job_b1 = eng_b1.submit_job(
+            CreateGenerationJobInput(
+                audio_token=t_b1.audio_token,
+                difficulty={"type": "dan", "tier": "8th"},
+                rc_ln_mode="pure_rice",
+                section_overrides=[
+                    {"section_index": 1, "start_sec": 18.0, "end_sec": 28.0, "mode": "rest"}
+                ],
+                seed=9,
+            ),
+            idempotency_key=None,
+        )
+        done_b1 = _wait_for_job(eng_b1, job_b1.job_id)
+        assert done_b1.status == "COMPLETED"
+        lease = eng_b1.acquire_preview_data_lease(job_b1.job_id)
+        try:
+            prev_b1 = json.loads(lease.path.read_text(encoding="utf-8"))
+        finally:
+            lease.release()
+        ts_b1 = [n[0] for n in prev_b1["notes"]]
+        assert any(11000 <= t <= 17000 for t in ts_b1), "Left active span [10..18s] must be healed"
+        assert any(30000 <= t <= 43000 for t in ts_b1), "Right active span [28..45s] must be healed"
+        assert not any(18000 <= t < 28000 for t in ts_b1), "Protected REST [18..28s] MUST stay untouched!"
+    finally:
+        eng_b1.shutdown()
+
+    # B2: heal_active_gaps_in_osu() on a REAL tiny v4.3 LiquidManiaV4Net (no KeyError on legacy style:chordjack!)
+    wav_20s = _write_click_wav(tmp_path / "heal_v43_20s.wav", duration_sec=20.0, bpm=150.0)
+    holed_notes = tuple(
+        LosslessNote(400.0 + 200.0 * k, 400.0 + 200.0 * k, k % 4, False, 0, 1, 1, 0, 80, None)
+        for k in range(15)
+    ) + tuple(
+        LosslessNote(16000.0 + 200.0 * k, 16000.0 + 200.0 * k, k % 4, False, 0, 1, 1, 0, 80, None)
+        for k in range(15)
+    )
+    holed_osu = LosslessOsuChart(
+        title="HoledV43",
+        title_unicode="HoledV43",
+        artist="Test",
+        artist_unicode="Test",
+        creator="v4.3",
+        version="Holed",
+        tags="v4.3",
+        beatmap_id=None,
+        beatmapset_id=None,
+        audio_filename=wav_20s.name,
+        preview_time_ms=0,
+        general_sample_set="Normal",
+        overall_difficulty=8.0,
+        hp_drain_rate=8.0,
+        keycount=4,
+        timing_points=(LosslessTimingPoint(0, 0.0, 400.0, 4, 1, 0, 100, True, 0),),
+        notes=holed_notes,
+    )
+    osu_in = tmp_path / "holed_v43.osu"
+    osu_in.write_text(serialize_osu_lossless(holed_osu, include_green_sv=False), encoding="utf-8")
+    tiny_v43 = LiquidManiaV4Net(
+        V4ModelConfig(
+            frontend_version="v4.3",
+            demucs_variant="D0",
+            d_model=32,
+            enc_layers=1,
+            dec_layers=1,
+            n_heads=2,
+            d_ff=64,
+            d_ptr=32,
+            d_z=16,
+        )
+    ).eval()
+    sf_20s = StructureFeatures(
+        duration_sec=20.0,
+        frame_rate_hz=8.333,
+        section_probs=np.full((167, 8), 0.125, dtype=np.float32),
+        boundary_prob=np.zeros((167,), dtype=np.float32),
+        segments=(StructureSegment(0.0, 20.0, "chorus"),),
+    )
+    heal_res = heal_active_gaps_in_osu(
+        osu_path=osu_in,
+        audio_path=wav_20s,
+        out_dir=tmp_path / "heal_out",
+        work_dir=tmp_path / "heal_work",
+        torch_home=tmp_path / "th",
+        config=LongMixConfig(
+            diff_token="dan:8th",
+            style_major="stream",
+            style_tech=True,
+            max_steps_per_seg=40,
+            min_heal_gap_ms=5000.0,
+        ),
+        model=tiny_v43,
+        structure=sf_20s,
+        device="cpu",
+        min_gap_ms=5000.0,
+    )
+    assert heal_res["same_lane_overlaps"] == 0
+
+    # B3 & W3: v4.3 Auto/Tech-only generate_long_mix with max_rerolls=1 must NOT falsely apply legacy chordjack penalty!
+    rr_count = {"n": 0}
+
+    def _clean_stream_chart(req, _):
+        rr_count["n"] += 1
+        dur_ms = (float(req.waveform.shape[-1]) / 48000.0) * 1000.0
+        arr = np.arange(200.0, dur_ms - 200.0, 62.5, dtype=np.float64)
+        return V4GeneratedChart(
+            note_start_ms=arr,
+            note_end_ms=arr.copy(),
+            lanes=np.array([i % 4 for i in range(arr.size)], dtype=np.uint8),
+            hitsound=np.zeros(arr.size, dtype=np.uint8),
+            volume=np.full(arr.size, 80, dtype=np.uint8),
+            metadata={},
+        )
+
+    lm_auto = generate_long_mix(
+        audio_path=wav_20s,
+        out_dir=tmp_path / "lm_auto_out",
+        work_dir=tmp_path / "lm_auto_work",
+        torch_home=tmp_path / "th",
+        config=LongMixConfig(
+            target_seg_sec=25.0,
+            min_tail_sec=10.0,
+            pad_sec=1.0,
+            diff_token="dan:7th",
+            style_major=None,
+            style_tech=True,
+            max_rerolls=1,
+            enable_tempo_phase_split=False,
+        ),
+        model=_StubV4Model(demucs_variant="D0", frontend_version="v4.3", chart_fn=_clean_stream_chart),
+        structure=sf_20s,
+        device="cpu",
+        verbose=False,
+    )
+    assert lm_auto["conditioning"]["total_rerolls"] == 0
+    assert lm_auto["conditioning"]["style_tech"] is True
+    assert lm_auto["conditioning"]["style_tags"] == []
+    assert "v4.3" in Path(lm_auto["outputs"]["osu_path"]).name
+
+
 
 
 

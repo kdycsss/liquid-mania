@@ -1,7 +1,8 @@
-"""Uniform snake_case Pydantic v2 API & engine contracts for Liquid-Mania v4 Studio.
+"""Uniform snake_case Pydantic v2 API & engine contracts for Liquid-Mania v4.3 Studio.
 
 Strict isolation: zero liquid_mania.inference, ncps, beat_this, or torchaudio imports.
-Single-source vocabularies DAN_TIERS and STYLE_TAGS imported verbatim from v4.dataset.schema.
+Single-source vocabularies DAN_TIERS, STYLE_MAJORS, STYLE_SUBTYPES, and STYLE_SUBTYPES_BY_MAJOR
+imported verbatim from v4.dataset.schema.
 """
 
 from __future__ import annotations
@@ -12,11 +13,18 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, UUID4, field_validator, model_validator
 
-from liquid_mania.v4.dataset.schema import DAN_TIERS, STYLE_TAGS
+from liquid_mania.v4.dataset.schema import (
+    DAN_TIERS,
+    STYLE_MAJORS,
+    STYLE_SUBTYPES,
+    STYLE_SUBTYPES_BY_MAJOR,
+)
 
 # Dynamic single-source Literal aliases (Python 3.10+ compatible, native Pydantic v2 literal_error + OpenAPI enum)
 DanTier = Literal.__getitem__(DAN_TIERS)
-StyleTag = Literal.__getitem__(STYLE_TAGS)
+StyleMajor = Literal.__getitem__(STYLE_MAJORS)
+StyleSubtype = Literal.__getitem__(STYLE_SUBTYPES)
+SectionOverrideMode = Literal["auto", "rest", "style"]
 
 ErrorCode = Literal[
     "BAD_REQUEST",
@@ -92,17 +100,58 @@ class SunnySrTarget(BaseModel):
 DifficultyTarget = Annotated[DanTarget | SunnySrTarget, Field(discriminator="type")]
 
 
+class SectionStyleOverride(BaseModel):
+    """Per-section Decoder style/rest override anchored to a SongFormer section."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    section_index: int = Field(ge=0, le=512)
+    start_sec: float = Field(ge=0.0, allow_inf_nan=False)
+    end_sec: float = Field(gt=0.0, allow_inf_nan=False)
+    mode: SectionOverrideMode = "auto"
+    major: StyleMajor | None = None  # type: ignore[valid-type]
+    subtype: StyleSubtype | None = None  # type: ignore[valid-type]
+    tech: bool = False
+
+    @model_validator(mode="after")
+    def _validate_section_override(self) -> SectionStyleOverride:
+        if self.end_sec <= self.start_sec:
+            raise ValueError("section_override end_sec must be strictly greater than start_sec.")
+        if self.mode != "style":
+            if self.major is not None or self.subtype is not None or self.tech:
+                raise ValueError(
+                    f"section_override with mode={self.mode!r} cannot specify major, subtype, or tech."
+                )
+            return self
+        if self.major is None and not self.tech:
+            raise ValueError(
+                "section_override with mode='style' must specify major and/or tech=True."
+            )
+        if self.subtype is not None:
+            if self.major is None:
+                raise ValueError("section_override subtype requires major to be set.")
+            allowed = STYLE_SUBTYPES_BY_MAJOR[self.major]
+            if self.subtype not in allowed:
+                raise ValueError(
+                    f"Subtype {self.subtype!r} is invalid for major {self.major!r}; "
+                    f"expected one of {allowed}."
+                )
+        return self
+
+
 class CreateGenerationJobInput(BaseModel):
-    """Request payload for POST /api/v4/jobs (zero NPS, strict extra='forbid')."""
+    """Request payload for POST /api/v4/jobs (clean v4.3 hierarchical style + section overrides, extra='forbid')."""
 
     model_config = ConfigDict(extra="forbid")
 
     audio_token: UUID4
     rc_ln_mode: RcLnMode = "deco_ln_only"
     difficulty: DifficultyTarget
-    style_tags: list[StyleTag] = Field(default_factory=list, max_length=4)  # type: ignore[valid-type]
-    negative_style_tags: list[StyleTag] = Field(default_factory=list, max_length=4)  # type: ignore[valid-type]
-    cfg_scale: float = Field(default=1.6, ge=1.0, le=4.0, allow_inf_nan=False)
+    style_major: StyleMajor | None = None  # type: ignore[valid-type]
+    style_subtype: StyleSubtype | None = None  # type: ignore[valid-type]
+    style_tech: bool = False
+    section_overrides: list[SectionStyleOverride] = Field(default_factory=list, max_length=64)
+    cfg_scale: float = Field(default=1.2, ge=1.0, le=4.0, allow_inf_nan=False)
     temperature: float = Field(default=0.85, ge=0.2, le=1.5, allow_inf_nan=False)
     bpm_override: float | None = Field(default=None, ge=40.0, le=400.0, allow_inf_nan=False)
     offset_ms_override: float | None = Field(
@@ -122,17 +171,23 @@ class CreateGenerationJobInput(BaseModel):
         return cleaned if cleaned else None
 
     @model_validator(mode="after")
-    def _validate_style_tags_disjoint_and_unique(self) -> CreateGenerationJobInput:
-        if len(set(self.style_tags)) != len(self.style_tags):
-            raise ValueError("style_tags must not contain duplicate entries.")
-        if len(set(self.negative_style_tags)) != len(self.negative_style_tags):
-            raise ValueError("negative_style_tags must not contain duplicate entries.")
-        overlap = set(self.style_tags) & set(self.negative_style_tags)
-        if overlap:
-            names = ", ".join(sorted(overlap))
-            raise ValueError(
-                f"style_tags and negative_style_tags must be disjoint (overlap: {names})."
-            )
+    def _validate_hierarchical_style_and_sections(self) -> CreateGenerationJobInput:
+        if self.style_subtype is not None:
+            if self.style_major is None:
+                raise ValueError("style_subtype requires style_major to be set.")
+            allowed = STYLE_SUBTYPES_BY_MAJOR[self.style_major]
+            if self.style_subtype not in allowed:
+                raise ValueError(
+                    f"Subtype {self.style_subtype!r} is invalid for major {self.style_major!r}; "
+                    f"expected one of {allowed}."
+                )
+        seen_idx: set[int] = set()
+        for ov in self.section_overrides:
+            if ov.section_index in seen_idx:
+                raise ValueError(
+                    f"section_overrides contains duplicate section_index={ov.section_index}."
+                )
+            seen_idx.add(ov.section_index)
         return self
 
 
@@ -149,11 +204,25 @@ class ModelSwitchRequest(BaseModel):
 # ---------------------------------------------------------------------------
 
 
+class SectionPreviewItem(BaseModel):
+    """SongFormer musical section item rendered on the Studio Section Timeline Ribbon."""
+
+    index: int
+    start_sec: float
+    end_sec: float
+    label: str
+    is_rest_suggested: bool = False
+    override_mode: SectionOverrideMode = "auto"
+    override_major: StyleMajor | None = None  # type: ignore[valid-type]
+    override_subtype: StyleSubtype | None = None  # type: ignore[valid-type]
+    override_tech: bool = False
+
+
 class SystemInfoResponse(BaseModel):
     """Runtime capability & checkpoint inventory readout for GET /api/v4/info."""
 
     model_loaded: bool
-    model_variant: Literal["v4-RC"] | None
+    model_variant: Literal["v4-RC", "v4.3-RC"] | None
     demucs_variant: Literal["D0", "D1"] | None
     demucs_available: bool
     calibration_loaded: bool
@@ -162,7 +231,12 @@ class SystemInfoResponse(BaseModel):
     max_upload_mb: int
     max_duration_sec: int
     dan_tiers: list[str]
-    style_tags: list[str]
+    style_majors: list[str] = Field(default_factory=lambda: list(STYLE_MAJORS))
+    style_subtypes_by_major: dict[str, list[str]] = Field(
+        default_factory=lambda: {k: list(v) for k, v in STYLE_SUBTYPES_BY_MAJOR.items()}
+    )
+    supports_v43: bool = False
+    songformer_available: bool = False
     checkpoint_name: str | None = None
     available_checkpoints: list[str] = Field(default_factory=list)
     checkpoint_switching_enabled: bool = False
@@ -190,6 +264,8 @@ class TimingResponse(BaseModel):
     candidates: list[TimingCandidateResponse]
     audio_format: str | None = None
     mp3_priming_ms: float | None = None
+    sections: list[SectionPreviewItem] = Field(default_factory=list)
+    waveform_peaks: list[float] = Field(default_factory=list)
 
 
 class OsuTimingImportResponse(BaseModel):
@@ -215,7 +291,7 @@ class PreviewRedLine(BaseModel):
 
 
 class PreviewDataResponse(BaseModel):
-    """Compact chart, waveform peak, and NPS heatmap payload for GET /api/v4/jobs/{job_id}/preview-data."""
+    """Compact chart, waveform peak, NPS heatmap, and SongFormer section payload for preview-data."""
 
     duration_sec: float
     primary_bpm: float
@@ -224,6 +300,7 @@ class PreviewDataResponse(BaseModel):
     density_heatmap: list[float]
     red_lines: list[PreviewRedLine]
     notes: list[list[int]]
+    sections: list[SectionPreviewItem] = Field(default_factory=list)
 
 
 class EvalSummary(BaseModel):
@@ -327,7 +404,11 @@ __all__ = [
     "PreviewDataResponse",
     "PreviewRedLine",
     "RcLnMode",
-    "StyleTag",
+    "SectionOverrideMode",
+    "SectionPreviewItem",
+    "SectionStyleOverride",
+    "StyleMajor",
+    "StyleSubtype",
     "SunnySrTarget",
     "SystemInfoResponse",
     "TimingBackend",

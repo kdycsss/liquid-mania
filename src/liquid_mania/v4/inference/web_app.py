@@ -391,8 +391,8 @@ def create_app(
             engine.shutdown()
 
     app = FastAPI(
-        title="Liquid-Mania v4 Studio",
-        version="4.1.0",
+        title="Liquid-Mania v4.3 Studio",
+        version="4.3.0",
         lifespan=lifespan,
     )
 
@@ -631,6 +631,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Optional path to train-calibrated calibration_v4*.json.",
     )
     parser.add_argument(
+        "--songformer-dir",
+        type=Path,
+        default=Path(r"E:\liquid_mania_v4\cache\songformer"),
+        help="Optional local SongFormer weights directory (gracefully falls back to structure=None if absent).",
+    )
+    parser.add_argument(
         "--work-dir",
         type=Path,
         default=Path(r"E:\liquid_mania_v4\tmp\studio"),
@@ -674,6 +680,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         checkpoint_path=args.checkpoint,
         checkpoint_dir=args.checkpoint_dir,
         calibration_path=args.calibration,
+        songformer_dir=args.songformer_dir,
         work_dir=args.work_dir,
         torch_home=args.torch_home,
         device=args.device,

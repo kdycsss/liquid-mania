@@ -42,6 +42,7 @@ from liquid_mania.v4.dataset.osu_lossless import (
     parse_osu_lossless,
     serialize_osu_lossless,
 )
+from liquid_mania.v4.dataset.schema import STYLE_MAJORS, STYLE_SUBTYPES_BY_MAJOR
 from liquid_mania.v4.eval.audio_salience import compute_audio_salience
 from liquid_mania.v4.eval.diagnostics import (
     _compute_mechanical_loop_bars,
@@ -55,6 +56,13 @@ from liquid_mania.v4.model.liquid_v4_net import (
     LiquidManiaV4Net,
     V4GeneratedChart,
     V4GenerationRequest,
+)
+from liquid_mania.v4.structure import (
+    DEFAULT_FRAME_RATE_HZ,
+    STRUCTURE_LABEL_TO_IDX,
+    STRUCTURE_LABELS,
+    StructureFeatures,
+    StructureSegment,
 )
 from liquid_mania.v4.timing.arrowvortex import ArrowVortexTimingEngine
 from liquid_mania.v4.timing.interface import BeatGrid, RedLine
@@ -79,6 +87,9 @@ class LongMixConfig:
     diff_token: str = "dan:zeta"
     style_tags: tuple[str, ...] = ("chordjack",)
     negative_style_tags: tuple[str, ...] = ("stream",)
+    style_major: str | None = None
+    style_subtype: str | None = None
+    style_tech: bool = False
     cfg_scale: float = 1.15
     temperature: float = 0.92
     top_p: float = 0.92
@@ -113,6 +124,15 @@ class LongMixConfig:
             raise ValueError(f"fast_jack_dt_ms must be > 0, got {self.fast_jack_dt_ms}")
         if int(self.max_rerolls) < 0:
             raise ValueError(f"max_rerolls must be >= 0, got {self.max_rerolls}")
+        if self.style_major is not None and self.style_major not in STYLE_MAJORS:
+            raise ValueError(f"Unknown style_major={self.style_major!r}; expected one of {STYLE_MAJORS}")
+        if self.style_subtype is not None:
+            if self.style_major is None:
+                raise ValueError("style_subtype requires style_major to be set")
+            if self.style_subtype not in STYLE_SUBTYPES_BY_MAJOR[self.style_major]:
+                raise ValueError(
+                    f"Unknown style_subtype={self.style_subtype!r} for major={self.style_major!r}"
+                )
 
 
 def _query_nvidia_smi() -> tuple[int | None, int | None, int | None]:
@@ -221,6 +241,146 @@ def plan_trough_segments(
             nxt = cur + target_seg_sec
         if nxt <= cur + 5.0:
             nxt = min(total_dur_sec, cur + target_seg_sec)
+        cuts.append(nxt)
+        cur = nxt
+    cuts.append(float(total_dur_sec))
+    return [(i, cuts[i], cuts[i + 1]) for i in range(len(cuts) - 1)]
+
+
+_LABEL_TRANSITION_BONUS: dict[tuple[str, str], float] = {
+    ("outro", "intro"): 3.2,
+    ("outro", "verse"): 2.6,
+    ("outro", "inst"): 2.2,
+    ("chorus", "verse"): 2.3,
+    ("chorus", "intro"): 2.2,
+    ("chorus", "outro"): 1.8,
+    ("chorus", "bridge"): 1.7,
+    ("inst", "verse"): 2.1,
+    ("inst", "intro"): 2.0,
+    ("bridge", "verse"): 1.6,
+    ("pre-chorus", "chorus"): -3.5,
+    ("verse", "pre-chorus"): -1.2,
+}
+
+
+def _transition_cut_bonus(prev_label: str, next_label: str) -> float:
+    if prev_label == "silence" or next_label == "silence":
+        return 2.9
+    return float(_LABEL_TRANSITION_BONUS.get((prev_label, next_label), 0.3))
+
+
+def load_structure_features_from_path(path: Path | str) -> StructureFeatures:
+    """Load StructureFeatures from a v4.3 .npz cache or reconstruct from a SongFormer .json file."""
+    p = Path(path)
+    if p.suffix.lower() == ".npz":
+        return StructureFeatures.load_npz(p)
+    data = json.loads(p.read_text(encoding="utf-8"))
+    segs_raw = data.get("segments", []) if isinstance(data, dict) else data
+    segs: list[StructureSegment] = []
+    max_end = 0.0
+    if isinstance(segs_raw, list):
+        for s in segs_raw:
+            if not isinstance(s, dict) or "start" not in s or "end" not in s:
+                continue
+            st = float(s["start"])
+            en = float(s["end"])
+            if en > st:
+                segs.append(StructureSegment(start_sec=st, end_sec=en, label=str(s.get("label", "inst"))))
+                max_end = max(max_end, en)
+    dur_s = float(data.get("duration_sec", max_end)) if isinstance(data, dict) else max_end
+    dur_s = max(dur_s, max_end, 1.0)
+    fps = DEFAULT_FRAME_RATE_HZ
+    n_f = max(1, int(math.ceil(dur_s * fps)))
+    probs = np.zeros((n_f, len(STRUCTURE_LABELS)), dtype=np.float32)
+    bprob = np.zeros((n_f,), dtype=np.float32)
+    t_f = np.arange(n_f, dtype=np.float64) / fps
+    for idx, seg in enumerate(segs):
+        c = STRUCTURE_LABEL_TO_IDX.get(seg.label, STRUCTURE_LABEL_TO_IDX["inst"])
+        m = (t_f >= seg.start_sec) & (t_f < seg.end_sec)
+        probs[m, c] = 1.0
+        if idx > 0:
+            bi = int(np.clip(round(seg.start_sec * fps), 0, n_f - 1))
+            bprob[bi] = 0.85
+    row_s = probs.sum(axis=1, keepdims=True)
+    empty_r = (row_s[:, 0] <= 0.0)
+    if np.any(empty_r):
+        probs[empty_r, STRUCTURE_LABEL_TO_IDX["inst"]] = 1.0
+    return StructureFeatures(
+        duration_sec=dur_s,
+        frame_rate_hz=fps,
+        section_probs=probs,
+        boundary_prob=bprob,
+        segments=tuple(segs),
+    )
+
+
+def plan_label_aware_segments(
+    structure: StructureFeatures,
+    rms_db_10hz: np.ndarray,
+    total_dur_sec: float,
+    *,
+    target_seg_sec: float = 90.0,
+    search_half_sec: float = 20.0,
+    min_tail_sec: float = 30.0,
+) -> list[tuple[int, float, float]]:
+    """Label-aware Long-Mix segmentation preferring outro->intro / chorus->verse & avoiding pre-chorus->chorus."""
+    segs = structure.segments
+    if len(segs) < 2:
+        return plan_trough_segments(
+            rms_db_10hz,
+            total_dur_sec,
+            target_seg_sec=target_seg_sec,
+            search_half_sec=search_half_sec,
+            min_tail_sec=min_tail_sec,
+        )
+
+    transitions: list[tuple[float, float]] = []
+    for i in range(1, len(segs)):
+        t_bnd = float(segs[i].start_sec)
+        if 1.0 < t_bnd < float(total_dur_sec) - 1.0:
+            bonus = _transition_cut_bonus(segs[i - 1].label, segs[i].label)
+            transitions.append((t_bnd, bonus))
+    if not transitions:
+        return plan_trough_segments(
+            rms_db_10hz,
+            total_dur_sec,
+            target_seg_sec=target_seg_sec,
+            search_half_sec=search_half_sec,
+            min_tail_sec=min_tail_sec,
+        )
+
+    n_frames = int(rms_db_10hz.size)
+    if n_frames > 0:
+        k = min(15, max(1, n_frames))
+        smooth_db = np.convolve(rms_db_10hz, np.ones(k, dtype=np.float32) / float(k), mode="same")
+    else:
+        smooth_db = rms_db_10hz
+
+    cuts = [0.0]
+    cur = 0.0
+    while cur + target_seg_sec + min_tail_sec < total_dur_sec:
+        lo_s = max(cur + 10.0, cur + target_seg_sec - search_half_sec)
+        hi_s = min(total_dur_sec - min_tail_sec, cur + target_seg_sec + search_half_sec)
+        in_win = [(t_b, bns) for (t_b, bns) in transitions if lo_s <= t_b <= hi_s]
+        target_t = cur + target_seg_sec
+        if in_win:
+            # Prefer high-bonus musical transitions close to target_t; fall back to RMS trough if all strongly penalized
+            best_t, best_score = max(
+                ((t_b, bns - 0.08 * abs(t_b - target_t)) for t_b, bns in in_win),
+                key=lambda x: x[1],
+            )
+            if best_score > -2.0:
+                nxt = best_t
+            else:
+                i0 = max(0, int(round(lo_s * 10.0)))
+                i1 = min(n_frames, int(round(hi_s * 10.0)))
+                nxt = float(i0 + int(np.argmin(smooth_db[i0:i1]))) / 10.0 if i1 > i0 else target_t
+        else:
+            i0 = max(0, int(round(lo_s * 10.0)))
+            i1 = min(n_frames, int(round(hi_s * 10.0)))
+            nxt = float(i0 + int(np.argmin(smooth_db[i0:i1]))) / 10.0 if i1 > i0 else target_t
+        if nxt <= cur + 5.0:
+            nxt = min(total_dur_sec, target_t)
         cuts.append(nxt)
         cur = nxt
     cuts.append(float(total_dur_sec))
@@ -451,21 +611,26 @@ def find_active_music_gaps(
     core_end_ms: float,
     min_gap_ms: float = 8000.0,
     rms_db_floor: float = -34.0,
+    protected_spans_ms: Sequence[tuple[float, float]] = (),
 ) -> list[tuple[float, float]]:
     """Find uncharted intervals >= min_gap_ms containing sustained active music.
 
     Checks leading (<SKIP_BREAK>), internal, and trailing (premature <EOS>) intervals while
-    ignoring genuine quiet breaks where active-frame duration is below min_gap_ms * 0.65.
+    ignoring genuine quiet breaks and protected spans (e.g. SongFormer ``silence`` / explicit REST).
     """
     if core_end_ms - core_start_ms < min_gap_ms:
         return []
 
-    # Collect sorted note coverage spans within [core_start_ms, core_end_ms]
+    # Collect sorted note coverage spans (plus protected silence/REST spans) within [core_start_ms, core_end_ms]
     spans: list[tuple[float, float]] = []
     for n in notes:
         if n.end_time_ms < core_start_ms or n.start_time_ms > core_end_ms:
             continue
         spans.append((max(core_start_ms, float(n.start_time_ms)), min(core_end_ms, float(n.end_time_ms))))
+    for p0, p1 in protected_spans_ms:
+        if p1 <= core_start_ms or p0 >= core_end_ms or p1 <= p0:
+            continue
+        spans.append((max(core_start_ms, float(p0)), min(core_end_ms, float(p1))))
     spans.sort(key=lambda x: x[0])
 
     # Merge overlapping spans
@@ -740,12 +905,30 @@ def evaluate_segment_quality(
     core_end_ms: float,
     diff_token: str,
     style_tags: Sequence[str] = (),
+    style_major: str | None = None,
+    style_subtype: str | None = None,
+    structure: StructureFeatures | None = None,
     drums_db_10hz: np.ndarray | None = None,
     bass_db_10hz: np.ndarray | None = None,
     stem_start_ms: float = 0.0,
     loop_bars: int = 0,
 ) -> SegmentQualityResult:
-    """Evaluate a generated segment across SR, loud-window NPS, style drift, drumless 4K spam, and loops."""
+    """Evaluate a generated segment across SR, loud-window NPS, style drift, drumless 4K spam, and loops.
+
+    Respects SongFormer ``silence`` / ``intro`` / ``outro`` breaks when ``structure`` is provided so
+    musical quiet intros/outros never trigger false rerolls.
+    """
+    def _is_break_window(w0_ms: float, w1_ms: float) -> bool:
+        if structure is None or not structure.segments or w1_ms <= w0_ms:
+            return False
+        w0_s, w1_s = w0_ms / 1000.0, w1_ms / 1000.0
+        brk_s = 0.0
+        for seg in structure.segments:
+            if seg.label in ("silence", "intro", "outro"):
+                ov = min(w1_s, seg.end_sec) - max(w0_s, seg.start_sec)
+                if ov > 0.0:
+                    brk_s += ov
+        return (brk_s / max(w1_s - w0_s, 1e-6)) >= 0.50
     n_rms = int(rms_db_10hz.size)
     c0 = max(0, int(math.floor(core_start_ms / 100.0)))
     c1 = min(n_rms, int(math.ceil(core_end_ms / 100.0)))
@@ -786,7 +969,7 @@ def evaluate_segment_quality(
             w1 = w0 + 10000.0
             i0 = max(0, int(math.floor(w0 / 100.0)))
             i1 = min(n_rms, int(math.ceil(w1 / 100.0)))
-            if i1 - i0 >= 50 and float(np.median(rms_db_10hz[i0:i1])) > -12.0:
+            if i1 - i0 >= 50 and float(np.median(rms_db_10hz[i0:i1])) > -12.0 and not _is_break_window(w0, w1):
                 has_drums = True
                 if drums_db_10hz is not None and n_dr > 0:
                     d0 = max(0, int(math.floor((w0 - stem_start_ms) / 100.0)))
@@ -808,7 +991,10 @@ def evaluate_segment_quality(
 
     # 3. Chordjack style drift (chunk-level & sliding 15s drum-driven loud sub-windows)
     tags_lower = {str(t).strip().lower() for t in style_tags}
-    want_chordjack = ("chordjack" in tags_lower) and ("stream" not in tags_lower)
+    want_chordjack = (
+        (style_major == "jacks" and style_subtype in (None, "chordjacks"))
+        or (style_major is None and ("chordjack" in tags_lower) and ("stream" not in tags_lower))
+    )
     if is_loud_seg and want_chordjack and (target_sr is None or target_sr >= 6.0):
         if pstats["consec_jack_pct"] < 35.0:
             w = 2.0 + (35.0 - pstats["consec_jack_pct"]) * 0.05
@@ -828,7 +1014,7 @@ def evaluate_segment_quality(
                 w1 = w0 + 15000.0
                 i0 = max(0, int(math.floor(w0 / 100.0)))
                 i1 = min(n_rms, int(math.ceil(w1 / 100.0)))
-                if i1 - i0 >= 75 and float(np.median(rms_db_10hz[i0:i1])) > -12.0:
+                if i1 - i0 >= 75 and float(np.median(rms_db_10hz[i0:i1])) > -12.0 and not _is_break_window(w0, w1):
                     has_drums = True
                     if drums_db_10hz is not None and n_dr > 0:
                         d0 = max(0, int(math.floor((w0 - stem_start_ms) / 100.0)))
@@ -1050,6 +1236,7 @@ def generate_long_mix(
     model: Any = None,
     separate_fn: Callable[..., np.ndarray] | None = None,
     structure_boundaries_sec: Sequence[float] | None = None,
+    structure: StructureFeatures | None = None,
     device: str = "auto",
     title: str | None = None,
     artist: str = "Various Artists",
@@ -1098,7 +1285,22 @@ def generate_long_mix(
 
     rms_db_10hz = compute_10hz_rms_db(mono_mm, sample_rate=CANONICAL_SR)
     struct_bounds = list(structure_boundaries_sec) if structure_boundaries_sec else []
-    if struct_bounds:
+    if structure is not None and not struct_bounds and len(structure.segments) > 1:
+        struct_bounds = [
+            round(float(s.start_sec), 3)
+            for s in structure.segments[1:]
+            if 1.0 < float(s.start_sec) < total_dur_sec - 1.0
+        ]
+    if structure is not None and len(structure.segments) >= 2:
+        raw_segments = plan_label_aware_segments(
+            structure,
+            rms_db_10hz,
+            total_dur_sec,
+            target_seg_sec=config.target_seg_sec,
+            search_half_sec=max(float(config.trough_search_half_sec), 20.0),
+            min_tail_sec=config.min_tail_sec,
+        )
+    elif struct_bounds:
         raw_segments = plan_structure_segments(
             struct_bounds,
             rms_db_10hz,
@@ -1115,6 +1317,11 @@ def generate_long_mix(
             search_half_sec=config.trough_search_half_sec,
             min_tail_sec=config.min_tail_sec,
         )
+    silence_spans_ms: tuple[tuple[float, float], ...] = tuple(
+        (float(seg.start_sec) * 1000.0, float(seg.end_sec) * 1000.0)
+        for seg in (structure.segments if structure is not None else ())
+        if seg.label == "silence" and seg.end_sec > seg.start_sec
+    )
     timing_engine = ArrowVortexTimingEngine()
     if config.enable_tempo_phase_split:
         segments = refine_segments_by_tempo_and_phase(
@@ -1159,8 +1366,14 @@ def generate_long_mix(
             mc1 = min(n_mono, int(round(core_end_s * CANONICAL_SR)))
 
             actual_pad_start_ms = (m0 / float(CANONICAL_SR)) * 1000.0
+            actual_pad_end_ms = (m1 / float(CANONICAL_SR)) * 1000.0
             core_start_ms = (mc0 / float(CANONICAL_SR)) * 1000.0
             core_end_ms = (mc1 / float(CANONICAL_SR)) * 1000.0
+            chunk_struct = (
+                structure.slice_time(actual_pad_start_ms / 1000.0, actual_pad_end_ms / 1000.0)
+                if structure is not None
+                else None
+            )
 
             mix_win = np.array(mono_mm[m0:m1], dtype=np.float32, copy=True)
             mix_core = np.array(mono_mm[mc0:mc1], dtype=np.float32, copy=True)
@@ -1224,7 +1437,9 @@ def generate_long_mix(
             if hasattr(model, "to"):
                 model.to(resolved_dev)
             spectral = extract_shared_100hz_features(mix_win, sample_rate=CANONICAL_SR)
-            audio_ssm = compute_audio_ssm(mix_win, win_grid, sample_rate=CANONICAL_SR, spectral=spectral)
+            audio_ssm = compute_audio_ssm(
+                mix_win, win_grid, sample_rate=CANONICAL_SR, spectral=spectral, structure=chunk_struct
+            )
             if model_waveform.ndim == 2 and model_waveform.shape[0] >= 3:
                 seg_drums_db: np.ndarray | None = compute_10hz_rms_db(model_waveform[1], sample_rate=CANONICAL_SR)
                 seg_bass_db: np.ndarray | None = compute_10hz_rms_db(model_waveform[2], sample_rate=CANONICAL_SR)
@@ -1276,13 +1491,18 @@ def generate_long_mix(
                             cand_notes.sort(key=lambda n: (n.start_time_ms, n.lane, n.end_time_ms))
                 return cand_notes
 
+            is_v43_mdl = getattr(model_cfg, "frontend_version", "v4.0") == "v4.3"
             gen_req = V4GenerationRequest(
                 waveform=model_waveform,
                 beat_grid=win_grid,
                 diff_token=config.diff_token,
                 rc_ln_mode=config.rc_ln_mode,
-                style_tags=config.style_tags,
-                negative_style_tags=config.negative_style_tags,
+                style_tags=() if is_v43_mdl else config.style_tags,
+                negative_style_tags=() if is_v43_mdl else config.negative_style_tags,
+                style_major=config.style_major if is_v43_mdl else None,
+                style_subtype=config.style_subtype if is_v43_mdl else None,
+                style_tech=bool(config.style_tech) if is_v43_mdl else False,
+                structure=chunk_struct if is_v43_mdl else None,
                 cfg_scale=config.cfg_scale,
                 temperature=config.temperature,
                 top_p=config.top_p,
@@ -1305,7 +1525,10 @@ def generate_long_mix(
                     core_start_ms=core_start_ms,
                     core_end_ms=core_end_ms,
                     diff_token=config.diff_token,
-                    style_tags=config.style_tags,
+                    style_tags=() if is_v43_mdl else config.style_tags,
+                    style_major=config.style_major if is_v43_mdl else None,
+                    style_subtype=config.style_subtype if is_v43_mdl else None,
+                    structure=structure,
                     drums_db_10hz=seg_drums_db,
                     bass_db_10hz=seg_bass_db,
                     stem_start_ms=actual_pad_start_ms,
@@ -1321,8 +1544,12 @@ def generate_long_mix(
                         beat_grid=win_grid,
                         diff_token=config.diff_token,
                         rc_ln_mode=config.rc_ln_mode,
-                        style_tags=config.style_tags,
-                        negative_style_tags=rr_neg,
+                        style_tags=() if is_v43_mdl else config.style_tags,
+                        negative_style_tags=() if is_v43_mdl else rr_neg,
+                        style_major=config.style_major if is_v43_mdl else None,
+                        style_subtype=config.style_subtype if is_v43_mdl else None,
+                        style_tech=bool(config.style_tech) if is_v43_mdl else False,
+                        structure=chunk_struct if is_v43_mdl else None,
                         cfg_scale=rr_cfg,
                         temperature=rr_temp,
                         top_p=config.top_p,
@@ -1341,7 +1568,10 @@ def generate_long_mix(
                         core_start_ms=core_start_ms,
                         core_end_ms=core_end_ms,
                         diff_token=config.diff_token,
-                        style_tags=config.style_tags,
+                        style_tags=() if is_v43_mdl else config.style_tags,
+                        style_major=config.style_major if is_v43_mdl else None,
+                        style_subtype=config.style_subtype if is_v43_mdl else None,
+                        structure=structure,
                         drums_db_10hz=seg_drums_db,
                         bass_db_10hz=seg_bass_db,
                         stem_start_ms=actual_pad_start_ms,
@@ -1373,6 +1603,7 @@ def generate_long_mix(
                     core_end_ms=core_end_ms,
                     min_gap_ms=config.min_heal_gap_ms,
                     rms_db_floor=config.active_rms_db_floor,
+                    protected_spans_ms=silence_spans_ms,
                 )
                 if not gaps:
                     break
@@ -1393,14 +1624,24 @@ def generate_long_mix(
                     else np.ascontiguousarray(model_waveform[rel_s0:rel_s1])
                 )
                 actual_sub_start_ms = actual_pad_start_ms + (rel_s0 / 48.0)
+                actual_sub_end_ms = actual_pad_start_ms + (rel_s1 / 48.0)
+                sub_struct = (
+                    structure.slice_time(actual_sub_start_ms / 1000.0, actual_sub_end_ms / 1000.0)
+                    if (is_v43_mdl and structure is not None)
+                    else None
+                )
                 sub_grid = _phase_anchored_grid(global_off_ms, bpm, actual_sub_start_ms)
                 sub_req = V4GenerationRequest(
                     waveform=sub_wav,
                     beat_grid=sub_grid,
                     diff_token=config.diff_token,
                     rc_ln_mode=config.rc_ln_mode,
-                    style_tags=config.style_tags,
-                    negative_style_tags=config.negative_style_tags,
+                    style_tags=() if is_v43_mdl else config.style_tags,
+                    negative_style_tags=() if is_v43_mdl else config.negative_style_tags,
+                    style_major=config.style_major if is_v43_mdl else None,
+                    style_subtype=config.style_subtype if is_v43_mdl else None,
+                    style_tech=bool(config.style_tech) if is_v43_mdl else False,
+                    structure=sub_struct,
                     cfg_scale=config.cfg_scale,
                     temperature=config.temperature,
                     top_p=config.top_p,
@@ -1494,7 +1735,10 @@ def generate_long_mix(
                     is_generated_v4_rc=True,
                     dan_tier=config.diff_token.split(":", 1)[1] if config.diff_token.startswith("dan:") else None,
                     target_sunny_sr=None,
-                    style_tags=config.style_tags,
+                    style_tags=() if is_v43_mdl else config.style_tags,
+                    style_major=config.style_major if is_v43_mdl else None,
+                    style_subtype=config.style_subtype if is_v43_mdl else None,
+                    style_tech=bool(config.style_tech) if is_v43_mdl else False,
                     has_nontrivial_hitsounds=compute_has_nontrivial_hitsounds(local_notes),
                 )
                 salience = compute_audio_salience(mix_win, sample_rate=CANONICAL_SR, spectral=spectral)
@@ -1503,9 +1747,9 @@ def generate_long_mix(
                     title_unicode=f"Seg {c_idx}",
                     artist=artist,
                     artist_unicode=artist,
-                    creator="Liquid-Mania v4.1",
+                    creator="Liquid-Mania v4.3" if is_v43_mdl else "Liquid-Mania v4.1",
                     version=f"seg_{c_idx}",
-                    tags="liquid-mania v4.1",
+                    tags="liquid-mania v4.3" if is_v43_mdl else "liquid-mania v4.1",
                     beatmap_id=None,
                     beatmapset_id=None,
                     audio_filename=audio_path.name,
@@ -1528,6 +1772,7 @@ def generate_long_mix(
                     spectral=spectral,
                     audio_ssm=audio_ssm,
                     salience=salience,
+                    structure=chunk_struct if is_v43_mdl else None,
                     osu_text=serialize_osu_lossless(seg_osu, include_green_sv=False),
                 )
                 c_sunny = round(float(diag.sunny_sr), 2)
@@ -1601,16 +1846,28 @@ def generate_long_mix(
         # 5. Stitch lossless full chart & package .osz
         all_notes.sort(key=lambda n: (n.start_time_ms, n.lane, n.end_time_ms))
         overlaps = _count_same_lane_overlaps(all_notes)
+        is_v43_global = getattr(model_cfg, "frontend_version", "v4.0") == "v4.3"
         chart_title = title or audio_path.stem
-        chart_version = version or f"v4.1 {config.diff_token} {'+'.join(config.style_tags) or 'auto'} (LongMix)"
+        if is_v43_global:
+            st_parts = [p for p in (config.style_major, config.style_subtype, "tech" if config.style_tech else None) if p]
+            style_label = "+".join(st_parts) if st_parts else "auto"
+            ver_prefix = "v4.3"
+            creator_str = "Liquid-Mania v4.3"
+            tags_str = f"liquid-mania v4.3 longmix {' '.join(st_parts)}".strip()
+        else:
+            style_label = "+".join(config.style_tags) or "auto"
+            ver_prefix = "v4.1"
+            creator_str = "Liquid-Mania v4.1"
+            tags_str = "liquid-mania v4.1 longmix"
+        chart_version = version or f"{ver_prefix} {config.diff_token} {style_label} (LongMix)"
         full_osu = LosslessOsuChart(
             title=chart_title,
             title_unicode=chart_title,
             artist=artist,
             artist_unicode=artist,
-            creator="Liquid-Mania v4.1",
+            creator=creator_str,
             version=chart_version,
-            tags="liquid-mania v4.1 longmix",
+            tags=tags_str,
             beatmap_id=None,
             beatmapset_id=None,
             audio_filename=audio_path.name,
@@ -1628,7 +1885,7 @@ def generate_long_mix(
             raise RuntimeError(f"Round-trip note mismatch: {len(parsed.notes)} != {len(all_notes)}")
 
         safe_ver = "".join(c if c not in '<>:"/\\|?*' else "_" for c in chart_version).strip()
-        osu_filename = f"{artist} - {chart_title} (Liquid-Mania v4.1) [{safe_ver}].osu"
+        osu_filename = f"{artist} - {chart_title} ({creator_str}) [{safe_ver}].osu"
         osu_path = out_dir / osu_filename
         osu_path.write_text(osu_text, encoding="utf-8")
 
@@ -1660,6 +1917,7 @@ def generate_long_mix(
             core_end_ms=total_dur_sec * 1000.0,
             min_gap_ms=config.min_heal_gap_ms,
             rms_db_floor=config.active_rms_db_floor,
+            protected_spans_ms=silence_spans_ms,
         )
         full_pstats = compute_pattern_stats(all_notes)
         total_wall = time.perf_counter() - t_global_start
@@ -1671,8 +1929,11 @@ def generate_long_mix(
             "checkpoint": checkpoint_path.name if checkpoint_path else "<injected>",
             "conditioning": {
                 "diff_token": config.diff_token,
-                "style_tags": list(config.style_tags),
-                "negative_style_tags": list(config.negative_style_tags),
+                "style_tags": [] if is_v43_global else list(config.style_tags),
+                "negative_style_tags": [] if is_v43_global else list(config.negative_style_tags),
+                "style_major": config.style_major if is_v43_global else None,
+                "style_subtype": config.style_subtype if is_v43_global else None,
+                "style_tech": bool(config.style_tech) if is_v43_global else False,
                 "cfg_scale": config.cfg_scale,
                 "temperature": config.temperature,
                 "rc_ln_mode": config.rc_ln_mode,
@@ -1768,6 +2029,7 @@ def heal_active_gaps_in_osu(
     checkpoint_path: Path | None = None,
     model: Any = None,
     separate_fn: Callable[..., np.ndarray] | None = None,
+    structure: StructureFeatures | None = None,
     device: str = "auto",
     min_gap_ms: float = 10000.0,
     version_suffix: str = " (Zero-Gap)",
@@ -1794,7 +2056,13 @@ def heal_active_gaps_in_osu(
         model.eval()
     model_cfg = getattr(model, "config", None)
     need_d1 = getattr(model_cfg, "demucs_variant", "D0") == "D1"
+    is_v43_mdl = getattr(model_cfg, "frontend_version", "v4.0") == "v4.3"
     sep_callable = separate_fn or separate_stereo_44k1_to_4stems_48k
+    silence_spans_ms: tuple[tuple[float, float], ...] = tuple(
+        (float(seg.start_sec) * 1000.0, float(seg.end_sec) * 1000.0)
+        for seg in (structure.segments if structure is not None else ())
+        if seg.label == "silence" and seg.end_sec > seg.start_sec
+    )
 
     parsed = parse_osu_lossless(osu_path.read_bytes())
     redlines = [tp for tp in parsed.timing_points if tp.uninherited and tp.beat_length_ms > 0.0]
@@ -1827,6 +2095,7 @@ def heal_active_gaps_in_osu(
                 core_end_ms=total_dur_sec * 1000.0,
                 min_gap_ms=min_gap_ms,
                 rms_db_floor=config.active_rms_db_floor,
+                protected_spans_ms=silence_spans_ms,
             )
             if outer_pass == 0:
                 initial_gap_count = len(gaps)
@@ -1898,13 +2167,23 @@ def heal_active_gaps_in_osu(
                         else np.ascontiguousarray(model_wav[rel_s0:])
                     )
                     sub_grid = _phase_anchored_grid(float(active_tp.time_ms), bpm, actual_sub_start_ms)
+                    sub_end_s = actual_sub_start_ms / 1000.0 + float(sub_wav.shape[-1]) / float(CANONICAL_SR)
+                    sub_struct = (
+                        structure.slice_time(actual_sub_start_ms / 1000.0, sub_end_s)
+                        if (is_v43_mdl and structure is not None)
+                        else None
+                    )
                     req = V4GenerationRequest(
                         waveform=sub_wav,
                         beat_grid=sub_grid,
                         diff_token=config.diff_token,
                         rc_ln_mode=config.rc_ln_mode,
-                        style_tags=config.style_tags,
-                        negative_style_tags=config.negative_style_tags,
+                        style_tags=() if is_v43_mdl else config.style_tags,
+                        negative_style_tags=() if is_v43_mdl else config.negative_style_tags,
+                        style_major=config.style_major if is_v43_mdl else None,
+                        style_subtype=config.style_subtype if is_v43_mdl else None,
+                        style_tech=bool(config.style_tech) if is_v43_mdl else False,
+                        structure=sub_struct,
                         cfg_scale=config.cfg_scale,
                         temperature=config.temperature,
                         top_p=config.top_p,
@@ -1976,6 +2255,7 @@ def heal_active_gaps_in_osu(
             core_end_ms=total_dur_sec * 1000.0,
             min_gap_ms=min_gap_ms,
             rms_db_floor=config.active_rms_db_floor,
+            protected_spans_ms=silence_spans_ms,
         )
 
         new_ver = parsed.version + version_suffix
@@ -2073,8 +2353,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--torch-home", type=Path, default=Path(r"E:\liquid_mania_v4\cache\torch"))
     parser.add_argument("--device", default="auto")
     parser.add_argument("--diff", default="dan:zeta", help="Difficulty token, e.g. dan:zeta or sunny:9.50")
-    parser.add_argument("--styles", default="chordjack", help="Comma-separated positive style tags")
-    parser.add_argument("--neg-styles", default="stream", help="Comma-separated negative style tags")
+    parser.add_argument("--styles", default="", help="Legacy v4.2 comma-separated positive style tags")
+    parser.add_argument("--neg-styles", default="", help="Legacy v4.2 comma-separated negative style tags")
+    parser.add_argument("--style-major", choices=STYLE_MAJORS, default=None, help="v4.3 hierarchical style major")
+    parser.add_argument("--style-subtype", default=None, help="v4.3 hierarchical style subtype (requires --style-major)")
+    parser.add_argument("--style-tech", action="store_true", help="v4.3 independent Tech modifier")
     parser.add_argument("--cfg-scale", type=float, default=1.15)
     parser.add_argument("--temperature", type=float, default=0.92)
     parser.add_argument("--rc-mode", choices=("deco_ln_only", "pure_rice"), default="deco_ln_only")
@@ -2105,7 +2388,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--structure-json",
         type=Path,
         default=None,
-        help="Optional SongFormer/external music structure JSON file to snap segment cuts onto phrase boundaries",
+        help="Optional SongFormer/external music structure JSON or .npz file for label-aware cuts & chunk conditioning",
     )
     args = parser.parse_args(argv)
 
@@ -2118,6 +2401,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         diff_token=args.diff,
         style_tags=pos,
         negative_style_tags=neg,
+        style_major=args.style_major,
+        style_subtype=args.style_subtype,
+        style_tech=bool(args.style_tech),
         cfg_scale=args.cfg_scale,
         temperature=args.temperature,
         rc_ln_mode=args.rc_mode,
@@ -2126,6 +2412,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         max_rerolls=max(0, int(args.max_rerolls)),
         enable_tempo_phase_split=(not bool(args.no_tempo_phase_split)),
     )
+    struct_feat = load_structure_features_from_path(args.structure_json) if args.structure_json else None
     if args.heal_osu is not None:
         res = heal_active_gaps_in_osu(
             osu_path=args.heal_osu,
@@ -2135,12 +2422,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             torch_home=args.torch_home,
             config=cfg,
             checkpoint_path=args.checkpoint,
+            structure=struct_feat,
             device=args.device,
             min_gap_ms=args.min_gap_sec * 1000.0,
         )
         print(json.dumps(res, indent=2), flush=True)
     else:
-        struct_bounds = load_structure_boundaries_from_json(args.structure_json) if args.structure_json else None
         res = generate_long_mix(
             audio_path=args.audio,
             out_dir=args.out_dir,
@@ -2148,7 +2435,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             torch_home=args.torch_home,
             config=cfg,
             checkpoint_path=args.checkpoint,
-            structure_boundaries_sec=struct_bounds,
+            structure=struct_feat,
             device=args.device,
             title=args.title,
             artist=args.artist,

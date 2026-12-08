@@ -10,7 +10,6 @@ import {ManiaPlayfieldEngine} from '/static/playfield.js';
 
 const POLL_INTERVAL_MS = 800;
 const HISTORY_PAGE_SIZE = 20;
-const MAX_STYLE_TAGS = 4;
 const RADAR_CX = 160;
 const RADAR_CY = 150;
 const RADAR_RADIUS = 116;
@@ -35,37 +34,39 @@ const STAGE_LABELS = {
   failed: 'Generation failed',
 };
 
-const STYLE_PRESETS = [
-  {id: 'unk', label: 'Auto / UNK', pos: [], neg: [], cfg: null},
-  {
-    id: 'tech_mj',
-    label: 'Tech + Minijack',
-    pos: ['tech', 'minijack'],
-    neg: ['stream', 'speed'],
-    cfg: 1.8,
-  },
-  {
-    id: 'tech_poly',
-    label: 'Tech + Polystream',
-    pos: ['tech', 'polystream', 'stream', 'speed'],
-    neg: ['chordjack', 'minijack'],
-    cfg: 1.6,
-  },
-  {
-    id: 'cj_mj',
-    label: 'Chordjack + Minijack',
-    pos: ['chordjack', 'minijack'],
-    neg: ['stream', 'speed'],
-    cfg: 1.6,
-  },
-  {
-    id: 'speed_stream',
-    label: 'Speed Stream',
-    pos: ['speed', 'stream'],
-    neg: ['chordjack', 'minijack', 'tech'],
-    cfg: 1.6,
-  },
-];
+const DEFAULT_SUBTYPES_BY_MAJOR = {
+  stream: ['rolls', 'minitrills'],
+  chordstream: ['jumpstream', 'handstream', 'jumptrill'],
+  jacks: ['chordjacks', 'minijacks', 'longjacks'],
+};
+
+const SECTION_SHORT_LABELS = {
+  'intro': 'Intro',
+  'verse': 'Verse',
+  'pre-chorus': 'Pre',
+  'chorus': 'Chorus',
+  'bridge': 'Bridge',
+  'inst': 'Inst',
+  'outro': 'Outro',
+  'silence': 'Silence',
+};
+
+const SUBTYPE_SHORT_CODES = {
+  rolls: 'RL',
+  minitrills: 'MT',
+  jumpstream: 'JS',
+  handstream: 'HS',
+  jumptrill: 'JT',
+  chordjacks: 'CJ',
+  minijacks: 'MJ',
+  longjacks: 'LJ',
+};
+
+const MAJOR_SHORT_CODES = {
+  stream: 'STR',
+  chordstream: 'CS',
+  jacks: 'JK',
+};
 
 /**
  * Clamps a numeric value to [0, 1].
@@ -295,8 +296,18 @@ class LiquidStudioApp {
       info: null,
       timing: null,
       osuImport: null,
-      styleTags: [],
-      negativeStyleTags: [],
+      styleMajor: null,
+      styleSubtype: null,
+      styleTech: false,
+      sections: [],
+      sectionOverrides: new Map(),
+      directorDraft: {
+        sectionIndex: null,
+        mode: 'auto',
+        major: null,
+        subtype: null,
+        tech: false,
+      },
       isAnalyzing: false,
       isSwitchingModel: false,
       isGenerating: false,
@@ -420,9 +431,28 @@ class LiquidStudioApp {
       sunnySrSlider: byId('sunny-sr-slider'),
       sunnySrOutput: byId('sunny-sr-output'),
       styleSelectionCount: byId('style-selection-count'),
-      stylePresetsStrip: byId('style-presets-strip'),
-      positiveStyleChips: byId('positive-style-chips'),
-      negativeStyleChips: byId('negative-style-chips'),
+      styleMajorGroup: byId('style-major-group'),
+      styleMajorRadios: Array.from(document.querySelectorAll('input[name="style_major"]')),
+      styleSubtypeRow: byId('style-subtype-row'),
+      styleSubtypeChips: byId('style-subtype-chips'),
+      styleTechToggle: byId('style-tech-toggle'),
+      directorRibbonCard: byId('director-ribbon-card'),
+      directorOverrideSummary: byId('director-override-summary'),
+      directorResetAllBtn: byId('director-reset-all-btn'),
+      directorSectionRibbon: byId('director-section-ribbon'),
+      stageSectionRibbon: byId('stage-section-ribbon'),
+      secDirPopover: byId('section-director-popover'),
+      secDirTitle: byId('sec-dir-title'),
+      secDirSpan: byId('sec-dir-span'),
+      secDirCloseBtn: byId('sec-dir-close-btn'),
+      secDirModeBtns: Array.from(document.querySelectorAll('[data-sec-mode]')),
+      secDirStylePane: byId('sec-dir-style-pane'),
+      secDirMajorChips: byId('sec-dir-major-chips'),
+      secDirSubtypeWrap: byId('sec-dir-subtype-wrap'),
+      secDirSubtypeChips: byId('sec-dir-subtype-chips'),
+      secDirTechBtn: byId('sec-dir-tech-btn'),
+      secDirJumpBtn: byId('sec-dir-jump-btn'),
+      secDirApplyBtn: byId('sec-dir-apply-btn'),
       cfgSlider: byId('cfg-scale-slider'),
       cfgStatusBadge: byId('cfg-status-badge'),
       cfgOutput: byId('cfg-scale-output'),
@@ -508,7 +538,7 @@ class LiquidStudioApp {
     this.initDrawer();
     this.bindEvents();
     this.initWaveformCanvas();
-    this.renderStylePresets();
+    this.renderHierarchicalStyleUi();
     this.syncCfgControl();
 
     await Promise.all([
@@ -716,7 +746,7 @@ class LiquidStudioApp {
     const val = Number.parseFloat(this.dom.cfgSlider.value);
     const disabled = this.dom.cfgSlider.disabled;
     const text = disabled ?
-        'Disabled: select a positive or negative style tag to activate CFG' :
+        'Disabled: select a major family or Tech to activate CFG' :
         `${val.toFixed(1)} CFG scale`;
     this.syncRangeInput(this.dom.cfgSlider, text);
     if (!disabled) {
@@ -917,6 +947,89 @@ class LiquidStudioApp {
       }
     });
 
+    // Step 2: Hierarchical Major -> Subtype + Independent Tech + Section Director
+    for (const radio of this.dom.styleMajorRadios) {
+      radio.addEventListener('change', () => {
+        if (!radio.checked) {
+          return;
+        }
+        const nextMajor = radio.value ? radio.value : null;
+        if (nextMajor !== this.state.styleMajor) {
+          this.state.styleMajor = nextMajor;
+          this.state.styleSubtype = null;
+        }
+        this.renderHierarchicalStyleUi();
+      });
+    }
+    if (this.dom.styleTechToggle) {
+      this.dom.styleTechToggle.addEventListener('click', () => {
+        this.state.styleTech = !this.state.styleTech;
+        this.renderHierarchicalStyleUi();
+      });
+    }
+    if (this.dom.directorResetAllBtn) {
+      this.dom.directorResetAllBtn.addEventListener('click', () => {
+        this.state.sectionOverrides.clear();
+        this.renderSectionRibbons();
+        this.renderHierarchicalStyleUi();
+        this.drawWaveform();
+      });
+    }
+    if (this.dom.secDirCloseBtn) {
+      this.dom.secDirCloseBtn.addEventListener('click', () => {
+        this.closeSectionDirector();
+      });
+    }
+    for (const btn of this.dom.secDirModeBtns) {
+      btn.addEventListener('click', () => {
+        const mode = btn.dataset.secMode || 'auto';
+        this.state.directorDraft.mode = mode;
+        if (mode !== 'style') {
+          this.state.directorDraft.major = null;
+          this.state.directorDraft.subtype = null;
+          this.state.directorDraft.tech = false;
+        } else if (!this.state.directorDraft.major && !this.state.directorDraft.tech) {
+          this.state.directorDraft.major = this.state.styleMajor || 'stream';
+        }
+        this.renderSectionDirectorDraft();
+      });
+    }
+    if (this.dom.secDirTechBtn) {
+      this.dom.secDirTechBtn.addEventListener('click', () => {
+        this.state.directorDraft.tech = !this.state.directorDraft.tech;
+        this.renderSectionDirectorDraft();
+      });
+    }
+    if (this.dom.secDirApplyBtn) {
+      this.dom.secDirApplyBtn.addEventListener('click', () => {
+        this.applySectionDirectorDraft();
+      });
+    }
+    if (this.dom.secDirJumpBtn) {
+      this.dom.secDirJumpBtn.addEventListener('click', () => {
+        const startSec = Number(this.state.directorDraft.startSec);
+        if (Number.isFinite(startSec) && this.state.currentJob) {
+          this.dom.auditionAudio.currentTime = startSec;
+          this.updateTransportTimecode();
+          if (this.playfield) {
+            this.playfield.renderAtTimeMs(startSec * 1000);
+          }
+          this.drawWaveform();
+          this.closeSectionDirector();
+        }
+      });
+    }
+    if (this.dom.secDirPopover) {
+      this.dom.secDirPopover.addEventListener('toggle', (event) => {
+        if (event.newState === 'closed') {
+          this.dom.secDirPopover.classList.remove('is-open');
+          if (this._activeDirTrigger && this._activeDirTrigger.isConnected) {
+            this._activeDirTrigger.focus({preventScroll: true});
+          }
+        }
+      });
+    }
+
     // Manual timing overrides
     const onOverrideChange = () => {
       const hasOverride =
@@ -1104,8 +1217,14 @@ class LiquidStudioApp {
 
     // Global playback shortcuts (Space play/pause, Left/Right +/-5s)
     document.addEventListener('keydown', (event) => {
+      const dirPopOpen = Boolean(
+          this.dom.secDirPopover &&
+          (this.dom.secDirPopover.classList.contains('is-open') ||
+           (typeof this.dom.secDirPopover.matches === 'function' &&
+            this.dom.secDirPopover.matches(':popover-open'))),
+      );
       if (event.defaultPrevented || !this.state.currentJob ||
-          this.dom.historyDrawer.open) {
+          this.dom.historyDrawer.open || dirPopOpen) {
         return;
       }
       const tag = event.target instanceof HTMLElement ?
@@ -1259,10 +1378,8 @@ class LiquidStudioApp {
     // Populate Dan Tiers dynamically (zero hardcoded UI drift)
     this.populateDanTiers(Array.isArray(info.dan_tiers) ? info.dan_tiers : []);
 
-    // Populate Style Matrix dynamically
-    this.renderStyleChips(
-        Array.isArray(info.style_tags) ? info.style_tags : []);
-    this.renderStylePresets();
+    // Refresh Hierarchical v4.3 Style Console dynamically
+    this.renderHierarchicalStyleUi();
     this.syncSynthesizeGuard();
   }
 
@@ -1362,6 +1479,8 @@ class LiquidStudioApp {
       });
       this.state.timing = timing;
       this.state.osuImport = null;
+      this.state.sections = Array.isArray(timing.sections) ? timing.sections : [];
+      this.state.sectionOverrides.clear();
       this.dom.osuImportSummary.hidden = true;
       this.dom.mp3DelayBanner.hidden = true;
       this.dom.bpmOverrideInput.value = '';
@@ -1369,6 +1488,9 @@ class LiquidStudioApp {
       this.dom.clearTimingOverrideBtn.hidden = true;
 
       this.renderTimingResult(timing);
+      this.renderSectionRibbons();
+      this.renderHierarchicalStyleUi();
+      this.drawWaveform();
       this.dom.navStep1.dataset.done = 'true';
       this.dom.step1State.textContent = `${timing.primary_bpm.toFixed(1)} BPM`;
       this.dom.step2State.textContent = 'Ready';
@@ -1555,175 +1677,435 @@ class LiquidStudioApp {
     this.dom.sunnyTargetPane.hidden = !isSunny;
   }
 
-  /** Renders the one-click v4.1 style steering preset chips. */
-  renderStylePresets() {
-    const validTags = new Set(
-        this.state.info && Array.isArray(this.state.info.style_tags) ?
-            this.state.info.style_tags : [],
-    );
-    this.dom.stylePresetsStrip.replaceChildren();
-
-    for (const preset of STYLE_PRESETS) {
-      const pos = validTags.size > 0 ?
-          preset.pos.filter((t) => validTags.has(t)) : preset.pos;
-      const neg = validTags.size > 0 ?
-          preset.neg.filter((t) => validTags.has(t)) : preset.neg;
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'preset-chip';
-      btn.dataset.presetId = preset.id;
-      btn.textContent = preset.label;
-      btn.setAttribute('aria-pressed', 'false');
-      btn.addEventListener('click', () => {
-        this.state.styleTags = [...pos];
-        this.state.negativeStyleTags = [...neg];
-        if (typeof preset.cfg === 'number') {
-          this.dom.cfgSlider.value = preset.cfg.toFixed(1);
-        }
-        this.syncStyleMatrixUi();
-      });
-      this.dom.stylePresetsStrip.appendChild(btn);
+  /** Returns canonical subtypes dictionary from /api/v4/info or built-in defaults. */
+  getSubtypesByMajor() {
+    if (this.state.info && this.state.info.style_subtypes_by_major &&
+        typeof this.state.info.style_subtypes_by_major === 'object') {
+      return this.state.info.style_subtypes_by_major;
     }
-    this.syncStyleMatrixUi();
+    return DEFAULT_SUBTYPES_BY_MAJOR;
   }
 
-  /**
-   * Renders interactive Positive and Negative style tag chip grids from
-   * GET /api/v4/info.
-   * @param {!Array<string>} tags
-   */
-  renderStyleChips(tags) {
-    this.dom.positiveStyleChips.replaceChildren();
-    this.dom.negativeStyleChips.replaceChildren();
+  /** Renders clean v4.3 cascading Major -> Subtype pills + independent Tech switch. */
+  renderHierarchicalStyleUi() {
+    const major = this.state.styleMajor;
+    const subtype = this.state.styleSubtype;
+    const tech = this.state.styleTech;
+    const map = this.getSubtypesByMajor();
 
-    for (const tag of tags) {
-      const posBtn = document.createElement('button');
-      posBtn.type = 'button';
-      posBtn.className = 'tag-chip';
-      posBtn.dataset.tag = tag;
-      posBtn.dataset.polarity = 'positive';
-      posBtn.textContent = formatTagLabel(tag);
-      posBtn.setAttribute('aria-pressed', 'false');
-      posBtn.addEventListener('click', () => {
-        this.toggleStyleTag(tag, 'positive');
-      });
-      this.dom.positiveStyleChips.appendChild(posBtn);
-
-      const negBtn = document.createElement('button');
-      negBtn.type = 'button';
-      negBtn.className = 'tag-chip';
-      negBtn.dataset.tag = tag;
-      negBtn.dataset.polarity = 'negative';
-      negBtn.textContent = formatTagLabel(tag);
-      negBtn.setAttribute('aria-pressed', 'false');
-      negBtn.addEventListener('click', () => {
-        this.toggleStyleTag(tag, 'negative');
-      });
-      this.dom.negativeStyleChips.appendChild(negBtn);
+    for (const radio of this.dom.styleMajorRadios) {
+      radio.checked = (radio.value === (major || ''));
     }
-    this.syncStyleMatrixUi();
-  }
 
-  /**
-   * Toggles a positive or negative style tag enforcing max 4 and strict mutual
-   * exclusion between positive and negative lists.
-   * @param {string} tag
-   * @param {'positive'|'negative'} polarity
-   */
-  toggleStyleTag(tag, polarity) {
-    const list = polarity === 'positive' ?
-        this.state.styleTags : this.state.negativeStyleTags;
-    const other = polarity === 'positive' ?
-        this.state.negativeStyleTags : this.state.styleTags;
+    if (major && Array.isArray(map[major]) && map[major].length > 0) {
+      this.dom.styleSubtypeRow.hidden = false;
+      this.dom.styleSubtypeChips.replaceChildren();
 
-    if (other.includes(tag)) {
-      return;
-    }
-    const idx = list.indexOf(tag);
-    if (idx >= 0) {
-      list.splice(idx, 1);
-    } else {
-      if (list.length >= MAX_STYLE_TAGS) {
-        this.showToast(
-            `Maximum ${MAX_STYLE_TAGS} ${polarity} style tags allowed.`,
-            'warn',
-        );
-        return;
+      const noneBtn = document.createElement('button');
+      noneBtn.type = 'button';
+      noneBtn.className = 'tag-chip';
+      noneBtn.dataset.polarity = 'positive';
+      noneBtn.dataset.subtype = '';
+      noneBtn.textContent = 'None (Major Only)';
+      noneBtn.setAttribute('aria-pressed', subtype === null ? 'true' : 'false');
+      noneBtn.addEventListener('click', () => {
+        this.state.styleSubtype = null;
+        this.renderHierarchicalStyleUi();
+      });
+      this.dom.styleSubtypeChips.appendChild(noneBtn);
+
+      for (const sub of map[major]) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'tag-chip';
+        btn.dataset.polarity = 'positive';
+        btn.dataset.subtype = sub;
+        btn.textContent = formatTagLabel(sub);
+        btn.setAttribute('aria-pressed', subtype === sub ? 'true' : 'false');
+        btn.addEventListener('click', () => {
+          this.state.styleSubtype = (this.state.styleSubtype === sub) ? null : sub;
+          this.renderHierarchicalStyleUi();
+        });
+        this.dom.styleSubtypeChips.appendChild(btn);
       }
-      list.push(tag);
-    }
-    this.syncStyleMatrixUi();
-  }
-
-  /** Synchronizes chip pressed/disabled states, preset highlights, and CFG. */
-  syncStyleMatrixUi() {
-    const posSet = new Set(this.state.styleTags);
-    const negSet = new Set(this.state.negativeStyleTags);
-
-    const posChips = this.dom.positiveStyleChips.querySelectorAll('.tag-chip');
-    for (const chip of posChips) {
-      const tag = chip.dataset.tag;
-      const active = posSet.has(tag);
-      chip.setAttribute('aria-pressed', active ? 'true' : 'false');
-      chip.disabled = negSet.has(tag) ||
-          (!active && posSet.size >= MAX_STYLE_TAGS);
-    }
-
-    const negChips = this.dom.negativeStyleChips.querySelectorAll('.tag-chip');
-    for (const chip of negChips) {
-      const tag = chip.dataset.tag;
-      const active = negSet.has(tag);
-      chip.setAttribute('aria-pressed', active ? 'true' : 'false');
-      chip.disabled = posSet.has(tag) ||
-          (!active && negSet.size >= MAX_STYLE_TAGS);
-    }
-
-    // Highlight matching preset chip
-    const presetBtns = this.dom.stylePresetsStrip.querySelectorAll(
-        '.preset-chip');
-    for (const btn of presetBtns) {
-      const preset = STYLE_PRESETS.find((p) => p.id === btn.dataset.presetId);
-      const match = Boolean(
-          preset &&
-          preset.pos.length === this.state.styleTags.length &&
-          preset.neg.length === this.state.negativeStyleTags.length &&
-          preset.pos.every((t) => posSet.has(t)) &&
-          preset.neg.every((t) => negSet.has(t)),
-      );
-      btn.setAttribute('aria-pressed', match ? 'true' : 'false');
-    }
-
-    // Update counter copy
-    if (posSet.size === 0 && negSet.size === 0) {
-      this.dom.styleSelectionCount.textContent = '0 / 4 positive · UNK mode';
     } else {
-      const rec = posSet.size >= 1 && posSet.size <= 2 ? ' (sweet spot)' : '';
-      this.dom.styleSelectionCount.textContent =
-          `${posSet.size} / 4 pos${rec} · ${negSet.size} / 4 neg`;
+      this.dom.styleSubtypeRow.hidden = true;
+      this.dom.styleSubtypeChips.replaceChildren();
     }
+
+    if (this.dom.styleTechToggle) {
+      this.dom.styleTechToggle.setAttribute('aria-pressed', tech ? 'true' : 'false');
+      this.dom.styleTechToggle.textContent = tech ? 'Tech: On' : 'Tech: Off';
+    }
+
+    const parts = [];
+    if (major) {
+      parts.push(subtype ? `${formatTagLabel(major)} · ${formatTagLabel(subtype)}` : formatTagLabel(major));
+    }
+    if (tech) {
+      parts.push('Tech');
+    }
+    const ovCount = this.state.sectionOverrides.size;
+    const baseText = parts.length > 0 ? parts.join(' + ') : 'Auto';
+    this.dom.styleSelectionCount.textContent = ovCount > 0 ?
+        `${baseText} · ${ovCount} sec directed` : baseText;
 
     this.syncCfgControl();
   }
 
+  /** Formats compact override badge string for a directed section. */
+  formatSectionOverrideBadge(ov) {
+    if (!ov || ov.mode === 'auto') {
+      return '';
+    }
+    if (ov.mode === 'rest') {
+      return 'REST';
+    }
+    const parts = [];
+    if (ov.subtype && SUBTYPE_SHORT_CODES[ov.subtype]) {
+      parts.push(SUBTYPE_SHORT_CODES[ov.subtype]);
+    } else if (ov.major && MAJOR_SHORT_CODES[ov.major]) {
+      parts.push(MAJOR_SHORT_CODES[ov.major]);
+    }
+    if (ov.tech) {
+      parts.push('T');
+    }
+    return parts.join('+');
+  }
+
+  /** Returns true iff Step 3's loaded chart belongs to Step 1's active uploaded song. */
+  isStageSameSongAsTiming() {
+    return Boolean(
+        this.state.timing &&
+        this.state.currentJob &&
+        this.state.currentJob.audio_token === this.state.timing.audio_token,
+    );
+  }
+
+  /** Renders decoupled SongFormer Section Timeline Ribbons for Step 2 (upload) & Step 3 (stage job). */
+  renderSectionRibbons() {
+    const step2Secs = Array.isArray(this.state.sections) ? this.state.sections : [];
+    const previewSecs = (this.state.currentPreview && Array.isArray(this.state.currentPreview.sections)) ?
+        this.state.currentPreview.sections : [];
+    const isSameSong = this.isStageSameSongAsTiming();
+
+    const hasStep2 = step2Secs.length > 0;
+    const hasStage = previewSecs.length > 0;
+
+    if (this.dom.directorRibbonCard) {
+      this.dom.directorRibbonCard.hidden = !hasStep2;
+    }
+    if (this.dom.stageSectionRibbon) {
+      this.dom.stageSectionRibbon.hidden = !hasStage;
+    }
+
+    const ovCount = this.state.sectionOverrides.size;
+    if (this.dom.directorOverrideSummary) {
+      this.dom.directorOverrideSummary.textContent =
+          ovCount > 0 ? `${ovCount} override${ovCount === 1 ? '' : 's'}` : 'All Auto';
+    }
+    if (this.dom.directorResetAllBtn) {
+      this.dom.directorResetAllBtn.hidden = ovCount === 0;
+    }
+
+    const buildInto = (container, sections, isStage, editable) => {
+      if (!container) {
+        return;
+      }
+      container.replaceChildren();
+      if (!sections || sections.length === 0) {
+        return;
+      }
+      const totalDur = Math.max(1e-3, sections[sections.length - 1].end_sec);
+      for (const sec of sections) {
+        const dur = Math.max(0.2, (sec.end_sec || 0) - (sec.start_sec || 0));
+        const pct = Math.max(2.5, (dur / totalDur) * 100);
+        const liveOv = editable ? this.state.sectionOverrides.get(sec.index) : null;
+        const bakedOv = (sec.override_mode && sec.override_mode !== 'auto') ? {
+          section_index: sec.index,
+          start_sec: sec.start_sec,
+          end_sec: sec.end_sec,
+          mode: sec.override_mode,
+          major: sec.override_major || null,
+          subtype: sec.override_subtype || null,
+          tech: Boolean(sec.override_tech),
+        } : null;
+        const ov = editable ? liveOv : bakedOv;
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'section-pill';
+        btn.style.flexGrow = String(Math.round(pct * 10));
+        btn.dataset.sfLabel = sec.label || 'inst';
+        btn.dataset.sectionIndex = String(sec.index);
+        if (ov && ov.mode !== 'auto') {
+          btn.dataset.override = ov.mode;
+        }
+        const shortLbl = SECTION_SHORT_LABELS[sec.label] || sec.label || 'Inst';
+        const badge = this.formatSectionOverrideBadge(ov);
+        btn.title = `#${sec.index + 1} ${shortLbl} (${formatTimecode(sec.start_sec)}–${formatTimecode(sec.end_sec)})` +
+            (badge ? ` · ${badge}` : ' · Auto') +
+            (isStage && !editable ? ' · Click to seek' : '');
+
+        const nameSpan = document.createElement('span');
+        nameSpan.className = 'section-pill-name';
+        nameSpan.textContent = shortLbl;
+        btn.appendChild(nameSpan);
+
+        if (badge) {
+          const ovSpan = document.createElement('span');
+          ovSpan.className = 'section-pill-badge mono';
+          ovSpan.textContent = badge;
+          btn.appendChild(ovSpan);
+        }
+
+        btn.addEventListener('click', () => {
+          if (isStage && this.state.currentJob) {
+            this.dom.auditionAudio.currentTime = sec.start_sec;
+            this.updateTransportTimecode();
+            if (this.playfield) {
+              this.playfield.renderAtTimeMs(sec.start_sec * 1000);
+            }
+            this.drawWaveform();
+          }
+          // Only open editable Section Director when editing active uploaded song (never cross-contaminate History!)
+          if (editable) {
+            this.openSectionDirector(sec, btn);
+          }
+        });
+        container.appendChild(btn);
+      }
+    };
+
+    if (hasStep2) {
+      buildInto(this.dom.directorSectionRibbon, step2Secs, false, true);
+    }
+    if (hasStage) {
+      buildInto(this.dom.stageSectionRibbon, previewSecs, true, isSameSong);
+    }
+  }
+
+  /** Opens the viewport-aware Section Director popover for a clicked SongFormer section. */
+  openSectionDirector(sec, triggerEl) {
+    const existing = this.state.sectionOverrides.get(sec.index) || (
+      sec.override_mode && sec.override_mode !== 'auto' ? {
+        mode: sec.override_mode,
+        major: sec.override_major || null,
+        subtype: sec.override_subtype || null,
+        tech: Boolean(sec.override_tech),
+      } : null
+    );
+    this._activeDirTrigger = triggerEl || null;
+    this.state.directorDraft = {
+      sectionIndex: sec.index,
+      startSec: sec.start_sec,
+      endSec: sec.end_sec,
+      label: sec.label,
+      mode: existing ? existing.mode : 'auto',
+      major: existing ? existing.major : null,
+      subtype: existing ? existing.subtype : null,
+      tech: existing ? Boolean(existing.tech) : false,
+    };
+    const shortLbl = SECTION_SHORT_LABELS[sec.label] || sec.label || 'Inst';
+    this.dom.secDirTitle.textContent = `#${sec.index + 1} · ${shortLbl}`;
+    this.dom.secDirSpan.textContent =
+        `${formatTimecode(sec.start_sec)} – ${formatTimecode(sec.end_sec)}`;
+    if (this.dom.secDirJumpBtn) {
+      this.dom.secDirJumpBtn.hidden = !this.isStageSameSongAsTiming();
+    }
+    this.renderSectionDirectorDraft();
+
+    const pop = this.dom.secDirPopover;
+    if (!pop) {
+      return;
+    }
+    // Tether dynamically via CSS anchor-name when supported (graceful centered popover fallback)
+    if (this._activeDirAnchor && this._activeDirAnchor !== triggerEl) {
+      this._activeDirAnchor.style.removeProperty('anchor-name');
+    }
+    if (triggerEl && typeof CSS !== 'undefined' && CSS.supports &&
+        CSS.supports('anchor-name', '--a')) {
+      triggerEl.style.setProperty('anchor-name', '--active-section-pill');
+      this._activeDirAnchor = triggerEl;
+    }
+    if (typeof pop.showPopover === 'function') {
+      try {
+        if (!pop.matches(':popover-open')) {
+          pop.showPopover();
+        }
+      } catch (_err) {
+        pop.classList.add('is-open');
+      }
+    } else {
+      pop.classList.add('is-open');
+    }
+    const firstBtn = this.dom.secDirModeBtns[0] || this.dom.secDirApplyBtn;
+    if (firstBtn && typeof firstBtn.focus === 'function') {
+      firstBtn.focus({preventScroll: true});
+    }
+  }
+
+  /** Closes the Section Director popover cleanly and restores focus to its trigger. */
+  closeSectionDirector() {
+    const pop = this.dom.secDirPopover;
+    if (!pop) {
+      return;
+    }
+    pop.classList.remove('is-open');
+    if (typeof pop.hidePopover === 'function') {
+      try {
+        if (pop.matches(':popover-open')) {
+          pop.hidePopover();
+          return;
+        }
+      } catch (_err) {
+        // fall through to focus restore
+      }
+    }
+    if (this._activeDirTrigger && this._activeDirTrigger.isConnected) {
+      this._activeDirTrigger.focus({preventScroll: true});
+    }
+  }
+
+  /** Renders draft mode/major/subtype/tech controls inside the Section Director popover. */
+  renderSectionDirectorDraft() {
+    const d = this.state.directorDraft;
+    for (const btn of this.dom.secDirModeBtns) {
+      btn.setAttribute('aria-pressed', btn.dataset.secMode === d.mode ? 'true' : 'false');
+    }
+    const isStyle = d.mode === 'style';
+    this.dom.secDirStylePane.hidden = !isStyle;
+    if (!isStyle) {
+      return;
+    }
+
+    const map = this.getSubtypesByMajor();
+    const majors = Object.keys(map);
+    this.dom.secDirMajorChips.replaceChildren();
+    const noneMaj = document.createElement('button');
+    noneMaj.type = 'button';
+    noneMaj.className = 'tag-chip';
+    noneMaj.dataset.polarity = 'positive';
+    noneMaj.textContent = 'None (Tech)';
+    noneMaj.setAttribute('aria-pressed', d.major === null ? 'true' : 'false');
+    noneMaj.addEventListener('click', () => {
+      d.major = null;
+      d.subtype = null;
+      d.tech = true;
+      this.renderSectionDirectorDraft();
+    });
+    this.dom.secDirMajorChips.appendChild(noneMaj);
+
+    for (const maj of majors) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'tag-chip';
+      btn.dataset.polarity = 'positive';
+      btn.textContent = formatTagLabel(maj);
+      btn.setAttribute('aria-pressed', d.major === maj ? 'true' : 'false');
+      btn.addEventListener('click', () => {
+        if (d.major !== maj) {
+          d.major = maj;
+          d.subtype = null;
+        }
+        this.renderSectionDirectorDraft();
+      });
+      this.dom.secDirMajorChips.appendChild(btn);
+    }
+
+    if (d.major && Array.isArray(map[d.major]) && map[d.major].length > 0) {
+      this.dom.secDirSubtypeWrap.hidden = false;
+      this.dom.secDirSubtypeChips.replaceChildren();
+      const noneSub = document.createElement('button');
+      noneSub.type = 'button';
+      noneSub.className = 'tag-chip';
+      noneSub.dataset.polarity = 'positive';
+      noneSub.textContent = 'None';
+      noneSub.setAttribute('aria-pressed', d.subtype === null ? 'true' : 'false');
+      noneSub.addEventListener('click', () => {
+        d.subtype = null;
+        this.renderSectionDirectorDraft();
+      });
+      this.dom.secDirSubtypeChips.appendChild(noneSub);
+
+      for (const sub of map[d.major]) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'tag-chip';
+        btn.dataset.polarity = 'positive';
+        btn.textContent = formatTagLabel(sub);
+        btn.setAttribute('aria-pressed', d.subtype === sub ? 'true' : 'false');
+        btn.addEventListener('click', () => {
+          d.subtype = (d.subtype === sub) ? null : sub;
+          this.renderSectionDirectorDraft();
+        });
+        this.dom.secDirSubtypeChips.appendChild(btn);
+      }
+    } else {
+      this.dom.secDirSubtypeWrap.hidden = true;
+      this.dom.secDirSubtypeChips.replaceChildren();
+    }
+
+    this.dom.secDirTechBtn.setAttribute('aria-pressed', d.tech ? 'true' : 'false');
+    this.dom.secDirTechBtn.textContent = d.tech ? 'Tech: On' : 'Tech: Off';
+  }
+
+  /** Persists Section Director popover edits to state.sectionOverrides. */
+  applySectionDirectorDraft() {
+    const d = this.state.directorDraft;
+    if (d.sectionIndex === null) {
+      this.closeSectionDirector();
+      return;
+    }
+    if (d.mode === 'auto') {
+      this.state.sectionOverrides.delete(d.sectionIndex);
+    } else if (d.mode === 'rest') {
+      this.state.sectionOverrides.set(d.sectionIndex, {
+        section_index: d.sectionIndex,
+        start_sec: d.startSec,
+        end_sec: d.endSec,
+        mode: 'rest',
+        major: null,
+        subtype: null,
+        tech: false,
+      });
+    } else {
+      if (!d.major && !d.tech) {
+        this.showToast('Pick a Major family or toggle Tech for Custom Style.', 'warn');
+        return;
+      }
+      this.state.sectionOverrides.set(d.sectionIndex, {
+        section_index: d.sectionIndex,
+        start_sec: d.startSec,
+        end_sec: d.endSec,
+        mode: 'style',
+        major: d.major,
+        subtype: d.major ? d.subtype : null,
+        tech: Boolean(d.tech),
+      });
+    }
+    this.renderSectionRibbons();
+    this.renderHierarchicalStyleUi();
+    this.drawWaveform();
+    this.closeSectionDirector();
+  }
+
   /**
-   * Enforces zero placebo CFG: disables CFG Scale whenever both style lists are
-   * empty and updates badge & helper note.
+   * Enforces zero placebo CFG: disables CFG Scale whenever style is Auto
+   * (no Major and Tech off) and updates badge & helper note.
    */
   syncCfgControl() {
-    const hasTags = this.state.styleTags.length > 0 ||
-        this.state.negativeStyleTags.length > 0;
-    this.dom.cfgSlider.disabled = !hasTags;
-    this.dom.cfgStatusBadge.dataset.locked = hasTags ? 'false' : 'true';
-    if (!hasTags) {
-      this.dom.cfgOutput.textContent = 'Locked (UNK)';
+    const hasStyle = this.state.styleMajor !== null || this.state.styleTech;
+    this.dom.cfgSlider.disabled = !hasStyle;
+    this.dom.cfgStatusBadge.dataset.locked = hasStyle ? 'false' : 'true';
+    if (!hasStyle) {
+      this.dom.cfgOutput.textContent = 'Locked (Auto)';
       this.dom.cfgDisabledNote.textContent =
-          'Select a positive or negative style tag to activate CFG ' +
-          '(recommended 1.6).';
+          'Select a Major family or Tech to activate CFG (recommended 1.2).';
     } else {
       const val = Number.parseFloat(this.dom.cfgSlider.value).toFixed(1);
       this.dom.cfgOutput.textContent = `${val}x`;
       this.dom.cfgDisabledNote.textContent =
-          'CFG steering active on selected v4.1 style tokens.';
+          'Native v4.3 hierarchical CFG active (zero negative tags needed).';
     }
     this.syncCfgSliderVisual();
   }
@@ -1787,12 +2169,17 @@ class LiquidStudioApp {
     const titleRaw = this.dom.titleInput.value.trim();
     const artistRaw = this.dom.artistInput.value.trim();
 
+    const sectionOverrides = Array.from(this.state.sectionOverrides.values())
+        .sort((a, b) => a.section_index - b.section_index);
+
     const payload = {
       audio_token: this.state.timing.audio_token,
       rc_ln_mode: rcLnMode,
       difficulty,
-      style_tags: [...this.state.styleTags],
-      negative_style_tags: [...this.state.negativeStyleTags],
+      style_major: this.state.styleMajor,
+      style_subtype: this.state.styleMajor ? this.state.styleSubtype : null,
+      style_tech: Boolean(this.state.styleTech),
+      section_overrides: sectionOverrides,
       cfg_scale: Number.parseFloat(this.dom.cfgSlider.value),
       temperature: Number.parseFloat(this.dom.temperatureSlider.value),
       bpm_override: bpmRaw === '' ? null : Number.parseFloat(bpmRaw),
@@ -2018,6 +2405,7 @@ class LiquidStudioApp {
 
       this.renderMeasuredTelemetry(job);
       this.renderRadarHud();
+      this.renderSectionRibbons();
       this.syncSlotControlsUi();
       this.dom.navStep3.dataset.done = 'true';
       this.dom.step3State.textContent = job.measured_metrics ?
@@ -2869,6 +3257,30 @@ class LiquidStudioApp {
     const isSlotB = this.state.activeSlot === 'B';
     const accentPrimary = isSlotB ? '#f43f5e' : '#22d3ee';
     const accentGlow = isSlotB ? 'rgba(244, 63, 94, 0.32)' : 'rgba(34, 211, 238, 0.28)';
+
+    // SongFormer section dividers & calm REST shading strictly from loaded stage preview (zero cross-song bleed!)
+    const wfSections = (preview && Array.isArray(preview.sections)) ? preview.sections : [];
+    const sameSongStage = this.isStageSameSongAsTiming();
+    if (wfSections.length > 0 && durSec > 0) {
+      for (const sec of wfSections) {
+        const x0 = clamp01((Number(sec.start_sec) || 0) / durSec) * w;
+        const x1 = clamp01((Number(sec.end_sec) || 0) / durSec) * w;
+        const liveOv = sameSongStage ? this.state.sectionOverrides.get(sec.index) : null;
+        const isRest = liveOv ? (liveOv.mode === 'rest') : (sec.override_mode === 'rest');
+        if (isRest && x1 > x0) {
+          ctx.fillStyle = 'rgba(100, 116, 139, 0.20)';
+          ctx.fillRect(x0, 0, x1 - x0, waveH);
+        }
+        if (sec.index > 0) {
+          ctx.strokeStyle = 'rgba(226, 232, 240, 0.24)';
+          ctx.lineWidth = Math.max(1, dpr);
+          ctx.beginPath();
+          ctx.moveTo(x0, 0);
+          ctx.lineTo(x0, h);
+          ctx.stroke();
+        }
+      }
+    }
 
     // ArrowVortex redlines (measure markers)
     if (preview && Array.isArray(preview.red_lines) && durSec > 0) {
