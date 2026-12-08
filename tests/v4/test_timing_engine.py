@@ -747,6 +747,75 @@ def test_arrowvortex_offbeat_hihat_no_doubling(true_bpm: float) -> None:
     assert med_err < 2.0
 
 
+def test_arrowvortex_delayed_subbass_reverse_tail_does_not_hijack_offset() -> None:
+    """Hardstyle/Frenchcore kicks have a crisp mid/high punch at beat t_n followed
+    by a louder ~45 ms delayed sub-bass reverse-tail (30-160 Hz); per-band P95
+    equalization must anchor the beatgrid to the punch transient, NOT the sub-tail."""
+    from liquid_mania.v4.timing import ArrowVortexTimingEngine
+
+    sr = 48000
+    true_bpm = 210.0
+    bl_ms = 60000.0 / true_bpm
+    offset_ms = 185.0
+    dur_sec = 32.0
+    n_samples = int(round(dur_sec * sr))
+    rng = np.random.default_rng(123)
+    # Continuous mid/high synth bed (like brickwall-mastered EDM/Hardcore) raises b1-b3
+    # baseline so transient log-flux in b1-b3 is moderate (~0.3-0.5) while the sidechained
+    # 45 ms delayed sub-bass reverse-tail creates a ~2.5x larger b0 flux swing (~1.1).
+    t_all = np.arange(n_samples, dtype=np.float64) / sr
+    synth_bed = (
+        0.04 * np.sin(2.0 * np.pi * 65.0 * t_all)
+        + 0.14 * np.sin(2.0 * np.pi * 440.0 * t_all)
+        + 0.12 * np.sin(2.0 * np.pi * 1100.0 * t_all)
+        + 0.08 * np.sin(2.0 * np.pi * 3800.0 * t_all)
+    ).astype(np.float32)
+    wav = synth_bed.copy()
+
+    # Crisp mid/high kick tok + snare/hat attack (300-6000 Hz) at beat t_n & half-beat
+    punch_len = int(0.025 * sr)
+    tp = np.arange(punch_len, dtype=np.float64) / sr
+    punch = (
+        0.26 * np.sin(2.0 * np.pi * 420.0 * tp) * np.exp(-tp / 0.008)
+        + 0.22 * np.sin(2.0 * np.pi * 1400.0 * tp) * np.exp(-tp / 0.006)
+        + 0.20 * rng.standard_normal(punch_len) * np.exp(-tp / 0.005)
+    ).astype(np.float32)
+
+    # Delayed 45 ms heavy sub-bass reverse-tail boom (65 Hz, ~2.5x larger b0 log-flux swing)
+    tail_len = int(0.080 * sr)
+    ts = np.arange(tail_len, dtype=np.float64) / sr
+    sub_tail = (
+        0.95 * np.sin(2.0 * np.pi * 65.0 * ts) * np.minimum(1.0, ts / 0.006) * np.exp(-ts / 0.040)
+    ).astype(np.float32)
+
+    beats: list[float] = []
+    t_ms = offset_ms
+    while t_ms < (dur_sec - 0.3) * 1000.0:
+        beats.append(t_ms)
+        i0 = int(round(t_ms / 1000.0 * sr))
+        if i0 + punch_len < n_samples:
+            wav[i0 : i0 + punch_len] += punch
+        i_half = int(round((t_ms + 0.5 * bl_ms) / 1000.0 * sr))
+        if i_half + punch_len < n_samples:
+            wav[i_half : i_half + punch_len] += 0.90 * punch
+        i_sub = int(round((t_ms + 45.0) / 1000.0 * sr))
+        if i_sub + tail_len < n_samples:
+            wav[i_sub : i_sub + tail_len] += sub_tail
+        t_ms += bl_ms
+
+    wav = (wav / max(float(np.max(np.abs(wav))), 1e-6) * 0.95).astype(np.float32)
+
+    engine = ArrowVortexTimingEngine()
+    res = engine.analyze(wav, sample_rate=sr)
+    assert abs(res.primary_bpm - true_bpm) < 0.25
+    # Must align to true punch transient (0 or 0.5 beat), NOT the +45 ms delayed sub-tail!
+    half_err = _circ_dist(res.primary_offset_ms, offset_ms, 0.5 * bl_ms)
+    assert half_err < 10.0, (
+        f"Offset hijacked by delayed sub-bass tail: bpm={res.primary_bpm:.3f}, "
+        f"offset={res.primary_offset_ms:.2f}ms, half_err={half_err:.2f}ms"
+    )
+
+
 def test_arrowvortex_downbeat_lock_all_candidates_and_short_beat_guard() -> None:
     from liquid_mania.v4.timing import ArrowVortexTimingEngine
     from liquid_mania.v4.timing.arrowvortex import _lock_downbeat

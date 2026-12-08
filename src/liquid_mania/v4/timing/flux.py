@@ -235,7 +235,29 @@ def extract_timing_features(
     )
 
     onset_low = band_flux[:, 0].copy()
-    o_raw = band_flux @ _BAND_WEIGHTS
+    # Dead-band-safe active positive-flux P95 per-band equalization (preserving mean scale,
+    # never boosting sub-bass b0 above 1.0 so low-freq window smear cannot delay crisp clicks):
+    # computing P95 over positive-flux frames (> 0.02) captures true per-band transient peaks
+    # even for wide low-freq swells and sparse drums, preventing delayed sub-bass tails from
+    # hijacking beat phase.
+    active_mask = macro_rms_db > -30.0
+    ref_flux = band_flux[active_mask] if np.any(active_mask) else band_flux
+    band_p95 = np.zeros(4, dtype=np.float64)
+    for b_idx in range(4):
+        pos = ref_flux[:, b_idx]
+        pos = pos[pos > 0.02]
+        if pos.size >= 4:
+            band_p95[b_idx] = float(np.percentile(pos, 95))
+    max_p95 = float(np.max(band_p95))
+    if max_p95 >= 0.05:
+        scale = np.maximum(band_p95, 0.15 * max_p95)
+        band_gain = (float(np.mean(scale)) / scale).astype(np.float64)
+        band_gain[0] = min(band_gain[0], 1.0)
+        o_raw = (band_flux.astype(np.float64) @ (band_gain * _BAND_WEIGHTS.astype(np.float64))).astype(
+            np.float32
+        )
+    else:
+        o_raw = band_flux @ _BAND_WEIGHTS
     loc_win = max(1, int(round(_LOCAL_MEAN_SEC * fps)))
     local_mean = uniform_filter1d(o_raw.astype(np.float64), size=loc_win, mode="nearest")
     onset_env = np.maximum(0.0, o_raw.astype(np.float64) - local_mean).astype(np.float32)
