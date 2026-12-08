@@ -388,8 +388,14 @@ def compute_audio_ssm(
     sample_rate: int = 48000,
     *,
     spectral: SharedSpectralFeatures | None = None,
+    structure: Any | None = None,
 ) -> AudioSSMResult:
-    """Compute bar-level Audio-SSM, adjacent-bar similarity, and even 8x8 checkerboard novelty."""
+    """Compute bar-level Audio-SSM, adjacent-bar similarity, and even 8x8 checkerboard novelty.
+
+    When ``structure`` (``StructureFeatures``) is provided (v4.3), applies EDM-safe ``max()``
+    OR-fusion of barline-snapped SongFormer boundary probabilities onto bar novelty and weights
+    prior-bar recall similarity by 8-class functional section cosine similarity.
+    """
     if waveform is None and spectral is None:
         raise ValueError("compute_audio_ssm requires either waveform or precomputed spectral")
 
@@ -465,31 +471,101 @@ def compute_audio_ssm(
     nov_scale = max(float(np.std(raw_pos)), 0.05)
     novelty = (raw_pos / nov_scale).astype(np.float32)
 
-    # Top-1 prior bar match
+    # Optional v4.3 SongFormer structure fusion (SPEC-v4_3 §2.3 #4: EDM Drop-Safe max() OR-fusion)
+    bar_sf_probs: np.ndarray | None = None
+    if (
+        structure is not None
+        and hasattr(structure, "section_probs")
+        and hasattr(structure, "boundary_prob")
+        and getattr(structure.section_probs, "shape", (0,))[0] > 0
+    ):
+        sf_t_ms = np.asarray(structure.frame_times_sec, dtype=np.float64) * 1000.0
+        sf_probs = np.asarray(structure.section_probs, dtype=np.float64)
+        sf_bnd = np.asarray(structure.boundary_prob, dtype=np.float64)
+        bar_starts_ms = np.empty(n_bars, dtype=np.float64)
+        bar_ends_ms = np.empty(n_bars, dtype=np.float64)
+        bar_sf_probs = np.zeros((n_bars, sf_probs.shape[1]), dtype=np.float64)
+        for b in range(n_bars):
+            bs, be = beat_grid.bar_bounds_ms(b)
+            bar_starts_ms[b] = bs
+            bar_ends_ms[b] = be
+            i0 = int(np.searchsorted(sf_t_ms, bs, side="left"))
+            i1 = int(np.searchsorted(sf_t_ms, be, side="right"))
+            if i1 > i0:
+                v = np.mean(sf_probs[i0:i1], axis=0)
+            else:
+                idx = max(0, min(sf_t_ms.size - 1, i0))
+                v = sf_probs[idx]
+            vn = float(np.linalg.norm(v))
+            bar_sf_probs[b] = v / max(vn, 1e-6)
+
+        # Snap SongFormer segment & boundary_prob peaks within ±1 bar / ±1.5 s onto strongest local SSM barline
+        sf_bar_peak = np.zeros(n_bars, dtype=np.float32)
+        seg_bnds_ms: list[float] = [float(seg.start_sec) * 1000.0 for seg in getattr(structure, "segments", ())[1:]]
+        if sf_bnd.size >= 3:
+            # Always also include strong local maxima of boundary_prob >= 0.35 (e.g. drops inside merged segments!)
+            for fi in range(1, sf_bnd.size - 1):
+                if sf_bnd[fi] >= 0.35 and sf_bnd[fi] >= sf_bnd[fi - 1] and sf_bnd[fi] >= sf_bnd[fi + 1]:
+                    seg_bnds_ms.append(float(sf_t_ms[fi]))
+
+        med_bar_ms = float(np.median(np.maximum(1.0, bar_ends_ms - bar_starts_ms))) if n_bars > 0 else 2000.0
+        snap_win_ms = min(1500.0, max(800.0, 1.05 * med_bar_ms))
+        for bnd_ms in seg_bnds_ms:
+            dists = np.abs(bar_starts_ms - bnd_ms)
+            cands = np.flatnonzero(dists <= snap_win_ms)
+            if cands.size == 0:
+                continue
+            # Local max of boundary_prob around bnd_ms (±0.75 s)
+            j0 = int(np.searchsorted(sf_t_ms, bnd_ms - 750.0, side="left"))
+            j1 = int(np.searchsorted(sf_t_ms, bnd_ms + 750.0, side="right"))
+            p_peak = float(np.max(sf_bnd[j0:j1])) if j1 > j0 else 0.0
+            if p_peak <= 0.0:
+                continue
+            # Pick candidate barline maximizing proximity + Audio-SSM novelty
+            best_b = int(cands[0])
+            best_sc = -1e9
+            for cb in cands:
+                sc = (1.0 - float(dists[int(cb)]) / snap_win_ms) + 0.6 * float(novelty[int(cb)])
+                if sc > best_sc:
+                    best_sc = sc
+                    best_b = int(cb)
+            if best_b > 0:
+                sf_bar_peak[best_b] = max(sf_bar_peak[best_b], float(p_peak))
+
+        novelty = np.maximum(novelty, np.float32(2.2) * sf_bar_peak).astype(np.float32)
+
+    # Top-1 prior bar match (optionally weighted by 8-class functional section cosine similarity)
     matched_prior_bar = np.full(n_bars, -1, dtype=np.int32)
     matched_prior_sim = np.zeros(n_bars, dtype=np.float32)
     if n_bars >= 5:
         lower_vals = sim[np.tril_indices(n_bars, k=-1)]
         tau_85 = float(np.clip(np.percentile(lower_vals, 85), 0.70, 0.90))
+        sf_sim_mat = np.clip(bar_sf_probs @ bar_sf_probs.T, 0.0, 1.0) if bar_sf_probs is not None else None
         for b in range(4, n_bars):
             intervening_4 = bool(np.max(novelty[b - 3 : b + 1]) >= 1.5)
             b_max = (b - 4) if intervening_4 else (b - 8)
             if b_max < 0:
                 continue
             row = sim[b]
+            rank_row = (
+                row * (0.75 + 0.25 * sf_sim_mat[b]) if sf_sim_mat is not None else row
+            )
             best_bp = -1
+            best_rank = -1.0
             best_s = -1.0
             for bp in range(0, b_max + 1):
                 s_val = float(row[bp])
                 if s_val < tau_85:
                     continue
-                if bp > 0 and s_val < float(row[bp - 1]):
+                r_val = float(rank_row[bp])
+                if bp > 0 and r_val < float(rank_row[bp - 1]):
                     continue
-                if bp < b_max and s_val < float(row[bp + 1]):
+                if bp < b_max and r_val < float(rank_row[bp + 1]):
                     continue
-                if s_val > best_s:
-                    best_s = s_val
+                if r_val > best_rank:
+                    best_rank = r_val
                     best_bp = bp
+                    best_s = s_val
             if best_bp >= 0:
                 matched_prior_bar[b] = best_bp
                 matched_prior_sim[b] = float(best_s)

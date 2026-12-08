@@ -270,9 +270,14 @@ def evaluate_structure_at_events(
     out[:, 9] = np.clip((t_sec - s_arr) / dur_arr, 0.0, 1.0).astype(np.float32)
 
     if beat_grid is not None and hasattr(beat_grid, "ms_to_beat"):
-        b_ev = np.asarray([_time_to_beat_scalar(float(t), beat_grid) for t in t_sec], dtype=np.float64)
-        b_s_unique = np.asarray([_time_to_beat_scalar(float(s), beat_grid) for s in seg_starts], dtype=np.float64)
-        b_e_unique = np.asarray([_time_to_beat_scalar(float(e), beat_grid) for e in seg_ends], dtype=np.float64)
+        try:
+            b_ev = np.asarray(beat_grid.ms_to_beat(t_ms), dtype=np.float64).reshape(-1)
+            b_s_unique = np.asarray(beat_grid.ms_to_beat(seg_starts * 1000.0), dtype=np.float64).reshape(-1)
+            b_e_unique = np.asarray(beat_grid.ms_to_beat(seg_ends * 1000.0), dtype=np.float64).reshape(-1)
+        except Exception:
+            b_ev = np.asarray([_time_to_beat_scalar(float(t), beat_grid) for t in t_sec], dtype=np.float64)
+            b_s_unique = np.asarray([_time_to_beat_scalar(float(s), beat_grid) for s in seg_starts], dtype=np.float64)
+            b_e_unique = np.asarray([_time_to_beat_scalar(float(e), beat_grid) for e in seg_ends], dtype=np.float64)
         b_s = b_s_unique[seg_idx]
         b_e = b_e_unique[seg_idx]
     else:
@@ -283,6 +288,20 @@ def evaluate_structure_at_events(
     out[:, 10] = np.exp(-np.maximum(0.0, b_ev - b_s) / 4.0).astype(np.float32)
     out[:, 11] = np.exp(-np.maximum(0.0, b_e - b_ev) / 4.0).astype(np.float32)
     return np.clip(out, 0.0, 1.0)
+
+
+@dataclass(frozen=True)
+class SectionStyleSpec:
+    """Target style specification for one SongFormer section (SPEC-v4_3 §5.2)."""
+
+    section_index: int
+    start_sec: float
+    end_sec: float
+    sf_label: str
+    mode: Literal["auto", "rest", "style"] = "auto"
+    major: str | None = None
+    subtype: str | None = None
+    tech: bool = False
 
 
 @dataclass(frozen=True)

@@ -533,18 +533,38 @@ class TestGroup1CochlearAsyncFrontend:
 
 def test_static_ast_isolation_v4_model_zero_forbidden_imports() -> None:
     model_dir = Path("src/liquid_mania/v4/model")
-    files = sorted(model_dir.glob("*.py"))
-    assert len(files) >= 2, f"Expected at least __init__.py & cochlear_async.py in {model_dir}"
+    files = sorted(model_dir.glob("*.py")) + [
+        Path("src/liquid_mania/v4/structure.py"),
+        Path("src/liquid_mania/v4/audio_ssm.py"),
+    ]
+    assert len(files) >= 4, f"Expected model files + structure.py + audio_ssm.py in {model_dir}"
 
     forbidden_prefixes = (
         "ncps",
         "beat_this",
         "torchaudio",
+        "transformers",
+        "muq",
+        "musicfm",
+        "SongFormer",
         "liquid_mania.protocol",
         "liquid_mania.data",
         "liquid_mania.training",
+        "liquid_mania.inference",
     )
-    forbidden_substrings = ("v4.eval", "grpo_v3")
+    forbidden_substrings = ("v4.eval", "grpo_v3", "structure_songformer", "songformer")
+    forbidden_names = {
+        "ncps",
+        "beat_this",
+        "torchaudio",
+        "transformers",
+        "muq",
+        "musicfm",
+        "SongFormer",
+        "structure_songformer",
+        "grpo_v3",
+        "flex_attention",
+    }
 
     for fpath in files:
         tree = ast.parse(fpath.read_text(encoding="utf-8"))
@@ -555,21 +575,17 @@ def test_static_ast_isolation_v4_model_zero_forbidden_imports() -> None:
                     for pref in forbidden_prefixes:
                         assert not name.startswith(pref), f"{fpath} imports forbidden {name}"
                     for sub in forbidden_substrings:
-                        assert sub not in name, f"{fpath} imports forbidden {name}"
+                        assert sub not in name.lower(), f"{fpath} imports forbidden {name}"
             elif isinstance(node, ast.ImportFrom):
                 mod = node.module or ""
                 for pref in forbidden_prefixes:
                     assert not mod.startswith(pref), f"{fpath} imports from forbidden {mod}"
                 for sub in forbidden_substrings:
-                    assert sub not in mod, f"{fpath} imports from forbidden {mod}"
+                    assert sub not in mod.lower(), f"{fpath} imports from forbidden {mod}"
                 for alias in node.names:
-                    assert alias.name not in (
-                        "ncps",
-                        "beat_this",
-                        "torchaudio",
-                        "grpo_v3",
-                        "flex_attention",
-                    ), f"{fpath} imports forbidden {alias.name} from {mod}"
+                    assert alias.name not in forbidden_names, f"{fpath} imports forbidden {alias.name} from {mod}"
+                    for sub in forbidden_substrings:
+                        assert sub not in alias.name.lower(), f"{fpath} imports forbidden {alias.name} from {mod}"
             elif isinstance(node, ast.Attribute):
                 assert node.attr != "flex_attention", f"{fpath} references forbidden flex_attention"
 
@@ -5933,6 +5949,559 @@ def test_active_music_skip_break_guard_stops_runaway_and_preserves_silence(monke
     ch_sil = model.generate(req_sil, max_steps=40)
     assert ch_sil.note_start_ms.size > 0
     assert float(ch_sil.note_start_ms.min()) >= 8500.0
+
+
+# ===========================================================================
+# Test Group 10: v4.3 Pillar C — Macro-Structure, Hierarchical Prefix, Section Channel & SSM
+# ===========================================================================
+
+
+class TestGroup10V43ModelArchitecture:
+    def test_v43_cochlear_stage1_cache_reuse_and_dims(self) -> None:
+        from liquid_mania.v4.model.cochlear_async import (
+            ACOUSTIC_DIM_D0_V43,
+            ACOUSTIC_DIM_D1_V43,
+            CochlearFrontendConfig,
+            extract_cochlear_events,
+        )
+        from liquid_mania.v4.model.liquid_v4_net import V4ModelConfig
+
+        cfg42 = CochlearFrontendConfig(trigger_variant="A3", demucs_variant="D0", frontend_version="v4.2")
+        cfg43 = CochlearFrontendConfig(trigger_variant="A3", demucs_variant="D0", frontend_version="v4.3")
+        assert cfg42.cfg_hash() == cfg43.cfg_hash(), "v4.3 MUST reuse v4.2 Stage-1 cochlear caches!"
+
+        wav = _synth_broadband_clicks([500.0, 1000.0, 1500.0, 2000.0], duration_sec=3.0)
+        ev42 = extract_cochlear_events(wav, cfg42)
+        ev43 = extract_cochlear_events(wav, cfg43)
+        np.testing.assert_array_equal(ev42.times_ms, ev43.times_ms)
+        np.testing.assert_allclose(ev42.acoustic_u, ev43.acoustic_u, atol=0.0, rtol=0.0)
+
+        m_d0 = V4ModelConfig(trigger_variant="A3", demucs_variant="D0", frontend_version="v4.3")
+        m_d1 = V4ModelConfig(trigger_variant="A3", demucs_variant="D1", frontend_version="v4.3")
+        assert m_d0.acoustic_dim == ACOUSTIC_DIM_D0_V43 == 232
+        assert m_d1.acoustic_dim == ACOUSTIC_DIM_D1_V43 == 366
+        assert m_d0.has_section_channel is True
+        assert m_d1.has_section_channel is True
+
+    def test_v43_hierarchical_prefix_vocab_dropout_and_cfg(self) -> None:
+        from liquid_mania.v4.model.prefix_cond import PrefixVocab
+
+        v43 = PrefixVocab.for_version("v4.3")
+        v42 = PrefixVocab.for_version("v4.2")
+        assert v43.is_hierarchical is True
+        assert v42.is_hierarchical is False
+        assert v43.vocab_size == 78
+        assert v42.vocab_size == 77
+
+        # Valid forms: Auto, standalone Tech, Major-only, Full combo
+        assert v43.build_hierarchical_prefix_tokens("sunny:6.50", "pure_rice")[-1] == "style:unk"
+        assert v43.build_hierarchical_prefix_tokens("sunny:6.50", "pure_rice", style_tech=True)[3:] == [
+            "style:tech"
+        ]
+        assert v43.build_hierarchical_prefix_tokens(
+            "sunny:6.50", "pure_rice", style_major="jacks"
+        )[3:] == ["major:jacks"]
+        assert v43.build_hierarchical_prefix_tokens(
+            "sunny:6.50", "pure_rice", style_major="jacks", style_subtype="minijacks", style_tech=True
+        )[3:] == ["major:jacks", "sub:minijacks", "style:tech"]
+
+        # Invalid subtype mismatch rejected
+        with pytest.raises(ValueError):
+            v43.build_hierarchical_prefix_tokens(
+                "sunny:6.50", "pure_rice", style_major="stream", style_subtype="minijacks"
+            )
+        with pytest.raises(ValueError):
+            v43.build_hierarchical_prefix_tokens(
+                "sunny:6.50", "pure_rice", style_major=None, style_subtype="jumpstream"
+            )
+
+        # 2,000 random hierarchical dropout trials: NEVER emit orphan sub: without major:
+        rng = np.random.default_rng(12345)
+        combos = [
+            ("stream", "minitrills", True),
+            ("jacks", "minijacks", True),
+            ("chordstream", "handstream", True),
+            ("jacks", "chordjacks", False),
+            ("chordstream", "jumptrill", True),
+        ]
+        tech_only_counts: dict[str, int] = {"stream": 0, "jacks": 0}
+        for i in range(2000):
+            maj, sub, tech = combos[i % len(combos)]
+            toks = v43.apply_hierarchical_training_dropout(
+                "sunny:6.00",
+                "pure_rice",
+                style_major=maj,
+                style_subtype=sub,
+                style_tech=tech,
+                rng=rng,
+            )
+            style_part = toks[3:]
+            has_sub = any(t.startswith("sub:") for t in style_part)
+            has_maj = any(t.startswith("major:") for t in style_part)
+            assert (not has_sub) or has_maj, f"Orphan sub token emitted: {toks}"
+            assert all(t in v43.tokens for t in toks)
+            if style_part == ["style:tech"] and maj in tech_only_counts:
+                tech_only_counts[maj] += 1
+
+        # Asymmetric p_tech_only: jacks+tech (0.25) >> stream/minitrills+tech (0.08)
+        assert tech_only_counts["jacks"] > tech_only_counts["stream"] * 1.8
+
+        # CFG disjointness & neutral neg=[style:unk]
+        pair = v43.build_hierarchical_cfg_prefix_pair(
+            "sunny:6.50",
+            "pure_rice",
+            style_major="jacks",
+            style_subtype="minijacks",
+            style_tech=True,
+        )
+        assert pair.neg_tokens[3:] == ["style:unk"]
+        assert not pair.is_identical
+        with pytest.raises(ValueError):
+            v43.build_hierarchical_cfg_prefix_pair(
+                "sunny:6.50", "pure_rice", style_major="jacks", negative_style_major="jacks"
+            )
+        with pytest.raises(ValueError):
+            v43.build_hierarchical_cfg_prefix_pair(
+                "sunny:6.50", "pure_rice", style_tech=True, negative_style_tech=True
+            )
+
+    def test_v43_audio_ssm_or_fusion_and_section_weighted_recall(self) -> None:
+        from liquid_mania.v4.audio_ssm import compute_audio_ssm
+        from liquid_mania.v4.structure import StructureFeatures, StructureSegment
+        from liquid_mania.v4.timing.interface import BeatGrid, RedLine
+
+        sr = 48000
+        bg = BeatGrid.from_red_lines([RedLine(time_ms=0.0, bpm=120.0, meter=4)])  # 2.0 s/bar
+        # 12 bars = 24 s: identical sine pattern so spectral similarity is tied across bars
+        t = np.arange(int(24.0 * sr), dtype=np.float32) / float(sr)
+        wav = (0.25 * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float32)
+
+        res_none = compute_audio_ssm(wav, bg, sample_rate=sr, structure=None)
+        fps = 8.333
+        n_f = int(round(24.0 * fps))
+        # Zero boundary_prob (missed EDM drop!) -> novelty must stay >= res_none.novelty everywhere!
+        probs_flat = np.full((n_f, 8), 1.0 / 8.0, dtype=np.float32)
+        sf_zero = StructureFeatures(
+            duration_sec=24.0,
+            frame_rate_hz=fps,
+            section_probs=probs_flat,
+            boundary_prob=np.zeros(n_f, dtype=np.float32),
+            segments=(StructureSegment(0.0, 24.0, "inst"),),
+        )
+        res_zero = compute_audio_ssm(wav, bg, sample_rate=sr, structure=sf_zero)
+        assert np.all(res_zero.novelty >= res_none.novelty - 1e-6)
+
+        # Strong boundary spikes at 6s (bar 3), 12s (bar 6), 18s (bar 9) -> barline-snapped OR-fusion boosts novelty >= 2.2 * 0.9
+        bprob = np.zeros(n_f, dtype=np.float32)
+        for t_bnd in (6.0, 12.0, 18.0):
+            bprob[int(round(t_bnd * fps))] = 0.90
+        probs_sec = np.zeros((n_f, 8), dtype=np.float32)
+        # Bars 0-2 (0-6s): verse (1); Bars 3-5 (6-12s): chorus (3); Bars 6-8 (12-18s): verse (1); Bars 9-11 (18-24s): chorus (3)
+        for idx_f in range(n_f):
+            ts = idx_f / fps
+            if ts < 6.0 or (12.0 <= ts < 18.0):
+                probs_sec[idx_f, 1] = 1.0
+            else:
+                probs_sec[idx_f, 3] = 1.0
+        sf_rich = StructureFeatures(
+            duration_sec=24.0,
+            frame_rate_hz=fps,
+            section_probs=probs_sec,
+            boundary_prob=bprob,
+            segments=(
+                StructureSegment(0.0, 6.0, "verse"),
+                StructureSegment(6.0, 12.0, "chorus"),
+                StructureSegment(12.0, 18.0, "verse"),
+                StructureSegment(18.0, 24.0, "chorus"),
+            ),
+        )
+        res_rich = compute_audio_ssm(wav, bg, sample_rate=sr, structure=sf_rich)
+        assert float(np.max(res_rich.novelty[5:8])) >= 1.90
+        # Chorus-2 (bar 10, t=20s) MUST unconditionally recall a prior Chorus bar (bars 3..5), not Verse!
+        assert 3 <= int(res_rich.matched_prior_bar[10]) <= 5
+
+        # Also verify boundary_prob spike INSIDE a merged segment still boosts barline novelty!
+        bprob_mid = np.zeros(n_f, dtype=np.float32)
+        bprob_mid[int(round(10.0 * fps))] = 0.92
+        sf_mid = StructureFeatures(
+            duration_sec=24.0,
+            frame_rate_hz=fps,
+            section_probs=probs_flat,
+            boundary_prob=bprob_mid,
+            segments=(StructureSegment(0.0, 12.0, "inst"), StructureSegment(12.0, 24.0, "chorus")),
+        )
+        res_mid = compute_audio_ssm(wav, bg, sample_rate=sr, structure=sf_mid)
+        assert float(np.max(res_mid.novelty[4:7])) >= 1.95
+
+    def test_v43_decoder_section_channel_generate_rollout_and_checkpoint(self, tmp_path: Path) -> None:
+        from liquid_mania.v4.model.liquid_decoder import (
+            SECTION_STYLE_VOCAB_SIZE,
+            encode_section_style_triplet,
+            resolve_step_section_ids,
+        )
+        from liquid_mania.v4.model.liquid_v4_net import (
+            LiquidManiaV4Net,
+            V4GenerationRequest,
+            V4ModelConfig,
+        )
+        from liquid_mania.v4.structure import StructureFeatures, StructureSegment
+        from liquid_mania.v4.timing.interface import BeatGrid, RedLine
+
+        torch.manual_seed(43)
+        cfg = V4ModelConfig(
+            trigger_variant="A3",
+            demucs_variant="D0",
+            frontend_version="v4.3",
+            d_model=64,
+            enc_layers=2,
+            dec_layers=2,
+            d_ff=128,
+            n_heads=4,
+            d_ptr=32,
+            d_z=16,
+            q_chunk_size=16,
+        )
+        model = LiquidManiaV4Net(cfg)
+        assert model.decoder.section_style_emb is not None
+        assert model.decoder.section_style_emb.num_embeddings == SECTION_STYLE_VOCAB_SIZE == 14
+        # Full d_model=384 budget check: 14 * 384 = 5376 < 6000
+        assert SECTION_STYLE_VOCAB_SIZE * 384 < 6000
+        # Exact zero for <SEC_AUTO>
+        zero_emb = model.decoder.embed_section_style(torch.zeros((2, 5, 3), dtype=torch.long))
+        assert float(zero_emb.abs().max().item()) == 0.0
+
+        # Parallel forward parity: omitted step_section_ids == all-zero <SEC_AUTO>, non-zero shifts output & backprops
+        batch = _make_synthetic_batch(
+            enc_lens=[40, 40],
+            note_times_list=[
+                [100.0 + 120.0 * i for i in range(9)],
+                [120.0 + 120.0 * i for i in range(9)],
+            ],
+            acoustic_dim=cfg.acoustic_dim,
+            seed=11,
+        )
+        n_steps = int(batch["step_type"].shape[1])
+        batch["prefix_ids"] = torch.tensor(
+            [
+                model.prefix_vocab.encode_tokens(["sunny:6.00", "rc_mode:pure_rice", "pr_pol:pos", "major:jacks", "sub:minijacks", "style:tech"]),
+                model.prefix_vocab.encode_tokens(["sunny:6.00", "rc_mode:pure_rice", "pr_pol:pos", "style:unk", "<PAD>", "<PAD>"]),
+            ],
+            dtype=torch.long,
+        )
+        batch["prefix_mask"] = batch["prefix_ids"] != 0
+        model.eval()
+        with torch.no_grad():
+            out_omit = model(batch)
+            b_auto = dict(batch)
+            b_auto["step_section_ids"] = torch.zeros((2, n_steps, 3), dtype=torch.long)
+            out_auto = model(b_auto)
+            torch.testing.assert_close(out_omit["logits_chord"], out_auto["logits_chord"], atol=0.0, rtol=0.0)
+
+        model.train()
+        b_sec = dict(batch)
+        trip_rest = encode_section_style_triplet("rest")
+        trip_mj = encode_section_style_triplet("style", major="jacks", subtype="minijacks", tech=True)
+        sec_arr = np.zeros((2, n_steps, 3), dtype=np.int64)
+        sec_arr[0, :5] = trip_rest
+        sec_arr[0, 5:] = trip_mj
+        b_sec["step_section_ids"] = torch.from_numpy(sec_arr)
+        out_sec = model(b_sec)
+        loss = out_sec["pointer_nll"].mean() + out_sec["logits_chord"].float().pow(2).mean() * 1e-3
+        loss.backward()
+        assert model.decoder.section_style_emb.weight.grad is not None
+        assert float(model.decoder.section_style_emb.weight.grad.abs().sum().item()) > 0.0
+        assert float(model.decoder.section_style_emb.weight.grad[0].abs().max().item()) == 0.0
+
+        # End-to-end generate() with StructureFeatures, section_overrides & CFG 1x Encoder spy
+        model.eval()
+        sr = 48000
+        wav = _synth_broadband_clicks([500.0 * i for i in range(1, 11)], duration_sec=6.0)
+        bg = BeatGrid.from_red_lines([RedLine(time_ms=0.0, bpm=120.0, meter=4)])
+        n_f = int(round(6.0 * 8.333))
+        probs = np.zeros((n_f, 8), dtype=np.float32)
+        probs[: n_f // 2, 0] = 1.0
+        probs[n_f // 2 :, 3] = 1.0
+        sf = StructureFeatures(
+            duration_sec=6.0,
+            frame_rate_hz=8.333,
+            section_probs=probs,
+            boundary_prob=np.zeros(n_f, dtype=np.float32),
+            segments=(StructureSegment(0.0, 3.0, "intro"), StructureSegment(3.0, 6.0, "chorus")),
+        )
+        overrides = (
+            {"start_sec": 0.0, "end_sec": 3.0, "mode": "rest"},
+            {"start_sec": 3.0, "end_sec": 6.0, "mode": "style", "major": "jacks", "subtype": "minijacks", "tech": True},
+        )
+        resolved = resolve_step_section_ids(np.array([1000.0, 4500.0]), overrides)
+        assert tuple(resolved[0].tolist()) == trip_rest
+        assert tuple(resolved[1].tolist()) == trip_mj
+
+        enc_calls = 0
+        orig_encode = model.encode
+
+        def _spy_encode(*args, **kwargs):
+            nonlocal enc_calls
+            enc_calls += 1
+            return orig_encode(*args, **kwargs)
+
+        model.encode = _spy_encode  # type: ignore[method-assign]
+        req = V4GenerationRequest(
+            waveform=wav,
+            beat_grid=bg,
+            diff_token="sunny:6.50",
+            rc_ln_mode="pure_rice",
+            style_major="jacks",
+            style_subtype="minijacks",
+            style_tech=True,
+            structure=sf,
+            section_overrides=overrides,
+            cfg_scale=1.5,
+            temperature=0.8,
+            seed=99,
+        )
+        ch = model.generate(req, max_steps=30)
+        assert enc_calls == 1, "Encoder MUST remain strictly 1x under v4.3 CFG!"
+        assert ch.metadata["cfg_two_pass"] is True
+        assert ch.metadata["frontend_version"] == "v4.3"
+        assert ch.metadata["has_structure"] is True
+        assert ch.metadata["n_section_overrides"] == 2
+
+        # Rollout from encoded records step_section_ids accurately
+        model.encode = orig_encode  # type: ignore[method-assign]
+        from liquid_mania.v4.audio_ssm import compute_audio_ssm
+        from liquid_mania.v4.model.cochlear_async import extract_cochlear_events
+        from liquid_mania.v4.structure import evaluate_structure_at_events
+
+        coch = extract_cochlear_events(wav, cfg.to_frontend_config())
+        u_full = np.concatenate([coch.acoustic_u, evaluate_structure_at_events(sf, coch.times_ms, beat_grid=bg)], axis=1)
+        beats_np = bg.ms_to_beat(coch.times_ms).astype(np.float64)
+        with torch.no_grad():
+            enc_out = model.encode(
+                torch.from_numpy(u_full).unsqueeze(0),
+                torch.from_numpy(coch.times_ms).unsqueeze(0),
+                torch.from_numpy(beats_np).unsqueeze(0),
+                torch.tensor([coch.times_ms.size], dtype=torch.long),
+            )
+        ssm = compute_audio_ssm(wav, bg, sample_rate=sr, structure=sf)
+        trajs = model.rollout_from_encoded(
+            enc_out=enc_out,
+            times_ms_np=coch.times_ms,
+            beats_np=beats_np,
+            t_song_ms=coch.duration_ms,
+            beat_grid=bg,
+            audio_ssm=ssm,
+            diff_token="sunny:6.50",
+            rc_ln_mode="pure_rice",
+            style_major="jacks",
+            style_subtype="minijacks",
+            style_tech=True,
+            section_overrides=overrides,
+            num_rollouts=2,
+            temperature=0.9,
+            max_steps=20,
+            use_cuda_graphs=False,
+        )
+        assert len(trajs) == 2
+        assert trajs[0].step_section_ids is not None
+        assert trajs[0].step_section_ids.shape == (trajs[0].step_type.size, 3)
+
+        # Checkpoint weights_only=True roundtrip
+        ckpt_path = tmp_path / "v4_3_unit.pt"
+        model.save_checkpoint(ckpt_path)
+        reloaded = LiquidManiaV4Net.from_checkpoint(ckpt_path, device="cpu", use_ema=False)
+        assert reloaded.config.frontend_version == "v4.3"
+        assert reloaded.prefix_vocab.vocab_size == 78
+        assert reloaded.decoder.section_style_emb is not None
+
+    def test_v43_rest_section_override_disables_active_skip_guard(self, monkeypatch) -> None:
+        from liquid_mania.v4.model.liquid_v4_net import (
+            LiquidManiaV4Net,
+            V4GenerationRequest,
+            V4ModelConfig,
+        )
+        from liquid_mania.v4.timing.interface import BeatGrid, RedLine
+
+        torch.manual_seed(88)
+        cfg = V4ModelConfig(
+            trigger_variant="A3",
+            demucs_variant="D0",
+            frontend_version="v4.3",
+            d_model=64,
+            enc_layers=2,
+            dec_layers=2,
+            d_ff=128,
+            n_heads=4,
+            d_ptr=32,
+            d_z=16,
+            q_chunk_size=16,
+        )
+        model = LiquidManiaV4Net(cfg).eval()
+        with torch.no_grad():
+            model.decoder.ptr_k_skip.fill_(12.0)
+            model.decoder.ptr_k_eos.fill_(-20.0)
+            model.decoder.ptr_k.weight.zero_()
+            if model.decoder.ptr_k.bias is not None:
+                model.decoder.ptr_k.bias.zero_()
+        monkeypatch.setattr(
+            model.decoder,
+            "project_pointer_query",
+            lambda h: torch.ones((h.shape[0], model.decoder.d_ptr), device=h.device, dtype=h.dtype),
+        )
+        sr = 48000
+        bg = BeatGrid.from_red_lines([RedLine(time_ms=0.0, bpm=180.0, meter=4)])
+        t = np.arange(int(15.0 * sr), dtype=np.float32) / float(sr)
+        loud_wav = (0.35 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+
+        req = V4GenerationRequest(
+            waveform=loud_wav,
+            beat_grid=bg,
+            diff_token="sunny:7.00",
+            rc_ln_mode="pure_rice",
+            section_overrides=({"start_sec": 0.0, "end_sec": 8.0, "mode": "rest"},),
+            cfg_scale=1.0,
+            temperature=0.0,
+            seed=2026,
+            max_active_skip_steps=1,
+        )
+        ch = model.generate(req, max_steps=40)
+        assert ch.note_start_ms.size > 0
+        # Explicit REST [0..8s] MUST NOT be forced to emit notes by active-skip guard!
+        assert float(ch.note_start_ms.min()) >= 7500.0
+
+        # Regression checks on _is_rest_or_silence_window:
+        from liquid_mania.v4.model.liquid_v4_net import (
+            _compile_section_override_table,
+            _is_rest_or_silence_window,
+        )
+        from liquid_mania.v4.structure import StructureFeatures, StructureSegment
+
+        tbl = _compile_section_override_table(
+            (
+                {"start_sec": 0.0, "end_sec": 8.0, "mode": "rest"},
+                {"start_sec": 4.0, "end_sec": 6.0, "mode": "auto"},
+            )
+        )
+        # 1) Near REST end (7.95..10.45s = 98% chorus) MUST NOT return True (no overshoot!)
+        assert _is_rest_or_silence_window(7950.0, 10450.0, tbl, None) is False
+        # 2) Inside explicit 'auto' clearing override [4.0..6.0s] MUST NOT return True
+        assert _is_rest_or_silence_window(4100.0, 5900.0, tbl, None) is False
+        # 3) Truncated StructureFeatures ending in silence MUST NOT latch past duration_sec!
+        n_sil = 20
+        p_sil = np.zeros((n_sil, 8), dtype=np.float32)
+        p_sil[:, 7] = 1.0
+        sf_short = StructureFeatures(
+            duration_sec=2.4,
+            frame_rate_hz=8.333,
+            section_probs=p_sil,
+            boundary_prob=np.zeros(n_sil, dtype=np.float32),
+            segments=(StructureSegment(0.0, 2.4, "silence"),),
+        )
+        assert _is_rest_or_silence_window(10000.0, 12500.0, [], sf_short) is False
+
+    def test_v43_bf16_cuda_graph_eager_and_replay_parity(self) -> None:
+        from liquid_mania.v4.audio_ssm import compute_audio_ssm
+        from liquid_mania.v4.model.cochlear_async import extract_cochlear_events
+        from liquid_mania.v4.model.liquid_decoder import build_decoder_step_targets
+        from liquid_mania.v4.model.liquid_v4_net import LiquidManiaV4Net, V4ModelConfig
+        from liquid_mania.v4.structure import evaluate_structure_at_events
+        from liquid_mania.v4.timing.interface import BeatGrid, RedLine
+
+        torch.manual_seed(430)
+        cfg = V4ModelConfig(
+            trigger_variant="A3",
+            demucs_variant="D0",
+            frontend_version="v4.3",
+            d_model=64,
+            enc_layers=2,
+            dec_layers=2,
+            d_ff=128,
+            n_heads=4,
+            d_ptr=32,
+            d_z=16,
+            q_chunk_size=16,
+        )
+        dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        model = LiquidManiaV4Net(cfg).to(dev).eval()
+        wav = _synth_broadband_clicks([400.0 * i for i in range(1, 16)], duration_sec=7.0)
+        bg = BeatGrid.from_red_lines([RedLine(time_ms=0.0, bpm=150.0, meter=4)])
+        coch = extract_cochlear_events(wav, cfg.to_frontend_config())
+        u_full = np.concatenate([coch.acoustic_u, evaluate_structure_at_events(None, coch.times_ms, bg)], axis=1)
+        beats_np = bg.ms_to_beat(coch.times_ms).astype(np.float64)
+        ssm = compute_audio_ssm(wav, bg, sample_rate=48000, structure=None)
+        overrides = (
+            {"start_sec": 0.0, "end_sec": 3.0, "mode": "rest"},
+            {"start_sec": 3.0, "end_sec": 7.0, "mode": "style", "major": "jacks", "subtype": "minijacks", "tech": True},
+        )
+        amp_ctx = (
+            torch.amp.autocast("cuda", dtype=torch.bfloat16)
+            if dev.type == "cuda"
+            else torch.no_grad()
+        )
+        with torch.no_grad(), amp_ctx:
+            enc_out = model.encode(
+                torch.from_numpy(u_full).unsqueeze(0).to(dev),
+                torch.from_numpy(coch.times_ms).unsqueeze(0).to(dev),
+                torch.from_numpy(beats_np).unsqueeze(0).to(dev),
+                torch.tensor([coch.times_ms.size], dtype=torch.long, device=dev),
+            )
+            tr_eager = model.rollout_from_encoded(
+                enc_out=enc_out,
+                times_ms_np=coch.times_ms,
+                beats_np=beats_np,
+                t_song_ms=coch.duration_ms,
+                beat_grid=bg,
+                audio_ssm=ssm,
+                diff_token="sunny:6.50",
+                rc_ln_mode="pure_rice",
+                style_major="jacks",
+                style_subtype="minijacks",
+                style_tech=True,
+                section_overrides=overrides,
+                num_rollouts=2,
+                temperature=0.85,
+                seeds=[101, 102],
+                max_steps=40,
+                use_cuda_graphs=False,
+            )
+            if dev.type == "cuda":
+                tr_graph = model.rollout_from_encoded(
+                    enc_out=enc_out,
+                    times_ms_np=coch.times_ms,
+                    beats_np=beats_np,
+                    t_song_ms=coch.duration_ms,
+                    beat_grid=bg,
+                    audio_ssm=ssm,
+                    diff_token="sunny:6.50",
+                    rc_ln_mode="pure_rice",
+                    style_major="jacks",
+                    style_subtype="minijacks",
+                    style_tech=True,
+                    section_overrides=overrides,
+                    num_rollouts=2,
+                    temperature=0.85,
+                    seeds=[101, 102],
+                    max_steps=40,
+                    use_cuda_graphs=True,
+                )
+                for te, tg in zip(tr_eager, tr_graph):
+                    np.testing.assert_array_equal(te.step_type, tg.step_type)
+                    np.testing.assert_array_equal(te.chord_class, tg.chord_class)
+                    np.testing.assert_allclose(te.old_logp_chord, tg.old_logp_chord, atol=2e-3, rtol=2e-3)
+                    np.testing.assert_array_equal(te.step_section_ids, tg.step_section_ids)
+
+        # PrefixVocab v4.3 strict guards
+        with pytest.raises(ValueError):
+            model.prefix_vocab.build_prefix_tokens("sunny:6.00", "pure_rice", style_tags=("stream",))
+        with pytest.raises(ValueError):
+            model.prefix_vocab.build_cfg_prefix_pair(
+                "sunny:6.00", "pure_rice", style_tags=("jacks", "minijacks", "chordjacks")
+            )
+        with pytest.raises(ValueError):
+            model.prefix_vocab.build_cfg_prefix_pair(
+                "sunny:6.00", "pure_rice", style_tags=("major:stream",), negative_style_tags=("major:jacks", "sub:chordjacks")
+            )
+
+
 
 
 

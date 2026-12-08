@@ -30,8 +30,10 @@ from liquid_mania.v4.audio_ssm import AudioSSMResult, compute_audio_ssm
 from liquid_mania.v4.model.cochlear_async import (
     ACOUSTIC_DIM_D0,
     ACOUSTIC_DIM_D0_V42,
+    ACOUSTIC_DIM_D0_V43,
     ACOUSTIC_DIM_D1,
     ACOUSTIC_DIM_D1_V42,
+    ACOUSTIC_DIM_D1_V43,
     CANONICAL_SAMPLE_RATE,
     FRONTEND_VERSIONS,
     M_MAX_A3,
@@ -50,6 +52,8 @@ from liquid_mania.v4.model.liquid_decoder import (
     N_LANES,
     PTR_BIAS_B_MAX,
     PTR_BIAS_T_MAX,
+    SEC_AUTO_ID,
+    SEC_REST_ID,
     SSM_MAX_NOTES_PER_CHUNK,
     STEP_EOS,
     STEP_NOTE,
@@ -59,6 +63,7 @@ from liquid_mania.v4.model.liquid_decoder import (
     _CHORD_CLASS_TO_LANES_NP,
     _match_linear_dtype,
     decode_hitsound_class,
+    encode_section_style_triplet,
     enforce_deco_ln_inference_constraints,
     sanitize_deco_ln_targets,
 )
@@ -68,6 +73,11 @@ from liquid_mania.v4.model.prefix_cond import (
     PrefixVocab,
     apply_legality_mask,
     blend_cfg_logits,
+)
+from liquid_mania.v4.structure import (
+    STRUCTURE_LABEL_TO_IDX,
+    StructureFeatures,
+    evaluate_structure_at_events,
 )
 from liquid_mania.v4.timing.interface import BeatGrid
 
@@ -102,7 +112,8 @@ class V4ModelConfig:
     d_z: int = 64
     sustain_pos_weight: float = 4.0
     residual_dropout: float = 0.0
-    frontend_version: Literal["v4.0", "v4.2"] = "v4.0"
+    frontend_version: Literal["v4.0", "v4.2", "v4.3"] = "v4.0"
+    use_section_channel: bool | None = None
 
     def __post_init__(self) -> None:
         if int(self.sample_rate) != CANONICAL_SAMPLE_RATE:
@@ -127,7 +138,15 @@ class V4ModelConfig:
             raise ValueError(f"residual_dropout must be in [0, 1), got {self.residual_dropout}")
 
     @property
+    def has_section_channel(self) -> bool:
+        if self.use_section_channel is not None:
+            return bool(self.use_section_channel)
+        return self.frontend_version == "v4.3"
+
+    @property
     def acoustic_dim(self) -> int:
+        if self.frontend_version == "v4.3":
+            return ACOUSTIC_DIM_D0_V43 if self.demucs_variant == "D0" else ACOUSTIC_DIM_D1_V43
         if self.frontend_version == "v4.2":
             return ACOUSTIC_DIM_D0_V42 if self.demucs_variant == "D0" else ACOUSTIC_DIM_D1_V42
         return ACOUSTIC_DIM_D0 if self.demucs_variant == "D0" else ACOUSTIC_DIM_D1
@@ -155,6 +174,13 @@ class V4GenerationRequest:
     rc_ln_mode: Literal["pure_rice", "deco_ln_only"]
     style_tags: tuple[str, ...] = ()
     negative_style_tags: tuple[str, ...] = ()
+    style_major: str | None = None
+    style_subtype: str | None = None
+    style_tech: bool = False
+    negative_style_major: str | None = None
+    negative_style_tech: bool = False
+    structure: StructureFeatures | None = None
+    section_overrides: tuple[dict[str, Any], ...] = ()
     cfg_scale: float = 1.5
     temperature: float = 0.85
     top_p: float = 0.92
@@ -201,6 +227,94 @@ class V4RolloutTrajectory:
     old_logp_sg: np.ndarray  # (N, 4) float32
     old_logp_hs: np.ndarray  # (N,) float32
     old_logp_vol: np.ndarray  # (N,) float32
+    step_section_ids: np.ndarray | None = None  # (N, 3) int64 Decoder per-section style IDs
+
+
+def _compile_section_override_table(
+    section_overrides: Sequence[dict[str, Any]] | None,
+) -> list[tuple[float, float, tuple[int, int, int], bool]]:
+    """Pre-validate and compile per-section overrides into (start_sec, end_sec, triplet, is_rest).
+
+    Preserves explicit ``mode='auto'`` entries so overlapping later spans properly clear earlier overrides.
+    """
+    table: list[tuple[float, float, tuple[int, int, int], bool]] = []
+    if not section_overrides:
+        return table
+    for sec in section_overrides:
+        s0 = float(sec.get("start_sec", 0.0))
+        s1 = float(sec.get("end_sec", 0.0))
+        if not (math.isfinite(s0) and math.isfinite(s1) and s1 > s0):
+            continue
+        trip = encode_section_style_triplet(
+            mode=str(sec.get("mode", "auto")),
+            major=sec.get("major"),
+            subtype=sec.get("subtype"),
+            tech=bool(sec.get("tech", False)),
+        )
+        is_rest = trip[0] == SEC_REST_ID
+        table.append((s0, s1, trip, is_rest))
+    return table
+
+
+def _lookup_section_triplet(
+    t_ms: float,
+    table: list[tuple[float, float, tuple[int, int, int], bool]],
+) -> tuple[tuple[int, int, int], bool]:
+    """Return active (triplet, is_rest) at timestamp t_ms (last matching span wins; last span closed)."""
+    if not table:
+        return (SEC_AUTO_ID, SEC_AUTO_ID, SEC_AUTO_ID), False
+    t_sec = float(t_ms) / 1000.0
+    out_trip = (SEC_AUTO_ID, SEC_AUTO_ID, SEC_AUTO_ID)
+    out_rest = False
+    last_idx = len(table) - 1
+    for idx_s, (s0, s1, trip, is_rest) in enumerate(table):
+        if s0 <= t_sec and (t_sec <= s1 if idx_s == last_idx else t_sec < s1):
+            out_trip = trip
+            out_rest = is_rest
+    return out_trip, out_rest
+
+
+def _is_rest_or_silence_window(
+    t0_ms: float,
+    t1_ms: float,
+    table: list[tuple[float, float, tuple[int, int, int], bool]],
+    structure: StructureFeatures | None,
+) -> bool:
+    """Return True if >=50% of [t0_ms, t1_ms] is effective REST (last-match-wins) or SongFormer silence."""
+    t0_s = float(t0_ms) / 1000.0
+    t1_s = max(t0_s + 1e-3, float(t1_ms) / 1000.0)
+    win_dur = t1_s - t0_s
+    if table and any(is_rest for _, _, _, is_rest in table):
+        # Exact piecewise integration under last-match-wins semantics (prevents REST boundary overshoot!)
+        pts = {t0_s, t1_s}
+        for s0, s1, _, _ in table:
+            if t0_s < s0 < t1_s:
+                pts.add(s0)
+            if t0_s < s1 < t1_s:
+                pts.add(s1)
+        s_pts = sorted(pts)
+        rest_dur = 0.0
+        for a, b in zip(s_pts[:-1], s_pts[1:]):
+            if b <= a:
+                continue
+            _, mid_is_rest = _lookup_section_triplet(0.5 * (a + b) * 1000.0, table)
+            if mid_is_rest:
+                rest_dur += b - a
+        if rest_dur / win_dur >= 0.50:
+            return True
+    if structure is not None and structure.section_probs.shape[0] > 0:
+        n_frames = int(structure.section_probs.shape[0])
+        fps = float(structure.frame_rate_hz)
+        if t0_s < float(structure.duration_sec):
+            raw_f0 = int(math.floor(t0_s * fps))
+            raw_f1 = int(math.ceil(t1_s * fps))
+            if raw_f0 < n_frames and raw_f1 > 0:
+                f0 = max(0, raw_f0)
+                f1 = min(n_frames, max(f0 + 1, raw_f1))
+                sil_idx = STRUCTURE_LABEL_TO_IDX["silence"]
+                if float(np.mean(structure.section_probs[f0:f1, sil_idx])) >= 0.50:
+                    return True
+    return False
 
 
 def _sample_categorical_with_logp_np(
@@ -390,6 +504,8 @@ class _CudaDecodeStepGraphs:
         self.bsz_dec = bsz_dec
         self.use_cfg = use_cfg
         self.n_layers = dec.n_layers
+        self._has_section_channel = dec.section_style_emb is not None
+        self._sec_emb_nonzero = False
 
         sustain_first = dec.sustain_head[0]
         hitsound_first = dec.hitsound_head[0]
@@ -404,6 +520,7 @@ class _CudaDecodeStepGraphs:
         # Static GPU buffers for Graph 1 (3-layer liquid decoder step)
         self.g_e_anc = torch.zeros((1, dec.d_model), dtype=act_dtype, device=device)
         self.g_emit_prev = torch.zeros((bsz_dec, 144), dtype=act_dtype, device=device)
+        self.g_sec_emb = torch.zeros((bsz_dec, dec.d_model), dtype=act_dtype, device=device)
         self.g_scalars = torch.zeros(8, dtype=torch.float32, device=device)
         self.g_states: list[Tensor] = [
             torch.zeros((bsz_dec, dec.d_model), dtype=torch.float32, device=device)
@@ -433,6 +550,8 @@ class _CudaDecodeStepGraphs:
             e_exp = self.g_e_anc.expand(bsz_dec, -1)
             dec_in = torch.cat([e_exp, self.g_emit_prev, rem], dim=-1)
             x = dec.in_proj(_match_linear_dtype(dec_in, dec.in_proj))
+            if dec.section_style_emb is not None:
+                x = x + self.g_sec_emb.to(dtype=x.dtype)
             for l_idx, blk in enumerate(dec.layers):
                 if l_idx == dec.n_layers - 1 and blk.d_z > 0:
                     assert blk.w_nov is not None and blk.b_nov is not None
@@ -530,9 +649,17 @@ class _CudaDecodeStepGraphs:
         rem_np: np.ndarray,
         bb_val: float,
         v_nov_val: float,
+        sec_emb: Tensor | None = None,
     ) -> tuple[Tensor, Tensor]:
         self.g_e_anc.copy_(e_anc_1)
         self.g_emit_prev.copy_(emit_prev)
+        if self._has_section_channel:
+            if sec_emb is not None:
+                self.g_sec_emb.copy_(sec_emb)
+                self._sec_emb_nonzero = True
+            elif self._sec_emb_nonzero:
+                self.g_sec_emb.zero_()
+                self._sec_emb_nonzero = False
         self.host_scalars[0] = dt_sec
         self.host_scalars[1] = dt_beat
         self.host_scalars[2] = float(rem_np[0])
@@ -623,7 +750,7 @@ class LiquidManiaV4Net(nn.Module):
     """End-to-end Continuous-Time LNN for 4K Rice-dominant beatmap generation (~19.0M params).
 
     ``forward(batch)`` Input Contract (consumed by Phase-4 ``dataset.py``, ``losses.py``, ``trainer_sft.py``):
-        - ``acoustic_u``: ``(B, L, 216 | 344)`` ``float32/bf16`` Stage-1 acoustic features
+        - ``acoustic_u``: ``(B, L, 216|220|232 | 344|354|366)`` ``float32/bf16`` Stage-1 (+v4.3 structure) features
         - ``times_ms``: ``(B, L)`` ``float64`` event timestamps (padded tails replicated)
         - ``beats``: ``(B, L)`` ``float32/float64`` event beats from final jittered ``BeatGrid``
         - ``enc_lengths``: ``(B,)`` ``int64`` valid encoder lengths ``L_b``
@@ -672,7 +799,7 @@ class LiquidManiaV4Net(nn.Module):
     ) -> None:
         super().__init__()
         self.config: V4ModelConfig = V4ModelConfig() if config is None else config
-        self.prefix_vocab: PrefixVocab = PrefixVocab()
+        self.prefix_vocab: PrefixVocab = PrefixVocab.for_version(self.config.frontend_version)
 
         self.encoder = LiquidEncoder(
             acoustic_dim=self.config.acoustic_dim,
@@ -693,6 +820,7 @@ class LiquidManiaV4Net(nn.Module):
             w_look_sec=self.config.w_look_sec,
             d_z=self.config.d_z,
             residual_dropout=self.config.residual_dropout,
+            use_section_channel=self.config.has_section_channel,
         )
         self._compiled_encoder_fn: Any = None
 
@@ -842,25 +970,72 @@ class LiquidManiaV4Net(nn.Module):
         song_p90_db = float(np.percentile(rms_10hz_db, 90))
         active_skip_thresh_db = float(min(-16.0, max(-26.0, song_p90_db - 14.0)))
 
-        # Validate prefix tokens & CFG disjointness upfront (always pr_pol:pos at inference)
-        cfg_pair = self.prefix_vocab.build_cfg_prefix_pair(
-            req.diff_token,
-            req.rc_ln_mode,
-            req.style_tags,
-            req.negative_style_tags,
-            pr_polarity=PR_POL_POS,
+        # Validate prefix tokens, per-section overrides & CFG disjointness upfront (always pr_pol:pos)
+        sec_table = _compile_section_override_table(req.section_overrides)
+        has_active_sec_overrides = any(
+            trip != (SEC_AUTO_ID, SEC_AUTO_ID, SEC_AUTO_ID) for _, _, trip, _ in sec_table
         )
-        use_cfg = not self.prefix_vocab.should_short_circuit_cfg(
-            cfg_pair.pos_ids, cfg_pair.neg_ids, req.cfg_scale
+        if has_active_sec_overrides and self.decoder.section_style_emb is None:
+            raise ValueError(
+                "section_overrides with non-auto modes require a model with section channel enabled (v4.3)"
+            )
+        has_hier_fields = (
+            req.style_major is not None
+            or req.style_subtype is not None
+            or req.style_tech
+            or req.negative_style_major is not None
+            or req.negative_style_tech
         )
+        if has_hier_fields and not self.prefix_vocab.is_hierarchical:
+            raise ValueError(
+                "Hierarchical style fields (style_major/style_subtype/style_tech) require a v4.3 checkpoint"
+            )
+        if self.prefix_vocab.is_hierarchical and (
+            has_hier_fields or (not req.style_tags and not req.negative_style_tags)
+        ):
+            cfg_pair = self.prefix_vocab.build_hierarchical_cfg_prefix_pair(
+                req.diff_token,
+                req.rc_ln_mode,
+                style_major=req.style_major,
+                style_subtype=req.style_subtype,
+                style_tech=req.style_tech,
+                negative_style_major=req.negative_style_major,
+                negative_style_tech=req.negative_style_tech,
+                pr_polarity=PR_POL_POS,
+            )
+        else:
+            cfg_pair = self.prefix_vocab.build_cfg_prefix_pair(
+                req.diff_token,
+                req.rc_ln_mode,
+                req.style_tags,
+                req.negative_style_tags,
+                pr_polarity=PR_POL_POS,
+            )
+        use_cfg = (
+            not self.prefix_vocab.should_short_circuit_cfg(
+                cfg_pair.pos_ids, cfg_pair.neg_ids, req.cfg_scale
+            )
+        ) or (has_active_sec_overrides and float(req.cfg_scale) != 1.0)
         bsz_dec = 2 if use_cfg else 1
 
-        # Stage 1: Frozen deterministic CPU DSP + Wave-2 Audio-SSM (on 1D mix ONLY!)
+        # Stage 1: Frozen deterministic CPU DSP (+ dynamic 12-dim v4.3 StructureFeatures) + Audio-SSM
         cochlear = extract_cochlear_events(req.waveform, self.config.to_frontend_config())
+        if self.config.frontend_version == "v4.3":
+            struct_12 = evaluate_structure_at_events(
+                req.structure, cochlear.times_ms, beat_grid=req.beat_grid
+            )
+            acoustic_u_np = np.concatenate([cochlear.acoustic_u, struct_12], axis=1)
+        else:
+            acoustic_u_np = cochlear.acoustic_u
         audio_ssm = (
             req.audio_ssm
             if req.audio_ssm is not None
-            else compute_audio_ssm(mix, req.beat_grid, sample_rate=self.config.sample_rate)
+            else compute_audio_ssm(
+                mix,
+                req.beat_grid,
+                sample_rate=self.config.sample_rate,
+                structure=req.structure,
+            )
         )
 
         times_ms_np = cochlear.times_ms  # (L,) float64
@@ -873,7 +1048,7 @@ class LiquidManiaV4Net(nn.Module):
         model_dtype = first_param.dtype
 
         # Stage 2: Strictly UNCONDITIONAL Encoder (1x pass ONLY even under CFG!)
-        u_t = torch.from_numpy(cochlear.acoustic_u).unsqueeze(0).to(device=device, dtype=model_dtype)
+        u_t = torch.from_numpy(acoustic_u_np).unsqueeze(0).to(device=device, dtype=model_dtype)
         times_t = torch.from_numpy(times_ms_np).unsqueeze(0).to(device=device, dtype=torch.float64)
         beats_t = torch.from_numpy(beats_np).unsqueeze(0).to(device=device, dtype=torch.float64)
         lengths_t = torch.tensor([n_enc], dtype=torch.long, device=device)
@@ -896,6 +1071,21 @@ class LiquidManiaV4Net(nn.Module):
         emit_emb_prev = dec.build_special_emit_embedding(CHORD_BOS_ID, bsz_dec, device).to(dtype=act_dtype)
         skip_emit_emb = dec.build_special_emit_embedding(CHORD_SKIP_ID, bsz_dec, device).to(dtype=act_dtype)
         scan_states: list[Tensor | None] = [None] * dec.n_layers
+        sec_emb_cache: dict[tuple[int, int, int], Tensor] = {}
+
+        def _get_sec_emb(trip: tuple[int, int, int]) -> Tensor | None:
+            if dec.section_style_emb is None or trip == (SEC_AUTO_ID, SEC_AUTO_ID, SEC_AUTO_ID):
+                return None
+            cached = sec_emb_cache.get(trip)
+            if cached is None:
+                t_ids = torch.tensor(trip, dtype=torch.long, device=device)
+                pos_e = dec.embed_section_style(t_ids).to(dtype=act_dtype).unsqueeze(0)
+                if bsz_dec == 2:
+                    cached = torch.cat([pos_e, torch.zeros_like(pos_e)], dim=0)
+                else:
+                    cached = pos_e
+                sec_emb_cache[trip] = cached
+            return cached
 
         matched_prior_bar_np = np.asarray(audio_ssm.matched_prior_bar, dtype=np.int64)
         matched_prior_sim_np = np.asarray(audio_ssm.matched_prior_sim, dtype=np.float32)
@@ -1010,7 +1200,10 @@ class LiquidManiaV4Net(nn.Module):
                 f0 = max(0, min(n_10hz - 1, int(t_a0 / 100.0)))
                 f1 = max(f0 + 1, min(n_10hz, int(math.ceil(t_a1 / 100.0))))
                 win_db = rms_10hz_db[f0:f1]
-                is_active_skip_win = bool(float(np.mean(win_db >= active_skip_thresh_db)) >= 0.65)
+                in_rest_or_sil = _is_rest_or_silence_window(t_a0, t_a1, sec_table, req.structure)
+                is_active_skip_win = (not in_rest_or_sil) and bool(
+                    float(np.mean(win_db >= active_skip_thresh_db)) >= 0.65
+                )
                 if is_active_skip_win and consec_active_skips >= int(req.max_active_skip_steps):
                     s_skip_val = ptr_mask_val
                     active_skip_guard_triggers += 1
@@ -1084,12 +1277,21 @@ class LiquidManiaV4Net(nn.Module):
                 v_nov_val = 0.0
 
             e_anc_1 = enc_seq[k_anchor : k_anchor + 1]
+            sec_trip, _ = _lookup_section_triplet(t_cur, sec_table)
+            sec_emb_t = _get_sec_emb(sec_trip)
             use_graph_step = cuda_graphs is not None and step_idx > 0
 
             if use_graph_step:
                 assert cuda_graphs is not None
                 x_t, chord_raw_no_ssm = cuda_graphs.run_blocks(
-                    e_anc_1, emit_emb_prev, dt_sec_val, dt_beat_val, rem_np, bb_val, v_nov_val
+                    e_anc_1,
+                    emit_emb_prev,
+                    dt_sec_val,
+                    dt_beat_val,
+                    rem_np,
+                    bb_val,
+                    v_nov_val,
+                    sec_emb=sec_emb_t,
                 )
             else:
                 step_scalars = torch.tensor(
@@ -1104,6 +1306,8 @@ class LiquidManiaV4Net(nn.Module):
                 e_anc = e_anc_1.expand(bsz_dec, -1)
                 dec_in = torch.cat([e_anc, emit_emb_prev.to(dtype=act_dtype), rem_t], dim=-1)
                 x_t = dec.in_proj(_match_linear_dtype(dec_in, dec.in_proj))
+                if sec_emb_t is not None:
+                    x_t = x_t + sec_emb_t.to(dtype=x_t.dtype)
 
                 is_first = step_idx == 0
                 for l_idx, blk in enumerate(dec.layers):
@@ -1305,10 +1509,16 @@ class LiquidManiaV4Net(nn.Module):
                 "n_encoder_events": n_enc,
                 "trigger_variant": self.config.trigger_variant,
                 "demucs_variant": self.config.demucs_variant,
+                "frontend_version": self.config.frontend_version,
                 "rc_ln_mode": req.rc_ln_mode,
                 "diff_token": req.diff_token,
                 "style_tags": list(req.style_tags),
                 "negative_style_tags": list(req.negative_style_tags),
+                "style_major": req.style_major,
+                "style_subtype": req.style_subtype,
+                "style_tech": bool(req.style_tech),
+                "has_structure": req.structure is not None,
+                "n_section_overrides": len(sec_table),
                 "max_fast_jack_streak": req.max_fast_jack_streak,
                 "fast_jack_dt_ms": float(req.fast_jack_dt_ms),
             },
@@ -1327,6 +1537,10 @@ class LiquidManiaV4Net(nn.Module):
         diff_token: str,
         rc_ln_mode: Literal["pure_rice", "deco_ln_only"],
         style_tags: tuple[str, ...] = (),
+        style_major: str | None = None,
+        style_subtype: str | None = None,
+        style_tech: bool = False,
+        section_overrides: Sequence[dict[str, Any]] | None = None,
         num_rollouts: int = 6,
         temperature: float = 0.9,
         seeds: Sequence[int] | None = None,
@@ -1345,18 +1559,45 @@ class LiquidManiaV4Net(nn.Module):
         beats_np = np.asarray(beats_np, dtype=np.float64)
         n_enc = int(times_ms_np.size)
 
-        cfg_pair = self.prefix_vocab.build_cfg_prefix_pair(
-            diff_token,
-            rc_ln_mode,
-            style_tags,
-            negative_style_tags=(),
-            pr_polarity=PR_POL_POS,
-        )
+        sec_table = _compile_section_override_table(section_overrides)
+        if self.prefix_vocab.is_hierarchical and (
+            style_major is not None
+            or style_subtype is not None
+            or style_tech
+            or not style_tags
+        ):
+            cfg_pair = self.prefix_vocab.build_hierarchical_cfg_prefix_pair(
+                diff_token,
+                rc_ln_mode,
+                style_major=style_major,
+                style_subtype=style_subtype,
+                style_tech=style_tech,
+                pr_polarity=PR_POL_POS,
+            )
+        else:
+            cfg_pair = self.prefix_vocab.build_cfg_prefix_pair(
+                diff_token,
+                rc_ln_mode,
+                style_tags,
+                negative_style_tags=(),
+                pr_polarity=PR_POL_POS,
+            )
         device = enc_out.device
         dec = self.decoder
         enc_seq = enc_out[0]
         act_dtype = enc_seq.dtype
         enc_k_2d = dec.project_encoder_keys(enc_out)[0].contiguous()
+        sec_emb_cache: dict[tuple[int, int, int], Tensor] = {}
+
+        def _get_sec_emb(trip: tuple[int, int, int]) -> Tensor | None:
+            if dec.section_style_emb is None or trip == (SEC_AUTO_ID, SEC_AUTO_ID, SEC_AUTO_ID):
+                return None
+            cached = sec_emb_cache.get(trip)
+            if cached is None:
+                t_ids = torch.tensor(trip, dtype=torch.long, device=device)
+                cached = dec.embed_section_style(t_ids).to(dtype=act_dtype).unsqueeze(0)
+                sec_emb_cache[trip] = cached
+            return cached
 
         prefix_ids, prefix_mask = self.prefix_vocab.pad_prefix_batch([cfg_pair.pos_ids], device=device)
         prefix_emb = dec.embed_prefix(prefix_ids)
@@ -1461,6 +1702,7 @@ class LiquidManiaV4Net(nn.Module):
             tr_lp_sg: list[np.ndarray] = []
             tr_lp_hs: list[float] = []
             tr_lp_vol: list[float] = []
+            tr_sec_ids: list[tuple[int, int, int]] = []
 
             steps_executed = 0
             skip_steps = 0
@@ -1530,6 +1772,7 @@ class LiquidManiaV4Net(nn.Module):
                     tr_lp_sg.append(np.zeros(N_LANES, dtype=np.float32))
                     tr_lp_hs.append(0.0)
                     tr_lp_vol.append(0.0)
+                    tr_sec_ids.append(_lookup_section_triplet(t_cur, sec_table)[0])
                     break
 
                 t_prev = t_cur
@@ -1586,12 +1829,21 @@ class LiquidManiaV4Net(nn.Module):
                     v_nov_val = 0.0
 
                 e_anc_1 = enc_seq[k_anchor : k_anchor + 1]
+                sec_trip, _ = _lookup_section_triplet(t_cur, sec_table)
+                sec_emb_t = _get_sec_emb(sec_trip)
                 use_graph_step = cuda_graphs is not None and step_idx > 0
 
                 if use_graph_step:
                     assert cuda_graphs is not None
                     x_t, chord_raw_no_ssm = cuda_graphs.run_blocks(
-                        e_anc_1, emit_emb_prev, dt_sec_val, dt_beat_val, rem_np, bb_val, v_nov_val
+                        e_anc_1,
+                        emit_emb_prev,
+                        dt_sec_val,
+                        dt_beat_val,
+                        rem_np,
+                        bb_val,
+                        v_nov_val,
+                        sec_emb=sec_emb_t,
                     )
                 else:
                     step_scalars = torch.tensor(
@@ -1604,6 +1856,8 @@ class LiquidManiaV4Net(nn.Module):
                     rem_t = step_scalars[2:].to(dtype=act_dtype).unsqueeze(0)
                     dec_in = torch.cat([e_anc_1, emit_emb_prev.to(dtype=act_dtype), rem_t], dim=-1)
                     x_t = dec.in_proj(_match_linear_dtype(dec_in, dec.in_proj))
+                    if sec_emb_t is not None:
+                        x_t = x_t + sec_emb_t.to(dtype=x_t.dtype)
 
                     is_first = step_idx == 0
                     for l_idx, blk in enumerate(dec.layers):
@@ -1738,6 +1992,7 @@ class LiquidManiaV4Net(nn.Module):
                     tr_lp_sg.append(lp_sg_np)
                     tr_lp_hs.append(lp_hs)
                     tr_lp_vol.append(lp_vol)
+                    tr_sec_ids.append(sec_trip)
 
                     if use_graph_step:
                         assert cuda_graphs is not None
@@ -1784,6 +2039,7 @@ class LiquidManiaV4Net(nn.Module):
                     tr_lp_sg.append(np.zeros(N_LANES, dtype=np.float32))
                     tr_lp_hs.append(0.0)
                     tr_lp_vol.append(0.0)
+                    tr_sec_ids.append(sec_trip)
 
                     emit_emb_cur = skip_emit_emb
                     h_prev = dec.fold_readout(x_t, emit_emb_cur)
@@ -1816,6 +2072,10 @@ class LiquidManiaV4Net(nn.Module):
                     "diff_token": diff_token,
                     "style_tags": list(style_tags),
                     "negative_style_tags": [],
+                    "style_major": style_major,
+                    "style_subtype": style_subtype,
+                    "style_tech": bool(style_tech),
+                    "frontend_version": self.config.frontend_version,
                 },
             )
             trajectories.append(
@@ -1850,6 +2110,11 @@ class LiquidManiaV4Net(nn.Module):
                     ),
                     old_logp_hs=np.asarray(tr_lp_hs, dtype=np.float32),
                     old_logp_vol=np.asarray(tr_lp_vol, dtype=np.float32),
+                    step_section_ids=(
+                        np.asarray(tr_sec_ids, dtype=np.int64)
+                        if n_tr > 0
+                        else np.zeros((0, 3), dtype=np.int64)
+                    ),
                 )
             )
 

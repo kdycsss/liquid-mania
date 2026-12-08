@@ -41,7 +41,9 @@ ACOUSTIC_DIM_D0: int = 216
 ACOUSTIC_DIM_D1: int = 344
 ACOUSTIC_DIM_D0_V42: int = 220
 ACOUSTIC_DIM_D1_V42: int = 354
-FRONTEND_VERSIONS: tuple[str, ...] = ("v4.0", "v4.2")
+ACOUSTIC_DIM_D0_V43: int = 232
+ACOUSTIC_DIM_D1_V43: int = 366
+FRONTEND_VERSIONS: tuple[str, ...] = ("v4.0", "v4.2", "v4.3")
 M_MAX_ASYNC: int = 24000
 M_MAX_A3: int = 42000
 TAU_MAX_HEARTBEAT_MS: float = 60.0
@@ -109,7 +111,7 @@ class CochlearFrontendConfig:
     tau_chroma_ema_ms: float = 50.0
     refractory_samples_2khz: int = 3
     slope_lag_ms: float = 2.0
-    frontend_version: Literal["v4.0", "v4.2"] = "v4.0"
+    frontend_version: Literal["v4.0", "v4.2", "v4.3"] = "v4.0"
 
     def __post_init__(self) -> None:
         if int(self.sample_rate) != CANONICAL_SAMPLE_RATE:
@@ -134,7 +136,9 @@ class CochlearFrontendConfig:
 
     @property
     def acoustic_dim(self) -> int:
-        if self.frontend_version == "v4.2":
+        # Stage-1 offline cochlear DSP dim: v4.3 reuses exact v4.2 Stage-1 caches (220/354);
+        # the 12-dim SongFormer macro-structure channels are appended dynamically in Stage-2!
+        if self.frontend_version in ("v4.2", "v4.3"):
             return ACOUSTIC_DIM_D0_V42 if self.demucs_variant == "D0" else ACOUSTIC_DIM_D1_V42
         return ACOUSTIC_DIM_D0 if self.demucs_variant == "D0" else ACOUSTIC_DIM_D1
 
@@ -189,6 +193,9 @@ def frontend_cfg_hash(
     payload = asdict(cfg)
     if cfg.frontend_version == "v4.0":
         payload["frontend_version"] = _FRONTEND_VERSION
+    elif cfg.frontend_version == "v4.3":
+        # v4.3 reuses exact v4.2 Stage-1 offline cochlear caches (zero rebuild!)
+        payload["frontend_version"] = "v4.2"
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()[:16]
 
@@ -1130,7 +1137,7 @@ def extract_cochlear_events(
     theta_pitch: float | None = None,
     m_max: int | None = None,
     m_max_a3: int | None = None,
-    frontend_version: Literal["v4.0", "v4.2"] | None = None,
+    frontend_version: Literal["v4.0", "v4.2", "v4.3"] | None = None,
     max_workers: int | None = None,
 ) -> CochlearFrontendOutput:
     """Run frozen Stage-1 cochlear frontend producing ``(times_ms, acoustic_u)``.
@@ -1194,7 +1201,7 @@ def extract_cochlear_events(
         raise ValueError("waveform must be non-empty")
 
     duration_ms = float(n_samples) / float(cfg.sample_rate) * 1000.0
-    if cfg.frontend_version == "v4.2":
+    if cfg.frontend_version in ("v4.2", "v4.3"):
         norm_gain = compute_perceptual_loudness_gain(mix, sample_rate=cfg.sample_rate)
     else:
         norm_gain = compute_loudness_norm_gain(mix)
@@ -1466,8 +1473,8 @@ def extract_cochlear_events(
                     n_erb_w=n_erb_w,
                 )
 
-        # Step 6: Optional v4.2 macro-energy (4 mix dims) + D1 stem-dominance (6 stem dims)
-        if cfg.frontend_version == "v4.2":
+        # Step 6: Optional v4.2/v4.3 macro-energy (4 mix dims) + D1 stem-dominance (6 stem dims)
+        if cfg.frontend_version in ("v4.2", "v4.3"):
             macro_100 = _extract_v42_macro_features_100hz(
                 mix,
                 stems,
@@ -1496,8 +1503,10 @@ def extract_cochlear_events(
 __all__ = [
     "ACOUSTIC_DIM_D0",
     "ACOUSTIC_DIM_D0_V42",
+    "ACOUSTIC_DIM_D0_V43",
     "ACOUSTIC_DIM_D1",
     "ACOUSTIC_DIM_D1_V42",
+    "ACOUSTIC_DIM_D1_V43",
     "CANONICAL_SAMPLE_RATE",
     "FRONTEND_VERSIONS",
     "M_MAX_A3",

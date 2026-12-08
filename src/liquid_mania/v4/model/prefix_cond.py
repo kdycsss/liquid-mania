@@ -27,7 +27,15 @@ import numpy as np
 import torch
 from torch import Tensor
 
-from liquid_mania.v4.dataset.schema import DAN_TIERS, STYLE_TAGS
+from liquid_mania.v4.dataset.schema import (
+    DAN_TIERS,
+    STYLE_MAJORS,
+    STYLE_SUBTYPES,
+    STYLE_SUBTYPES_BY_MAJOR,
+    STYLE_TAGS,
+    StyleCondition,
+    validate_style_condition,
+)
 
 # ---------------------------------------------------------------------------
 # Canonical Prefix Token Constants (SPEC-liquid-v4-model.md §3.3)
@@ -53,11 +61,20 @@ DEFAULT_P_DIFF_DROP: float = 0.15
 DEFAULT_P_STYLE_DROP_ALL: float = 0.20
 DEFAULT_P_STYLE_DROP_EACH: float = 0.25
 
+# v4.3 Hierarchical Style Dropout defaults (SPEC-v4_3 §2.3 #2 + Gate G0 anti-dilution)
+DEFAULT_V43_P_STYLE_DROP_ALL: float = 0.15
+DEFAULT_V43_P_SUB_DROP: float = 0.35
+DEFAULT_V43_P_TECH_DROP: float = 0.30
+STYLE_TECH_TOKEN: str = "style:tech"
+
 _VALID_DAN_SET: frozenset[str] = frozenset(DAN_TIERS)
 _VALID_STYLE_SET: frozenset[str] = frozenset(STYLE_TAGS)
+_VALID_MAJOR_SET: frozenset[str] = frozenset(STYLE_MAJORS)
+_VALID_SUBTYPE_SET: frozenset[str] = frozenset(STYLE_SUBTYPES)
 
 
 def _canonical_prefix_tokens() -> tuple[str, ...]:
+    """Legacy v4.0/v4.2 77-token prefix vocabulary (retained for v4.0/v4.2 checkpoint loading)."""
     return (
         PAD_TOKEN,
         DIFF_UNK_TOKEN,
@@ -69,6 +86,24 @@ def _canonical_prefix_tokens() -> tuple[str, ...]:
         PR_POL_NEG,
         STYLE_UNK_TOKEN,
         *(f"style:{tag}" for tag in STYLE_TAGS),
+    )
+
+
+def _canonical_prefix_tokens_v43() -> tuple[str, ...]:
+    """v4.3 clean hierarchical 78-token prefix vocabulary (3 majors + 8 subtypes + independent tech)."""
+    return (
+        PAD_TOKEN,
+        DIFF_UNK_TOKEN,
+        *(f"dan:{tier}" for tier in DAN_TIERS),
+        *SUNNY_BINS,
+        RC_MODE_PURE_RICE,
+        RC_MODE_DECO_LN_ONLY,
+        PR_POL_POS,
+        PR_POL_NEG,
+        STYLE_UNK_TOKEN,
+        *(f"major:{m}" for m in STYLE_MAJORS),
+        *(f"sub:{s}" for s in STYLE_SUBTYPES),
+        STYLE_TECH_TOKEN,
     )
 
 
@@ -92,16 +127,35 @@ class CFGPrefixPair:
 
 
 class PrefixVocab:
-    """Canonical Decoder-only prefix conditioning vocabulary (77 tokens)."""
+    """Canonical Decoder-only prefix conditioning vocabulary (v4.0/v4.2 77-tok or v4.3 78-tok hierarchical)."""
 
-    def __init__(self, tokens: Sequence[str] | None = None) -> None:
-        tok_tuple = _canonical_prefix_tokens() if tokens is None else tuple(str(t) for t in tokens)
+    def __init__(
+        self,
+        tokens: Sequence[str] | None = None,
+        *,
+        vocab_version: str = "v4.2",
+    ) -> None:
+        if tokens is not None:
+            tok_tuple = tuple(str(t) for t in tokens)
+        elif str(vocab_version) == "v4.3":
+            tok_tuple = _canonical_prefix_tokens_v43()
+        else:
+            tok_tuple = _canonical_prefix_tokens()
         if not tok_tuple or tok_tuple[0] != PAD_TOKEN:
             raise ValueError(f"PrefixVocab must start with {PAD_TOKEN!r} at index 0")
         if len(set(tok_tuple)) != len(tok_tuple):
             raise ValueError("PrefixVocab contains duplicate tokens")
         self._tokens: tuple[str, ...] = tok_tuple
         self._tok2id: dict[str, int] = {tok: idx for idx, tok in enumerate(tok_tuple)}
+        self._is_v43: bool = "major:stream" in self._tok2id
+
+    @property
+    def is_hierarchical(self) -> bool:
+        return self._is_v43
+
+    @classmethod
+    def for_version(cls, frontend_version: str) -> PrefixVocab:
+        return cls(vocab_version="v4.3" if str(frontend_version) == "v4.3" else "v4.2")
 
     @property
     def tokens(self) -> tuple[str, ...]:
@@ -248,13 +302,185 @@ class PrefixVocab:
         pr_polarity: str = PR_POL_POS,
         style_tags: Sequence[str] | None = (),
     ) -> list[str]:
-        """Build canonical prefix token list ``[DIFF, RC_MODE, PR_POL, *STYLES]``."""
+        """Build canonical v4.0/v4.2 prefix token list ``[DIFF, RC_MODE, PR_POL, *STYLES]``."""
+        if self._is_v43:
+            raise ValueError(
+                "Legacy build_prefix_tokens() cannot be used with v4.3 hierarchical PrefixVocab; "
+                "use build_hierarchical_prefix_tokens()"
+            )
         diff_tok = self.format_diff_token(diff_token)
         rc_tok = self.format_rc_mode_token(rc_ln_mode)
         pr_tok = self.format_pr_polarity_token(pr_polarity)
         norm_styles = self.normalize_style_tags(style_tags)
         style_toks = [f"style:{t}" for t in norm_styles] if norm_styles else [STYLE_UNK_TOKEN]
         return [diff_tok, rc_tok, pr_tok, *style_toks]
+
+    @staticmethod
+    def _parse_hierarchical_from_tokens(style_tags: Sequence[str] | None) -> StyleCondition:
+        """Parse hierarchical tokens ('major:jacks', 'sub:minijacks', 'style:tech') into StyleCondition."""
+        if not style_tags:
+            return StyleCondition()
+        major: str | None = None
+        subtype: str | None = None
+        tech = False
+        for raw in style_tags:
+            t = str(raw).strip().lower()
+            if not t or t in ("unk", STYLE_UNK_TOKEN):
+                continue
+            if t.startswith("major:"):
+                val = t[6:]
+                if major is not None and major != val:
+                    raise ValueError(f"Multiple conflicting style_majors: {major!r} vs {val!r}")
+                major = val
+            elif t.startswith("sub:"):
+                val = t[4:]
+                if subtype is not None and subtype != val:
+                    raise ValueError(f"Multiple conflicting style_subtypes: {subtype!r} vs {val!r}")
+                subtype = val
+            elif t in ("tech", STYLE_TECH_TOKEN):
+                tech = True
+            elif t in _VALID_MAJOR_SET:
+                if major is not None and major != t:
+                    raise ValueError(f"Multiple conflicting style_majors: {major!r} vs {t!r}")
+                major = t
+            elif t in _VALID_SUBTYPE_SET:
+                if subtype is not None and subtype != t:
+                    raise ValueError(f"Multiple conflicting style_subtypes: {subtype!r} vs {t!r}")
+                subtype = t
+            else:
+                raise ValueError(f"Unknown v4.3 hierarchical style token: {raw!r}")
+        return validate_style_condition(major, subtype, tech)
+
+    def build_hierarchical_prefix_tokens(
+        self,
+        diff_token: str | None,
+        rc_ln_mode: str,
+        *,
+        style_major: str | None = None,
+        style_subtype: str | None = None,
+        style_tech: bool = False,
+        pr_polarity: str = PR_POL_POS,
+    ) -> list[str]:
+        """Build v4.3 hierarchical prefix tokens (never emits orphan sub: without major:)."""
+        if not self._is_v43:
+            raise ValueError("build_hierarchical_prefix_tokens requires PrefixVocab(vocab_version='v4.3')")
+        diff_tok = self.format_diff_token(diff_token)
+        rc_tok = self.format_rc_mode_token(rc_ln_mode)
+        pr_tok = self.format_pr_polarity_token(pr_polarity)
+        cond = validate_style_condition(style_major, style_subtype, style_tech)
+        if cond.is_auto:
+            return [diff_tok, rc_tok, pr_tok, STYLE_UNK_TOKEN]
+        st: list[str] = []
+        if cond.major is not None:
+            st.append(f"major:{cond.major}")
+        if cond.subtype is not None:
+            st.append(f"sub:{cond.subtype}")
+        if cond.tech:
+            st.append(STYLE_TECH_TOKEN)
+        return [diff_tok, rc_tok, pr_tok, *st]
+
+    def apply_hierarchical_training_dropout(
+        self,
+        diff_token: str | None,
+        rc_ln_mode: str,
+        *,
+        style_major: str | None = None,
+        style_subtype: str | None = None,
+        style_tech: bool = False,
+        pr_polarity: str = PR_POL_POS,
+        rng: np.random.Generator | random.Random | None = None,
+        p_diff_drop: float = DEFAULT_P_DIFF_DROP,
+        p_style_drop_all: float = DEFAULT_V43_P_STYLE_DROP_ALL,
+        p_sub_drop: float = DEFAULT_V43_P_SUB_DROP,
+        p_tech_drop: float = DEFAULT_V43_P_TECH_DROP,
+        p_tech_only: float | None = None,
+    ) -> list[str]:
+        """Apply v4.3 hierarchical dropout with asymmetric p_tech_only anti-dilution (never emits orphan sub:)."""
+        if not self._is_v43:
+            raise ValueError("apply_hierarchical_training_dropout requires PrefixVocab(vocab_version='v4.3')")
+        diff_tok = self.format_diff_token(diff_token)
+        if _rand_uniform(rng) < float(p_diff_drop):
+            diff_tok = DIFF_UNK_TOKEN
+        rc_tok = self.format_rc_mode_token(rc_ln_mode)
+        pr_tok = self.format_pr_polarity_token(pr_polarity)
+
+        cond = validate_style_condition(style_major, style_subtype, style_tech)
+        if cond.is_auto or _rand_uniform(rng) < float(p_style_drop_all):
+            return [diff_tok, rc_tok, pr_tok, STYLE_UNK_TOKEN]
+
+        # Asymmetric p_tech_only prevents stream/minitrills from monopolizing standalone style:tech
+        if p_tech_only is None:
+            if cond.major == "stream" and cond.subtype == "minitrills":
+                eff_p_tech_only = 0.08
+            elif cond.major == "jacks" or (cond.major == "chordstream" and cond.subtype == "handstream"):
+                eff_p_tech_only = 0.25
+            else:
+                eff_p_tech_only = 0.15
+        else:
+            eff_p_tech_only = float(p_tech_only)
+
+        if cond.tech and _rand_uniform(rng) < eff_p_tech_only:
+            return [diff_tok, rc_tok, pr_tok, STYLE_TECH_TOKEN]
+
+        st: list[str] = []
+        if cond.major is not None:
+            st.append(f"major:{cond.major}")
+            if cond.subtype is not None and _rand_uniform(rng) >= float(p_sub_drop):
+                st.append(f"sub:{cond.subtype}")
+            if cond.tech and _rand_uniform(rng) >= float(p_tech_drop):
+                st.append(STYLE_TECH_TOKEN)
+        elif cond.tech:
+            st.append(STYLE_TECH_TOKEN)
+
+        if not st:
+            st = [STYLE_UNK_TOKEN]
+        return [diff_tok, rc_tok, pr_tok, *st]
+
+    def build_hierarchical_cfg_prefix_pair(
+        self,
+        diff_token: str | None,
+        rc_ln_mode: str,
+        *,
+        style_major: str | None = None,
+        style_subtype: str | None = None,
+        style_tech: bool = False,
+        negative_style_major: str | None = None,
+        negative_style_tech: bool = False,
+        pr_polarity: str = PR_POL_POS,
+    ) -> CFGPrefixPair:
+        """Build v4.3 CFG pair (default neg = [style:unk]; optional low-level negative major/tech supported)."""
+        pos_cond = validate_style_condition(style_major, style_subtype, style_tech)
+        neg_cond = validate_style_condition(negative_style_major, None, negative_style_tech)
+        if pos_cond.major is not None and neg_cond.major is not None and pos_cond.major == neg_cond.major:
+            raise ValueError(f"positive and negative style_major must be disjoint; both={pos_cond.major!r}")
+        if pos_cond.tech and neg_cond.tech:
+            raise ValueError("positive and negative style_tech cannot both be True")
+
+        pos_tokens = self.build_hierarchical_prefix_tokens(
+            diff_token,
+            rc_ln_mode,
+            style_major=pos_cond.major,
+            style_subtype=pos_cond.subtype,
+            style_tech=pos_cond.tech,
+            pr_polarity=pr_polarity,
+        )
+        neg_tokens = self.build_hierarchical_prefix_tokens(
+            diff_token,
+            rc_ln_mode,
+            style_major=neg_cond.major,
+            style_subtype=None,
+            style_tech=neg_cond.tech,
+            pr_polarity=pr_polarity,
+        )
+        pos_ids = self.encode_tokens(pos_tokens)
+        neg_ids = self.encode_tokens(neg_tokens)
+        return CFGPrefixPair(
+            pos_tokens=pos_tokens,
+            neg_tokens=neg_tokens,
+            pos_ids=pos_ids,
+            neg_ids=neg_ids,
+            is_identical=(pos_ids == neg_ids),
+        )
 
     def apply_training_dropout(
         self,
@@ -269,6 +495,11 @@ class PrefixVocab:
         p_style_drop_each: float = DEFAULT_P_STYLE_DROP_EACH,
     ) -> list[str]:
         """Apply §3.3 training dropout (``rc_mode`` & ``pr_pol`` are NEVER dropped)."""
+        if self._is_v43:
+            raise ValueError(
+                "Legacy apply_training_dropout() cannot be used with v4.3 hierarchical PrefixVocab; "
+                "use apply_hierarchical_training_dropout()"
+            )
         diff_tok = self.format_diff_token(diff_token)
         if _rand_uniform(rng) < float(p_diff_drop):
             diff_tok = DIFF_UNK_TOKEN
@@ -296,6 +527,24 @@ class PrefixVocab:
         pr_polarity: str = PR_POL_POS,
     ) -> CFGPrefixPair:
         """Build paired pos/neg CFG prefix sequences holding diff/rc_mode/pr_pol identical."""
+        if self._is_v43:
+            pos_cond = self._parse_hierarchical_from_tokens(style_tags)
+            neg_cond = self._parse_hierarchical_from_tokens(negative_style_tags)
+            if neg_cond.subtype is not None:
+                raise ValueError(
+                    f"negative_style_tags cannot include a subtype ({neg_cond.subtype!r}) in v4.3; "
+                    "pass major and/or tech only"
+                )
+            return self.build_hierarchical_cfg_prefix_pair(
+                diff_token,
+                rc_ln_mode,
+                style_major=pos_cond.major,
+                style_subtype=pos_cond.subtype,
+                style_tech=pos_cond.tech,
+                negative_style_major=neg_cond.major,
+                negative_style_tech=neg_cond.tech,
+                pr_polarity=pr_polarity,
+            )
         pos_styles = self.normalize_style_tags(style_tags)
         neg_styles = self.normalize_style_tags(negative_style_tags)
         overlap = set(pos_styles).intersection(neg_styles)
@@ -390,12 +639,16 @@ __all__ = [
     "DEFAULT_P_DIFF_DROP",
     "DEFAULT_P_STYLE_DROP_ALL",
     "DEFAULT_P_STYLE_DROP_EACH",
+    "DEFAULT_V43_P_STYLE_DROP_ALL",
+    "DEFAULT_V43_P_SUB_DROP",
+    "DEFAULT_V43_P_TECH_DROP",
     "DIFF_UNK_TOKEN",
     "PAD_TOKEN",
     "PR_POL_NEG",
     "PR_POL_POS",
     "RC_MODE_DECO_LN_ONLY",
     "RC_MODE_PURE_RICE",
+    "STYLE_TECH_TOKEN",
     "STYLE_UNK_TOKEN",
     "SUNNY_BINS",
     "SUNNY_MAX_SR",

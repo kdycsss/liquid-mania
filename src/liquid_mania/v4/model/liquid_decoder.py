@@ -27,6 +27,11 @@ import torch
 from torch import Tensor, nn
 import torch.nn.functional as F
 
+from liquid_mania.v4.dataset.schema import (
+    STYLE_MAJORS,
+    STYLE_SUBTYPES,
+    validate_style_condition,
+)
 from liquid_mania.v4.model.layers import RMSNorm, SwiGLU
 from liquid_mania.v4.model.liquid_scan import ContinuousLiquidScan, _autocast_active
 from liquid_mania.v4.model.prefix_cond import (
@@ -65,6 +70,71 @@ SSM_DROPOUT_P: float = 0.30
 PTR_BIAS_BINS: int = 64
 PTR_BIAS_T_MAX: float = math.log1p(3000.0)
 PTR_BIAS_B_MAX: float = 16.0
+
+# Stage-4 v4.3 Decoder Per-Section Target Style / <SEC_REST> Channel (14 entries, < 6K params!)
+# 0=<SEC_AUTO> (padding_idx=0 -> exact zero), 1=<SEC_REST>, 2..4=majors, 5..12=subtypes, 13=tech
+SECTION_STYLE_VOCAB_SIZE: int = 14
+SEC_AUTO_ID: int = 0
+SEC_REST_ID: int = 1
+SEC_MAJOR_TO_ID: dict[str, int] = {m: 2 + i for i, m in enumerate(STYLE_MAJORS)}
+SEC_SUBTYPE_TO_ID: dict[str, int] = {s: 5 + i for i, s in enumerate(STYLE_SUBTYPES)}
+SEC_TECH_ID: int = 13
+
+
+def encode_section_style_triplet(
+    mode: str = "auto",
+    major: str | None = None,
+    subtype: str | None = None,
+    tech: bool = False,
+) -> tuple[int, int, int]:
+    """Encode a section target style ('auto' | 'rest' | 'style') into a 3-slot ID triplet."""
+    m_norm = str(mode or "auto").strip().lower()
+    if m_norm == "auto":
+        return (SEC_AUTO_ID, SEC_AUTO_ID, SEC_AUTO_ID)
+    if m_norm == "rest":
+        return (SEC_REST_ID, SEC_AUTO_ID, SEC_AUTO_ID)
+    if m_norm != "style":
+        raise ValueError(f"Unknown section mode {mode!r}; expected 'auto', 'rest', or 'style'")
+    cond = validate_style_condition(major, subtype, tech)
+    if cond.is_auto:
+        return (SEC_AUTO_ID, SEC_AUTO_ID, SEC_AUTO_ID)
+    s0 = SEC_MAJOR_TO_ID[cond.major] if cond.major is not None else SEC_AUTO_ID
+    s1 = SEC_SUBTYPE_TO_ID[cond.subtype] if cond.subtype is not None else SEC_AUTO_ID
+    s2 = SEC_TECH_ID if cond.tech else SEC_AUTO_ID
+    return (s0, s1, s2)
+
+
+def resolve_step_section_ids(
+    step_times_ms: np.ndarray,
+    sections: Sequence[dict[str, Any]] | None,
+) -> np.ndarray:
+    """Map step timestamps (N,) ms -> (N, 3) int64 Decoder section style ID triplets."""
+    t_ms = np.asarray(step_times_ms, dtype=np.float64).reshape(-1)
+    out = np.zeros((t_ms.size, 3), dtype=np.int64)
+    if t_ms.size == 0 or not sections:
+        return out
+    t_sec = t_ms / 1000.0
+    parsed: list[tuple[float, float, tuple[int, int, int]]] = []
+    for sec in sections:
+        s0 = float(sec.get("start_sec", 0.0))
+        s1 = float(sec.get("end_sec", 0.0))
+        if not (math.isfinite(s0) and math.isfinite(s1) and s1 > s0):
+            continue
+        trip = encode_section_style_triplet(
+            mode=str(sec.get("mode", "auto")),
+            major=sec.get("major"),
+            subtype=sec.get("subtype"),
+            tech=bool(sec.get("tech", False)),
+        )
+        parsed.append((s0, s1, trip))
+    n_parsed = len(parsed)
+    for idx_s, (s0, s1, trip) in enumerate(parsed):
+        mask = (t_sec >= s0) & (t_sec <= s1 if idx_s == n_parsed - 1 else t_sec < s1)
+        if np.any(mask):
+            out[mask, 0] = trip[0]
+            out[mask, 1] = trip[1]
+            out[mask, 2] = trip[2]
+    return out
 
 VOLUME_BUCKET_VALUES: tuple[int, ...] = (15, 35, 55, 75, 95)
 
@@ -1185,6 +1255,7 @@ class LiquidDecoder(nn.Module):
         *,
         ssm_dropout_p: float = SSM_DROPOUT_P,
         residual_dropout: float = 0.0,
+        use_section_channel: bool = False,
         eps: float = 1e-6,
     ) -> None:
         super().__init__()
@@ -1204,6 +1275,7 @@ class LiquidDecoder(nn.Module):
         self.eps_min_ms = EPS_MIN_MS
         self.d_z = int(d_z)
         self.residual_dropout = float(residual_dropout)
+        self.use_section_channel = bool(use_section_channel)
         self._ptr_scale = 1.0 / math.sqrt(float(self.d_ptr))
 
         # Stage-3 Prefix Embedding & Step-0 Readout Initialization
@@ -1231,6 +1303,16 @@ class LiquidDecoder(nn.Module):
         self.chord_emb = nn.Embedding(CHORD_VOCAB_SIZE, CHORD_EMB_DIM)
         self.sustain_proj = nn.Linear(2 * N_LANES, SUSTAIN_PROJ_DIM, bias=True)
         self.in_proj = nn.Linear(self.d_model + EMIT_EMB_DIM + N_LANES, self.d_model, bias=True)
+        if self.use_section_channel:
+            # 14-entry per-section style/rest channel (padding_idx=0 -> exact zero for <SEC_AUTO>!)
+            self.section_style_emb: nn.Embedding | None = nn.Embedding(
+                SECTION_STYLE_VOCAB_SIZE, self.d_model, padding_idx=SEC_AUTO_ID
+            )
+            nn.init.normal_(self.section_style_emb.weight, mean=0.0, std=0.02)
+            with torch.no_grad():
+                self.section_style_emb.weight[SEC_AUTO_ID].zero_()
+        else:
+            self.section_style_emb = None
 
         # 3-Layer Causal ContinuousLiquidScan + Prefix Cross-Attn + SwiGLU
         tier_specs = _resolve_decoder_timescales(self.n_layers)
@@ -1290,6 +1372,15 @@ class LiquidDecoder(nn.Module):
 
     def embed_prefix(self, prefix_ids: Tensor) -> Tensor:
         return self.prefix_emb(prefix_ids.to(dtype=torch.long))
+
+    def embed_section_style(self, section_ids: Tensor) -> Tensor:
+        """Sum 3-slot section ID triplets ``(..., 3)`` into ``(..., d_model)`` (0 / out-of-range = exact zero)."""
+        if self.section_style_emb is None:
+            raise RuntimeError("embed_section_style called on decoder with use_section_channel=False")
+        raw_ids = section_ids.to(dtype=torch.long)
+        valid = (raw_ids >= 0) & (raw_ids < SECTION_STYLE_VOCAB_SIZE)
+        ids = torch.where(valid, raw_ids, torch.zeros_like(raw_ids))
+        return self.section_style_emb(ids).sum(dim=-2)
 
     def init_hidden(
         self,
@@ -1772,6 +1863,9 @@ class LiquidDecoder(nn.Module):
             dim=-1,
         )
         x = self.in_proj(_match_linear_dtype(dec_in, self.in_proj))
+        if self.section_style_emb is not None and "step_section_ids" in batch:
+            sec_ids = batch["step_section_ids"].to(device=device, dtype=torch.long)
+            x = x + self.embed_section_style(sec_ids).to(dtype=x.dtype)
 
         dt_sec = ((t_after_ms - t_before_ms) / 1000.0).clamp_min(0.0).to(dtype=torch.float32)
         dt_beat = (b_after - b_before).clamp_min(0.0).to(dtype=torch.float32)
@@ -2032,6 +2126,12 @@ __all__ = [
     "PTR_BIAS_BINS",
     "PTR_BIAS_B_MAX",
     "PTR_BIAS_T_MAX",
+    "SEC_AUTO_ID",
+    "SEC_MAJOR_TO_ID",
+    "SEC_REST_ID",
+    "SEC_SUBTYPE_TO_ID",
+    "SEC_TECH_ID",
+    "SECTION_STYLE_VOCAB_SIZE",
     "SSM_DROPOUT_P",
     "SSM_MAX_NOTES_PER_CHUNK",
     "STEP_EOS",
@@ -2054,10 +2154,12 @@ __all__ = [
     "decode_hitsound_class",
     "decode_volume_bucket",
     "encode_hitsound_class",
+    "encode_section_style_triplet",
     "encode_volume_bucket",
     "enforce_deco_ln_inference_constraints",
     "lanes_to_chord_class",
     "precompute_pointer_chunk_spans",
     "precompute_ssm_recall_plan",
+    "resolve_step_section_ids",
     "sanitize_deco_ln_targets",
 ]
