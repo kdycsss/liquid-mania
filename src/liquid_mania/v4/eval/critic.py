@@ -2513,7 +2513,9 @@ def _corrupt_condition_mismatch(
     if is_v43_style:
         v43_cands = _strongly_absent_v43_style_candidates(chart, raw_mma=raw_mma)
         can_style = len(v43_cands) > 0
-        corrupt_diff = (not can_style) or (float(rng.random()) < 0.5)
+        # Balance overall diff/style ratio near 50/50 (~29% hybrid charts have can_style=False -> diff=100%,
+        # so 30% diff on the ~71% eligible charts yields 0.29 + 0.71*0.30 ~= 50.3% diff / 49.7% style).
+        corrupt_diff = (not can_style) or (float(rng.random()) < 0.30)
         if not corrupt_diff and can_style:
             # Weight multi-candidate majors by positive train major frequency to prevent marginal-prior shortcuts
             if len(v43_cands) > 1 and tag_frequencies:
@@ -3043,33 +3045,35 @@ def _corrupt_boundary_lag_smear(
         interior = audio_ssm.novelty[3 : n_bars - 3]
         bnd_bar = 3 + int(np.argmax(interior))
 
-    lag_bars = int(rng.integers(2, 5))  # 2..4 bars smear
+    lag_bars = min(int(rng.integers(2, 5)), bnd_bar, n_bars - bnd_bar)  # 2..4 bars smear (strictly symmetric!)
     b0 = max(0, bnd_bar - lag_bars)
-    b1 = min(n_bars - 1, bnd_bar + lag_bars)
+    b1 = min(n_bars - 1, bnd_bar + lag_bars - 1)
     t_pre0 = float(chart.beat_grid.bar_bounds_ms(b0)[0])
     t_bnd = float(chart.beat_grid.bar_bounds_ms(bnd_bar)[0])
     t_post1 = float(chart.beat_grid.bar_bounds_ms(b1)[1])
-    span_pre = max(1000.0, t_bnd - t_pre0)
-    span_post = max(1000.0, t_post1 - t_bnd)
 
-    # Swap/smear density across boundary: thin dense side & flood sparse side across [b0 .. b1]
+    # Swap/smear density across boundary strictly ON-BEAT (zero off-grid +45ms lag bias!)
     in_pre = (s >= t_pre0) & (s < t_bnd)
     in_post = (s >= t_bnd) & (s < t_post1)
     n_pre = int(np.sum(in_pre))
     n_post = int(np.sum(in_post))
     keep = ~(in_pre | in_post)
 
-    # Transplant notes from [t_bnd, t_post1] shifted left by -span_pre into [t_pre0, t_bnd],
-    # and transplant notes from [t_pre0, t_bnd] shifted right by +span_post into [t_bnd, t_post1],
-    # then aggressively thin one side if densities were similar so transition visibly smears off-boundary!
     pre_s, pre_e, pre_l, pre_ln, pre_hs, pre_v = s[in_pre], e[in_pre], l[in_pre], ln[in_pre], hs[in_pre], vol[in_pre]
     post_s, post_e, post_l, post_ln, post_hs, post_v = s[in_post], e[in_post], l[in_post], ln[in_post], hs[in_post], vol[in_post]
 
     if abs(n_post - n_pre) >= max(12, int(0.25 * max(n_pre, n_post, 1))):
-        # True density contrast exists across boundary -> swap pre & post timing spans directly!
-        new_pre_s = np.clip(t_pre0 + (post_s - t_bnd) * (span_pre / span_post), t_pre0, t_bnd - 5.0)
+        # True density contrast exists across boundary -> beat-preserving swap of pre & post bars!
+        b_pre0 = float(chart.beat_grid.ms_to_beat(t_pre0))
+        b_bnd = float(chart.beat_grid.ms_to_beat(t_bnd))
+        b_post1 = float(chart.beat_grid.ms_to_beat(t_post1))
+        pre_beats_span = max(1.0, b_bnd - b_pre0)
+        post_beats_span = max(1.0, b_post1 - b_bnd)
+        post_rel_b = chart.beat_grid.ms_to_beat(post_s) - b_bnd
+        pre_rel_b = chart.beat_grid.ms_to_beat(pre_s) - b_pre0
+        new_pre_s = np.clip(chart.beat_grid.beat_to_ms(b_pre0 + np.minimum(post_rel_b, pre_beats_span - 0.125)), t_pre0, t_bnd - 5.0)
         new_pre_e = new_pre_s + np.maximum(0.0, post_e - post_s)
-        new_post_s = np.clip(t_bnd + (pre_s - t_pre0) * (span_post / span_pre), t_bnd, t_post1 - 5.0)
+        new_post_s = np.clip(chart.beat_grid.beat_to_ms(b_bnd + np.minimum(pre_rel_b, post_beats_span - 0.125)), t_bnd, t_post1 - 5.0)
         new_post_e = new_post_s + np.maximum(0.0, pre_e - pre_s)
         add_s = np.concatenate([new_pre_s, new_post_s])
         add_e = np.concatenate([new_pre_e, new_post_e])
@@ -3078,17 +3082,15 @@ def _corrupt_boundary_lag_smear(
         add_hs = np.concatenate([post_hs, pre_hs])
         add_v = np.concatenate([post_v, pre_v])
     else:
-        # Densities were flat around boundary -> artificially hollow out post-boundary 2-3 bars & cram pre-boundary
+        # Densities were flat around boundary -> hollow post-boundary bars & double pre-boundary on exact same beat timestamps (chords, zero ms shift!)
         thin_mask = (np.arange(post_s.size) % 4) == 0
-        # Duplicate dense rows slightly shifted (+40 ms) inside pre-boundary to create misaligned climax smear
-        dup_s = np.clip(pre_s + 45.0, t_pre0, t_bnd - 5.0)
         dup_l = ((pre_l.astype(np.int64) + 1) % 4).astype(np.uint8)
-        add_s = np.concatenate([pre_s, dup_s, post_s[thin_mask]])
-        add_e = np.concatenate([pre_e, dup_s, post_e[thin_mask]])
+        add_s = np.concatenate([pre_s, pre_s, post_s[thin_mask]])
+        add_e = np.concatenate([pre_e, pre_s, post_e[thin_mask]])
         add_l = np.concatenate([pre_l, dup_l, post_l[thin_mask]])
-        add_ln = np.concatenate([pre_ln, np.zeros(dup_s.size, dtype=bool), post_ln[thin_mask]])
-        add_hs = np.concatenate([pre_hs, np.zeros(dup_s.size, dtype=np.uint8), post_hs[thin_mask]])
-        add_v = np.concatenate([pre_v, np.full(dup_s.size, 80, dtype=np.uint8), post_v[thin_mask]])
+        add_ln = np.concatenate([pre_ln, np.zeros(pre_s.size, dtype=bool), post_ln[thin_mask]])
+        add_hs = np.concatenate([pre_hs, np.zeros(pre_s.size, dtype=np.uint8), post_hs[thin_mask]])
+        add_v = np.concatenate([pre_v, np.full(pre_s.size, 80, dtype=np.uint8), post_v[thin_mask]])
 
     ns, ne, nl, nln, nhs, nvol = _cleanup_notes_arrays(
         np.concatenate([s[keep], add_s]),
@@ -3114,7 +3116,7 @@ def _corrupt_style_minijack_collapse(
     audio_ssm: AudioSSMResult,
     rng: np.random.Generator,
 ) -> CorruptedSample:
-    """v4.3 Family #13: strip rapid <=125ms minijacks into lane-alternating 1K stream (and mismatch minijacks style if none)."""
+    """v4.3 Family #13: strip rapid <=125ms minijacks (or collapse chords/1K stream) while preserving s_pos == s_neg."""
     s = np.asarray(chart.start_ms, dtype=np.float64)
     e = np.asarray(chart.end_ms, dtype=np.float64)
     l = np.asarray(chart.lane, dtype=np.uint8)
@@ -3151,16 +3153,28 @@ def _corrupt_style_minijack_collapse(
     collapse_all_jacks = (chart.style_subtype != "minijacks") or (
         n_mj_rows < max(16, int(0.08 * len(row_groups)))
     )
+    n_chord_rows = sum(1 for grp in row_groups if len(grp) >= 2)
+    is_pure_1k_stream = collapse_all_jacks and (
+        n_chord_rows < max(8, int(0.12 * len(row_groups)))
+        and n_mj_rows < max(8, int(0.06 * len(row_groups)))
+    )
+    trill_a = int(rng.integers(0, 3))
+    trill_b = trill_a + 1
+    trill_step = 0
     for grp, is_mj in zip(row_groups, mj_row_flags):
-        if is_mj or (collapse_all_jacks and len(grp) >= 2) or (collapse_all_jacks and float(rng.random()) < 0.70):
+        if is_mj or (collapse_all_jacks and len(grp) >= 2) or (collapse_all_jacks and float(rng.random()) < 0.85):
             i0 = int(grp[0])
             out_s.append(float(s[i0]))
             out_e.append(float(s[i0]))
-            out_l.append(alt_lane)
+            if is_pure_1k_stream:
+                out_l.append(trill_a if (trill_step % 2 == 0) else trill_b)
+                trill_step += 1
+            else:
+                out_l.append(alt_lane)
+                alt_lane = (alt_lane + 1) % 4
             out_ln.append(False)
             out_hs.append(int(hs[i0]))
             out_vol.append(int(vol[i0]))
-            alt_lane = (alt_lane + 1) % 4
         else:
             cur_lanes: set[int] = set()
             for idx in grp:
@@ -3187,29 +3201,8 @@ def _corrupt_style_minijack_collapse(
         np.asarray(out_hs, dtype=np.uint8),
         np.asarray(out_vol, dtype=np.uint8),
     )
-    if collapse_all_jacks:
-        # Non-minijack or low-minijack chart -> flatten to alternating 1K stream & pair with minijacks style!
-        cor = replace(
-            chart,
-            start_ms=ns,
-            end_ms=ne,
-            lane=nl,
-            is_ln=nln,
-            hitsound=nhs,
-            volume=nvol,
-            style_major="jacks",
-            style_subtype="minijacks",
-            style_tech=False,
-            style_tags=("major:jacks", "sub:minijacks"),
-        )
-        return CorruptedSample(
-            chart=cor,
-            salience=salience,
-            audio_ssm=audio_ssm,
-            ssm_beat_grid=chart.beat_grid,
-            disable_dropout_slot="style",
-            meta={"n_mj_stripped": n_mj_rows, "forced_minijack_style": True},
-        )
+    # CRITICAL ANTI-SHORTCUT INVARIANT: NEVER mutate neg's style tokens away from pos!
+    # Keep s_pos == s_neg identically so Critic never learns an anti-jacks/anti-minijacks token prior.
     cor = replace(chart, start_ms=ns, end_ms=ne, lane=nl, is_ln=nln, hitsound=nhs, volume=nvol)
     return CorruptedSample(
         chart=cor,
@@ -3217,7 +3210,7 @@ def _corrupt_style_minijack_collapse(
         audio_ssm=audio_ssm,
         ssm_beat_grid=chart.beat_grid,
         disable_dropout_slot="style",
-        meta={"n_mj_stripped": n_mj_rows, "forced_minijack_style": False},
+        meta={"n_mj_stripped": n_mj_rows, "collapsed_all_patterns": bool(collapse_all_jacks)},
     )
 
 
@@ -3862,17 +3855,18 @@ def train_craft_critic(
                     )
                 )
                 drop_fam = sat_fams[int(rng.integers(0, len(sat_fams)))]
-                if slot_roll < 0.30:
+                if slot_roll < 0.25:
                     fam_order[fam_order.index(drop_fam)] = "broken_flow"
-                elif slot_roll < 0.50:
+                elif slot_roll < 0.45:
                     fam_order[fam_order.index(drop_fam)] = "layer_flip"
                 else:
                     fam_order[fam_order.index(drop_fam)] = "time_shift"
                 if is_v42 and float(rng.random()) < 0.50:
                     rem_sat = [f for f in sat_fams if f != drop_fam]
                     drop2 = rem_sat[int(rng.integers(0, len(rem_sat)))]
+                    r2 = float(rng.random())
                     fam_order[fam_order.index(drop2)] = (
-                        "broken_flow" if float(rng.random()) < 0.50 else "layer_flip"
+                        "broken_flow" if r2 < 0.40 else ("layer_flip" if r2 < 0.70 else "time_shift")
                     )
         rng.shuffle(fam_order)
 

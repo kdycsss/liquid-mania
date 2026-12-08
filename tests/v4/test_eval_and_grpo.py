@@ -2648,8 +2648,9 @@ def test_v43_critic_34ch_13_families_and_gate_roundtrip(tmp_path: Path) -> None:
         )
         _assert_collision_free_chart(cor.chart)
         if fam == "style_minijack_collapse":
-            # Pure alternating stream chart triggers minijack style mismatch fallback!
-            assert cor.chart.style_subtype == "minijacks"
+            # Anti-shortcut invariant: preserves s_pos == s_neg identically and collapses pure 1K stream flow!
+            assert cor.chart.effective_style_tokens == ch.effective_style_tokens
+            assert cor.meta.get("collapsed_all_patterns") is True
             assert cor.disable_dropout_slot == "style"
 
     # Full Gate v4.3 run on synthetic canonical corpus with structure_dir
@@ -2988,7 +2989,8 @@ def test_v43_review_regressions_section_json_acoustic_bnd_rest_gap_wrong_sf_and_
     assert d_no_ov.max_active_gap_beats >= 15.0
     assert d_rest_ov.max_active_gap_beats < 3.0
 
-    # 3) Blocker #2: non-minijack stream chart with 10 incidental minijacks forces minijacks style & disable_dropout_slot='style'
+    # 3) Anti-shortcut invariant: style_minijack_collapse preserves exact s_pos == s_neg style tokens
+    #    (never mutates neg to major:jacks/sub:minijacks on non-minijack charts, preventing anti-jacks prior bias!)
     s_inc = []
     l_inc = []
     for k in range(160):
@@ -3004,10 +3006,24 @@ def test_v43_review_regressions_section_json_acoustic_bnd_rest_gap_wrong_sf_and_
         rng=np.random.default_rng(7),
         style_vocab_version="v4.3",
     )
-    assert cor_mj.meta["forced_minijack_style"] is True
+    assert cor_mj.meta["collapsed_all_patterns"] is True
     assert cor_mj.disable_dropout_slot == "style"
-    assert cor_mj.chart.style_major == "jacks" and cor_mj.chart.style_subtype == "minijacks"
-    assert cor_mj.chart.style_tech is False
+    assert cor_mj.chart.effective_style_tokens == ch_stream.effective_style_tokens
+    assert cor_mj.chart.style_major == "stream" and cor_mj.chart.style_subtype == "rolls"
+
+    # Also verify boundary_lag_smear stays strictly on-beat (zero one-sided +45ms off-grid timing bias!)
+    cor_bls = corrupt_chart(
+        "boundary_lag_smear",
+        ch_stream,
+        sal_flat,
+        ssm_flat,
+        rng=np.random.default_rng(13),
+        structure=sf_flat,
+        style_vocab_version="v4.3",
+    )
+    rem_ms = np.mod(cor_bls.chart.start_ms - 400.0, 100.0)
+    off_grid_ms = np.minimum(rem_ms, 100.0 - rem_ms)
+    assert float(np.max(off_grid_ms)) < 1.0, f"boundary_lag_smear introduced off-grid lag: {np.max(off_grid_ms):.2f} ms"
 
     # 4) Blocker #5: wrong_song swaps Song B StructureFeatures (consistent with Audio B)
     sf_b = StructureFeatures(
