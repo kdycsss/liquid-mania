@@ -1,0 +1,153 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="dark">
+  <title>Liquid-Mania v4.3 段落分割与键型检查器</title>
+  <link rel="stylesheet" href="/static/section_inspector.css?v=4301">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-brand">
+      <h1>v4.3 段落分割 &amp; 键型检查器</h1>
+      <span id="healthBadge" class="badge badge-muted">加载索引中...</span>
+    </div>
+    <div id="songSummary" class="song-summary" aria-live="polite">
+      请从左侧选择一首谱面查看 SongFormer / REST / 分段键型 / NPS / FFT
+    </div>
+  </header>
+
+  <div class="layout">
+    <aside class="sidebar" aria-label="谱面筛选与列表">
+      <search class="sidebar-controls">
+        <label class="sr-only" for="searchInput">搜索谱面</label>
+        <input id="searchInput" type="search" placeholder="搜索曲名 / 曲师 / 难度 / 键型..." autocomplete="off">
+
+        <div class="filter-row">
+          <button type="button" id="randomBtn" class="btn btn-primary btn-sm">🎲 随机一首</button>
+          <label class="check-inline">
+            <input type="checkbox" id="sfOnlyCheck" checked>
+            <span>仅已提取 SongFormer</span>
+          </label>
+        </div>
+
+        <div class="chip-group" role="group" aria-label="快捷筛选">
+          <button type="button" class="chip active" data-filter-type="all">全部</button>
+          <button type="button" class="chip" data-filter-type="edm">电音 / EDM</button>
+          <button type="button" class="chip" data-filter-type="tier" data-val="ranked">Ranked</button>
+          <button type="button" class="chip" data-filter-type="tier" data-val="tech_pack">Tech Pack</button>
+          <button type="button" class="chip" data-filter-type="major" data-val="jacks">Jacks</button>
+          <button type="button" class="chip" data-filter-type="major" data-val="chordstream">Chordstream</button>
+          <button type="button" class="chip" data-filter-type="major" data-val="stream">Stream</button>
+        </div>
+        <div id="listCount" class="list-count">0 首谱面</div>
+      </search>
+
+      <ul id="chartList" class="chart-list" role="list" aria-label="可选谱面"></ul>
+    </aside>
+
+    <main class="workspace">
+      <section class="transport-bar" aria-label="音频播放与视图控制">
+        <div class="transport-group">
+          <button type="button" id="playPauseBtn" class="btn btn-primary" disabled title="空格键 播放/暂停">▶ 播放</button>
+          <button type="button" id="stopBtn" class="btn" disabled>⏹ 停止</button>
+          <button type="button" id="prevSecBtn" class="btn" disabled title="快捷键 [">⏮ 上一段</button>
+          <button type="button" id="nextSecBtn" class="btn" disabled title="快捷键 ]">⏭ 下一段</button>
+          <label class="check-inline" title="快捷键 L">
+            <input type="checkbox" id="loopSectionCheck">
+            <span>🔁 单段循环</span>
+          </label>
+        </div>
+
+        <div class="transport-group">
+          <label class="compact-control">
+            <span>倍速</span>
+            <select id="rateSelect" aria-label="播放倍速">
+              <option value="0.75">0.75×</option>
+              <option value="1" selected>1.0×</option>
+              <option value="1.25">1.25×</option>
+            </select>
+          </label>
+          <label class="compact-control">
+            <span>音量</span>
+            <input id="volumeSlider" type="range" min="0" max="1" step="0.05" value="0.8" aria-label="音量">
+          </label>
+          <div class="zoom-group" role="group" aria-label="时间轴缩放">
+            <button type="button" class="btn btn-xs zoom-btn active" data-zoom="1">1×</button>
+            <button type="button" class="btn btn-xs zoom-btn" data-zoom="2">2×</button>
+            <button type="button" class="btn btn-xs zoom-btn" data-zoom="4">4×</button>
+            <button type="button" class="btn btn-xs zoom-btn" data-zoom="8">8×</button>
+          </div>
+        </div>
+
+        <div class="transport-group toggles-group">
+          <label class="check-inline"><input type="checkbox" id="showSpecCheck" checked><span>FFT频谱图</span></label>
+          <label class="check-inline"><input type="checkbox" id="showSsmCheck" checked><span>SSM边界峰</span></label>
+          <label class="check-inline"><input type="checkbox" id="showSfProbsCheck"><span>SF 8类概率</span></label>
+        </div>
+      </section>
+
+      <section class="status-strip" aria-live="polite">
+        <span id="timeReadout" class="mono">00:00.00 / 00:00.00</span>
+        <span id="activeSectionReadout" class="active-sec-pill">点击时间轴任意段落或波形即可播放</span>
+        <span id="statsReadout" class="stats-pill"></span>
+      </section>
+
+      <section class="timeline-card" aria-label="多轨道时间轴分析视图">
+        <div class="legend-bar">
+          <span class="legend-item"><i class="swatch sw-stream"></i>Stream</span>
+          <span class="legend-item"><i class="swatch sw-cs"></i>Chordstream</span>
+          <span class="legend-item"><i class="swatch sw-jacks"></i>Jacks</span>
+          <span class="legend-item"><i class="swatch sw-rest"></i>REST 休息段</span>
+          <span class="legend-item"><i class="swatch sw-edm"></i>EDM 二次切分</span>
+          <span class="legend-sep">|</span>
+          <span class="legend-item"><i class="line-swatch sw-nps"></i>NPS (1s)</span>
+          <span class="legend-item"><i class="line-swatch sw-low"></i>FFT 低频</span>
+          <span class="legend-item"><i class="line-swatch sw-mid"></i>FFT 中频</span>
+          <span class="legend-item"><i class="line-swatch sw-high"></i>FFT 高频</span>
+          <span class="legend-item"><i class="line-swatch sw-rms"></i>RMS dB</span>
+        </div>
+
+        <div id="timelineScroll" class="timeline-scroll">
+          <canvas id="timelineCanvas" aria-label="段落分割、NPS与FFT同步时间轴，点击段落播放对应音频"></canvas>
+          <div id="loadingOverlay" class="loading-overlay hidden" role="status">正在解码音频、计算 FFT / Audio-SSM 与分段 MMA 分析...</div>
+        </div>
+        <div id="hoverTooltip" class="hover-tooltip hidden" role="tooltip"></div>
+      </section>
+
+      <section class="table-card" aria-label="最终段落明细表">
+        <div class="table-header">
+          <h2>最终段落明细（点击 ▶ 或任意行直接跳转播放该段）</h2>
+          <span class="hint-text">REST 规则：段内音符 &lt; 8，或均值 NPS &lt; 25% 中位数，或音符覆盖率 &lt; 35%（不盲信 SongFormer 文本标签）</span>
+        </div>
+        <div class="table-wrap">
+          <table class="sec-table">
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>播放</th>
+                <th>起止时间 (时长)</th>
+                <th>SF 原始段</th>
+                <th>对齐 / 切分来源</th>
+                <th>均 NPS (占中位)</th>
+                <th>覆盖率 / 最大空档</th>
+                <th>REST 判定</th>
+                <th>MMA 原始分类</th>
+                <th>最终分段键型 (v4.3)</th>
+              </tr>
+            </thead>
+            <tbody id="sectionTableBody">
+              <tr><td colspan="10" class="empty-cell">尚未加载谱面</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <audio id="audioEl" preload="auto"></audio>
+    </main>
+  </div>
+
+  <script src="/static/section_inspector.js?v=4301" defer></script>
+</body>
+</html>

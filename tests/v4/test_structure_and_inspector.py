@@ -241,3 +241,59 @@ def test_label_refined_sections_with_mma_end_to_end() -> None:
     assert labeled[1].sec_mode == "style"
     assert labeled[1].sec_major == "chordstream"
     assert labeled[1].sec_subtype == "jumpstream"
+
+
+def test_section_inspector_live_corpus_endpoints_and_audio_range() -> None:
+    """Verify SectionInspector FastAPI app on real canonical data + cached SongFormer + HTTP 206 audio."""
+    from fastapi.testclient import TestClient
+    from liquid_mania.v4.inference.section_inspector import (
+        SectionInspectorService,
+        create_section_inspector_app,
+    )
+
+    canonical_dir = Path(r"E:\liquid_mania_v4\canonical")
+    webdataset_dir = Path(r"E:\liquid_mania_v4\webdataset")
+    structure_dir = canonical_dir / "structure_v4_3"
+    if not (canonical_dir.is_dir() and webdataset_dir.is_dir() and structure_dir.is_dir() and any(structure_dir.glob("*.npz"))):
+        pytest.skip("Local canonical/structure_v4_3 dataset unavailable")
+
+    svc = SectionInspectorService(
+        canonical_dir=canonical_dir,
+        webdataset_dir=webdataset_dir,
+        structure_dir=structure_dir,
+    )
+    app = create_section_inspector_app(svc)
+    client = TestClient(app)
+
+    # 1. Health & root HTML
+    r_root = client.get("/")
+    assert r_root.status_code == 200 and "section_inspector.js" in r_root.text
+    h = client.get("/api/health").json()
+    assert h["status"] == "ok" and h["structure_cached_songs"] >= 1
+
+    # 2. List SongFormer-cached charts
+    charts_resp = client.get("/api/charts?has_sf_only=true&limit=10").json()
+    assert charts_resp["count"] >= 1
+    first_chart = charts_resp["charts"][0]
+    cid = first_chart["chart_id"]
+    sha = first_chart["audio_sha256"]
+
+    # 3. Full analysis endpoint: NPS + FFT + SSM + SongFormer + Refined Sections (with REST / MMA!)
+    ana = client.get(f"/api/chart/{cid}/analysis")
+    assert ana.status_code == 200, ana.text
+    body = ana.json()
+    assert body["duration_sec"] > 10.0
+    assert len(body["nps"]["times_sec"]) > 20
+    assert len(body["fft"]["times_sec"]) > 50
+    assert len(body["fft"]["fft_low"]) == len(body["fft"]["times_sec"])
+    assert len(body["fft"]["spec_mel24_u8"]) == len(body["fft"]["spec_times_sec"]) * 24
+    assert body["songformer"] is not None and len(body["songformer"]["raw_segments"]) >= 1
+    assert len(body["refined_sections"]) >= 1
+    assert all("style_label" in s and "is_rest" in s for s in body["refined_sections"])
+
+    # 4. Audio HTTP Range (206 Partial Content) for instant click-to-seek playback
+    r_audio = client.get(f"/api/audio/{sha}", headers={"Range": "bytes=0-1023"})
+    assert r_audio.status_code == 206
+    assert r_audio.headers["accept-ranges"] == "bytes"
+    assert len(r_audio.content) == 1024
+
