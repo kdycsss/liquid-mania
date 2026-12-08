@@ -509,7 +509,7 @@ def derive_v43_hierarchical_style_with_reason(
     """Derive v4.3 MMA-native hierarchical StyleCondition + tech provenance tag (SPEC-v4_3 §2.1).
 
     Returns ``(StyleCondition, tech_source)`` where ``tech_source`` is one of:
-    ``"none"``, ``"mma_mixed"``, ``"jack_secondary_mixed"``, or ``"jack_tech_pack_zett"``.
+    ``"none"``, ``"mma_mixed"``, or ``"jack_tech_pack_zett"``.
     """
     cat_clean = str(rc_category or "").strip()
     cat_has_tech = False
@@ -545,19 +545,13 @@ def derive_v43_hierarchical_style_with_reason(
     tech = bool(rc_mixed) or cat_has_tech
     tech_source = "mma_mixed" if tech else "none"
 
-    # Jack-family tech supplement (SPEC-v4_3 §2.1): prevents jacks+tech starvation
-    if major == "jacks" and not tech:
-        if rc_important_clusters:
-            for cl in rc_important_clusters:
-                if isinstance(cl, Mapping) and bool(cl.get("mixed")):
-                    tech = True
-                    tech_source = "jack_secondary_mixed"
-                    break
-        if not tech and str(source_tier or "").strip().lower() == "tech_pack":
-            z_tech = compute_etterna_z_tech(etterna_8d)
-            if z_tech is not None and z_tech >= 0.45:
-                tech = True
-                tech_source = "jack_tech_pack_zett"
+    # Jack-family tech_pack supplement (SPEC-v4_3 §2.1, Gate G0 finalized):
+    # jack_secondary_mixed removed per user Gate G0 audit to prevent pure chordjack stamina packs from getting +tech.
+    if major == "jacks" and not tech and str(source_tier or "").strip().lower() == "tech_pack":
+        z_tech = compute_etterna_z_tech(etterna_8d)
+        if z_tech is not None and z_tech >= 0.45:
+            tech = True
+            tech_source = "jack_tech_pack_zett"
 
     # Defensive guard against any unexpected subtype mismatch
     if subtype is not None and subtype not in STYLE_SUBTYPES_BY_MAJOR[major]:

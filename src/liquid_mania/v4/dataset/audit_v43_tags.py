@@ -595,7 +595,7 @@ def _render_audit_markdown(
             "### 1.3 Tech Provenance & Legacy v4.1 Comparison",
             "",
             f"- **v4.3 Overall `tech` rate**: `{summary['tech_total']:,} / {n_rc:,}` (**{_pct(int(summary['tech_total']), n_rc)}**) vs legacy v4.1 flat `tech`: `{summary['old_v41_tech_total']:,} / {n_rc:,}` (**{_pct(int(summary['old_v41_tech_total']), n_rc)}**).",
-            f"- **v4.3 `tech` provenance**: MMA native `rc_mixed` = `{summary['tech_source_counts'].get('mma_mixed', 0):,}`, Jack secondary mixed cluster = `{summary['tech_source_counts'].get('jack_secondary_mixed', 0):,}`, Jack `tech_pack` (`z_tech >= 0.45`) = `{summary['tech_source_counts'].get('jack_tech_pack_zett', 0):,}`.",
+            f"- **v4.3 `tech` provenance**: MMA native `rc_mixed` = `{summary['tech_source_counts'].get('mma_mixed', 0):,}`, Jack `tech_pack` (`z_tech >= 0.45`) = `{summary['tech_source_counts'].get('jack_tech_pack_zett', 0):,}`.",
             f"- **v4.3 `stream ∩ jacks` overlap**: **`0`** (`0.0%`, strictly mutually exclusive!) vs legacy v4.1 `stream ∩ (chordjack ∪ minijack)`: `{summary['old_v41_stream_jack_overlap']:,}` (**{_pct(int(summary['old_v41_stream_jack_overlap']), n_rc)}**).",
             f"- **`DECO_LN` LN-hijack protection**: `{summary['deco_ln_total']:,}` `DECO_LN` charts analyzed rice-equivalent; `{summary['deco_ln_hijack_prevented']:,}` charts had `raw_category != rc_category` (e.g., LN-only `JS Density` / `Jacky WC` / `Release` prevented from hijacking RC classification!).",
             "",

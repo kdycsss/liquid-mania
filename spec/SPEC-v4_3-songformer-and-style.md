@@ -81,9 +81,9 @@ SECTION_SPECIAL_MODES: tuple[str, ...] = ("auto", "rest")
      - `Stream` major: `Rolls → rolls`, `Minitrills → minitrills`, `Trills / Stream → None` (major-only `stream`)
      - `Chordstream` major: `Jumpstream → jumpstream`, `Handstream → handstream`, `Jumptrill / Split Trill → jumptrill`, `Chordstream → None`
      - `Jacks` major: `Chordjacks / Gluts / Quadstream → chordjacks`, `Minijacks → minijacks`, `Longjacks → longjacks`, `Jacks → None`
-   - `style_tech` derivation:
+   - `style_tech` derivation (Gate G0 finalized):
      - Primary anchor: MMA native **`rc_mixed == True`** (`cluster1.Mixed`, window interval spread `>= 5 ms` — rhythmic snap-switching / irregular-interval tech).
-     - Jack-family tech supplement (preventing `jacks + tech` starvation, since MMA `Jacks` `Mixed` was only `5.6%`): for `jacks` major charts, ALSO set `style_tech = True` if ANY `rc_important_clusters` entry has `mixed == True`, OR (`source_tier == "tech_pack"` AND `z_tech >= 0.45`).
+     - Jack-family tech supplement: for `jacks` major charts, ALSO set `style_tech = True` iff `source_tier == "tech_pack"` AND `z_tech >= 0.45` (`jack_secondary_mixed` removed per Gate G0 user review to avoid mislabeling pure stamina Chordjack packs).
 2. **Per-Section MMA + Explicit `rest` Labeling (EDM-Robust, Acoustic + Chart-Density Sub-Split)**:
    - Start from barline-snapped SongFormer sections (`±1 bar / ±1.5 s` snapped to strongest local 4/4 barline or Audio-SSM novelty peak).
    - **EDM Mixed-Segment Sub-Split Safeguard**: If any single SongFormer section internally contains BOTH a sustained sparse/quiet run (`>= 4.0 s` where real human chart 2 s local density `< 25%` of song median OR `>= 3.0 s` empty gap) AND a dense active drop (`>= 4.0 s`), split that section automatically at the nearest barline/energy step so a merged `Breakdown + EDM Drop` NEVER leaks `Chordjacks` onto the quiet Breakdown or hides `<SEC_REST>`!

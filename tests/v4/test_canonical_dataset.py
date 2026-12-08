@@ -2233,18 +2233,17 @@ def test_derive_v43_hierarchical_style_mma_mapping_and_jack_tech_supplement() ->
         major="jacks", subtype="longjacks", tech=False
     )
 
-    # Jack-family tech supplement 1: secondary important cluster has mixed=True
+    # Secondary mixed cluster must NOT add +tech (jack_secondary_mixed removed per Gate G0 user review)
     assert derive_v43_hierarchical_style(
         rc_major="Jacks",
-        rc_subtype="Minijacks",
+        rc_subtype="Chordjacks",
         rc_mixed=False,
         rc_important_clusters=[
-            {"pattern": "Jacks", "subtype": "Minijacks", "mixed": False},
+            {"pattern": "Jacks", "subtype": "Chordjacks", "mixed": False},
             {"pattern": "Stream", "subtype": "Minitrills", "mixed": True},
         ],
-    ) == StyleCondition(major="jacks", subtype="minijacks", tech=True)
+    ) == StyleCondition(major="jacks", subtype="chordjacks", tech=False)
 
-    # Non-jack major must NOT trigger the jack-only secondary mixed supplement
     assert derive_v43_hierarchical_style(
         rc_major="Stream",
         rc_subtype="Minitrills",
