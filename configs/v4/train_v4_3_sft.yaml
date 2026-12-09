@@ -28,10 +28,10 @@ model:
 training:
   seed: 2043
   freeze_encoder: false
-  total_steps: 6000
-  warmup_steps: 300
+  total_steps: 20000
+  warmup_steps: 600
   log_every: 50
-  val_every: 750
+  val_every: 2000
   early_stopping_patience: 0
   lr: 3.0e-4
   min_lr: 1.0e-5
@@ -47,8 +47,8 @@ training:
   w_note: 1.0
   w_hs: 0.3
   chord_label_smoothing: 0.05
-  ema_decay: 0.997
-  ema_warmup_steps: 300
+  ema_decay: 0.999
+  ema_warmup_steps: 500
   amp_dtype: "bf16"
   grad_checkpoint_encoder: false
   torch_compile: true

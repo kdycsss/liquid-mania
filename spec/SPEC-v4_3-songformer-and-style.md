@@ -192,7 +192,7 @@ SECTION_SPECIAL_MODES: tuple[str, ...] = ("auto", "rest")
    - **Step 0 (`G0`)**: MMA `--patterns-only` extraction + **100-chart human audit (70 random + 30 targeted)** → user approval.
    - **Step 1**: Offline SongFormer extraction across all `9,757` songs on G4 (`~1.5–2.5h`) + per-section MMA labeling (`~25 s`).
    - **Step 2**: Train `CraftCriticV4` v4.3 (13 families, `~12 min`) + **Real-Chart Validation Gate v4.3** (`~5 min`).
-   - **Step 3**: **Clean-slate v4.3 SFT** (`configs/v4/train_v4_3_sft.yaml`, random init, `frontend_version="v4.3"`, `A3_D1`, `ACOUSTIC_DIM_D1_V43=366`, `p_struct_drop=0.15`, hierarchical style dropout + 50% `<SEC_AUTO>` dropout, `max_sunny_sr=10.5`, `6,000` steps, `eff_batch_size=32`, cosine LR `3e-4 -> 1e-5`, `bf16`, `torch.compile`, EMA `0.997`, `~65–75 min`).
+   - **Step 3**: **Clean-slate v4.3 SFT** (`configs/v4/train_v4_3_sft.yaml`, random init, `frontend_version="v4.3"`, `A3_D1`, `ACOUSTIC_DIM_D1_V43=366`, `p_struct_drop=0.15`, hierarchical style dropout + 50% `<SEC_AUTO>` dropout, `max_sunny_sr=10.5`, `20,000` steps, `warmup_steps=600`, `val_every=2000`, `eff_batch_size=32`, cosine LR `3e-4 -> 1e-5`, `bf16`, `torch.compile`, EMA `0.999` / `ema_warmup_steps=500`, aligned with v4.0 clean-slate convergence budget).
    - **Step 4**: **Gate-verified v4.3 GRPO** (`configs/v4/train_v4_3_grpo.yaml`, `80` steps × `4` prompts × `4` rollouts = `1,280` full-song rollouts stratified across `stream / chordstream / jacks` + subtypes + `tech` + `<SEC_REST>`, `cfg=1.0, neg=()`, `beta_kl=0.05`, `reward_version="v4.3"`, `~55–65 min`).
 
 ---
