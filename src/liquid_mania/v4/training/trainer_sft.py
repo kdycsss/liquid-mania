@@ -26,6 +26,7 @@ from collections import defaultdict
 from collections.abc import Iterator, Mapping, Sequence
 import contextlib
 from dataclasses import asdict
+import inspect
 import json
 import math
 import os
@@ -54,6 +55,7 @@ from liquid_mania.v4.eval._corpus_io import (
     configure_off_c_temp,
     load_structure_for_audio,
 )
+from liquid_mania.v4.eval import diagnostics as _diag_mod
 from liquid_mania.v4.eval.audio_salience import attach_stem_envelopes_to_salience, compute_audio_salience
 from liquid_mania.v4.eval.critic import CraftCriticV4
 from liquid_mania.v4.eval.diagnostics import compute_offline_diagnostics
@@ -70,6 +72,7 @@ from liquid_mania.v4.structure import StructureFeatures
 from liquid_mania.v4.timing.interface import BeatGrid
 from liquid_mania.v4.training.dataset import (
     TARGET_ZERO_LAG_MS,
+    TARGET_ZERO_LAG_MS_V44,
     SyncIndexEntry,
     V4ChartMeta,
     V4MicroBatchCollator,
@@ -77,11 +80,19 @@ from liquid_mania.v4.training.dataset import (
     V4WindowedLengthBucketBatchSampler,
     build_or_load_sync_index,
     collate_v4_sft_batch,
+    compute_audio_ssm_v44,
     compute_v4_sampling_weights,
+    load_musicality_scores_map,
+    load_v44_ssm_npz,
     load_v4_rc_corpus_metadata,
+    save_v44_ssm_npz,
     split_batch_to_token_budget,
 )
-from liquid_mania.v4.training.losses import compute_v4_sft_losses
+from liquid_mania.v4.training.losses import (
+    DEFAULT_LOOKAHEAD_MAX_DT_MS,
+    DEFAULT_TRANSIENT_CHORD_MAX_WEIGHT,
+    compute_v4_sft_losses,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -404,12 +415,87 @@ def _save_torch_atomic(payload: dict[str, Any], path: Path) -> Path:
 
 def _move_batch_to_device(batch: Mapping[str, Any], device: torch.device) -> dict[str, Any]:
     out: dict[str, Any] = {}
+    moved_cache: dict[int, Tensor] = {}
     for k, v in batch.items():
         if isinstance(v, Tensor) and k != "ptr_chunk_k_min":
-            out[k] = v.to(device=device, non_blocking=(device.type == "cuda"))
+            vid = id(v)
+            mv = moved_cache.get(vid)
+            if mv is None:
+                mv = v.to(device=device, non_blocking=(device.type == "cuda"))
+                moved_cache[vid] = mv
+            out[k] = mv
         else:
             out[k] = v
     return out
+
+
+def _attach_drums_3band_compat(
+    sal: AudioSalience,
+    *,
+    drums_3band_100hz: np.ndarray | None = None,
+    drums_waveform: np.ndarray | None = None,
+    sample_rate: int = 48000,
+) -> AudioSalience:
+    """Attach v4.4 3-band drum impulse curves to ``AudioSalience`` when Pillar D-Eval helper is available."""
+    fn = getattr(_diag_mod, "attach_drums_3band_to_salience", None)
+    if fn is None:
+        return sal
+    if getattr(sal, "drums_3band_100hz", None) is not None and drums_3band_100hz is None:
+        return sal
+    if drums_3band_100hz is None and drums_waveform is None:
+        return sal
+    return fn(
+        sal,
+        drums_3band_100hz=drums_3band_100hz,
+        drums_waveform=drums_waveform,
+        sample_rate=sample_rate,
+    )
+
+
+def _compute_note_attack_lag_compat(
+    eval_chart: EvalChart,
+    sal: AudioSalience,
+    *,
+    drums_3band_100hz: np.ndarray | None = None,
+) -> dict[str, float | int]:
+    """Call Pillar D-Eval ``compute_note_attack_lag_ms`` cleanly (with safe fallback if unavailable)."""
+    fn = getattr(_diag_mod, "compute_note_attack_lag_ms", None)
+    if fn is None:
+        return {
+            "note_vs_grid_median_ms": float("nan"),
+            "note_vs_grid_abs_median_ms": float("nan"),
+            "note_vs_drum_attack_median_ms": float("nan"),
+            "note_vs_drum_attack_abs_median_ms": float("nan"),
+            "n_matched_drum_rows": 0,
+        }
+    return dict(fn(eval_chart, sal, drums_3band_100hz=drums_3band_100hz))
+
+
+def _compute_offline_diagnostics_compat(
+    eval_chart: EvalChart,
+    *,
+    sample_rate: int,
+    audio_ssm: AudioSSMResult,
+    salience: AudioSalience,
+    structure: StructureFeatures | None = None,
+    drums_3band_100hz: np.ndarray | None = None,
+    matched_prior_beat_sim: np.ndarray | None = None,
+) -> Any:
+    """Call ``compute_offline_diagnostics`` forwarding v4.4 kwargs when supported."""
+    kwargs: dict[str, Any] = {
+        "waveform": None,
+        "sample_rate": sample_rate,
+        "audio_ssm": audio_ssm,
+        "salience": salience,
+        "structure": structure,
+        "osu_text": None,
+    }
+    sig = inspect.signature(compute_offline_diagnostics)
+    if drums_3band_100hz is not None and "drums_3band_100hz" in sig.parameters:
+        kwargs["drums_3band_100hz"] = drums_3band_100hz
+    if matched_prior_beat_sim is not None and "matched_prior_beat_sim" in sig.parameters:
+        kwargs["matched_prior_beat_sim"] = matched_prior_beat_sim
+    return compute_offline_diagnostics(eval_chart, **kwargs)
 
 
 # ---------------------------------------------------------------------------
@@ -485,6 +571,8 @@ def score_rollout_with_critic_bridge(
     *,
     target_zero_lag_ms: float = TARGET_ZERO_LAG_MS,
     structure: StructureFeatures | None = None,
+    drums_3band_100hz: np.ndarray | None = None,
+    matched_prior_beat_sim: np.ndarray | None = None,
 ) -> float:
     """Thin Phase-4 Critic Zero-Point Offset Bridge aligning 0 ms rollouts to frozen Wave-2 Critic."""
     resolved_sr = resolve_target_sunny_sr(eval_chart, calibration)
@@ -520,6 +608,17 @@ def score_rollout_with_critic_bridge(
     }
     if structure is not None:
         score_kwargs["structure"] = structure
+    eff_d3 = drums_3band_100hz if drums_3band_100hz is not None else getattr(salience, "drums_3band_100hz", None)
+    eff_bsim = (
+        matched_prior_beat_sim
+        if matched_prior_beat_sim is not None
+        else getattr(audio_ssm, "matched_prior_beat_sim", None)
+    )
+    score_sig = inspect.signature(critic.score)
+    if eff_d3 is not None and "drums_3band_100hz" in score_sig.parameters:
+        score_kwargs["drums_3band_100hz"] = eff_d3
+    if eff_bsim is not None and "matched_prior_beat_sim" in score_sig.parameters:
+        score_kwargs["matched_prior_beat_sim"] = eff_bsim
     return float(
         critic.score(
             shifted_chart,
@@ -715,6 +814,10 @@ def evaluate_val_teacher_forced(
     w_note: float = 1.0,
     w_hs: float = 0.3,
     sustain_pos_weight: float = 4.0,
+    w_lookahead: float = 0.0,
+    lookahead_max_dt_ms: float = DEFAULT_LOOKAHEAD_MAX_DT_MS,
+    use_transient_chord_weighting: bool = False,
+    transient_chord_max_weight: float = DEFAULT_TRANSIENT_CHORD_MAX_WEIGHT,
 ) -> dict[str, float]:
     """Run teacher-forced validation loss & offset MAE under EMA weights."""
     n_total = len(val_ds)
@@ -724,6 +827,8 @@ def evaluate_val_teacher_forced(
             "val_l_time": 0.0,
             "val_l_note": 0.0,
             "val_l_hitsound": 0.0,
+            "val_l_lookahead": 0.0,
+            "val_chord_weight_mean": 1.0,
             "val_offset_mae_ms": 0.0,
             "val_charts": 0.0,
         }
@@ -744,6 +849,8 @@ def evaluate_val_teacher_forced(
     acc_time = 0.0
     acc_note = 0.0
     acc_hs = 0.0
+    acc_la = 0.0
+    acc_cw = 0.0
     acc_mae = 0.0
     acc_count = 0
 
@@ -770,12 +877,18 @@ def evaluate_val_teacher_forced(
                             w_note=w_note,
                             w_hs=w_hs,
                             sustain_pos_weight=sustain_pos_weight,
+                            w_lookahead=w_lookahead,
+                            lookahead_max_dt_ms=lookahead_max_dt_ms,
+                            use_transient_chord_weighting=use_transient_chord_weighting,
+                            transient_chord_max_weight=transient_chord_max_weight,
                         )
                     b_sz = len(sub_items)
                     acc_loss += float(bd.total.item()) * b_sz
                     acc_time += float(bd.l_time.item()) * b_sz
                     acc_note += float(bd.l_note.item()) * b_sz
                     acc_hs += float(bd.l_hitsound.item()) * b_sz
+                    acc_la += float(bd.l_lookahead.item()) * b_sz
+                    acc_cw += float(bd.chord_weight_mean.item()) * b_sz
                     acc_mae += float(bd.offset_mae_ms.item()) * b_sz
                     acc_count += b_sz
     finally:
@@ -788,6 +901,8 @@ def evaluate_val_teacher_forced(
         "val_l_time": acc_time / denom,
         "val_l_note": acc_note / denom,
         "val_l_hitsound": acc_hs / denom,
+        "val_l_lookahead": acc_la / denom,
+        "val_chord_weight_mean": acc_cw / denom,
         "val_offset_mae_ms": acc_mae / denom,
         "val_charts": float(acc_count),
     }
@@ -856,7 +971,7 @@ def evaluate_val_rollouts(
     amp_dtype: torch.dtype | None = None,
     aligned_ssm_cache_dir: Path | None = None,
     val_eval_chart_ids: Sequence[str] | None = None,
-    reward_profile: Literal["v4.3", "v4.3.1"] = "v4.3",
+    reward_profile: Literal["v4.3", "v4.3.1", "v4.4"] = "v4.3",
 ) -> dict[str, Any]:
     """Run unified autoregressive ``--eval-val-metrics`` on explicit or deterministic ``val`` subset."""
     if val_eval_chart_ids is not None:
@@ -920,29 +1035,56 @@ def evaluate_val_rollouts(
                 mix = wav
 
             # Strictly read-only on Wave-2 --salience-cache-dir! Never write shifted aligned_grid .npz into it.
+            is_v44_mod = str(model.config.frontend_version) == "v4.4"
+            uses_struct = str(model.config.frontend_version) in ("v4.3", "v4.4")
             sf_v = (
                 load_structure_for_audio(val_ds.structure_dir, sha)
-                if model.config.frontend_version == "v4.3"
+                if uses_struct
                 else None
             )
             aligned_hash = aligned_grid.base_beat_grid_hash()
             aligned_ssm_key = f"{aligned_hash}_sf" if sf_v is not None else aligned_hash
             sal = val_ds.feature_cache.load_salience(sha)
-            eval_ssm = val_ds.feature_cache.load_ssm(sha, aligned_ssm_key)
-            if eval_ssm is None and aligned_ssm_cache is not None:
-                eval_ssm = aligned_ssm_cache.load_ssm(sha, aligned_ssm_key)
+            need_v44_ssm = is_v44_mod or (str(reward_profile) == "v4.4")
+            v44_ssm_path = (
+                (eff_aligned_dir / "ssm_v4_4" / f"{sha}_{aligned_ssm_key}_v44.npz")
+                if (eff_aligned_dir is not None and need_v44_ssm)
+                else None
+            )
+            eval_ssm: AudioSSMResult | None = None
+            if v44_ssm_path is not None:
+                eval_ssm = load_v44_ssm_npz(v44_ssm_path)
+            if eval_ssm is None and not need_v44_ssm:
+                eval_ssm = val_ds.feature_cache.load_ssm(sha, aligned_ssm_key)
+                if eval_ssm is None and aligned_ssm_cache is not None:
+                    eval_ssm = aligned_ssm_cache.load_ssm(sha, aligned_ssm_key)
             if sal is None or eval_ssm is None:
                 spec = extract_shared_100hz_features(mix, sample_rate=model.config.sample_rate)
                 if sal is None:
                     sal = compute_audio_salience(None, sample_rate=model.config.sample_rate, spectral=spec)
                 if eval_ssm is None:
-                    eval_ssm = compute_audio_ssm(
-                        mix, aligned_grid, sample_rate=model.config.sample_rate, spectral=spec, structure=sf_v
-                    )
-                    if aligned_ssm_cache is not None:
-                        aligned_ssm_cache.save_ssm(sha, aligned_ssm_key, eval_ssm)
-            if wav.ndim == 2 and wav.shape[0] >= 5 and sal.drums_rms_db_10hz is None:
-                sal = attach_stem_envelopes_to_salience(sal, wav[1], wav[2], sample_rate=model.config.sample_rate)
+                    drums_wav = np.ascontiguousarray(wav[1], dtype=np.float32) if (wav.ndim == 2 and wav.shape[0] >= 5) else None
+                    if need_v44_ssm:
+                        eval_ssm = compute_audio_ssm_v44(
+                            mix,
+                            aligned_grid,
+                            sample_rate=model.config.sample_rate,
+                            spectral=spec,
+                            structure=sf_v,
+                            drums_waveform=drums_wav,
+                        )
+                        if v44_ssm_path is not None:
+                            save_v44_ssm_npz(v44_ssm_path, eval_ssm)
+                    else:
+                        eval_ssm = compute_audio_ssm(
+                            mix, aligned_grid, sample_rate=model.config.sample_rate, spectral=spec, structure=sf_v
+                        )
+                        if aligned_ssm_cache is not None:
+                            aligned_ssm_cache.save_ssm(sha, aligned_ssm_key, eval_ssm)
+            if wav.ndim == 2 and wav.shape[0] >= 5:
+                if sal.drums_rms_db_10hz is None:
+                    sal = attach_stem_envelopes_to_salience(sal, wav[1], wav[2], sample_rate=model.config.sample_rate)
+                sal = _attach_drums_3band_compat(sal, drums_waveform=wav[1], sample_rate=model.config.sample_rate)
 
             diff_tok = (
                 model.prefix_vocab.format_dan_token(meta.dan_tier)
@@ -986,15 +1128,18 @@ def evaluate_val_rollouts(
                 style_subtype=meta.style_subtype if is_v43_mod else None,
                 style_tech=bool(meta.style_tech) if is_v43_mod else False,
             )
-            diag = compute_offline_diagnostics(
+            eff_d3 = getattr(sal, "drums_3band_100hz", None)
+            eff_beat_sim = getattr(eval_ssm, "matched_prior_beat_sim", None)
+            diag = _compute_offline_diagnostics_compat(
                 eval_chart,
-                waveform=None,
                 sample_rate=model.config.sample_rate,
                 audio_ssm=eval_ssm,
                 salience=sal,
                 structure=sf_v,
-                osu_text=None,
+                drums_3band_100hz=eff_d3,
+                matched_prior_beat_sim=eff_beat_sim,
             )
+            lag_audit = _compute_note_attack_lag_compat(eval_chart, sal, drums_3band_100hz=eff_d3)
             layer_a_timing, layer_a_comp = compute_layer_a_ablation_scores(diag)
             adv = compute_advisory_craft_scalars(gen)
 
@@ -1011,6 +1156,12 @@ def evaluate_val_rollouts(
                 "prec_no_air": float(diag.prec_no_air),
                 "recall_skeleton": float(diag.recall_skeleton),
                 "accent_corr": float(diag.accent_corr),
+                "subbeat_accent_fidelity": float(getattr(diag, "subbeat_accent_fidelity", 0.5)),
+                "beat_gated_motif_consistency": float(getattr(diag, "beat_gated_motif_consistency", 0.5)),
+                "note_vs_drum_attack_median_ms": float(lag_audit.get("note_vs_drum_attack_median_ms", float("nan"))),
+                "note_vs_drum_attack_abs_median_ms": float(lag_audit.get("note_vs_drum_attack_abs_median_ms", float("nan"))),
+                "note_vs_grid_median_ms": float(lag_audit.get("note_vs_grid_median_ms", float("nan"))),
+                "n_matched_drum_rows": int(lag_audit.get("n_matched_drum_rows", 0)),
                 "layer_consistency": float(diag.layer_consistency),
                 "section_consistency": float(diag.section_consistency),
                 "section_contrast": float(diag.section_contrast),
@@ -1037,6 +1188,8 @@ def evaluate_val_rollouts(
                     calibration,
                     target_zero_lag_ms=target_zero_lag_ms,
                     structure=sf_v,
+                    drums_3band_100hz=eff_d3,
+                    matched_prior_beat_sim=eff_beat_sim,
                 )
                 s_val = 0.5 * layer_a_comp + 0.5 * r_craft
                 grpo_out = compute_grpo_reward(
@@ -1065,8 +1218,12 @@ def evaluate_val_rollouts(
             model.train()
 
     def _mean(key: str) -> float:
-        vals = [float(r[key]) for r in per_chart if key in r]
+        vals = [float(r[key]) for r in per_chart if key in r and math.isfinite(float(r[key]))]
         return float(np.mean(vals)) if vals else 0.0
+
+    def _finite_median(key: str) -> float:
+        vals = [float(r[key]) for r in per_chart if key in r and math.isfinite(float(r[key]))]
+        return float(np.median(vals)) if vals else 0.0
 
     summary: dict[str, Any] = {
         "schema_version": "v4.0",
@@ -1078,6 +1235,11 @@ def evaluate_val_rollouts(
         "prec_no_air": _mean("prec_no_air"),
         "recall_skeleton": _mean("recall_skeleton"),
         "accent_corr": _mean("accent_corr"),
+        "subbeat_accent_fidelity": _mean("subbeat_accent_fidelity"),
+        "beat_gated_motif_consistency": _mean("beat_gated_motif_consistency"),
+        "note_vs_drum_attack_median_ms": _finite_median("note_vs_drum_attack_median_ms"),
+        "note_vs_drum_attack_abs_median_ms": _finite_median("note_vs_drum_attack_abs_median_ms"),
+        "note_vs_grid_median_ms": _finite_median("note_vs_grid_median_ms"),
         "layer_consistency": _mean("layer_consistency"),
         "section_consistency": _mean("section_consistency"),
         "section_contrast": _mean("section_contrast"),
@@ -1162,18 +1324,36 @@ def run_sft_trainer(args: argparse.Namespace) -> dict[str, Any]:
         model_dict["trigger_variant"] = trig_v
         model_dict["demucs_variant"] = dem_v
 
-    model_cfg = V4ModelConfig(**model_dict)
-    if (not args.eval_only) and model_cfg.demucs_variant == "D1" and not args.demucs_dir:
-        raise ValueError("D1 requires --demucs-dir")
+    # Allow Spec v4.4 training-section aliases (p_emit_drop / ssm_bar_drop_prob) to populate V4ModelConfig cleanly
+    if "emit_drop_prob" not in model_dict and "p_emit_drop" in train_cfg:
+        model_dict["emit_drop_prob"] = float(train_cfg["p_emit_drop"])
+    if "ssm_bar_drop_prob" not in model_dict and "ssm_bar_drop_prob" in train_cfg:
+        model_dict["ssm_bar_drop_prob"] = float(train_cfg["ssm_bar_drop_prob"])
 
-    out_dir = Path(args.out_dir)
+    model_cfg = V4ModelConfig(**model_dict)
+    is_v44 = str(model_cfg.frontend_version) == "v4.4"
+    is_v43_or_v44 = str(model_cfg.frontend_version) in ("v4.3", "v4.4")
+
+    eff_canonical_dir = args.canonical_dir or data_cfg.get("canonical_dir")
+    if not eff_canonical_dir:
+        raise ValueError("canonical_dir is required via --canonical-dir or data.canonical_dir")
+    eff_webdataset_dir = args.webdataset_dir or data_cfg.get("webdataset_dir")
+    eff_demucs_dir = args.demucs_dir or data_cfg.get("demucs_dir")
+    eff_out_dir = args.out_dir or train_cfg.get("out_dir")
+    if not eff_out_dir:
+        raise ValueError("out_dir is required via --out-dir or training.out_dir")
+
+    if (not args.eval_only) and model_cfg.demucs_variant == "D1" and not eff_demucs_dir:
+        raise ValueError("D1 requires --demucs-dir (or data.demucs_dir in config)")
+
+    out_dir = Path(str(eff_out_dir))
     out_dir.mkdir(parents=True, exist_ok=True)
 
     cache_dir = Path(args.cache_dir) if args.cache_dir else (out_dir / "cache_v4_stage1")
     cache_dir.mkdir(parents=True, exist_ok=True)
     cache_max_gb = float(args.cache_max_gb) if args.cache_max_gb is not None else float(data_cfg.get("cache_max_gb", 30.0))
 
-    canonical_dir = Path(args.canonical_dir)
+    canonical_dir = Path(str(eff_canonical_dir))
     configure_off_c_temp(canonical_dir=canonical_dir, temp_dir=cache_dir / "_tmp")
 
     seed = int(train_cfg.get("seed", 42))
@@ -1187,40 +1367,47 @@ def run_sft_trainer(args: argparse.Namespace) -> dict[str, Any]:
         mode=args.audio_mode,
         canonical_dir=canonical_dir if args.audio_mode == "local_ref" else None,
         lazer_dir=Path(args.lazer_dir) if args.lazer_dir else None,
-        webdataset_dir=Path(args.webdataset_dir) if args.webdataset_dir else None,
-        demucs_dir=Path(args.demucs_dir) if args.demucs_dir else None,
+        webdataset_dir=Path(str(eff_webdataset_dir)) if eff_webdataset_dir else None,
+        demucs_dir=Path(str(eff_demucs_dir)) if eff_demucs_dir else None,
     )
 
     # Load Wave-3 RC eligible train & val metadata (benchmark_holdout stays 100% sealed!)
     splits_to_load: tuple[str, ...] = ("val",) if args.eval_only else ("train", "val")
     eff_sidecar = getattr(args, "sidecar_name", None) or data_cfg.get("sidecar_name")
-    if eff_sidecar is None and model_cfg.frontend_version == "v4.3" and (canonical_dir / "sidecar_v4_3.parquet").is_file():
+    if eff_sidecar is None and is_v43_or_v44 and (canonical_dir / "sidecar_v4_3.parquet").is_file():
         eff_sidecar = "sidecar_v4_3.parquet"
     structure_dir_val = getattr(args, "structure_dir", None) or data_cfg.get("structure_dir")
     structure_dir_path = Path(str(structure_dir_val)) if structure_dir_val else None
+    musicality_scores_path = getattr(args, "musicality_scores_path", None) or data_cfg.get("musicality_scores_path")
+
+    default_max_sr = 11.5 if is_v44 else 9.5
+    max_sunny_sr = float(data_cfg.get("max_sunny_sr", default_max_sr))
+    default_zero_lag = TARGET_ZERO_LAG_MS_V44 if is_v44 else TARGET_ZERO_LAG_MS
+    target_zero_lag_ms = float(data_cfg.get("target_zero_lag_ms", default_zero_lag))
 
     all_meta = load_v4_rc_corpus_metadata(
         canonical_dir,
         splits=splits_to_load,
         subset_path=Path(args.subset) if args.subset else None,
         min_sunny_sr=float(data_cfg.get("min_sunny_sr", 3.0)),
-        max_sunny_sr=float(data_cfg.get("max_sunny_sr", 9.5)),
+        max_sunny_sr=max_sunny_sr,
         min_note_count=int(data_cfg.get("min_note_count", 100)),
         max_grouped_rows=int(data_cfg.get("max_grouped_rows", 8000)),
         drop_packs_all=data_cfg.get("drop_packs_all"),
         drop_packs_le_epsilon=data_cfg.get("drop_packs_le_epsilon"),
         drop_packs_lt_epsilon=data_cfg.get("drop_packs_lt_epsilon"),
         sidecar_filename=str(eff_sidecar) if eff_sidecar else None,
+        musicality_scores_path=musicality_scores_path,
     )
 
-    # Lazy <cache_dir>/sync_index_v4.parquet (never mutates Wave-2 audio_sidecar_v4.parquet!)
+    # Lazy <cache_dir>/sync_index_v4*.parquet (never mutates Wave-2 audio_sidecar_v4.parquet!)
     sync_index: dict[str, SyncIndexEntry] = build_or_load_sync_index(
         all_meta,
         canonical_dir=canonical_dir,
         salience_cache_dir=Path(args.salience_cache_dir) if args.salience_cache_dir else None,
         cache_dir=cache_dir,
         audio_loader=audio_loader,
-        target_zero_lag_ms=float(data_cfg.get("target_zero_lag_ms", TARGET_ZERO_LAG_MS)),
+        target_zero_lag_ms=target_zero_lag_ms,
         min_coverage=float(data_cfg.get("min_coverage", 0.50)),
         max_offgrid_ratio=float(data_cfg.get("max_offgrid_ratio", 0.50)),
         min_contrast=float(data_cfg.get("min_sync_contrast", 3.0)),
@@ -1247,8 +1434,8 @@ def run_sft_trainer(args: argparse.Namespace) -> dict[str, Any]:
             raise FileNotFoundError(f"Checkpoint not found for --eval-only: {ckpt_path}")
 
         eval_model = LiquidManiaV4Net.from_checkpoint(ckpt_path, device=device, use_ema=True)
-        if eval_model.config.demucs_variant == "D1" and not args.demucs_dir:
-            raise ValueError("D1 requires --demucs-dir")
+        if eval_model.config.demucs_variant == "D1" and not eff_demucs_dir:
+            raise ValueError("D1 requires --demucs-dir (or data.demucs_dir in config)")
 
         val_ds_eval = V4SFTDataset(
             val_meta,
@@ -1276,6 +1463,9 @@ def run_sft_trainer(args: argparse.Namespace) -> dict[str, Any]:
             Path(args.calibration_path) if args.calibration_path else None,
             device,
         )
+        eval_reward_profile: Literal["v4.3", "v4.3.1", "v4.4"] = str(
+            train_cfg.get("eval_reward_profile", "v4.4" if eval_model.config.frontend_version == "v4.4" else "v4.3")
+        )  # type: ignore[assignment]
         eval_report = evaluate_val_rollouts(
             eval_model,
             val_ds=val_ds_eval,
@@ -1287,10 +1477,11 @@ def run_sft_trainer(args: argparse.Namespace) -> dict[str, Any]:
             max_steps=int(train_cfg.get("eval_max_steps", 8000)),
             critic=critic,
             calibration=cal,
-            target_zero_lag_ms=float(data_cfg.get("target_zero_lag_ms", TARGET_ZERO_LAG_MS)),
+            target_zero_lag_ms=target_zero_lag_ms,
             amp_dtype=amp_dtype,
             aligned_ssm_cache_dir=cache_dir / "aligned_ssm",
             val_eval_chart_ids=val_eval_chart_ids,
+            reward_profile=eval_reward_profile,
         )
         eval_report["checkpoint"] = str(ckpt_path)
         atomic_write_text(out_dir / "eval_val_metrics.json", json.dumps(eval_report, indent=2, sort_keys=True) + "\n")
@@ -1333,19 +1524,33 @@ def run_sft_trainer(args: argparse.Namespace) -> dict[str, Any]:
         p_struct_drop=float(data_cfg.get("p_struct_drop", 0.15)),
         p_sec_song_drop=float(data_cfg.get("p_sec_song_drop", 0.35)),
         p_sec_item_drop=float(data_cfg.get("p_sec_item_drop", 0.50)),
+        high_sr_varispeed_boost=bool(data_cfg.get("high_sr_varispeed_boost", is_v44)),
+        high_sr_p_varispeed=(
+            float(data_cfg["high_sr_p_varispeed"])
+            if data_cfg.get("high_sr_p_varispeed") is not None
+            else None
+        ),
+        high_sr_upspeed_bias=float(data_cfg.get("high_sr_upspeed_bias", 0.75)),
+        max_sunny_sr=max_sunny_sr,
         seed=seed,
         stage1_max_workers=(1 if num_workers > 0 else None),
     )
     if len(train_ds) == 0:
         raise RuntimeError("Zero synced eligible training charts available after Tri-Modal alignment")
 
+    mus_scores_map = load_musicality_scores_map(musicality_scores_path) if musicality_scores_path else None
     weights = compute_v4_sampling_weights(
         train_ds.meta_rows,
         core_multiplier=float(data_cfg.get("core_multiplier", 2.0)),
         max_cluster_mult=float(data_cfg.get("max_cluster_mult", 2.5)),
         max_oversample_cap=float(data_cfg.get("max_oversample_cap", 3.5)),
         high_bpm_chordjack_mult=float(data_cfg.get("high_bpm_chordjack_mult", 1.0)),
-        rare_combo_boost=bool(data_cfg.get("rare_combo_boost", model_cfg.frontend_version == "v4.3")),
+        rare_combo_boost=bool(data_cfg.get("rare_combo_boost", is_v43_or_v44)),
+        max_sunny_sr=max_sunny_sr,
+        high_sr_base_mult=float(data_cfg.get("high_sr_base_mult", 1.5 if is_v44 else 1.0)),
+        musicality_scores=mus_scores_map,
+        musicality_low_pct=float(data_cfg.get("musicality_low_pct", 0.10 if is_v44 else 0.0)),
+        musicality_low_weight=float(data_cfg.get("musicality_low_weight", 0.40)),
     )
     length_costs = train_ds.estimate_length_costs()
 
@@ -1371,6 +1576,12 @@ def run_sft_trainer(args: argparse.Namespace) -> dict[str, Any]:
     w_time = float(train_cfg.get("w_time", 1.0))
     w_note = float(train_cfg.get("w_note", 1.0))
     w_hs = float(train_cfg.get("w_hs", 0.3))
+    w_lookahead = float(train_cfg.get("w_lookahead", 0.15 if is_v44 else 0.0))
+    lookahead_max_dt_ms = float(train_cfg.get("lookahead_max_dt_ms", DEFAULT_LOOKAHEAD_MAX_DT_MS))
+    use_transient_chord_weighting = bool(train_cfg.get("use_transient_chord_weighting", is_v44))
+    transient_chord_max_weight = float(
+        train_cfg.get("transient_chord_max_weight", DEFAULT_TRANSIENT_CHORD_MAX_WEIGHT)
+    )
     chord_label_smoothing = float(train_cfg.get("chord_label_smoothing", 0.0))
     ema_decay = float(train_cfg.get("ema_decay", 0.999))
     ema_warmup_steps = int(train_cfg.get("ema_warmup_steps", 500))
@@ -1537,6 +1748,8 @@ def run_sft_trainer(args: argparse.Namespace) -> dict[str, Any]:
     step_time_sum = 0.0
     step_note_sum = 0.0
     step_hs_sum = 0.0
+    step_la_sum = 0.0
+    step_cw_sum = 0.0
     step_mae_sum = 0.0
 
     # Running-window accumulators for M1 real-time logging
@@ -1545,6 +1758,8 @@ def run_sft_trainer(args: argparse.Namespace) -> dict[str, Any]:
     win_time = 0.0
     win_note = 0.0
     win_hs = 0.0
+    win_la = 0.0
+    win_cw = 0.0
     win_mae = 0.0
     win_gnorm = 0.0
 
@@ -1552,12 +1767,14 @@ def run_sft_trainer(args: argparse.Namespace) -> dict[str, Any]:
     consecutive_skips = 0
 
     def _reset_micro_accum() -> None:
-        nonlocal acc_charts, step_loss_sum, step_time_sum, step_note_sum, step_hs_sum, step_mae_sum
+        nonlocal acc_charts, step_loss_sum, step_time_sum, step_note_sum, step_hs_sum, step_la_sum, step_cw_sum, step_mae_sum
         acc_charts = 0
         step_loss_sum = 0.0
         step_time_sum = 0.0
         step_note_sum = 0.0
         step_hs_sum = 0.0
+        step_la_sum = 0.0
+        step_cw_sum = 0.0
         step_mae_sum = 0.0
 
     loader_iter: Iterator[Any] | None = iter(train_loader)
@@ -1586,6 +1803,10 @@ def run_sft_trainer(args: argparse.Namespace) -> dict[str, Any]:
                         w_hs=w_hs,
                         sustain_pos_weight=model_cfg.sustain_pos_weight,
                         chord_label_smoothing=chord_label_smoothing,
+                        w_lookahead=w_lookahead,
+                        lookahead_max_dt_ms=lookahead_max_dt_ms,
+                        use_transient_chord_weighting=use_transient_chord_weighting,
+                        transient_chord_max_weight=transient_chord_max_weight,
                     )
                     scale = float(b_sz) / float(eff_batch_size)
                     scaled_loss = bd.total * scale
@@ -1595,6 +1816,8 @@ def run_sft_trainer(args: argparse.Namespace) -> dict[str, Any]:
                 step_time_sum += float(bd.l_time.detach().item()) * scale
                 step_note_sum += float(bd.l_note.detach().item()) * scale
                 step_hs_sum += float(bd.l_hitsound.detach().item()) * scale
+                step_la_sum += float(bd.l_lookahead.detach().item()) * scale
+                step_cw_sum += float(bd.chord_weight_mean.detach().item()) * scale
                 step_mae_sum += float(bd.offset_mae_ms.detach().item()) * scale
 
             if acc_charts >= eff_batch_size:
@@ -1607,6 +1830,8 @@ def run_sft_trainer(args: argparse.Namespace) -> dict[str, Any]:
                     step_time_sum *= corr
                     step_note_sum *= corr
                     step_hs_sum *= corr
+                    step_la_sum *= corr
+                    step_cw_sum *= corr
                     step_mae_sum *= corr
 
                 step_applied, grad_norm_val = step_optimizer_and_ema(
@@ -1637,6 +1862,8 @@ def run_sft_trainer(args: argparse.Namespace) -> dict[str, Any]:
                 win_time += step_time_sum
                 win_note += step_note_sum
                 win_hs += step_hs_sum
+                win_la += step_la_sum
+                win_cw += step_cw_sum
                 win_mae += step_mae_sum
                 win_gnorm += grad_norm_val
 
@@ -1652,6 +1879,8 @@ def run_sft_trainer(args: argparse.Namespace) -> dict[str, Any]:
                     mean_time = win_time * inv_w
                     mean_note = win_note * inv_w
                     mean_hs = win_hs * inv_w
+                    mean_la = win_la * inv_w
+                    mean_cw = win_cw * inv_w
                     mean_mae = win_mae * inv_w
                     mean_gnorm = win_gnorm * inv_w
 
@@ -1663,6 +1892,10 @@ def run_sft_trainer(args: argparse.Namespace) -> dict[str, Any]:
                         "train_l_time": mean_time,
                         "train_l_note": mean_note,
                         "train_l_hitsound": mean_hs,
+                        "train_l_lookahead": mean_la,
+                        "train_chord_weight_mean": mean_cw,
+                        "l_lookahead": mean_la,
+                        "chord_weight_mean": mean_cw,
                         "train_offset_mae_ms": mean_mae,
                         "grad_norm": mean_gnorm,
                         "ema_num_updates": ema.num_updates,
@@ -1687,6 +1920,10 @@ def run_sft_trainer(args: argparse.Namespace) -> dict[str, Any]:
                             w_note=w_note,
                             w_hs=w_hs,
                             sustain_pos_weight=model_cfg.sustain_pos_weight,
+                            w_lookahead=w_lookahead,
+                            lookahead_max_dt_ms=lookahead_max_dt_ms,
+                            use_transient_chord_weighting=use_transient_chord_weighting,
+                            transient_chord_max_weight=transient_chord_max_weight,
                         )
                         _cuda_sync(device)
                         rec.update(val_m)
@@ -1713,7 +1950,8 @@ def run_sft_trainer(args: argparse.Namespace) -> dict[str, Any]:
                         _save_state_and_ckpt(step, val_m)
                         print(
                             f"[train] step={step}/{total_steps} lr={step_lr:.2e} "
-                            f"loss={mean_loss:.4f} (t={mean_time:.4f} n={mean_note:.4f} hs={mean_hs:.4f}) "
+                            f"loss={mean_loss:.4f} (t={mean_time:.4f} n={mean_note:.4f} hs={mean_hs:.4f} "
+                            f"la={mean_la:.4f} cw={mean_cw:.3f}) "
                             f"mae={mean_mae:.2f}ms gnorm={mean_gnorm:.3f} "
                             f"val_loss={val_m['val_loss']:.4f} val_mae={val_m['val_offset_mae_ms']:.2f}ms "
                             f"train={elapsed_train_sec:.1f}s data={elapsed_data_sec:.1f}s",
@@ -1725,7 +1963,8 @@ def run_sft_trainer(args: argparse.Namespace) -> dict[str, Any]:
                     else:
                         print(
                             f"[train] step={step}/{total_steps} lr={step_lr:.2e} "
-                            f"loss={mean_loss:.4f} (t={mean_time:.4f} n={mean_note:.4f} hs={mean_hs:.4f}) "
+                            f"loss={mean_loss:.4f} (t={mean_time:.4f} n={mean_note:.4f} hs={mean_hs:.4f} "
+                            f"la={mean_la:.4f} cw={mean_cw:.3f}) "
                             f"mae={mean_mae:.2f}ms gnorm={mean_gnorm:.3f} "
                             f"train={elapsed_train_sec:.1f}s data={elapsed_data_sec:.1f}s",
                             flush=True,
@@ -1737,6 +1976,8 @@ def run_sft_trainer(args: argparse.Namespace) -> dict[str, Any]:
                     win_time = 0.0
                     win_note = 0.0
                     win_hs = 0.0
+                    win_la = 0.0
+                    win_cw = 0.0
                     win_mae = 0.0
                     win_gnorm = 0.0
             else:
@@ -1776,6 +2017,9 @@ def run_sft_trainer(args: argparse.Namespace) -> dict[str, Any]:
             Path(args.calibration_path) if args.calibration_path else None,
             device,
         )
+        eval_reward_profile_t: Literal["v4.3", "v4.3.1", "v4.4"] = str(
+            train_cfg.get("eval_reward_profile", "v4.4" if is_v44 else "v4.3")
+        )  # type: ignore[assignment]
         best_ckpt_path = out_dir / "best_val_loss.pt"
         if best_ckpt_path.is_file() and (early_stopped or best_val_step != step):
             best_eval_model = LiquidManiaV4Net.from_checkpoint(best_ckpt_path, device=device, use_ema=True)
@@ -1790,10 +2034,11 @@ def run_sft_trainer(args: argparse.Namespace) -> dict[str, Any]:
                 max_steps=int(train_cfg.get("eval_max_steps", 8000)),
                 critic=critic,
                 calibration=cal,
-                target_zero_lag_ms=float(data_cfg.get("target_zero_lag_ms", TARGET_ZERO_LAG_MS)),
+                target_zero_lag_ms=target_zero_lag_ms,
                 amp_dtype=amp_dtype,
                 aligned_ssm_cache_dir=cache_dir / "aligned_ssm",
                 val_eval_chart_ids=val_eval_chart_ids,
+                reward_profile=eval_reward_profile_t,
             )
             eval_report["checkpoint"] = str(best_ckpt_path)
             eval_report["checkpoint_kind"] = "best_val_loss"
@@ -1811,10 +2056,11 @@ def run_sft_trainer(args: argparse.Namespace) -> dict[str, Any]:
                     max_steps=int(train_cfg.get("eval_max_steps", 8000)),
                     critic=critic,
                     calibration=cal,
-                    target_zero_lag_ms=float(data_cfg.get("target_zero_lag_ms", TARGET_ZERO_LAG_MS)),
+                    target_zero_lag_ms=target_zero_lag_ms,
                     amp_dtype=amp_dtype,
                     aligned_ssm_cache_dir=cache_dir / "aligned_ssm",
                     val_eval_chart_ids=val_eval_chart_ids,
+                    reward_profile=eval_reward_profile_t,
                 )
             has_best = best_ckpt_path.is_file()
             eval_report["checkpoint"] = str(best_ckpt_path if has_best else (out_dir / "final.pt"))
@@ -1859,12 +2105,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--lazer-dir", type=str, default=None, help="osu!lazer files dir (local_ref mode)")
     parser.add_argument("--subset", type=str, default=None, help="Optional train subset parquet (e.g. ablation_subset_2k.parquet)")
-    parser.add_argument("--canonical-dir", type=str, required=True, help="Canonical Parquet directory")
+    parser.add_argument("--canonical-dir", type=str, default=None, help="Canonical Parquet directory (or data.canonical_dir in config)")
     parser.add_argument("--webdataset-dir", type=str, default=None, help="WebDataset mix shards directory")
     parser.add_argument("--demucs-dir", type=str, default=None, help="Optional Demucs 4-stem shards directory (D1)")
     parser.add_argument("--salience-cache-dir", type=str, default=None, help="Wave-2 FeatureCache (salience + ssm) directory")
-    parser.add_argument("--structure-dir", type=str, default=None, help="Optional v4.3 SongFormer StructureFeatures .npz directory")
+    parser.add_argument("--structure-dir", type=str, default=None, help="Optional v4.3/v4.4 SongFormer StructureFeatures .npz directory")
     parser.add_argument("--sidecar-name", type=str, default=None, help="Optional sidecar parquet filename (e.g. sidecar_v4_3.parquet)")
+    parser.add_argument("--musicality-scores-path", type=str, default=None, help="Optional precomputed subbeat_accent_fidelity parquet/json path")
     parser.add_argument("--cache-dir", type=str, default=None, help="Ephemeral Stage-1 + sync_index_v4 NVMe cache dir")
     parser.add_argument("--cache-max-gb", type=float, default=None, help="Write-once Stage-1 NVMe cache cap in GB")
     parser.add_argument("--critic-ckpt", type=str, default=None, help="Frozen Wave-2 CraftCriticV4 checkpoint path")
@@ -1882,7 +2129,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--resume", type=str, default=None, help="Resume from atomic trainer_state.pt checkpoint")
     parser.add_argument("--eval-only", action="store_true", help="Skip training and run bridged val rollout eval on --ckpt")
     parser.add_argument("--ckpt", type=str, default=None, help="Checkpoint path for --eval-only")
-    parser.add_argument("--out-dir", type=str, required=True, help="Run output directory")
+    parser.add_argument("--out-dir", type=str, default=None, help="Run output directory (or training.out_dir in config)")
     parser.add_argument("--device", type=str, default="auto", help="Target torch device ('auto', 'cuda', 'cpu')")
     return parser
 

@@ -1,4 +1,4 @@
-"""Uniform snake_case Pydantic v2 API & engine contracts for Liquid-Mania v4.3 Studio.
+"""Uniform snake_case Pydantic v2 API & engine contracts for Liquid-Mania v4.4 Studio.
 
 Strict isolation: zero liquid_mania.inference, ncps, beat_this, or torchaudio imports.
 Single-source vocabularies DAN_TIERS, STYLE_MAJORS, STYLE_SUBTYPES, and STYLE_SUBTYPES_BY_MAJOR
@@ -44,6 +44,8 @@ ErrorCode = Literal[
 ]
 
 RcLnMode = Literal["deco_ln_only", "pure_rice"]
+StemQuality = Literal["auto", "high", "fast"]
+RepeatCoherence = Literal["natural", "consistent_mirror"]
 TimingBackend = Literal["arrowvortex", "user_override", "degenerate_fallback"]
 KeysoundMix = Literal["keysound_only", "stereo_ab"]
 JobStatus = Literal["QUEUED", "RUNNING", "COMPLETED", "FAILED"]
@@ -152,7 +154,10 @@ class CreateGenerationJobInput(BaseModel):
     style_tech: bool = False
     section_overrides: list[SectionStyleOverride] = Field(default_factory=list, max_length=64)
     cfg_scale: float = Field(default=1.2, ge=1.0, le=4.0, allow_inf_nan=False)
-    temperature: float = Field(default=0.85, ge=0.2, le=1.5, allow_inf_nan=False)
+    temperature: float = Field(default=0.70, ge=0.2, le=1.5, allow_inf_nan=False)
+    best_of_n: int = Field(default=3, ge=1, le=4)
+    stem_quality: StemQuality = "auto"
+    repeat_coherence: RepeatCoherence = "natural"
     bpm_override: float | None = Field(default=None, ge=40.0, le=400.0, allow_inf_nan=False)
     offset_ms_override: float | None = Field(
         default=None, ge=-10000.0, le=30000.0, allow_inf_nan=False
@@ -222,7 +227,7 @@ class SystemInfoResponse(BaseModel):
     """Runtime capability & checkpoint inventory readout for GET /api/v4/info."""
 
     model_loaded: bool
-    model_variant: Literal["v4-RC", "v4.3-RC"] | None
+    model_variant: Literal["v4-RC", "v4.3-RC", "v4.4-RC"] | None
     demucs_variant: Literal["D0", "D1"] | None
     demucs_available: bool
     calibration_loaded: bool
@@ -236,6 +241,9 @@ class SystemInfoResponse(BaseModel):
         default_factory=lambda: {k: list(v) for k, v in STYLE_SUBTYPES_BY_MAJOR.items()}
     )
     supports_v43: bool = False
+    supports_v44: bool = False
+    critic_loaded: bool = False
+    default_stem_quality: Literal["high", "fast"] = "fast"
     songformer_available: bool = False
     checkpoint_name: str | None = None
     available_checkpoints: list[str] = Field(default_factory=list)
@@ -330,6 +338,12 @@ class PostGenerationMetrics(BaseModel):
     primary_offset_ms: float
     eval_summary: EvalSummary
     eval_badges: dict[str, Literal["ok", "warn"]] | None
+    note_vs_grid_median_ms: float | None = None
+    note_vs_drum_attack_median_ms: float | None = None
+    best_of_n_selected_idx: int | None = None
+    best_of_n_scores: list[float] | None = None
+    subbeat_accent_fidelity: float | None = None
+    beat_gated_motif_consistency: float | None = None
 
 
 class ErrorBody(BaseModel):
@@ -404,9 +418,11 @@ __all__ = [
     "PreviewDataResponse",
     "PreviewRedLine",
     "RcLnMode",
+    "RepeatCoherence",
     "SectionOverrideMode",
     "SectionPreviewItem",
     "SectionStyleOverride",
+    "StemQuality",
     "StyleMajor",
     "StyleSubtype",
     "SunnySrTarget",

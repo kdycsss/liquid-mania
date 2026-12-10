@@ -9,16 +9,19 @@ from __future__ import annotations
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 import gc
+import hashlib
 import importlib.util
+import inspect
 import json
 import logging
 import math
 import os
 from pathlib import Path, PurePosixPath
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -40,7 +43,10 @@ from liquid_mania.v4.audio_ssm import (
     extract_shared_100hz_features,
 )
 from liquid_mania.v4.dataset.audio_loader import (
+    DEFAULT_DEMUCS_MODEL,
+    V44_DEMUCS_MODEL,
     decode_file_mono_48k,
+    offload_htdemucs_cache,
     separate_file_5ch_48k,
 )
 from liquid_mania.v4.dataset.osu_lossless import (
@@ -60,7 +66,11 @@ from liquid_mania.v4.dataset.schema import (
     STYLE_MAJORS,
     STYLE_SUBTYPES_BY_MAJOR,
 )
-from liquid_mania.v4.eval.audio_salience import compute_audio_salience
+from liquid_mania.v4.eval import diagnostics as _diag_mod
+from liquid_mania.v4.eval.audio_salience import (
+    attach_stem_envelopes_to_salience,
+    compute_audio_salience,
+)
 from liquid_mania.v4.eval.diagnostics import compute_offline_diagnostics, is_rosu_pp_available
 from liquid_mania.v4.eval.keysound_render import render_keysound_wav
 from liquid_mania.v4.eval.schema import AudioSalience, CalibrationConfig, EvalChart
@@ -80,8 +90,10 @@ from liquid_mania.v4.inference.schemas import (
     PostGenerationMetrics,
     PreviewDataResponse,
     PreviewRedLine,
+    RepeatCoherence,
     SectionPreviewItem,
     SectionStyleOverride,
+    StemQuality,
     SunnySrTarget,
     SystemInfoResponse,
     TimingCandidateResponse,
@@ -224,8 +236,14 @@ def _legacy_v42_tags_from_hierarchical(
     return tuple(tags)
 
 
-def _format_v43_osu_tags(req: CreateGenerationJobInput, *, supports_v43: bool = True) -> str:
-    parts = ["liquid-mania", "v4.3" if supports_v43 else "v4"]
+def _format_v43_osu_tags(
+    req: CreateGenerationJobInput,
+    *,
+    supports_v43: bool = True,
+    supports_v44: bool = False,
+) -> str:
+    ver_tag = "v4.4" if supports_v44 else ("v4.3" if supports_v43 else "v4")
+    parts = ["liquid-mania", ver_tag]
     if req.style_major is not None:
         parts.append(req.style_major)
     if req.style_subtype is not None:
@@ -874,6 +892,409 @@ def _build_preview_data(
     )
 
 
+def _call_with_supported_kwargs(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    """Invoke ``fn`` forwarding only keyword arguments accepted by its signature."""
+    if not kwargs:
+        return fn(*args)
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return fn(*args, **kwargs)
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return fn(*args, **kwargs)
+    filtered = {k: v for k, v in kwargs.items() if k in params}
+    return fn(*args, **filtered)
+
+
+def _compute_song_hash_seed(
+    mix_waveform: np.ndarray,
+    grid_hash: str,
+    diff_token: str,
+) -> int:
+    """Deterministic 32-bit unsigned song-hash seed for Best-of-N Candidate 0 stability anchor."""
+    arr = np.asarray(mix_waveform, dtype=np.float32).reshape(-1)
+    h = hashlib.blake2b(digest_size=4)
+    h.update(str(grid_hash).encode("utf-8"))
+    h.update(b"|")
+    h.update(str(diff_token).encode("utf-8"))
+    h.update(b"|")
+    h.update(int(arr.size).to_bytes(8, "little", signed=False))
+    if arr.size > 0:
+        stride = max(1, int(arr.size) // 4096)
+        sampled = np.ascontiguousarray(arr[::stride][:4096], dtype="<f4")
+        h.update(sampled.tobytes())
+    return int.from_bytes(h.digest(), "little", signed=False) & 0xFFFFFFFF
+
+
+def _mirror_4k_mask(mask: int) -> int:
+    """Mirror a 4K lane bitmask horizontally: 0123 <-> 3210."""
+    m = int(mask) & 0xF
+    return ((m & 1) << 3) | ((m & 2) << 1) | ((m & 4) >> 1) | ((m & 8) >> 3)
+
+
+def _compute_drums_3band_safe(
+    drums_waveform: np.ndarray | None,
+    sample_rate: int,
+    n_frames: int,
+) -> np.ndarray | None:
+    """Compute 100 Hz (T, 3) Kick/Snare/Hat transient curves via Pillar D helper when available."""
+    if drums_waveform is None or n_frames <= 0:
+        return None
+    fn = getattr(_diag_mod, "compute_drums_3band_100hz", None)
+    if not callable(fn):
+        return None
+    try:
+        arr = np.asarray(
+            fn(drums_waveform, sample_rate=sample_rate, n_frames=n_frames),
+            dtype=np.float32,
+        )
+        if arr.ndim == 2 and arr.shape == (n_frames, 3) and bool(np.all(np.isfinite(arr))):
+            return arr
+    except Exception as exc:
+        logger.debug("compute_drums_3band_100hz fallback: %s", exc)
+    return None
+
+
+def _attach_drums_3band_safe(
+    salience: AudioSalience,
+    drums_3band_100hz: np.ndarray | None,
+) -> AudioSalience:
+    """Attach (T, 3) 3-band drum transient curves onto AudioSalience when supported."""
+    if drums_3band_100hz is None:
+        return salience
+    fn = getattr(_diag_mod, "attach_drums_3band_to_salience", None)
+    if callable(fn):
+        try:
+            return fn(salience, drums_3band_100hz=drums_3band_100hz)
+        except Exception as exc:
+            logger.debug("attach_drums_3band_to_salience fallback: %s", exc)
+    return salience
+
+
+def _compute_note_attack_lag_safe(
+    eval_chart: EvalChart,
+    eval_salience: AudioSalience,
+    drums_3band_100hz: np.ndarray | None = None,
+) -> tuple[float | None, float | None]:
+    """Compute live timing self-audit medians: (note_vs_grid_median_ms, note_vs_drum_attack_median_ms)."""
+    fn = getattr(_diag_mod, "compute_note_attack_lag_ms", None)
+    if callable(fn):
+        try:
+            res = _call_with_supported_kwargs(
+                fn,
+                eval_chart,
+                eval_salience,
+                drums_3band_100hz=drums_3band_100hz,
+            )
+            if isinstance(res, dict):
+                g_val = res.get("note_vs_grid_median_ms")
+                d_val = res.get("note_vs_drum_attack_median_ms")
+                grid_ms = float(g_val) if g_val is not None and math.isfinite(float(g_val)) else None
+                drum_ms = float(d_val) if d_val is not None and math.isfinite(float(d_val)) else None
+                return grid_ms, drum_ms
+        except Exception as exc:
+            logger.debug("compute_note_attack_lag_ms fallback: %s", exc)
+
+    # Pure-DSP fallback if Pillar D helper is unavailable
+    starts = np.asarray(eval_chart.start_ms, dtype=np.float64)
+    starts = starts[np.isfinite(starts) & (starts >= 0.0)]
+    if starts.size == 0:
+        return None, None
+    starts.sort()
+    # Deduplicate rows within 2 ms
+    row_times: list[float] = [float(starts[0])]
+    for tv in starts[1:]:
+        if float(tv) - row_times[-1] > 2.0:
+            row_times.append(float(tv))
+    rows = np.asarray(row_times, dtype=np.float64)
+
+    # Note vs nearest 1/4th-beat grid slot
+    beats = np.asarray(eval_chart.beat_grid.ms_to_beat(rows), dtype=np.float64)
+    nearest_q = np.round(beats * 4.0) / 4.0
+    nearest_q_ms = np.asarray(eval_chart.beat_grid.beat_to_ms(nearest_q), dtype=np.float64)
+    grid_diffs = rows - nearest_q_ms
+    grid_ms = float(np.median(grid_diffs)) if grid_diffs.size > 0 else None
+
+    # Note vs nearest salience/drum onset peak within +/-35 ms
+    peaks = np.asarray(eval_salience.peak_times_ms, dtype=np.float64)
+    peaks = peaks[np.isfinite(peaks)]
+    drum_ms: float | None = None
+    if peaks.size > 0:
+        peaks.sort()
+        idx = np.searchsorted(peaks, rows)
+        best_diffs: list[float] = []
+        for r_i, p_i in enumerate(idx):
+            cand_diff: float | None = None
+            for k in (int(p_i) - 1, int(p_i)):
+                if 0 <= k < peaks.size:
+                    d = float(rows[r_i] - peaks[k])
+                    if abs(d) <= 35.0 and (cand_diff is None or abs(d) < abs(cand_diff)):
+                        cand_diff = d
+            if cand_diff is not None:
+                best_diffs.append(cand_diff)
+        if best_diffs:
+            drum_ms = float(np.median(np.asarray(best_diffs, dtype=np.float64)))
+    return grid_ms, drum_ms
+
+
+@dataclass
+class _MirrorRow:
+    time_ms: float
+    note_indices: list[int]
+    lane_mask: int
+    has_ln: bool
+    primary_hs: int
+    primary_vol: int
+    bar_idx: int
+    beat_idx: int
+    rel_ms: float
+
+
+def apply_beat_gated_consistent_mirror(
+    raw_chart: V4GeneratedChart,
+    beat_grid: BeatGrid,
+    audio_ssm: AudioSSMResult | None,
+    *,
+    sim_threshold: float = 0.985,
+    onset_tol_ms: float = 12.0,
+    min_refractory_ms: float = 25.0,
+) -> V4GeneratedChart:
+    """Optional v4.4 beat-gated soft mirror post-pass (`repeat_coherence == 'consistent_mirror'`).
+
+    Strictly operates ONLY on matched beat pairs where:
+      1. ``matched_prior_beat_sim[b, beat_i] >= sim_threshold`` (default ``0.985``), AND
+      2. 1-to-1 row onset alignment inside the beat is ``<= onset_tol_ms`` (default ``12.0 ms``).
+
+    Mirrors ``0123 <-> 3210`` (or unifies the chord-size contour when boundary refractory favors
+    unmirrored lanes) while leaving EVERY variation beat (``sim < 0.985``) and every misaligned
+    or LN-bearing beat 100% byte-for-byte unmodified!
+    """
+    if audio_ssm is None:
+        return raw_chart
+    beat_sim = getattr(audio_ssm, "matched_prior_beat_sim", None)
+    if beat_sim is None:
+        return raw_chart
+    beat_sim_arr = np.asarray(beat_sim, dtype=np.float32)
+    prior_bar_arr = np.asarray(audio_ssm.matched_prior_bar, dtype=np.int64)
+    if beat_sim_arr.ndim != 2 or prior_bar_arr.ndim != 1 or beat_sim_arr.shape[0] == 0:
+        return raw_chart
+
+    starts = np.asarray(raw_chart.note_start_ms, dtype=np.float64)
+    ends = np.asarray(raw_chart.note_end_ms, dtype=np.float64)
+    lanes = np.asarray(raw_chart.lanes, dtype=np.int64)
+    hs = np.asarray(raw_chart.hitsound, dtype=np.uint8)
+    vols = np.asarray(raw_chart.volume, dtype=np.uint8)
+    n_notes = int(starts.size)
+    if (
+        n_notes == 0
+        or ends.size != n_notes
+        or lanes.size != n_notes
+        or hs.size != n_notes
+        or vols.size != n_notes
+        or not (bool(np.all(np.isfinite(starts))) and bool(np.all(np.isfinite(ends))))
+    ):
+        return raw_chart
+
+    order = np.lexsort((ends, lanes, starts))
+
+    # Track LN spans across the entire chart so we never touch or collide with any active LN
+    ln_spans: list[tuple[float, float]] = [
+        (float(starts[i]), float(ends[i]))
+        for i in order
+        if float(ends[i]) > float(starts[i]) + 1e-6
+    ]
+
+    # Group sorted notes into 2 ms rows preserving exact original indices
+    rows: list[_MirrorRow] = []
+    cur_indices: list[int] = []
+    cur_t0: float = 0.0
+    cur_mask: int = 0
+    cur_ln: bool = False
+
+    def _flush_row() -> None:
+        if not cur_indices:
+            return
+        t_row = float(starts[cur_indices[0]])
+        b_cont = float(beat_grid.ms_to_beat(t_row))
+        bl_ms = max(1e-3, float(beat_grid.beat_to_ms(b_cont + 1.0) - t_row))
+        t_probe = t_row + min(2.0, 0.01 * bl_ms)
+        bar_idx = int(beat_grid.bar_index(t_probe))
+        bib = float(beat_grid.beat_in_bar(t_probe))
+        beat_idx = int(math.floor(bib))
+        b_probe = float(beat_grid.ms_to_beat(t_probe))
+        beat_start_b = b_probe - (bib - float(beat_idx))
+        rel_ms = (b_cont - beat_start_b) * bl_ms
+        rows.append(
+            _MirrorRow(
+                time_ms=t_row,
+                note_indices=list(cur_indices),
+                lane_mask=cur_mask,
+                has_ln=cur_ln,
+                primary_hs=int(hs[cur_indices[0]]),
+                primary_vol=int(vols[cur_indices[0]]),
+                bar_idx=bar_idx,
+                beat_idx=beat_idx,
+                rel_ms=rel_ms,
+            )
+        )
+
+    for raw_i in order:
+        idx = int(raw_i)
+        sv = float(starts[idx])
+        ev = float(ends[idx])
+        lv = int(lanes[idx])
+        if lv < 0 or lv > 3:
+            return raw_chart
+        is_ln = ev > sv + 1e-6
+        if cur_indices and (sv - cur_t0) <= 2.0:
+            cur_indices.append(idx)
+            cur_mask |= 1 << lv
+            cur_ln = cur_ln or is_ln
+        else:
+            _flush_row()
+            cur_indices = [idx]
+            cur_t0 = sv
+            cur_mask = 1 << lv
+            cur_ln = is_ln
+    _flush_row()
+
+    rows_by_beat: dict[tuple[int, int], list[int]] = {}
+    for r_i, row in enumerate(rows):
+        rows_by_beat.setdefault((row.bar_idx, row.beat_idx), []).append(r_i)
+
+    def _has_overlapping_ln(t_lo: float, t_hi: float) -> bool:
+        for s_ln, e_ln in ln_spans:
+            if s_ln <= t_hi and e_ln >= t_lo:
+                return True
+        return False
+
+    n_bars_ssm = min(int(prior_bar_arr.shape[0]), int(beat_sim_arr.shape[0]))
+    max_meter_ssm = int(beat_sim_arr.shape[1])
+    row_override_mask: dict[int, int] = {}
+    modified_beats = 0
+
+    def _effective_mask(r_i: int) -> int:
+        return row_override_mask.get(r_i, rows[r_i].lane_mask)
+
+    def _candidate_masks_safe(cur_r_idxs: list[int], cand_masks: list[int]) -> bool:
+        # Check internal consecutive rows + boundary rows against min_refractory_ms (25 ms)
+        for pos, (r_i, m_cur) in enumerate(zip(cur_r_idxs, cand_masks)):
+            if m_cur == 0:
+                return False
+            t_cur = rows[r_i].time_ms
+            if pos > 0:
+                dt_in = t_cur - rows[cur_r_idxs[pos - 1]].time_ms
+                if dt_in < min_refractory_ms and (m_cur & cand_masks[pos - 1]) != 0:
+                    return False
+        # Preceding row outside beat
+        first_i = cur_r_idxs[0]
+        if first_i > 0:
+            prev_i = first_i - 1
+            dt_prev = rows[first_i].time_ms - rows[prev_i].time_ms
+            if dt_prev < min_refractory_ms and (cand_masks[0] & _effective_mask(prev_i)) != 0:
+                return False
+        # Following row outside beat
+        last_i = cur_r_idxs[-1]
+        if last_i + 1 < len(rows):
+            next_i = last_i + 1
+            dt_next = rows[next_i].time_ms - rows[last_i].time_ms
+            if dt_next < min_refractory_ms and (cand_masks[-1] & _effective_mask(next_i)) != 0:
+                return False
+        return True
+
+    for b, bi in sorted(rows_by_beat.keys()):
+        if not (0 <= b < n_bars_ssm and 0 <= bi < max_meter_ssm):
+            continue
+        p = int(prior_bar_arr[b])
+        if p < 0 or p >= b or p >= n_bars_ssm:
+            continue
+        # GATE 1: Strict drum-beat acoustic similarity >= 0.985
+        sim_val = float(beat_sim_arr[b, bi])
+        if not math.isfinite(sim_val) or sim_val < float(sim_threshold):
+            continue
+
+        cur_r_idxs = rows_by_beat.get((b, bi))
+        ref_r_idxs = rows_by_beat.get((p, bi))
+        if not cur_r_idxs or not ref_r_idxs or len(cur_r_idxs) != len(ref_r_idxs):
+            continue
+        if any(rows[ri].has_ln for ri in cur_r_idxs) or any(rows[ri].has_ln for ri in ref_r_idxs):
+            continue
+        if _has_overlapping_ln(
+            rows[cur_r_idxs[0]].time_ms - min_refractory_ms,
+            rows[cur_r_idxs[-1]].time_ms + min_refractory_ms,
+        ):
+            continue
+
+        # GATE 2: Strict onset alignment <= 12.0 ms across every row in the beat
+        max_onset_diff = max(
+            abs(rows[ci].rel_ms - rows[ri].rel_ms) for ci, ri in zip(cur_r_idxs, ref_r_idxs)
+        )
+        if max_onset_diff > float(onset_tol_ms):
+            continue
+
+        ref_masks = [_effective_mask(ri) for ri in ref_r_idxs]
+        mirrored_masks = [_mirror_4k_mask(m) for m in ref_masks]
+
+        chosen_masks: list[int] | None = None
+        if _candidate_masks_safe(cur_r_idxs, mirrored_masks):
+            chosen_masks = mirrored_masks
+        elif _candidate_masks_safe(cur_r_idxs, ref_masks):
+            chosen_masks = ref_masks
+        if chosen_masks is None:
+            continue
+
+        if all(rows[ci].lane_mask == cm for ci, cm in zip(cur_r_idxs, chosen_masks)):
+            continue
+        for ci, cm in zip(cur_r_idxs, chosen_masks):
+            row_override_mask[ci] = cm
+        modified_beats += 1
+
+    if not row_override_mask:
+        return raw_chart
+
+    out_s: list[float] = []
+    out_e: list[float] = []
+    out_l: list[int] = []
+    out_h: list[int] = []
+    out_v: list[int] = []
+
+    for r_i, row in enumerate(rows):
+        override = row_override_mask.get(r_i)
+        if override is None:
+            # Unmodified beat: preserve every note byte-for-byte verbatim!
+            for orig_i in row.note_indices:
+                out_s.append(float(starts[orig_i]))
+                out_e.append(float(ends[orig_i]))
+                out_l.append(int(lanes[orig_i]))
+                out_h.append(int(hs[orig_i]))
+                out_v.append(int(vols[orig_i]))
+        else:
+            for lane in range(4):
+                if override & (1 << lane):
+                    out_s.append(float(row.time_ms))
+                    out_e.append(float(row.time_ms))
+                    out_l.append(lane)
+                    out_h.append(int(row.primary_hs))
+                    out_v.append(int(row.primary_vol))
+
+    out_s_arr = np.asarray(out_s, dtype=np.float64)
+    out_e_arr = np.asarray(out_e, dtype=np.float64)
+    out_l_arr = np.asarray(out_l, dtype=np.uint8)
+    out_h_arr = np.asarray(out_h, dtype=np.uint8)
+    out_v_arr = np.asarray(out_v, dtype=np.uint8)
+    final_ord = np.lexsort((out_e_arr, out_l_arr, out_s_arr))
+    merged_meta = dict(raw_chart.metadata)
+    merged_meta["consistent_mirror_beats_modified"] = int(modified_beats)
+    return V4GeneratedChart(
+        note_start_ms=out_s_arr[final_ord],
+        note_end_ms=out_e_arr[final_ord],
+        lanes=out_l_arr[final_ord],
+        hitsound=out_h_arr[final_ord],
+        volume=out_v_arr[final_ord],
+        metadata=merged_meta,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Internal State Dataclasses & Idempotent _ArtifactLease
 # ---------------------------------------------------------------------------
@@ -885,7 +1306,9 @@ class _CachedAudioEntry:
     spectral: SharedSpectralFeatures | None = None
     salience: AudioSalience | None = None
     ssm_by_grid_hash: OrderedDict[str, AudioSSMResult] = field(default_factory=OrderedDict)
-    stems_4ch_fp16: np.ndarray | None = None  # (4, S) float16 when D1
+    stems_4ch_fp16: np.ndarray | None = None  # (4, S) float16 when D1 (latest resolved quality)
+    stems_4ch_fp16_by_quality: dict[str, np.ndarray] = field(default_factory=dict)
+    drums_3band_by_quality: dict[str, np.ndarray] = field(default_factory=dict)
     structure: StructureFeatures | None = None
 
 
@@ -1009,6 +1432,7 @@ class V4InferenceEngine:
         torch_home: Path,
         device: str = "auto",
         calibration_path: Path | None = None,
+        critic_path: Path | None = None,
         checkpoint_dir: Path | None = None,
         songformer_dir: Path | None = None,
         max_work_dir_bytes: int = 4 * 1024**3,
@@ -1017,6 +1441,7 @@ class V4InferenceEngine:
         max_steps: int = 8000,
         max_rerolls: int = 2,
         model: Any = None,
+        critic: Any = None,
         structure_extractor: Any = None,
     ) -> None:
         self.work_dir = Path(work_dir)
@@ -1074,6 +1499,24 @@ class V4InferenceEngine:
             )
             self._validate_and_place_model(loaded)
             self.model = loaded
+
+        # Load optional CraftCriticV4 (supports BOTH v4.4 37ch/37d and v4.3 34ch/35d Critics; kept on CPU when idle)
+        self.critic_path: Path | None = Path(critic_path) if critic_path is not None else None
+        self.critic: Any = None
+        if critic is not None:
+            if hasattr(critic, "eval"):
+                critic.eval()
+            self.critic = critic
+        elif self.critic_path is not None:
+            from liquid_mania.v4.eval.critic import CraftCriticV4
+
+            loaded_critic = CraftCriticV4.from_checkpoint(
+                self.critic_path,
+                device="cpu",
+                weights_only=True,
+            )
+            loaded_critic.eval()
+            self.critic = loaded_critic
 
         # Prepare work directories & purge stale orphaned uploads/jobs from previous runs (never tmp/)
         self.tmp_dir.mkdir(parents=True, exist_ok=True)
@@ -1166,7 +1609,86 @@ class V4InferenceEngine:
 
     def _model_supports_v43(self, mdl: Any) -> bool:
         cfg = getattr(mdl, "config", None)
-        return getattr(cfg, "frontend_version", "v4.0") == "v4.3"
+        return getattr(cfg, "frontend_version", "v4.0") in ("v4.3", "v4.4")
+
+    def _model_supports_v44(self, mdl: Any) -> bool:
+        cfg = getattr(mdl, "config", None)
+        return getattr(cfg, "frontend_version", "v4.0") == "v4.4"
+
+    def _resolve_stem_quality(self, req_quality: str, mdl: Any) -> Literal["high", "fast"]:
+        q = str(req_quality).strip().lower()
+        if q == "high":
+            return "high"
+        if q == "fast":
+            return "fast"
+        return "high" if self._model_supports_v44(mdl) else "fast"
+
+    def _score_with_critic(
+        self,
+        eval_chart: EvalChart,
+        eval_salience: AudioSalience,
+        audio_ssm: AudioSSMResult,
+        *,
+        beat_grid: BeatGrid,
+        structure: StructureFeatures | None = None,
+        drums_3band_100hz: np.ndarray | None = None,
+        matched_prior_beat_sim: np.ndarray | None = None,
+        target_sunny_sr: float | None = None,
+    ) -> float | None:
+        """Score a candidate chart with optional CraftCriticV4 (supports both v4.4 37ch/37d and v4.3 34ch/35d)."""
+        critic = self.critic
+        if critic is None or not callable(getattr(critic, "score", None)):
+            return None
+        chart_for_critic = (
+            replace(eval_chart, target_sunny_sr=float(target_sunny_sr))
+            if eval_chart.target_sunny_sr is None
+            and target_sunny_sr is not None
+            and math.isfinite(float(target_sunny_sr))
+            else eval_chart
+        )
+        moved_to_cuda = False
+        try:
+            if (
+                self.device.type == "cuda"
+                and torch.cuda.is_available()
+                and hasattr(critic, "to")
+                and hasattr(critic, "parameters")
+            ):
+                p0 = next(critic.parameters(), None)
+                if p0 is not None and p0.device != self.device:
+                    try:
+                        critic.to(self.device)
+                        moved_to_cuda = True
+                    except torch.cuda.OutOfMemoryError:
+                        with contextlib.suppress(Exception):
+                            critic.to("cpu")
+                        torch.cuda.empty_cache()
+            if hasattr(critic, "eval"):
+                critic.eval()
+            with torch.inference_mode():
+                val = _call_with_supported_kwargs(
+                    critic.score,
+                    chart_for_critic,
+                    eval_salience,
+                    audio_ssm,
+                    ssm_beat_grid=beat_grid,
+                    structure=structure,
+                    drums_3band_100hz=drums_3band_100hz,
+                    matched_prior_beat_sim=matched_prior_beat_sim,
+                )
+            fval = float(val)
+            if not math.isfinite(fval):
+                return None
+            return float(max(0.0, min(1.0, fval)))
+        except Exception as exc:
+            logger.warning("CraftCriticV4 scoring failed; falling back to offline score: %s", exc)
+            return None
+        finally:
+            if moved_to_cuda and hasattr(critic, "to"):
+                with contextlib.suppress(Exception):
+                    critic.to("cpu")
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
 
     def _extract_structure_offloaded(self, waveform_48k: np.ndarray) -> StructureFeatures | None:
         """Run optional SongFormer once per uploaded audio with strict CPU VRAM offload (< 3.0 GiB)."""
@@ -1223,6 +1745,7 @@ class V4InferenceEngine:
             ckpt_name = self.checkpoint_name
         loaded = mdl is not None
         supports_v43 = self._model_supports_v43(mdl) if loaded else False
+        supports_v44 = self._model_supports_v44(mdl) if loaded else False
         demucs_variant: Literal["D0", "D1"] | None = None
         if loaded:
             cfg = getattr(mdl, "config", None)
@@ -1230,9 +1753,17 @@ class V4InferenceEngine:
             demucs_variant = "D1" if dv == "D1" else "D0"
         available_ckpts = self._list_available_checkpoints()
         switching_enabled = bool(self.checkpoint_dir is not None and self.checkpoint_dir.is_dir())
+        model_variant: Literal["v4-RC", "v4.3-RC", "v4.4-RC"] | None = None
+        if loaded:
+            if supports_v44:
+                model_variant = "v4.4-RC"
+            elif supports_v43:
+                model_variant = "v4.3-RC"
+            else:
+                model_variant = "v4-RC"
         return SystemInfoResponse(
             model_loaded=loaded,
-            model_variant=("v4.3-RC" if supports_v43 else "v4-RC") if loaded else None,
+            model_variant=model_variant,
             demucs_variant=demucs_variant,
             demucs_available=is_demucs_available(),
             calibration_loaded=self.calibration is not None,
@@ -1244,6 +1775,9 @@ class V4InferenceEngine:
             style_majors=list(STYLE_MAJORS),
             style_subtypes_by_major={k: list(v) for k, v in STYLE_SUBTYPES_BY_MAJOR.items()},
             supports_v43=supports_v43,
+            supports_v44=supports_v44,
+            critic_loaded=self.critic is not None,
+            default_stem_quality="high" if supports_v44 else "fast",
             songformer_available=self._is_songformer_available(),
             checkpoint_name=ckpt_name,
             available_checkpoints=available_ckpts,
@@ -2104,13 +2638,11 @@ class V4InferenceEngine:
                 )
             beat_grid = effective_timing.to_beat_grid()
             grid_hash = beat_grid.base_beat_grid_hash()
-            ssm_cache_key = f"{grid_hash}_sf" if structure is not None else grid_hash
 
-            # 2. Cached shared 100 Hz spectral, AudioSalience & AudioSSM (strictly 1D mix_waveform!)
+            # 2. Cached shared 100 Hz spectral & base 1D AudioSalience (strictly 1D mix_waveform!)
             with self._lock:
                 spectral = entry.spectral
                 salience = entry.salience
-                audio_ssm = entry.ssm_by_grid_hash.get(ssm_cache_key)
 
             if spectral is None:
                 spectral = extract_shared_100hz_features(mix_waveform, sample_rate=CANONICAL_SR)
@@ -2120,46 +2652,56 @@ class V4InferenceEngine:
                 salience = compute_audio_salience(None, sample_rate=CANONICAL_SR, spectral=spectral)
                 with self._lock:
                     entry.salience = salience
-            if audio_ssm is None:
-                audio_ssm = compute_audio_ssm(
-                    mix_waveform,
-                    beat_grid,
-                    sample_rate=CANONICAL_SR,
-                    spectral=spectral,
-                    structure=structure,
-                )
-                with self._lock:
-                    entry.ssm_by_grid_hash[ssm_cache_key] = audio_ssm
-                    entry.ssm_by_grid_hash.move_to_end(ssm_cache_key)
-                    while len(entry.ssm_by_grid_hash) > 16:
-                        entry.ssm_by_grid_hash.popitem(last=False)
 
-            # 3. Conditional D1 4-stem Demucs VRAM offload & fp16 stem cache + 4. Autoregressive generation
+            # 3. Conditional D1 4-stem Demucs VRAM offload (high=htdemucs_ft shifts=1 / fast=htdemucs shifts=0)
+            #    + stem-aware AudioSSM + 4. Encoder-once Best-of-N generation
             cfg = getattr(model, "config", None)
             demucs_variant = getattr(cfg, "demucs_variant", "D0")
             supports_v43 = self._model_supports_v43(model)
+            supports_v44 = self._model_supports_v44(model)
             protected_spans_ms = _collect_protected_rest_spans_ms(req, structure)
+            effective_stem_quality: Literal["high", "fast"] = self._resolve_stem_quality(
+                req.stem_quality, model
+            )
+            drums_wav: np.ndarray | None = None
+            bass_wav: np.ndarray | None = None
+            drums_3band_100hz: np.ndarray | None = None
+            eval_salience: AudioSalience = salience
+            best_of_n_selected_idx: int = 0
+            best_of_n_scores: list[float] | None = None
+
             with self._gpu_lock:
                 if demucs_variant == "D1":
                     self._set_job_stage(job_id, "demucs")
+                    demucs_model_name = (
+                        V44_DEMUCS_MODEL if effective_stem_quality == "high" else DEFAULT_DEMUCS_MODEL
+                    )
+                    demucs_shifts = 1 if effective_stem_quality == "high" else 0
                     with self._lock:
-                        stems_fp16 = entry.stems_4ch_fp16
+                        stems_fp16 = entry.stems_4ch_fp16_by_quality.get(effective_stem_quality)
                     if stems_fp16 is None:
                         if hasattr(model, "to"):
                             model.to("cpu")
+                        if self.critic is not None and hasattr(self.critic, "to"):
+                            with contextlib.suppress(Exception):
+                                self.critic.to("cpu")
                         if self.device.type == "cuda" and torch.cuda.is_available():
                             torch.cuda.empty_cache()
                         upstream_exc: BaseException | None = None
                         try:
-                            sep_5ch = separate_file_5ch_48k(
+                            sep_5ch = _call_with_supported_kwargs(
+                                separate_file_5ch_48k,
                                 session_audio_path,
                                 device=str(self.device),
                                 torch_home=self.torch_home,
                                 timeout_sec=60.0,
                                 max_duration_sec=float(MAX_DURATION_SEC + 1),
+                                model_name=demucs_model_name,
+                                shifts=demucs_shifts,
                             )
                             stems_fp16 = np.asarray(sep_5ch[1:], dtype=np.float16).copy()
                             with self._lock:
+                                entry.stems_4ch_fp16_by_quality[effective_stem_quality] = stems_fp16
                                 entry.stems_4ch_fp16 = stems_fp16
                                 if token in self._audio_cache:
                                     self._audio_cache.move_to_end(token)
@@ -2167,6 +2709,11 @@ class V4InferenceEngine:
                             upstream_exc = exc
                             raise
                         finally:
+                            with contextlib.suppress(Exception):
+                                offload_htdemucs_cache(
+                                    self.torch_home,
+                                    model_name=demucs_model_name,
+                                )
                             gc.collect()
                             if self.device.type == "cuda" and torch.cuda.is_available():
                                 torch.cuda.empty_cache()
@@ -2191,8 +2738,54 @@ class V4InferenceEngine:
                     if s_len < n_s:
                         wav_5ch[1:, s_len:] = 0.0
                     model_waveform: np.ndarray = wav_5ch
+                    drums_wav = wav_5ch[1]
+                    bass_wav = wav_5ch[2]
+
+                    with self._lock:
+                        drums_3band_100hz = entry.drums_3band_by_quality.get(effective_stem_quality)
+                    if drums_3band_100hz is None:
+                        drums_3band_100hz = _compute_drums_3band_safe(
+                            drums_wav,
+                            CANONICAL_SR,
+                            int(salience.times_ms.size),
+                        )
+                        if drums_3band_100hz is not None:
+                            with self._lock:
+                                entry.drums_3band_by_quality[effective_stem_quality] = drums_3band_100hz
+
+                    eval_salience = attach_stem_envelopes_to_salience(
+                        salience,
+                        drums_wav,
+                        bass_wav,
+                        sample_rate=CANONICAL_SR,
+                    )
+                    eval_salience = _attach_drums_3band_safe(eval_salience, drums_3band_100hz)
                 else:
                     model_waveform = mix_waveform
+
+                # Cached stem-aware AudioSSM (first positional arg is strictly 1D mix_waveform!)
+                ssm_cache_key = (
+                    f"{grid_hash}"
+                    f"{'_sf' if structure is not None else ''}"
+                    f"{f'_{effective_stem_quality}' if drums_wav is not None else ''}"
+                )
+                with self._lock:
+                    audio_ssm = entry.ssm_by_grid_hash.get(ssm_cache_key)
+                if audio_ssm is None:
+                    audio_ssm = _call_with_supported_kwargs(
+                        compute_audio_ssm,
+                        mix_waveform,
+                        beat_grid,
+                        sample_rate=CANONICAL_SR,
+                        spectral=spectral,
+                        structure=structure,
+                        drums_waveform=drums_wav,
+                    )
+                    with self._lock:
+                        entry.ssm_by_grid_hash[ssm_cache_key] = audio_ssm
+                        entry.ssm_by_grid_hash.move_to_end(ssm_cache_key)
+                        while len(entry.ssm_by_grid_hash) > 16:
+                            entry.ssm_by_grid_hash.popitem(last=False)
 
                 # Post-separation device reconcile (ensures Job #2 after a Job #1 restore-OOM reconciles cleanly!)
                 first_param = next(model.parameters(), None) if hasattr(model, "parameters") else None
@@ -2208,7 +2801,7 @@ class V4InferenceEngine:
                             torch.cuda.empty_cache()
                         raise
 
-                # 4. Autoregressive v4-RC generation with Ampere+ bf16 / fp16 / CPU fp32 autocast
+                # 4. Autoregressive generation (Encoder-once Best-of-N when split API present, else legacy path)
                 self._set_job_stage(job_id, "generating")
                 gen_req = build_generation_request(
                     req,
@@ -2227,34 +2820,83 @@ class V4InferenceEngine:
                 else:
                     amp_ctx = contextlib.nullcontext()
 
-                with amp_ctx:
-                    raw_chart: V4GeneratedChart = model.generate(gen_req, max_steps=self.max_steps)
-
-                # 4b. Unified Active-Music Gap Healing (leading, interior & tail; respects REST & silence!)
-                raw_chart = self._continue_premature_eos_if_needed(
-                    model=model,
-                    raw_chart=raw_chart,
-                    req=req,
-                    gen_req=gen_req,
-                    model_waveform=model_waveform,
-                    beat_grid=beat_grid,
-                    salience=salience,
-                    amp_ctx=amp_ctx,
-                    protected_spans_ms=protected_spans_ms,
+                has_split_api = callable(getattr(model, "encode_song", None)) and callable(
+                    getattr(model, "decode_from_encoded", None)
                 )
+                if has_split_api:
+                    (
+                        raw_chart,
+                        best_of_n_selected_idx,
+                        best_of_n_scores,
+                        audio_ssm,
+                    ) = self._generate_with_best_of_n(
+                        model=model,
+                        req=req,
+                        gen_req=gen_req,
+                        model_waveform=model_waveform,
+                        mix_waveform=mix_waveform,
+                        beat_grid=beat_grid,
+                        spectral=spectral,
+                        salience=salience,
+                        eval_salience=eval_salience,
+                        audio_ssm=audio_ssm,
+                        drums_3band_100hz=drums_3band_100hz,
+                        structure=structure,
+                        amp_ctx=amp_ctx,
+                        protected_spans_ms=protected_spans_ms,
+                        grid_hash=grid_hash,
+                    )
+                    # Final safety net: heal uncovered > 6s gaps ONLY if the winning candidate still has one
+                    raw_chart = self._continue_premature_eos_if_needed(
+                        model=model,
+                        raw_chart=raw_chart,
+                        req=req,
+                        gen_req=gen_req,
+                        model_waveform=model_waveform,
+                        beat_grid=beat_grid,
+                        salience=salience,
+                        amp_ctx=amp_ctx,
+                        protected_spans_ms=protected_spans_ms,
+                    )
+                else:
+                    with amp_ctx:
+                        raw_chart = model.generate(gen_req, max_steps=self.max_steps)
 
-                # 4c. Single-song zero-Demucs quality-gate reroll (auto-seed only, skipped on invalid/empty charts)
-                raw_chart = self._maybe_reroll_for_quality(
-                    model=model,
-                    raw_chart=raw_chart,
-                    req=req,
-                    gen_req=gen_req,
-                    model_waveform=model_waveform,
-                    beat_grid=beat_grid,
-                    salience=salience,
-                    amp_ctx=amp_ctx,
-                    protected_spans_ms=protected_spans_ms,
-                    supports_v43=supports_v43,
+                    # 4b. Unified Active-Music Gap Healing (leading, interior & tail; respects REST & silence!)
+                    raw_chart = self._continue_premature_eos_if_needed(
+                        model=model,
+                        raw_chart=raw_chart,
+                        req=req,
+                        gen_req=gen_req,
+                        model_waveform=model_waveform,
+                        beat_grid=beat_grid,
+                        salience=salience,
+                        amp_ctx=amp_ctx,
+                        protected_spans_ms=protected_spans_ms,
+                    )
+
+                    # 4c. Single-song zero-Demucs quality-gate reroll (low-temp clamp bug fixed!)
+                    raw_chart = self._maybe_reroll_for_quality(
+                        model=model,
+                        raw_chart=raw_chart,
+                        req=req,
+                        gen_req=gen_req,
+                        model_waveform=model_waveform,
+                        beat_grid=beat_grid,
+                        salience=salience,
+                        amp_ctx=amp_ctx,
+                        protected_spans_ms=protected_spans_ms,
+                        supports_v43=supports_v43,
+                    )
+
+            # 4d. Optional Beat-Gated Soft Mirror Post-Pass (strictly sim_beat_drums >= 0.985 & onset <= 12 ms)
+            if req.repeat_coherence == "consistent_mirror":
+                raw_chart = apply_beat_gated_consistent_mirror(
+                    raw_chart,
+                    beat_grid,
+                    audio_ssm,
+                    sim_threshold=0.985,
+                    onset_tol_ms=12.0,
                 )
 
             # 5. Strict Export Invariants + Integer-ms Adapter (Zero Silent Mutation)
@@ -2298,7 +2940,11 @@ class V4InferenceEngine:
                 artist_unicode=artist,
                 creator="Liquid-Mania v4",
                 version=version,
-                tags=_format_v43_osu_tags(req, supports_v43=supports_v43),
+                tags=_format_v43_osu_tags(
+                    req,
+                    supports_v43=supports_v43,
+                    supports_v44=supports_v44,
+                ),
                 beatmap_id=None,
                 beatmapset_id=None,
                 audio_filename=audio_member_name,
@@ -2335,15 +2981,19 @@ class V4InferenceEngine:
                 has_nontrivial_hitsounds=compute_has_nontrivial_hitsounds(rounded_notes),
             )
 
-            diag = compute_offline_diagnostics(
+            matched_prior_beat_sim = getattr(audio_ssm, "matched_prior_beat_sim", None)
+            diag = _call_with_supported_kwargs(
+                compute_offline_diagnostics,
                 eval_chart,
                 mix_waveform,
                 CANONICAL_SR,
                 audio_ssm=audio_ssm,
-                salience=salience,
+                salience=eval_salience,
                 spectral=spectral,
                 structure=structure,
                 osu_text=osu_text,
+                drums_3band_100hz=drums_3band_100hz,
+                matched_prior_beat_sim=matched_prior_beat_sim,
             )
             if diag.note_count < 1:
                 raise _ExportInvariantError("Exported chart has 0 notes.")
@@ -2353,6 +3003,53 @@ class V4InferenceEngine:
                 )
             if req.rc_ln_mode == "pure_rice" and diag.ln_count != 0:
                 raise _ExportInvariantError("pure_rice chart unexpectedly contains LNs.")
+
+            # Live timing self-audit & v4.4 musicality telemetry
+            subbeat_accent_val = float(getattr(diag, "subbeat_accent_fidelity", 0.5))
+            beat_motif_val = float(getattr(diag, "beat_gated_motif_consistency", 0.5))
+            note_vs_grid_ms, note_vs_drum_ms = _compute_note_attack_lag_safe(
+                eval_chart,
+                eval_salience,
+                drums_3band_100hz=drums_3band_100hz,
+            )
+            if best_of_n_scores is None:
+                target_sr_final = self._target_sunny_sr_for_request(req)
+                sr_err_final = (
+                    abs(float(diag.sunny_sr) - float(target_sr_final))
+                    if target_sr_final is not None and math.isfinite(float(diag.sunny_sr))
+                    else 0.0
+                )
+                r_craft_final = self._score_with_critic(
+                    eval_chart,
+                    eval_salience,
+                    audio_ssm,
+                    beat_grid=beat_grid,
+                    structure=structure,
+                    drums_3band_100hz=drums_3band_100hz,
+                    matched_prior_beat_sim=matched_prior_beat_sim,
+                    target_sunny_sr=target_sr_final,
+                )
+                single_score = (
+                    -sr_err_final
+                    + (0.40 * r_craft_final if r_craft_final is not None else 0.0)
+                    + 0.35 * subbeat_accent_val
+                    + 0.25 * beat_motif_val
+                )
+                best_of_n_scores = [round(float(single_score), 4)]
+                best_of_n_selected_idx = 0
+
+            logger.info(
+                "Job %s timing self-audit: note_vs_grid_median_ms=%s, "
+                "note_vs_drum_attack_median_ms=%s, best_of_n_idx=%d/%d, "
+                "subbeat_accent=%.3f, beat_motif=%.3f",
+                job_id,
+                f"{note_vs_grid_ms:+.2f}" if note_vs_grid_ms is not None else "n/a",
+                f"{note_vs_drum_ms:+.2f}" if note_vs_drum_ms is not None else "n/a",
+                best_of_n_selected_idx,
+                len(best_of_n_scores),
+                subbeat_accent_val,
+                beat_motif_val,
+            )
 
             eval_summary = EvalSummary(
                 prec_no_air=float(diag.prec_no_air),
@@ -2380,6 +3077,16 @@ class V4InferenceEngine:
                     self.calibration,
                     boundary_uncovered_beats=float(diag.boundary_uncovered_beats),
                 ),
+                note_vs_grid_median_ms=(
+                    round(float(note_vs_grid_ms), 3) if note_vs_grid_ms is not None else None
+                ),
+                note_vs_drum_attack_median_ms=(
+                    round(float(note_vs_drum_ms), 3) if note_vs_drum_ms is not None else None
+                ),
+                best_of_n_selected_idx=int(best_of_n_selected_idx),
+                best_of_n_scores=list(best_of_n_scores),
+                subbeat_accent_fidelity=round(float(subbeat_accent_val), 4),
+                beat_gated_motif_consistency=round(float(beat_motif_val), 4),
             )
 
             # 6. Eager Atomic Packaging (.osz, keysound_only.wav, stereo_ab.wav, preview_data.json)
@@ -2963,7 +3670,12 @@ class V4InferenceEngine:
         feedback_diff_token = gen_req.diff_token
         feedback_cond_sr = float(target_sr)
         for rr in range(1, self.max_rerolls + 1):
-            cand_temp = float(min(1.05, max(0.70, base_temp + temp_offsets[(rr - 1) % len(temp_offsets)])))
+            raw_t = base_temp + temp_offsets[(rr - 1) % len(temp_offsets)]
+            if base_temp <= 0.65:
+                # Strictly honor low temperatures (0.20..0.65): never clamp upward!
+                cand_temp = float(max(0.20, min(base_temp, raw_t)))
+            else:
+                cand_temp = float(min(1.50, max(0.20, raw_t)))
             cand_neg = base_neg
             cand_cfg = base_cfg
             hint = best_eval[4]
@@ -3040,6 +3752,349 @@ class V4InferenceEngine:
 
         return best_chart
 
+    def _generate_with_best_of_n(
+        self,
+        *,
+        model: Any,
+        req: CreateGenerationJobInput,
+        gen_req: V4GenerationRequest,
+        model_waveform: np.ndarray,
+        mix_waveform: np.ndarray,
+        beat_grid: BeatGrid,
+        spectral: SharedSpectralFeatures,
+        salience: AudioSalience,
+        eval_salience: AudioSalience,
+        audio_ssm: AudioSSMResult,
+        drums_3band_100hz: np.ndarray | None,
+        structure: StructureFeatures | None,
+        amp_ctx: Any,
+        protected_spans_ms: tuple[tuple[float, float], ...],
+        grid_hash: str,
+    ) -> tuple[V4GeneratedChart, int, list[float] | None, AudioSSMResult]:
+        """Encoder-once Best-of-N candidate generation & CraftCritic/accent reranker.
+
+        Guarantees ``model.encode_song(...)`` runs EXACTLY 1x per job while
+        ``model.decode_from_encoded(ctx, ...)`` runs ``N`` times (plus optional
+        closed-loop SR compensation reusing the same ``ctx`` with zero re-encoding).
+        """
+        with amp_ctx:
+            ctx = model.encode_song(gen_req)
+
+        ctx_ssm = getattr(ctx, "audio_ssm", None)
+        if (
+            ctx_ssm is not None
+            and getattr(audio_ssm, "matched_prior_beat_sim", None) is None
+            and getattr(ctx_ssm, "matched_prior_beat_sim", None) is not None
+        ):
+            audio_ssm = ctx_ssm
+        matched_prior_beat_sim = getattr(audio_ssm, "matched_prior_beat_sim", None)
+
+        effective_n = 1 if req.seed is not None else max(1, min(4, int(req.best_of_n)))
+        req_temp = float(req.temperature)
+        song_hash_seed = _compute_song_hash_seed(mix_waveform, grid_hash, gen_req.diff_token)
+
+        used_seeds: set[int] = set()
+
+        def _next_distinct_seed() -> int:
+            for _ in range(32):
+                cand = secrets.randbelow(2**32)
+                if cand not in used_seeds:
+                    used_seeds.add(cand)
+                    return cand
+            fallback = (song_hash_seed + len(used_seeds) + 1) & 0xFFFFFFFF
+            used_seeds.add(fallback)
+            return fallback
+
+        decode_specs: list[tuple[int | None, float]] = []
+        if effective_n == 1:
+            decode_specs.append((req.seed, req_temp))
+            if req.seed is not None:
+                used_seeds.add(int(req.seed))
+        else:
+            # Candidate 0: Low-Temp Stability Anchor (T = min(req.temperature, 0.45), deterministic song-hash seed)
+            used_seeds.add(song_hash_seed)
+            decode_specs.append((song_hash_seed, min(req_temp, 0.45)))
+            # Candidates 1..N-1: Standard Sampling (T = req.temperature, distinct seeds; never clamped up!)
+            for _ in range(1, effective_n):
+                decode_specs.append((_next_distinct_seed(), req_temp))
+
+        def _decode_one(
+            *,
+            cand_seed: int | None,
+            cand_temp: float,
+            diff_token_override: str | None = None,
+        ) -> V4GeneratedChart:
+            if diff_token_override is None:
+                dec_req = gen_req
+            else:
+                dec_req = V4GenerationRequest(
+                    waveform=gen_req.waveform,
+                    beat_grid=gen_req.beat_grid,
+                    diff_token=diff_token_override,
+                    rc_ln_mode=gen_req.rc_ln_mode,
+                    style_tags=gen_req.style_tags,
+                    negative_style_tags=gen_req.negative_style_tags,
+                    style_major=gen_req.style_major,
+                    style_subtype=gen_req.style_subtype,
+                    style_tech=gen_req.style_tech,
+                    structure=gen_req.structure,
+                    section_overrides=gen_req.section_overrides,
+                    cfg_scale=gen_req.cfg_scale,
+                    temperature=cand_temp,
+                    top_p=gen_req.top_p,
+                    seed=cand_seed,
+                    audio_ssm=audio_ssm,
+                    max_fast_jack_streak=gen_req.max_fast_jack_streak,
+                    fast_jack_dt_ms=gen_req.fast_jack_dt_ms,
+                    max_active_skip_steps=gen_req.max_active_skip_steps,
+                )
+            with amp_ctx:
+                kwargs: dict[str, Any] = {
+                    "seed": cand_seed,
+                    "temperature": cand_temp,
+                    "max_steps": self.max_steps,
+                }
+                if diff_token_override is not None:
+                    kwargs["diff_token"] = diff_token_override
+                return _call_with_supported_kwargs(
+                    model.decode_from_encoded,
+                    ctx,
+                    dec_req,
+                    **kwargs,
+                )
+
+        cand_charts: list[V4GeneratedChart] = [
+            _decode_one(cand_seed=s_i, cand_temp=t_i) for s_i, t_i in decode_specs
+        ]
+
+        # Explicit seed -> single deterministic rollout with zero reranking overhead
+        if req.seed is not None:
+            return cand_charts[0], 0, None, audio_ssm
+
+        n_samples = int(model_waveform.shape[-1])
+        dur_sec = float(n_samples) / float(CANONICAL_SR)
+        dur_ms = dur_sec * 1000.0
+        target_sr = self._target_sunny_sr_for_request(req)
+
+        @dataclass
+        class _CandEval:
+            is_hard_valid: bool
+            hard_penalty: float
+            soft_score: float
+            sr_err: float
+            measured_sr: float
+            gap_sec: float
+
+        def _evaluate_candidate(chart: V4GeneratedChart) -> _CandEval:
+            s = np.asarray(chart.note_start_ms, dtype=np.float64)
+            e = np.asarray(chart.note_end_ms, dtype=np.float64)
+            l = np.asarray(chart.lanes, dtype=np.int64)
+            h = np.asarray(chart.hitsound, dtype=np.uint8)
+            v = np.asarray(chart.volume, dtype=np.uint8)
+            n = int(s.size)
+            if (
+                n == 0
+                or e.size != n
+                or l.size != n
+                or not (bool(np.all(np.isfinite(s))) and bool(np.all(np.isfinite(e))))
+                or bool(np.any((l < 0) | (l > 3)))
+                or bool(np.any(s < 0.0))
+                or bool(np.any(e < s))
+            ):
+                return _CandEval(
+                    is_hard_valid=False,
+                    hard_penalty=1000.0,
+                    soft_score=-1000.0,
+                    sr_err=99.0,
+                    measured_sr=0.0,
+                    gap_sec=dur_sec,
+                )
+
+            raw_is_ln = e > s
+            raw_ln_count = int(np.sum(raw_is_ln))
+            raw_stub_lns = 0
+            if raw_ln_count > 0:
+                raw_dur_b = beat_grid.ms_to_beat(e[raw_is_ln]) - beat_grid.ms_to_beat(s[raw_is_ln])
+                raw_stub_lns = int(np.sum(raw_dur_b < (1.0 - 1e-4)))
+
+            gaps = _find_uncovered_active_gaps(
+                s,
+                e,
+                salience,
+                dur_ms,
+                min_gap_ms=6000.0,
+                protected_spans_ms=protected_spans_ms,
+            )
+            gap_count = len(gaps)
+            gap_sec = float(sum((b - a) / 1000.0 for a, b in gaps))
+
+            order = np.lexsort((e, l, s))
+            s_ord = np.round(s[order]).astype(np.float64)
+            is_ln_ord = raw_is_ln[order]
+            e_ord = np.where(is_ln_ord, np.round(e[order]), s_ord).astype(np.float64)
+            e_ord = np.maximum(e_ord, s_ord)
+            l_ord = l[order].astype(np.uint8)
+            h_ord = (h[order] if h.size == n else np.zeros(n, dtype=np.uint8)).astype(np.uint8)
+            v_ord = (v[order] if v.size == n else np.full(n, 80, dtype=np.uint8)).astype(np.uint8)
+
+            cand_eval_chart = EvalChart(
+                start_ms=s_ord,
+                end_ms=e_ord,
+                lane=l_ord,
+                is_ln=is_ln_ord,
+                hitsound=h_ord,
+                volume=v_ord,
+                beat_grid=beat_grid,
+                rc_ln_mode=req.rc_ln_mode,
+                is_generated_v4_rc=True,
+                dan_tier=req.difficulty.tier if isinstance(req.difficulty, DanTarget) else None,
+                target_sunny_sr=(
+                    float(req.difficulty.value) if isinstance(req.difficulty, SunnySrTarget) else None
+                ),
+                style_tags=(),
+                style_major=req.style_major,
+                style_subtype=req.style_subtype,
+                style_tech=bool(req.style_tech),
+                section_overrides=_serialize_section_overrides(req.section_overrides),
+                has_nontrivial_hitsounds=False,
+            )
+            cand_diag = _call_with_supported_kwargs(
+                compute_offline_diagnostics,
+                cand_eval_chart,
+                mix_waveform,
+                CANONICAL_SR,
+                audio_ssm=audio_ssm,
+                salience=eval_salience,
+                spectral=spectral,
+                structure=structure,
+                osu_text=None,
+                drums_3band_100hz=drums_3band_100hz,
+                matched_prior_beat_sim=matched_prior_beat_sim,
+            )
+            sr_val = float(cand_diag.sunny_sr) if math.isfinite(float(cand_diag.sunny_sr)) else 0.0
+            sr_err = abs(sr_val - float(target_sr)) if target_sr is not None else 0.0
+            mech_loops = int(cand_diag.mechanical_loop_bars)
+            total_stub_lns = max(raw_stub_lns, int(cand_diag.stub_ln_count))
+            pure_rice_ln_viol = raw_ln_count if req.rc_ln_mode == "pure_rice" else 0
+
+            subbeat_accent = float(getattr(cand_diag, "subbeat_accent_fidelity", 0.5))
+            beat_motif = float(getattr(cand_diag, "beat_gated_motif_consistency", 0.5))
+            if not math.isfinite(subbeat_accent):
+                subbeat_accent = 0.5
+            if not math.isfinite(beat_motif):
+                beat_motif = 0.5
+
+            r_craft = self._score_with_critic(
+                cand_eval_chart,
+                eval_salience,
+                audio_ssm,
+                beat_grid=beat_grid,
+                structure=structure,
+                drums_3band_100hz=drums_3band_100hz,
+                matched_prior_beat_sim=matched_prior_beat_sim,
+                target_sunny_sr=target_sr,
+            )
+
+            overlap_count = 0
+            last_end_lane: dict[int, float] = {}
+            for s_i, e_i, l_i in zip(s_ord, e_ord, l_ord):
+                li = int(l_i)
+                prev_e = last_end_lane.get(li)
+                if prev_e is not None and prev_e >= float(s_i):
+                    overlap_count += 1
+                last_end_lane[li] = max(prev_e, float(e_i)) if prev_e is not None else float(e_i)
+
+            is_hard_valid = (
+                gap_count == 0
+                and total_stub_lns == 0
+                and pure_rice_ln_viol == 0
+                and overlap_count == 0
+                and mech_loops <= 3
+            )
+            hard_penalty = (
+                100.0 * float(total_stub_lns)
+                + 100.0 * float(overlap_count)
+                + 50.0 * float(pure_rice_ln_viol)
+                + 10.0 * float(gap_sec)
+                + 5.0 * float(max(0, mech_loops - 3))
+            )
+            soft_score = (
+                -sr_err
+                + (0.40 * r_craft if r_craft is not None else 0.0)
+                + 0.35 * subbeat_accent
+                + 0.25 * beat_motif
+            )
+            return _CandEval(
+                is_hard_valid=is_hard_valid,
+                hard_penalty=hard_penalty,
+                soft_score=soft_score,
+                sr_err=sr_err,
+                measured_sr=sr_val,
+                gap_sec=gap_sec,
+            )
+
+        evals: list[_CandEval] = [_evaluate_candidate(ch) for ch in cand_charts]
+
+        # Closed-loop SR compensation if ALL candidates miss target_SR beyond +/-0.45* (reuses ctx!)
+        sr_tol = 0.45
+        if (
+            self.max_rerolls > 0
+            and target_sr is not None
+            and dur_sec >= 25.0
+            and all(ev.sr_err > sr_tol for ev in evals)
+        ):
+            anchor_candidates = [ev for ev in evals if ev.gap_sec <= 5.0]
+            anchor_ev = (
+                min(anchor_candidates, key=lambda ev: ev.sr_err)
+                if anchor_candidates
+                else min(evals, key=lambda ev: (ev.hard_penalty, ev.sr_err))
+            )
+            feedback_sr = float(anchor_ev.measured_sr)
+            feedback_gap_sec = float(anchor_ev.gap_sec)
+            feedback_diff_token = gen_req.diff_token
+            feedback_cond_sr = float(target_sr)
+
+            for _ in range(self.max_rerolls):
+                err_signed = float(target_sr) - feedback_sr
+                if feedback_gap_sec > 5.0 or abs(err_signed) <= sr_tol:
+                    break
+                step_sr = float(min(1.50, max(-1.50, 0.85 * err_signed)))
+                raw_next = float(min(12.00, max(2.00, feedback_cond_sr + step_sr)))
+                cand_diff_token = PrefixVocab.format_sunny_token(raw_next)
+                if cand_diff_token == feedback_diff_token:
+                    nudge = 0.25 if err_signed > 0.0 else -0.25
+                    cand_diff_token = PrefixVocab.format_sunny_token(
+                        float(min(12.00, max(2.00, feedback_cond_sr + nudge)))
+                    )
+                cand_cond_sr = float(cand_diff_token.split(":", 1)[1])
+
+                comp_chart = _decode_one(
+                    cand_seed=_next_distinct_seed(),
+                    cand_temp=req_temp,
+                    diff_token_override=cand_diff_token,
+                )
+                comp_eval = _evaluate_candidate(comp_chart)
+                cand_charts.append(comp_chart)
+                evals.append(comp_eval)
+                if comp_eval.gap_sec <= 5.0:
+                    feedback_sr = float(comp_eval.measured_sr)
+                    feedback_gap_sec = float(comp_eval.gap_sec)
+                    feedback_diff_token = cand_diff_token
+                    feedback_cond_sr = cand_cond_sr
+                if comp_eval.is_hard_valid and comp_eval.sr_err <= sr_tol:
+                    break
+
+        passing_idxs = [i for i, ev in enumerate(evals) if ev.is_hard_valid]
+        if passing_idxs:
+            selected_idx = max(passing_idxs, key=lambda i: evals[i].soft_score)
+        else:
+            selected_idx = min(
+                range(len(evals)),
+                key=lambda i: (evals[i].hard_penalty, -evals[i].soft_score),
+            )
+        scores_list = [round(float(ev.soft_score), 4) for ev in evals]
+        return cand_charts[selected_idx], selected_idx, scores_list, audio_ssm
+
 
 __all__ = [
     "ALLOWED_AUDIO_EXTENSIONS",
@@ -3052,6 +4107,7 @@ __all__ = [
     "MIN_DURATION_SEC",
     "V4InferenceEngine",
     "_ArtifactLease",
+    "apply_beat_gated_consistent_mirror",
     "build_generation_request",
     "configure_runtime_dirs",
     "is_demucs_available",

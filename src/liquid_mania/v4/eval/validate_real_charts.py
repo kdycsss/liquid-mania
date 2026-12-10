@@ -46,7 +46,9 @@ from liquid_mania.v4.eval.critic import (
     CORRUPTION_FAMILIES,
     CORRUPTION_FAMILIES_V42,
     CORRUPTION_FAMILIES_V43,
+    CORRUPTION_FAMILIES_V44,
     CraftCriticV4,
+    _ensure_v44_salience_and_ssm,
     compute_roc_auc,
     corrupt_chart,
 )
@@ -56,6 +58,7 @@ from liquid_mania.v4.eval.schema import (
     LAYER_A_QUANTILE_KEYS,
     LAYER_A_QUANTILE_KEYS_V42,
     LAYER_A_QUANTILE_KEYS_V43,
+    LAYER_A_QUANTILE_KEYS_V44,
     AudioSalience,
     CalibrationConfig,
     EvalChart,
@@ -248,7 +251,7 @@ def run_real_chart_validation_gate(
     salience_cache_dir: Path | None = None,
     structure_dir: Path | None = None,
     sidecar_filename: str | None = None,
-    reward_version: Literal["v4.0", "v4.2", "v4.3"] = "v4.0",
+    reward_version: Literal["v4.0", "v4.2", "v4.3", "v4.4"] = "v4.0",
     seed: int = 42,
     calibration_limit: int | None = None,
     min_val_positives: int = 80,
@@ -260,10 +263,13 @@ def run_real_chart_validation_gate(
     cdir = Path(canonical_dir)
     configure_off_c_temp(cdir)
     rng = np.random.default_rng(int(seed))
-    is_v43 = str(reward_version) == "v4.3"
-    is_v42 = str(reward_version) in ("v4.2", "v4.3")
+    is_v44 = str(reward_version) == "v4.4"
+    is_v43 = str(reward_version) in ("v4.3", "v4.4")
+    is_v42 = str(reward_version) in ("v4.2", "v4.3", "v4.4")
     active_families: tuple[str, ...] = (
-        CORRUPTION_FAMILIES_V43 if is_v43 else (CORRUPTION_FAMILIES_V42 if is_v42 else CORRUPTION_FAMILIES)
+        CORRUPTION_FAMILIES_V44
+        if is_v44
+        else (CORRUPTION_FAMILIES_V43 if is_v43 else (CORRUPTION_FAMILIES_V42 if is_v42 else CORRUPTION_FAMILIES))
     )
     need_stems = is_v42 and demucs_dir is not None
     eff_sidecar = sidecar_filename
@@ -324,6 +330,17 @@ def run_real_chart_validation_gate(
         sal, ssm = cache.get_or_compute(
             meta.audio_sha256, chart.beat_grid, loader, need_stems=need_stems, structure=sf_m
         )
+        if is_v44:
+            sal, ssm = _ensure_v44_salience_and_ssm(
+                sal,
+                ssm,
+                audio_sha256=meta.audio_sha256,
+                beat_grid=chart.beat_grid,
+                loader=loader,
+                cache_dir=salience_cache_dir,
+                structure=sf_m,
+                need_stems=need_stems,
+            )
         cal_loaded.append((meta, chart, sal, ssm, sf_m))
 
     # Objective audio-sync & beatmap completeness hygiene fit STRICTLY on train (zero val leakage!)
@@ -366,7 +383,9 @@ def run_real_chart_validation_gate(
     mech_loop_p99 = max(3, int(math.ceil(float(np.percentile([d.mechanical_loop_bars for d in train_diags], 99)))))
 
     quantile_keys = (
-        LAYER_A_QUANTILE_KEYS_V43 if is_v43 else (LAYER_A_QUANTILE_KEYS_V42 if is_v42 else LAYER_A_QUANTILE_KEYS)
+        LAYER_A_QUANTILE_KEYS_V44
+        if is_v44
+        else (LAYER_A_QUANTILE_KEYS_V43 if is_v43 else (LAYER_A_QUANTILE_KEYS_V42 if is_v42 else LAYER_A_QUANTILE_KEYS))
     )
     layer_a_quantiles: dict[str, dict[str, float]] = {}
     for key in quantile_keys:
@@ -396,7 +415,7 @@ def run_real_chart_validation_gate(
             dan_median_sunny_sr=dan_median_sr,
             layer_a_quantiles=layer_a_quantiles,
             train_ref_lag_ms=train_ref_lag_ms,
-            reward_version="v4.3" if is_v43 else "v4.2",
+            reward_version="v4.4" if is_v44 else ("v4.3" if is_v43 else "v4.2"),
             fast_vibro_p99_streak_75=vibro_p99_75,
             fast_vibro_p99_streak_95=vibro_p99_95,
             drumless_4k_p99=drumless_4k_p99,
@@ -486,6 +505,17 @@ def run_real_chart_validation_gate(
         sal, ssm = cache.get_or_compute(
             meta.audio_sha256, chart.beat_grid, loader, need_stems=need_stems, structure=sf_v
         )
+        if is_v44:
+            sal, ssm = _ensure_v44_salience_and_ssm(
+                sal,
+                ssm,
+                audio_sha256=meta.audio_sha256,
+                beat_grid=chart.beat_grid,
+                loader=loader,
+                cache_dir=salience_cache_dir,
+                structure=sf_v,
+                need_stems=need_stems,
+            )
         if apply_sync_hygiene and len(val_dedup) >= 20:
             ok_v, _ = is_chart_sync_healthy(chart, sal, ref_lag_ms=train_ref_lag_ms)
             if not ok_v:
@@ -599,6 +629,17 @@ def run_real_chart_validation_gate(
                 sal_h, ssm_h = cache.get_or_compute(
                     h_meta.audio_sha256, h_base.beat_grid, loader, need_stems=need_stems, structure=sf_h
                 )
+                if is_v44:
+                    sal_h, ssm_h = _ensure_v44_salience_and_ssm(
+                        sal_h,
+                        ssm_h,
+                        audio_sha256=h_meta.audio_sha256,
+                        beat_grid=h_base.beat_grid,
+                        loader=loader,
+                        cache_dir=salience_cache_dir,
+                        structure=sf_h,
+                        need_stems=need_stems,
+                    )
 
             t_dan = entry.get("target_dan_tier")
             t_sr = float(entry["target_sunny_sr"]) if entry.get("target_sunny_sr") is not None else None
@@ -646,8 +687,13 @@ def run_real_chart_validation_gate(
             rc_h = _score_critic_with_dan_mapping(critic, h_chart, sal_h, ssm_h, calibration, structure=sf_h)
             rc_v3 = _score_critic_with_dan_mapping(critic, v3_chart, sal_h, ssm_h, calibration, structure=sf_h)
             has_act = bool(np.any(sal_h.active_mask))
-            rew_h = compute_grpo_reward(h_chart, diag_h, rc_h, calibration, has_active_audio=has_act)
-            rew_v3 = compute_grpo_reward(v3_chart, diag_v3, rc_v3, calibration, has_active_audio=has_act)
+            eff_profile: Literal["v4.3", "v4.3.1", "v4.4"] = "v4.4" if is_v44 else "v4.3"
+            rew_h = compute_grpo_reward(
+                h_chart, diag_h, rc_h, calibration, has_active_audio=has_act, reward_profile=eff_profile
+            )
+            rew_v3 = compute_grpo_reward(
+                v3_chart, diag_v3, rc_v3, calibration, has_active_audio=has_act, reward_profile=eff_profile
+            )
 
             v3_neg_scores.append(rc_v3)
             v3_rcraft_wins.append(1 if rc_h > rc_v3 else 0)
@@ -807,7 +853,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--salience-cache-dir", type=Path, default=None)
     parser.add_argument("--structure-dir", type=Path, default=None)
     parser.add_argument("--sidecar-name", type=str, default=None)
-    parser.add_argument("--reward-version", choices=("v4.0", "v4.2", "v4.3"), default="v4.0")
+    parser.add_argument("--reward-version", choices=("v4.0", "v4.2", "v4.3", "v4.4"), default="v4.0")
     parser.add_argument("--critic-ckpt", type=Path, required=True)
     parser.add_argument("--v3-manifest", type=Path, default=None)
     parser.add_argument("--out-calibration", type=Path, required=True)

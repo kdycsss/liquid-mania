@@ -537,6 +537,9 @@ class LiquidStudioApp {
       rcModeRice: byId('rc-mode-rice'),
       temperatureSlider: byId('temperature-slider'),
       temperatureOutput: byId('temperature-output'),
+      bestOfNRadios: Array.from(document.querySelectorAll('input[name="best_of_n"]')),
+      stemQualitySelect: byId('stem-quality-select'),
+      repeatCoherenceSelect: byId('repeat-coherence-select'),
       seedInput: byId('seed-input'),
       titleInput: byId('title-input'),
       artistInput: byId('artist-input'),
@@ -584,6 +587,10 @@ class LiquidStudioApp {
       kpiOsuSr: byId('kpi-osu-sr'),
       kpiNoteCount: byId('kpi-note-count'),
       kpiLnSummary: byId('kpi-ln-summary'),
+      kpiAttackLag: byId('kpi-attack-lag'),
+      kpiGridLag: byId('kpi-grid-lag'),
+      kpiSubbeatAccent: byId('kpi-subbeat-accent'),
+      kpiBestOfN: byId('kpi-best-of-n'),
       calibrationModeNote: byId('calibration-mode-note'),
       radarPolyA: byId('radar-poly-a'),
       radarPolyB: byId('radar-poly-b'),
@@ -2219,6 +2226,13 @@ class LiquidStudioApp {
     const sectionOverrides = Array.from(this.state.sectionOverrides.values())
         .sort((a, b) => a.section_index - b.section_index);
 
+    const checkedBestOfN = (this.dom.bestOfNRadios || []).find((el) => el.checked);
+    const bestOfN = checkedBestOfN ? Number.parseInt(checkedBestOfN.value, 10) : 3;
+    const stemQuality = this.dom.stemQualitySelect ?
+        this.dom.stemQualitySelect.value : 'auto';
+    const repeatCoherence = this.dom.repeatCoherenceSelect ?
+        this.dom.repeatCoherenceSelect.value : 'natural';
+
     const payload = {
       audio_token: this.state.timing.audio_token,
       rc_ln_mode: rcLnMode,
@@ -2229,6 +2243,9 @@ class LiquidStudioApp {
       section_overrides: sectionOverrides,
       cfg_scale: Number.parseFloat(this.dom.cfgSlider.value),
       temperature: Number.parseFloat(this.dom.temperatureSlider.value),
+      best_of_n: Number.isFinite(bestOfN) ? bestOfN : 3,
+      stem_quality: stemQuality,
+      repeat_coherence: repeatCoherence,
       bpm_override: bpmRaw === '' ? null : Number.parseFloat(bpmRaw),
       offset_ms_override: offsetRaw === '' ? null : Number.parseFloat(offsetRaw),
       title: titleRaw === '' ? null : titleRaw,
@@ -2734,6 +2751,41 @@ class LiquidStudioApp {
     this.dom.kpiLnSummary.textContent = job.rc_ln_mode === 'pure_rice' ?
         '0 LN (Pure Rice)' :
         `${metrics.ln_count} clean sustains (${metrics.stub_ln_count} stubs)`;
+
+    if (this.dom.kpiAttackLag) {
+      const dLag = metrics.note_vs_drum_attack_median_ms;
+      this.dom.kpiAttackLag.textContent =
+          typeof dLag === 'number' && Number.isFinite(dLag) ?
+          `${dLag >= 0 ? '+' : ''}${dLag.toFixed(2)} ms` :
+          '--';
+    }
+    if (this.dom.kpiGridLag) {
+      const gLag = metrics.note_vs_grid_median_ms;
+      this.dom.kpiGridLag.textContent =
+          typeof gLag === 'number' && Number.isFinite(gLag) ?
+          `${gLag >= 0 ? '+' : ''}${gLag.toFixed(2)} ms` :
+          '--';
+    }
+    if (this.dom.kpiSubbeatAccent) {
+      const subAcc = metrics.subbeat_accent_fidelity;
+      this.dom.kpiSubbeatAccent.textContent =
+          typeof subAcc === 'number' && Number.isFinite(subAcc) ?
+          fmtPct(subAcc) :
+          '--';
+    }
+    if (this.dom.kpiBestOfN) {
+      const idx = metrics.best_of_n_selected_idx;
+      const scores = Array.isArray(metrics.best_of_n_scores) ?
+          metrics.best_of_n_scores : null;
+      if (typeof idx === 'number' && scores && scores.length > 0) {
+        const winScore = scores[idx];
+        const scoreTxt = typeof winScore === 'number' && Number.isFinite(winScore) ?
+            ` (${winScore >= 0 ? '+' : ''}${winScore.toFixed(2)})` : '';
+        this.dom.kpiBestOfN.textContent = `#${idx + 1} / ${scores.length}${scoreTxt}`;
+      } else {
+        this.dom.kpiBestOfN.textContent = '--';
+      }
+    }
 
     const summary = metrics.eval_summary || {};
     const badges = metrics.eval_badges;

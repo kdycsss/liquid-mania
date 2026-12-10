@@ -9,9 +9,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 from functools import lru_cache
 import math
+from typing import Any
 
 import numpy as np
 from scipy.fft import rfft as scipy_rfft
+from scipy.signal import butter, sosfilt
 
 from liquid_mania.v4.timing.flux import (
     compute_4band_log_features_from_power,
@@ -28,6 +30,14 @@ _WIN_SPEC: int = 4096
 _NFFT_SPEC: int = 8192
 _CHUNK_FRAMES: int = 250   # 2.5 s blocks at 100 Hz -> < 40 MB peak RAM (well under 80 MB SLA)
 _INV_SQRT2: float = 1.0 / math.sqrt(2.0)
+_V44_W_MEL_SQRT: float = math.sqrt(0.40)
+_V44_W_CHROMA_SQRT: float = math.sqrt(0.25)
+_V44_W_DRUMS_SQRT: float = math.sqrt(0.35)
+_BEAT_SUBBINS: int = 16
+_BAR_DRUMS_BINS: int = 16
+_TRANSIENT_HP_HZ_DRUMS: float = 500.0
+_TRANSIENT_HP_HZ_MIX: float = 800.0
+_TRANSIENT_CHUNK_SAMPLES: int = 240_000  # 5.0 s at 48 kHz -> < 4 MB work buffer
 
 
 @dataclass(frozen=True)
@@ -49,12 +59,27 @@ class SharedSpectralFeatures:
 
 @dataclass(frozen=True)
 class AudioSSMResult:
-    """Bar-level audio self-similarity & checkerboard novelty summary."""
+    """Bar-level & beat-level audio self-similarity & checkerboard novelty summary."""
 
     matched_prior_bar: np.ndarray  # (n_bars,) int32, -1 sentinel if no prior bar matches
     matched_prior_sim: np.ndarray  # (n_bars,) float32 in [0.0, 1.0] (0.0 when matched_prior_bar == -1)
     adjacent_bar_sim: np.ndarray   # (n_bars,) float32 in [0.0, 1.0] (clamped S[b, b-1]; 0.0 at b==0)
     novelty: np.ndarray            # (n_bars,) float32 >= 0.0 (unit-std normalized checkerboard novelty)
+    matched_prior_beat_sim: np.ndarray | None = None  # (n_bars, max_meter) float32 in [0.0, 1.0]
+
+
+def beat_recall_gate(
+    beat_sim: np.ndarray,
+    *,
+    low: float = 0.92,
+    high: float = 0.98,
+) -> np.ndarray:
+    """Smooth piecewise gate in [0, 1]: strong recall on identical beats, zero on subtle fills."""
+    return np.clip(
+        (np.asarray(beat_sim, dtype=np.float32) - float(low)) / max(float(high) - float(low), 1e-4),
+        0.0,
+        1.0,
+    )
 
 
 @lru_cache(maxsize=8)
@@ -382,6 +407,143 @@ def _checkerboard_kernel_8x8() -> np.ndarray:
     return kernel
 
 
+def _extract_200hz_rms_and_hp_transient(
+    waveform: np.ndarray,
+    sample_rate: int,
+    *,
+    hp_hz: float = _TRANSIENT_HP_HZ_DRUMS,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Compute chunked 200 Hz (5 ms hop) RMS & high-pass transient onset envelopes.
+
+    Returns ``(times_ms, rms_env, hp_transient)`` where ``times_ms`` is float64 and both
+    envelopes are float32 scaled by their song active reference (zero-safe for silent inputs).
+    """
+    x = np.ascontiguousarray(waveform, dtype=np.float32).reshape(-1)
+    n_samples = x.size
+    if n_samples == 0 or float(np.max(np.abs(x))) < 1e-6:
+        return (
+            np.zeros(0, dtype=np.float64),
+            np.zeros(0, dtype=np.float32),
+            np.zeros(0, dtype=np.float32),
+        )
+
+    sr = int(sample_rate)
+    hop = max(1, int(round(0.005 * sr)))
+    win = max(hop, 2 * hop)
+    n_frames = 1 + n_samples // hop
+    times_ms = np.arange(n_frames, dtype=np.float64) * (1000.0 * float(hop) / float(sr))
+
+    # 2nd-order Butterworth high-pass (attenuates kick/low-mid pad, isolates snare/clap/tom/hat attacks)
+    nyq = 0.5 * float(sr)
+    wn = min(0.95, max(1e-4, float(hp_hz) / max(nyq, 1.0)))
+    sos = butter(2, wn, btype="high", output="sos")
+    zi = np.zeros((sos.shape[0], 2), dtype=np.float64)
+
+    # Chunked streaming filter + 200 Hz sliding-window RMS (low peak RAM)
+    rms_env = np.empty(n_frames, dtype=np.float32)
+    hp_rms_env = np.empty(n_frames, dtype=np.float32)
+
+    pad = win // 2
+    hp_full = np.empty(n_samples, dtype=np.float32)
+    for s0 in range(0, n_samples, _TRANSIENT_CHUNK_SAMPLES):
+        s1 = min(n_samples, s0 + _TRANSIENT_CHUNK_SAMPLES)
+        y_blk, zi = sosfilt(sos, x[s0:s1].astype(np.float64), zi=zi)
+        hp_full[s0:s1] = y_blk.astype(np.float32)
+
+    # Zero-padded boundary slice helper so t=0 downbeat attacks match interior bar downbeats cleanly
+    def _zero_pad_slice(arr: np.ndarray, start_i: int, length: int) -> np.ndarray:
+        end_i = start_i + length
+        if start_i >= 0 and end_i <= arr.size:
+            return arr[start_i:end_i]
+        out_s = np.zeros(length, dtype=np.float32)
+        src_lo = max(0, start_i)
+        src_hi = min(arr.size, end_i)
+        if src_hi > src_lo:
+            dst_lo = src_lo - start_i
+            out_s[dst_lo : dst_lo + (src_hi - src_lo)] = arr[src_lo:src_hi]
+        return out_s
+
+    # Prefix-sum squared energy for exact O(N) centered 10 ms RMS at 200 Hz
+    chunk_f = 2000  # 10 s of 200 Hz frames
+    for f0 in range(0, n_frames, chunk_f):
+        f1 = min(n_frames, f0 + chunk_f)
+        nc = f1 - f0
+        s_start = f0 * hop - pad
+        s_len = (nc - 1) * hop + win
+
+        sub_x = _zero_pad_slice(x, s_start, s_len).astype(np.float64)
+        np.square(sub_x, out=sub_x)
+        cs_x = np.empty(sub_x.size + 1, dtype=np.float64)
+        cs_x[0] = 0.0
+        np.cumsum(sub_x, out=cs_x[1:])
+
+        sub_hp = _zero_pad_slice(hp_full, s_start, s_len).astype(np.float64)
+        np.square(sub_hp, out=sub_hp)
+        cs_hp = np.empty(sub_hp.size + 1, dtype=np.float64)
+        cs_hp[0] = 0.0
+        np.cumsum(sub_hp, out=cs_hp[1:])
+
+        rel = np.arange(nc, dtype=np.int64) * hop
+        rms_env[f0:f1] = np.sqrt(np.maximum(0.0, (cs_x[rel + win] - cs_x[rel]) / float(win))).astype(
+            np.float32
+        )
+        hp_rms_env[f0:f1] = np.sqrt(
+            np.maximum(0.0, (cs_hp[rel + win] - cs_hp[rel]) / float(win))
+        ).astype(np.float32)
+
+    del hp_full
+
+    # Half-wave rectified positive onset slope over 10 ms lookback + 3-tap anti-aliasing (15 ms FWHM)
+    # so identical beats at non-integer-ms BPMs (e.g. 180 / 205 BPM) never suffer 5 ms bin-edge aliasing!
+    hp_prev1 = np.zeros_like(hp_rms_env)
+    hp_prev2 = np.zeros_like(hp_rms_env)
+    if n_frames > 1:
+        hp_prev1[1:] = hp_rms_env[:-1]
+    if n_frames > 2:
+        hp_prev2[2:] = hp_rms_env[:-2]
+    raw_tr = np.maximum(0.0, hp_rms_env - 0.5 * (hp_prev1 + hp_prev2)).astype(np.float32)
+    if n_frames >= 3:
+        hp_transient = np.empty_like(raw_tr)
+        hp_transient[0] = 0.75 * raw_tr[0] + 0.25 * raw_tr[1]
+        hp_transient[1:-1] = 0.25 * raw_tr[:-2] + 0.50 * raw_tr[1:-1] + 0.25 * raw_tr[2:]
+        hp_transient[-1] = 0.25 * raw_tr[-2] + 0.75 * raw_tr[-1]
+    else:
+        hp_transient = raw_tr
+
+    # Normalize each channel by its song active scale so all 3 beat-sim channels are comparable
+    rms_scale = max(float(np.percentile(rms_env, 95)), float(np.sqrt(np.mean(rms_env.astype(np.float64) ** 2))), 1e-6)
+    tr_scale = max(
+        float(np.percentile(hp_transient, 95)),
+        float(np.sqrt(np.mean(hp_transient.astype(np.float64) ** 2))),
+        1e-6,
+    )
+    rms_env = (rms_env / np.float32(rms_scale)).astype(np.float32)
+    hp_transient = (hp_transient / np.float32(tr_scale)).astype(np.float32)
+    return times_ms, rms_env, hp_transient
+
+
+def _pool_beat_descriptor(
+    times_ms: np.ndarray,
+    ch0_rms: np.ndarray,
+    ch1_drums_tr: np.ndarray,
+    ch2_mix_tr: np.ndarray,
+    t0_ms: float,
+    t1_ms: float,
+    n_bins: int = _BEAT_SUBBINS,
+) -> np.ndarray:
+    """Phase-locked fractional resampling of [drums_rms, drums_hp_transient, mix_hp_transient] into (n_bins * 3,) float64."""
+    if times_ms.size == 0 or t1_ms <= t0_ms:
+        return np.zeros(n_bins * 3, dtype=np.float64)
+    oversample = 4
+    n_pts = n_bins * oversample
+    step = (t1_ms - t0_ms) / float(n_pts)
+    query_t = t0_ms + (np.arange(n_pts, dtype=np.float64) + 0.5) * step
+    c0 = np.interp(query_t, times_ms, ch0_rms).reshape(n_bins, oversample).mean(axis=1)
+    c1 = np.interp(query_t, times_ms, ch1_drums_tr).reshape(n_bins, oversample).mean(axis=1)
+    c2 = np.interp(query_t, times_ms, ch2_mix_tr).reshape(n_bins, oversample).mean(axis=1)
+    return np.stack([c0, c1, c2], axis=1).reshape(-1).astype(np.float64, copy=False)
+
+
 def compute_audio_ssm(
     waveform: np.ndarray | None,
     beat_grid: BeatGrid,
@@ -389,12 +551,16 @@ def compute_audio_ssm(
     *,
     spectral: SharedSpectralFeatures | None = None,
     structure: Any | None = None,
+    drums_waveform: np.ndarray | None = None,
 ) -> AudioSSMResult:
-    """Compute bar-level Audio-SSM, adjacent-bar similarity, and even 8x8 checkerboard novelty.
+    """Compute bar-level & beat-level Audio-SSM, adjacent-bar similarity, and 8x8 checkerboard novelty.
 
-    When ``structure`` (``StructureFeatures``) is provided (v4.3), applies EDM-safe ``max()``
-    OR-fusion of barline-snapped SongFormer boundary probabilities onto bar novelty and weights
-    prior-bar recall similarity by 8-class functional section cosine similarity.
+    When ``drums_waveform`` (1D mono float32 drums stem) is provided (v4.4), upgrades the bar
+    matching vector with a 16-bin drums-stem transient descriptor (weight 0.35, alongside
+    Mel 0.40 + Chroma 0.25) and computes per-beat 16-sub-bin cosine similarity
+    ``matched_prior_beat_sim`` of ``[drums_rms, drums_hp_transient, mix_hp_transient]``.
+    When ``drums_waveform`` is omitted or silent, gracefully falls back to v4.3 Mel/Chroma (0.50/0.50)
+    bar matching and mix/spectral beat similarity.
     """
     if waveform is None and spectral is None:
         raise ValueError("compute_audio_ssm requires either waveform or precomputed spectral")
@@ -402,6 +568,7 @@ def compute_audio_ssm(
     spec = spectral if spectral is not None else extract_shared_100hz_features(waveform, sample_rate=sample_rate)
     duration_ms = float(spec.duration_ms)
     n_bars = beat_grid.num_bars(duration_ms)
+    max_meter = max(4, max((int(rl.meter) for rl in beat_grid.red_lines), default=4))
 
     if waveform is not None:
         w = np.asarray(waveform)
@@ -415,16 +582,33 @@ def compute_audio_ssm(
             matched_prior_sim=np.zeros(n_bars, dtype=np.float32),
             adjacent_bar_sim=np.zeros(n_bars, dtype=np.float32),
             novelty=np.zeros(n_bars, dtype=np.float32),
+            matched_prior_beat_sim=np.zeros((n_bars, max_meter), dtype=np.float32),
         )
 
     times_ms = spec.times_ms
     mel = spec.mel_64
     chroma = spec.chroma_24
 
-    # 8-bin tempo-aligned boxcar sub-bar pooling + feature-axis-centered 1/sqrt(2) group L2
-    vecs = np.zeros((n_bars, 8 * 64 + 8 * 24), dtype=np.float64)
+    # Optional v4.4 drums-stem transient features (graceful fallback when drums_waveform absent/silent)
+    has_drums = False
+    drm_times_ms = np.zeros(0, dtype=np.float64)
+    drm_rms_200 = np.zeros(0, dtype=np.float32)
+    drm_hp_tr_200 = np.zeros(0, dtype=np.float32)
+    if drums_waveform is not None:
+        dw = np.asarray(drums_waveform, dtype=np.float32).reshape(-1)
+        if dw.size > 0 and float(np.max(np.abs(dw))) >= 1e-6:
+            drm_times_ms, drm_rms_200, drm_hp_tr_200 = _extract_200hz_rms_and_hp_transient(
+                dw, sample_rate=sample_rate, hp_hz=_TRANSIENT_HP_HZ_DRUMS
+            )
+            has_drums = drm_times_ms.size > 0
+
+    # 8-bin tempo-aligned boxcar sub-bar pooling + optional 16-bin drums transient descriptor
+    drums_dim = (2 * _BAR_DRUMS_BINS + 1) if has_drums else 0
+    vecs = np.zeros((n_bars, 8 * 64 + 8 * 24 + drums_dim), dtype=np.float64)
     mel_patch = np.empty((8, 64), dtype=np.float64)
     chroma_patch = np.empty((8, 24), dtype=np.float64)
+    w_mel = _V44_W_MEL_SQRT if has_drums else _INV_SQRT2
+    w_chroma = _V44_W_CHROMA_SQRT if has_drums else _INV_SQRT2
 
     for b in range(n_bars):
         t_start, t_end = beat_grid.bar_bounds_ms(b)
@@ -450,8 +634,29 @@ def compute_audio_ssm(
 
         mel_norm = float(np.linalg.norm(mel_c))
         chroma_norm = float(np.linalg.norm(chroma_c))
-        vecs[b, :512] = (mel_c / max(mel_norm, 1e-6)) * _INV_SQRT2
-        vecs[b, 512:] = (chroma_c / max(chroma_norm, 1e-6)) * _INV_SQRT2
+        vecs[b, :512] = (mel_c / max(mel_norm, 1e-6)) * w_mel
+        vecs[b, 512:704] = (chroma_c / max(chroma_norm, 1e-6)) * w_chroma
+
+        if has_drums:
+            d_vec = np.zeros(2 * _BAR_DRUMS_BINS + 1, dtype=np.float64)
+            if t_end_c > t_start_c:
+                n_dpts = _BAR_DRUMS_BINS * 4
+                d_step = (t_end_c - t_start_c) / float(n_dpts)
+                dq_t = t_start_c + (np.arange(n_dpts, dtype=np.float64) + 0.5) * d_step
+                d_vec[:_BAR_DRUMS_BINS] = (
+                    np.interp(dq_t, drm_times_ms, drm_rms_200).reshape(_BAR_DRUMS_BINS, 4).mean(axis=1)
+                )
+                d_vec[_BAR_DRUMS_BINS : 2 * _BAR_DRUMS_BINS] = (
+                    np.interp(dq_t, drm_times_ms, drm_hp_tr_200).reshape(_BAR_DRUMS_BINS, 4).mean(axis=1)
+                )
+            d_norm = float(np.linalg.norm(d_vec[: 2 * _BAR_DRUMS_BINS]))
+            if d_norm >= 1e-6:
+                d_vec[: 2 * _BAR_DRUMS_BINS] /= d_norm
+            else:
+                # Drumless-bar sentinel keeps identical drumless breakdowns at sim=1.0 while
+                # orthogonal to active-drum bars (cos_drums=0.0).
+                d_vec[2 * _BAR_DRUMS_BINS] = 1.0
+            vecs[b, 704:] = d_vec * _V44_W_DRUMS_SQRT
 
     # Cosine similarity matrix S in [0, 1]
     sim = np.clip(vecs @ vecs.T, 0.0, 1.0)
@@ -570,9 +775,89 @@ def compute_audio_ssm(
                 matched_prior_bar[b] = best_bp
                 matched_prior_sim[b] = float(best_s)
 
+    # Per-beat 16-sub-bin cosine similarity of [drums_rms, drums_hp_transient, mix_hp_transient]
+    matched_prior_beat_sim = np.zeros((n_bars, max_meter), dtype=np.float32)
+    if np.any(matched_prior_bar >= 0):
+        # Build aligned 3-channel beat-sim tracks (200 Hz from waveforms, or 100 Hz spectral fallback)
+        mix_times_ms = np.zeros(0, dtype=np.float64)
+        mix_rms_200 = np.zeros(0, dtype=np.float32)
+        mix_hp_tr_200 = np.zeros(0, dtype=np.float32)
+        if waveform is not None:
+            mw = np.asarray(waveform, dtype=np.float32).reshape(-1)
+            if mw.size > 0 and float(np.max(np.abs(mw))) >= 1e-6:
+                mix_times_ms, mix_rms_200, mix_hp_tr_200 = _extract_200hz_rms_and_hp_transient(
+                    mw, sample_rate=sample_rate, hp_hz=_TRANSIENT_HP_HZ_MIX
+                )
+
+        if has_drums and mix_times_ms.size > 0:
+            n_common = min(drm_times_ms.size, mix_times_ms.size)
+            beat_times = drm_times_ms[:n_common]
+            ch0_rms = drm_rms_200[:n_common]
+            ch1_dtr = drm_hp_tr_200[:n_common]
+            ch2_mtr = mix_hp_tr_200[:n_common]
+        elif has_drums:
+            beat_times = drm_times_ms
+            ch0_rms = drm_rms_200
+            ch1_dtr = drm_hp_tr_200
+            ch2_mtr = drm_hp_tr_200
+        elif mix_times_ms.size > 0:
+            beat_times = mix_times_ms
+            ch0_rms = mix_rms_200
+            ch1_dtr = mix_hp_tr_200
+            ch2_mtr = mix_hp_tr_200
+        else:
+            # Spectral-only fallback (100 Hz)
+            beat_times = times_ms
+            lin_rms = (10.0 ** (np.clip(spec.frame_rms_db, -120.0, 0.0) / 20.0)).astype(np.float32)
+            r_sc = max(float(np.percentile(lin_rms, 95)), 1e-6)
+            ch0_rms = (lin_rms / np.float32(r_sc)).astype(np.float32)
+            hi_flux = np.maximum(0.0, spec.band_flux_4[:, 2] + spec.band_flux_4[:, 3]).astype(np.float32)
+            all_flux = np.maximum(0.0, np.sum(spec.band_flux_4, axis=1)).astype(np.float32)
+            hf_sc = max(float(np.percentile(hi_flux, 95)), 1e-6)
+            af_sc = max(float(np.percentile(all_flux, 95)), 1e-6)
+            ch1_dtr = (hi_flux / np.float32(hf_sc)).astype(np.float32)
+            ch2_mtr = (all_flux / np.float32(af_sc)).astype(np.float32)
+
+        beat_cache: dict[tuple[int, int], tuple[np.ndarray, float]] = {}
+
+        def _get_beat_vec(bar_idx: int, beat_i: int, bs_ms: float, be_ms: float, meter_b: int) -> tuple[np.ndarray, float]:
+            key = (bar_idx, beat_i)
+            cached = beat_cache.get(key)
+            if cached is not None:
+                return cached
+            b0 = float(beat_grid.ms_to_beat(bs_ms))
+            t_b0 = max(0.0, min(duration_ms, max(bs_ms, float(beat_grid.beat_to_ms(b0 + beat_i)))))
+            t_b1 = max(t_b0, min(duration_ms, min(be_ms, float(beat_grid.beat_to_ms(b0 + beat_i + 1)))))
+            if t_b1 <= t_b0 and be_ms > bs_ms:
+                span = (be_ms - bs_ms) / float(max(1, meter_b))
+                t_b0 = max(0.0, min(duration_ms, bs_ms + beat_i * span))
+                t_b1 = max(t_b0, min(duration_ms, bs_ms + (beat_i + 1) * span))
+            v = _pool_beat_descriptor(beat_times, ch0_rms, ch1_dtr, ch2_mtr, t_b0, t_b1, _BEAT_SUBBINS)
+            nrm = float(np.linalg.norm(v))
+            res = (v, nrm)
+            beat_cache[key] = res
+            return res
+
+        for b in range(n_bars):
+            p_bar = int(matched_prior_bar[b])
+            if p_bar < 0 or p_bar >= b:
+                continue
+            bs, be = beat_grid.bar_bounds_ms(b)
+            ps, pe = beat_grid.bar_bounds_ms(p_bar)
+            m_b = max(1, int(beat_grid.meter_at(0.5 * (bs + be))))
+            m_p = max(1, int(beat_grid.meter_at(0.5 * (ps + pe))))
+            n_common_beats = min(m_b, m_p, max_meter)
+            for bi in range(n_common_beats):
+                vb, nb = _get_beat_vec(b, bi, bs, be, m_b)
+                vp, np_ = _get_beat_vec(p_bar, bi, ps, pe, m_p)
+                if nb >= 1e-6 and np_ >= 1e-6:
+                    c = float(np.dot(vb, vp) / (nb * np_))
+                    matched_prior_beat_sim[b, bi] = np.float32(max(0.0, min(1.0, c)))
+
     return AudioSSMResult(
         matched_prior_bar=matched_prior_bar,
         matched_prior_sim=matched_prior_sim,
         adjacent_bar_sim=adjacent_bar_sim,
         novelty=novelty,
+        matched_prior_beat_sim=matched_prior_beat_sim,
     )

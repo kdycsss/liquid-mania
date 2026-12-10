@@ -1,0 +1,42 @@
+# CraftCriticV4 v4.4 training & architecture configuration (SPEC-v4_4 §3.4 #2)
+# 37-ch (34 v4.3 + 3-band Kick/Snare/Hat transient curves) + 37-align (+subbeat_accent_fidelity,
+# +beat_gated_motif_consistency) + 15 corruption families (+fill_accent_inversion, +inconsistent_repeat_motif).
+critic_version: "v4.4"
+in_channels: 37
+global_align_dim: 37
+
+seed: 1044
+internal_val_frac: 0.05
+val_every: 500
+val_max_charts: 200
+eval_seed: 44
+
+# Architecture (ConvNeXt-ResNet + Dual MIL + Regularized 37-dim Global Align)
+d_model: 256
+d_ff: 768
+cond_dim: 128
+dilations: [1, 2, 4, 8, 16, 32]
+dropout: 0.10
+grad_checkpoint: true
+
+# Optimization (15 matched pos/neg pairs per step = 30 sequences = 1 pair per corruption family!)
+batch_size: 30
+amp_dtype: "bf16"
+length_bucket: true
+lr: 2.5e-4
+min_lr: 1.0e-5
+weight_decay: 0.025
+warmup_steps: 400
+total_steps: 12000
+grad_clip: 1.0
+
+# Label-smoothed BCE + pairwise probability margin loss
+label_smoothing: 0.05
+bce_weight: 0.7
+margin_weight: 0.3
+prob_margin: 0.35
+
+# Colab Blackwell G4 / cross-OS defaults (override via CLI: --demucs-dir, --structure-dir, --salience-cache-dir)
+demucs_dir: "/content/data/demucs_ft_v4_4"
+structure_dir: "/content/data/structure_v4_3"
+salience_cache_dir: null

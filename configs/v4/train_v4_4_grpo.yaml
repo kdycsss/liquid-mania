@@ -1,0 +1,77 @@
+# Liquid-Mania v4.4 Gate-Verified GRPO Refinement Config (SPEC-v4_4 Rev 4 — §3.4 #3, §9 G4)
+# Starts cleanly from v4_4_sft_best.pt (M2 ~23.2M, A3_D1, frontend_version="v4.4") and uses
+# gate-verified 15-family 37ch/37d CraftCriticV4 v4.4 & calibration_v4_4.json SHA-256 provenance.
+# Preserves:
+#   1. 1:1:1 style-major balanced GRPO prompt sampling (stream / chordstream / jacks).
+#   2. 25 ms same-lane physical refractory legality mask (exact parity across generate/rollout/PPO).
+#   3. Gentle 4K ergonomics soft guardrails (r_ergo_soft) & zero NPS conditioning/rewards.
+# Upgrades for v4.4:
+#   4. reward_profile="v4.4" (subbeat_accent_fidelity + beat_gated_motif_consistency + 15-family Critic).
+#   5. Expanded high-SR coverage (max_sunny_sr: 11.5, high_sr_base_mult: 1.5, high_sr_varispeed_prob: 0.35).
+#   6. target_zero_lag_ms: 0.0 (eliminates -3.8 ms early-note drift) + htdemucs_ft shards.
+
+grpo:
+  seed: 20441
+  out_dir: "/content/out_v44/grpo_v4_4"
+  total_steps: 120
+  warmup_steps: 10
+  prompts_per_step: 4
+  group_size: 4
+  ppo_epochs: 2
+  micro_batch_rollouts: 4
+  temperature: 0.85
+  clip_eps: 0.2
+  beta_kl: 0.06
+  lr: 1.0e-5
+  min_lr: 2.0e-6
+  weight_decay: 0.01
+  grad_clip: 1.0
+  amp_dtype: "bf16"
+  max_steps: 6000
+  max_prompt_duration_sec: 240.0
+  log_every: 5
+  eval_every: 20
+  val_eval_ids: "configs/v4/val_eval_48.yaml"
+  eval_val_limit: 48
+  eval_temperature: 0.70
+  eval_top_p: 0.92
+  reward_profile: "v4.4"
+  balance_style_major: true
+  high_sr_varispeed_prob: 0.35
+  kill_switch_window: 96
+  kill_switch_patience: 3
+  max_kl_abort: 0.45
+
+data:
+  canonical_dir: "/content/data/canonical"
+  webdataset_dir: "/content/data/webdataset"
+  demucs_dir: "/content/data/demucs_ft_v4_4"
+  structure_dir: "/content/data/structure_v4_3"
+  sidecar_name: "sidecar_v4_3.parquet"
+  min_sunny_sr: 3.0
+  max_sunny_sr: 11.5
+  high_sr_base_mult: 1.5
+  high_bpm_chordjack_mult: 1.0
+  rare_combo_boost: true
+  musicality_low_pct: 0.10
+  musicality_low_weight: 0.40
+  musicality_scores_path: null
+  min_note_count: 100
+  max_grouped_rows: 8000
+  core_multiplier: 2.0
+  max_cluster_mult: 2.5
+  max_oversample_cap: 3.5
+  target_zero_lag_ms: 0.0
+  min_coverage: 0.50
+  max_offgrid_ratio: 0.50
+  min_sync_contrast: 3.0
+  cache_max_gb: 180
+  cache_storage_mode: "u8z"
+  drop_packs_all:
+    - "million master 2024 jack entrance test"
+    - "anto's neutral pack - dense chordjack edition"
+  drop_packs_lt_epsilon:
+    - "wds0 dan"
+    - "epsilon fragmented nexus"
+    - "epsilon eternal sonic eclipse"
+    - "beajek's epsilon speed practice pack"

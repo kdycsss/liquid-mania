@@ -619,6 +619,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--checkpoint", type=Path, default=None, help="Path to v4 .pt checkpoint.")
     parser.add_argument(
+        "--critic",
+        type=Path,
+        default=None,
+        help="Optional path to CraftCriticV4 .pt checkpoint (v4.4 37ch/37d or v4.3 34ch/35d) for Best-of-N reranking.",
+    )
+    parser.add_argument(
         "--checkpoint-dir",
         type=Path,
         default=None,
@@ -678,6 +684,7 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     engine = V4InferenceEngine(
         checkpoint_path=args.checkpoint,
+        critic_path=args.critic,
         checkpoint_dir=args.checkpoint_dir,
         calibration_path=args.calibration,
         songformer_dir=args.songformer_dir,

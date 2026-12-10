@@ -33,6 +33,7 @@ from liquid_mania.v4.dataset.schema import STYLE_MAJORS, STYLE_SUBTYPES, STYLE_S
 from liquid_mania.v4.eval._corpus_io import (
     CorpusChartMetaRow,
     FeatureCache,
+    _atomic_savez_compressed,
     compute_rc_inverted_u_weights,
     configure_off_c_temp,
     is_chart_sync_healthy,
@@ -42,7 +43,16 @@ from liquid_mania.v4.eval._corpus_io import (
     load_raw_mma_map,
     load_structure_for_audio,
 )
-from liquid_mania.v4.eval.diagnostics import compute_pr_corr_from_chart_and_salience
+from liquid_mania.v4.eval.diagnostics import (
+    _align_3band_length,
+    _call_compute_audio_ssm,
+    _resolve_drum_3band_curves,
+    attach_drums_3band_to_salience,
+    compute_beat_gated_motif_consistency,
+    compute_drums_3band_100hz,
+    compute_pr_corr_from_chart_and_salience,
+    compute_subbeat_accent_fidelity,
+)
 from liquid_mania.v4.eval.schema import AudioSalience, EvalChart
 from liquid_mania.v4.structure import StructureFeatures
 from liquid_mania.v4.timing.interface import BeatGrid
@@ -69,13 +79,20 @@ CORRUPTION_FAMILIES_V43: tuple[str, ...] = CORRUPTION_FAMILIES_V42 + (
     "style_minijack_collapse",
 )
 
+CORRUPTION_FAMILIES_V44: tuple[str, ...] = CORRUPTION_FAMILIES_V43 + (
+    "fill_accent_inversion",
+    "inconsistent_repeat_motif",
+)
+
 MAX_CRITIC_FRAMES: int = 36_100
 CRITIC_IN_CHANNELS: int = 23
 CRITIC_IN_CHANNELS_V42: int = 25
 CRITIC_IN_CHANNELS_V43: int = 34
+CRITIC_IN_CHANNELS_V44: int = 37
 _GLOBAL_ALIGN_DIM: int = 30
 _GLOBAL_ALIGN_DIM_V42: int = 32
 _GLOBAL_ALIGN_DIM_V43: int = 35
+_GLOBAL_ALIGN_DIM_V44: int = 37
 _DIFF_MIN_SR: float = 2.0
 _DIFF_MAX_SR: float = 12.0
 _DIFF_STEP_SR: float = 0.25
@@ -142,7 +159,7 @@ def encode_style_tokens(
     *,
     style_vocab_version: str = "v4.2",
 ) -> list[int]:
-    if str(style_vocab_version) == "v4.3":
+    if str(style_vocab_version) in ("v4.3", "v4.4"):
         ids: list[int] = []
         for raw in style_tags:
             t = str(raw).strip().lower()
@@ -167,15 +184,17 @@ def build_critic_frame_features(
     ssm_beat_grid: BeatGrid | None = None,
     ssm_crop_offset_ms: float = 0.0,
     structure: StructureFeatures | None = None,
+    drums_3band_100hz: np.ndarray | None = None,
     in_channels: int = CRITIC_IN_CHANNELS,
 ) -> np.ndarray:
-    """Build 100 Hz aligned (T, 23|25|34) float32 Critic input.
+    """Build 100 Hz aligned (T, 23|25|34|37) float32 Critic input.
 
     Channels:
       0..9:   audio_feat (band_flux_4, active_mask, audio_bar_rms_z, log2_pitch_norm, pitch_valid, ssm_adj, ssm_prior)
       10..22: chart_feat (lane_onset_4, lane_hold_4, beat_phase_sin_cos, chart_adj, chart_prior, chart_bar_density_z)
       23..24: v4.2 stems (drums_rms_rel, percussive_gate) when in_channels >= 25
-      25..33: v4.3 macro-structure (8-class section_probs + boundary_prob; exact 0.0 if absent) when in_channels >= 34.
+      25..33: v4.3 macro-structure (8-class section_probs + boundary_prob; exact 0.0 if absent) when in_channels >= 34
+      34..36: v4.4 3-band drum transients (kick_imp, snare_imp, hat_imp; exact 0.0 if absent) when in_channels >= 37.
     Hitsound and volume fields are strictly excluded.
     """
     times_ms = np.asarray(salience.times_ms, dtype=np.float64)
@@ -183,8 +202,8 @@ def build_critic_frame_features(
     if t_len == 0 or t_len > MAX_CRITIC_FRAMES:
         raise ValueError(f"CraftCriticV4 requires 1 <= T <= {MAX_CRITIC_FRAMES}, got T={t_len}")
     n_ch = int(in_channels)
-    if n_ch not in (CRITIC_IN_CHANNELS, CRITIC_IN_CHANNELS_V42, CRITIC_IN_CHANNELS_V43):
-        raise ValueError(f"Unsupported Critic in_channels={n_ch}; expected 23, 25, or 34")
+    if n_ch not in (CRITIC_IN_CHANNELS, CRITIC_IN_CHANNELS_V42, CRITIC_IN_CHANNELS_V43, CRITIC_IN_CHANNELS_V44):
+        raise ValueError(f"Unsupported Critic in_channels={n_ch}; expected 23, 25, 34, or 37")
 
     out = np.zeros((t_len, n_ch), dtype=np.float32)
 
@@ -361,6 +380,12 @@ def build_critic_frame_features(
             out[:, 25 + c_i] = np.interp(t_sec, sf_t, structure.section_probs[:, c_i]).astype(np.float32)
         out[:, 33] = np.interp(t_sec, sf_t, structure.boundary_prob, left=0.0, right=0.0).astype(np.float32)
 
+    if n_ch >= CRITIC_IN_CHANNELS_V44:
+        src_3b = drums_3band_100hz if drums_3band_100hz is not None else salience.drums_3band_100hz
+        if src_3b is not None:
+            arr_3b = _align_3band_length(src_3b, t_len)
+            out[:, 34:37] = np.clip(np.maximum(0.0, arr_3b), 0.0, 4.0).astype(np.float32, copy=False)
+
     return out
 
 
@@ -426,6 +451,7 @@ def _compute_global_align_features(
     mask_bool: torch.Tensor,
     *,
     global_align_dim: int = _GLOBAL_ALIGN_DIM,
+    extra_global_v44: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Zero-channel, exact pad-invariant 30-dim global audio<->chart alignment & flow summary (float32).
 
@@ -803,10 +829,59 @@ def _compute_global_align_features(
             g_bnd_align = torch.full((bsz,), 0.5, device=x_feat.device, dtype=torch.float32)
             g_sec_contrast = torch.zeros(bsz, device=x_feat.device, dtype=torch.float32)
 
-    return torch.cat(
+    base_35 = torch.cat(
         [base_32, g_fast_mj.unsqueeze(-1), g_bnd_align.unsqueeze(-1), g_sec_contrast.unsqueeze(-1)],
         dim=-1,
     )  # (B, 35)
+    if int(global_align_dim) <= _GLOBAL_ALIGN_DIM_V43:
+        return base_35
+
+    # v4.4 extra global features [35..36]: subbeat_accent_fidelity & beat_gated_motif_consistency
+    if extra_global_v44 is not None:
+        ext = extra_global_v44.to(device=x_feat.device, dtype=torch.float32)
+        if ext.ndim != 2 or ext.shape != (bsz, 2):
+            raise ValueError(f"extra_global_v44 must have shape ({bsz}, 2), got {tuple(ext.shape)}")
+        g_subbeat = ext[:, 0].clamp(0.0, 1.0)
+        g_motif = ext[:, 1].clamp(0.0, 1.0)
+    else:
+        # Pure-x_feat exact pad-invariant fallback when forward() is called with 5 standard args
+        with torch.no_grad():
+            if x_feat.shape[2] >= CRITIC_IN_CHANNELS_V44:
+                d_kick = F.relu(x32[:, :, 34])
+                d_snare = F.relu(x32[:, :, 35])
+                has_d3 = ((d_kick + d_snare).sum(dim=1) > 1e-4).unsqueeze(1)
+                d_imp_3b = 0.55 * d_kick + 0.45 * d_snare
+                d_imp_mix = 0.55 * x32[:, :, 0] + 0.45 * (0.35 * x32[:, :, 1] + 0.65 * x32[:, :, 2])
+                d_imp = torch.where(has_d3, d_imp_3b, d_imp_mix) * mask_f
+            else:
+                d_imp = (0.55 * x32[:, :, 0] + 0.45 * (0.35 * x32[:, :, 1] + 0.65 * x32[:, :, 2])) * mask_f
+            d_pad = F.pad(d_imp.unsqueeze(1), (1, 1), mode="constant", value=0.0)
+            d_loc = F.max_pool1d(d_pad, kernel_size=3, stride=1, padding=0).squeeze(1) * mask_f
+            w_sub = is_row.to(dtype=torch.float32) * mask_f
+            w_sub_sum = w_sub.sum(dim=1).clamp(min=1.0)
+            m_ro = (r_sum * w_sub).sum(dim=1) / w_sub_sum
+            m_di = (d_loc * w_sub).sum(dim=1) / w_sub_sum
+            dro = (r_sum - m_ro.unsqueeze(1)) * w_sub
+            ddi = (d_loc - m_di.unsqueeze(1)) * w_sub
+            vro = (dro * dro).sum(dim=1) / w_sub_sum
+            vdi = (ddi * ddi).sum(dim=1) / w_sub_sum
+            cov_rd = (dro * ddi).sum(dim=1) / w_sub_sum
+            corr_rd = torch.where(
+                (w_sub_sum >= 4.0) & (vro > 1e-6) & (vdi > 1e-6),
+                cov_rd / torch.sqrt(vro.clamp(min=1e-6) * vdi.clamp(min=1e-6)),
+                torch.zeros(bsz, device=x_feat.device, dtype=torch.float32),
+            ).clamp(-1.0, 1.0)
+            g_subbeat = (0.5 * (1.0 + corr_rd)).clamp(0.0, 1.0)
+
+            w_hi_rep = (x32[:, :, 9] >= 0.90).to(dtype=torch.float32) * mask_f
+            w_hi_sum = w_hi_rep.sum(dim=1)
+            g_motif = torch.where(
+                w_hi_sum > 0.5,
+                (x32[:, :, 21] * w_hi_rep).sum(dim=1) / w_hi_sum.clamp(min=1.0),
+                torch.full((bsz,), 0.5, device=x_feat.device, dtype=torch.float32),
+            ).clamp(0.0, 1.0)
+
+    return torch.cat([base_35, g_subbeat.unsqueeze(-1), g_motif.unsqueeze(-1)], dim=-1)  # (B, 37)
 
 
 class CraftCriticV4(nn.Module):
@@ -903,6 +978,8 @@ class CraftCriticV4(nn.Module):
         diff_ids: torch.Tensor,
         mode_ids: torch.Tensor,
         style_ids: torch.Tensor,
+        *,
+        extra_global_v44: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Forward pass returning uncalibrated scalar logits of shape (B,)."""
         if x_feat.ndim != 3 or x_feat.shape[2] != self.in_channels:
@@ -923,7 +1000,12 @@ class CraftCriticV4(nn.Module):
         cond = self.cond_norm(self.diff_emb(diff_ids) + self.mode_emb(mode_ids) + s_pool)
 
         # Zero-channel differentiable global alignment & structural/flow coherence summary
-        g_align = _compute_global_align_features(x_feat, mask_bool, global_align_dim=self.global_align_dim)
+        g_align = _compute_global_align_features(
+            x_feat,
+            mask_bool,
+            global_align_dim=self.global_align_dim,
+            extra_global_v44=extra_global_v44,
+        )
 
         # Zero padded input timesteps BEFORE stride-2 stem (exact pad invariance!)
         mask_100_f = mask_bool.unsqueeze(1).to(dtype=x_feat.dtype)
@@ -971,6 +1053,8 @@ class CraftCriticV4(nn.Module):
         ssm_beat_grid: BeatGrid | None = None,
         ssm_crop_offset_ms: float = 0.0,
         structure: StructureFeatures | None = None,
+        drums_3band_100hz: np.ndarray | None = None,
+        matched_prior_beat_sim: np.ndarray | None = None,
     ) -> float:
         """Compute uncalibrated scalar logit for a single EvalChart."""
         device = next(self.parameters()).device
@@ -981,22 +1065,34 @@ class CraftCriticV4(nn.Module):
             ssm_beat_grid=ssm_beat_grid,
             ssm_crop_offset_ms=ssm_crop_offset_ms,
             structure=structure,
+            drums_3band_100hz=drums_3band_100hz,
             in_channels=self.in_channels,
         )
         x = torch.from_numpy(feat).unsqueeze(0).to(device=device)
         m = torch.ones((1, feat.shape[0]), dtype=torch.bool, device=device)
         d_id = torch.tensor([encode_sunny_diff_token(chart.target_sunny_sr)], dtype=torch.long, device=device)
         mo_id = torch.tensor([encode_mode_token(chart.rc_ln_mode)], dtype=torch.long, device=device)
-        s_toks = chart.effective_style_tokens if self.style_vocab_version == "v4.3" else chart.style_tags
+        s_toks = chart.effective_style_tokens if self.style_vocab_version in ("v4.3", "v4.4") else chart.style_tags
         st_ids = torch.tensor(
             [encode_style_tokens(s_toks, style_vocab_version=self.style_vocab_version)],
             dtype=torch.long,
             device=device,
         )
+        extra_v44: torch.Tensor | None = None
+        if self.global_align_dim >= _GLOBAL_ALIGN_DIM_V44:
+            g_sub = compute_subbeat_accent_fidelity(chart, salience, drums_3band_100hz=drums_3band_100hz)
+            g_mot = compute_beat_gated_motif_consistency(
+                chart,
+                audio_ssm,
+                matched_prior_beat_sim=matched_prior_beat_sim,
+                ssm_beat_grid=ssm_beat_grid,
+                ssm_crop_offset_ms=ssm_crop_offset_ms,
+            )
+            extra_v44 = torch.tensor([[g_sub, g_mot]], dtype=torch.float32, device=device)
         was_training = self.training
         self.eval()
         try:
-            logit = self.forward(x, m, d_id, mo_id, st_ids)
+            logit = self.forward(x, m, d_id, mo_id, st_ids, extra_global_v44=extra_v44)
         finally:
             if was_training:
                 self.train()
@@ -1012,6 +1108,8 @@ class CraftCriticV4(nn.Module):
         ssm_beat_grid: BeatGrid | None = None,
         ssm_crop_offset_ms: float = 0.0,
         structure: StructureFeatures | None = None,
+        drums_3band_100hz: np.ndarray | None = None,
+        matched_prior_beat_sim: np.ndarray | None = None,
     ) -> float:
         """Return calibrated R_craft probability sigmoid(logit / T_cal) in [0, 1]."""
         logit = self.score_logit(
@@ -1021,6 +1119,8 @@ class CraftCriticV4(nn.Module):
             ssm_beat_grid=ssm_beat_grid,
             ssm_crop_offset_ms=ssm_crop_offset_ms,
             structure=structure,
+            drums_3band_100hz=drums_3band_100hz,
+            matched_prior_beat_sim=matched_prior_beat_sim,
         )
         if not math.isfinite(logit):
             raise ValueError(f"CraftCriticV4 produced non-finite logit={logit!r}")
@@ -1137,6 +1237,44 @@ def expand_critic_to_v43(
         gw = out["g_align_proj.2.weight"]
         old_g = int(gw.shape[1])
         gw_new = gw.new_zeros((gw.shape[0], _GLOBAL_ALIGN_DIM_V43))
+        gw_new[:, :old_g] = gw
+        out["g_align_proj.2.weight"] = gw_new
+    if "style_emb.weight" in out and int(out["style_emb.weight"].shape[0]) != int(num_style_tokens):
+        old_se = out["style_emb.weight"]
+        se_new = old_se.new_zeros((int(num_style_tokens), old_se.shape[1]))
+        se_new[0] = old_se[0]
+        nn.init.normal_(se_new[1:], mean=0.0, std=0.02)
+        out["style_emb.weight"] = se_new
+    return out
+
+
+def expand_critic_to_v44(
+    src_state: Mapping[str, torch.Tensor],
+    *,
+    num_style_tokens: int = NUM_STYLE_TOKENS_V43,
+) -> dict[str, torch.Tensor]:
+    """Expand a v4.0/v4.2/v4.3 CraftCriticV4 state_dict (23/25/34ch, 30/32/35d) to v4.4 (37ch, 37d)."""
+    out = {k: v.detach().clone() for k, v in src_state.items()}
+    if "stem.weight" in out and int(out["stem.weight"].shape[1]) < CRITIC_IN_CHANNELS_V44:
+        w = out["stem.weight"]
+        old_c = int(w.shape[1])
+        w_new = w.new_zeros((w.shape[0], CRITIC_IN_CHANNELS_V44, w.shape[2]))
+        w_new[:, :old_c, :] = w
+        out["stem.weight"] = w_new
+    if "g_align_proj.0.weight" in out and int(out["g_align_proj.0.weight"].shape[0]) < _GLOBAL_ALIGN_DIM_V44:
+        ln_w = out["g_align_proj.0.weight"]
+        ln_b = out["g_align_proj.0.bias"]
+        old_g = int(ln_w.shape[0])
+        nw = ln_w.new_ones((_GLOBAL_ALIGN_DIM_V44,))
+        nb = ln_b.new_zeros((_GLOBAL_ALIGN_DIM_V44,))
+        nw[:old_g] = ln_w
+        nb[:old_g] = ln_b
+        out["g_align_proj.0.weight"] = nw
+        out["g_align_proj.0.bias"] = nb
+    if "g_align_proj.2.weight" in out and int(out["g_align_proj.2.weight"].shape[1]) < _GLOBAL_ALIGN_DIM_V44:
+        gw = out["g_align_proj.2.weight"]
+        old_g = int(gw.shape[1])
+        gw_new = gw.new_zeros((gw.shape[0], _GLOBAL_ALIGN_DIM_V44))
         gw_new[:, :old_g] = gw
         out["g_align_proj.2.weight"] = gw_new
     if "style_emb.weight" in out and int(out["style_emb.weight"].shape[0]) != int(num_style_tokens):
@@ -2667,6 +2805,11 @@ def _corrupt_wrong_song(
         rms_tiled = np.tile(sal_b.frame_rms_db[f0:f1], reps)
         act_tiled = np.tile(sal_b.active_mask[f0:f1], reps)
         pit_tiled = np.tile(sal_b.melody_pitch_hz[f0:f1], reps)
+        d3_tiled = (
+            np.tile(_align_3band_length(sal_b.drums_3band_100hz, t_b)[f0:f1], (reps, 1))
+            if sal_b.drums_3band_100hz is not None
+            else None
+        )
         cycle_ms = float(seg_len) * 10.0
 
         if k_bars > 0:
@@ -2691,6 +2834,11 @@ def _corrupt_wrong_song(
         rms_tiled = sal_b.frame_rms_db
         act_tiled = sal_b.active_mask
         pit_tiled = sal_b.melody_pitch_hz
+        d3_tiled = (
+            _align_3band_length(sal_b.drums_3band_100hz, t_b)
+            if sal_b.drums_3band_100hz is not None
+            else None
+        )
         adj_tiled = ssm_b.adjacent_bar_sim
         mp_sim_tiled = ssm_b.matched_prior_sim
         nov_tiled = ssm_b.novelty
@@ -2706,10 +2854,13 @@ def _corrupt_wrong_song(
 
     neg_bf = bf_tiled[crop_f : crop_f + t_a].copy()
     neg_sal_arr = sal_tiled[crop_f : crop_f + t_a].copy()
+    neg_d3 = d3_tiled[crop_f : crop_f + t_a].copy() if d3_tiled is not None else None
     # Enforce exact real-song t=0 flux/salience boundary invariant (zero frame-0 shortcut!)
     if t_a > 0:
         neg_bf[0, :] = 0.0
         neg_sal_arr[0] = 0.0
+        if neg_d3 is not None:
+            neg_d3[0, :] = 0.0
 
     def _slice_stem_10hz(arr: np.ndarray | None) -> np.ndarray | None:
         if arr is None or arr.size == 0:
@@ -2731,6 +2882,7 @@ def _corrupt_wrong_song(
         melody_pitch_hz=pit_tiled[crop_f : crop_f + t_a].copy(),
         drums_rms_db_10hz=_slice_stem_10hz(sal_b.drums_rms_db_10hz),
         bass_rms_db_10hz=_slice_stem_10hz(sal_b.bass_rms_db_10hz),
+        drums_3band_100hz=neg_d3,
     )
 
     # Project Song B's AudioSSMResult onto BeatGrid_A's bar grid (zero barline-mismatch shortcut!)
@@ -3214,6 +3366,520 @@ def _corrupt_style_minijack_collapse(
     )
 
 
+def _resize_row_notes(
+    grp: Sequence[int],
+    target_sz: int,
+    s: np.ndarray,
+    e: np.ndarray,
+    l: np.ndarray,
+    ln: np.ndarray,
+    hs: np.ndarray,
+    vol: np.ndarray,
+    rng: np.random.Generator,
+) -> list[tuple[float, float, int, bool, int, int]]:
+    """Resize a single 2ms chord row to target_sz in [1, 4], preserving existing timing & hitsounds."""
+    tgt = max(1, min(4, int(target_sz)))
+    old_sz = len(grp)
+    if old_sz == 0:
+        return []
+    if tgt == old_sz:
+        return [
+            (float(s[idx]), float(e[idx]), int(l[idx]), bool(ln[idx]), int(hs[idx]), int(vol[idx]))
+            for idx in grp
+        ]
+    if tgt < old_sz:
+        # Prefer dropping non-LN notes first to avoid unnecessary hold truncation
+        ln_idxs = [idx for idx in grp if bool(ln[idx])]
+        rice_idxs = [idx for idx in grp if not bool(ln[idx])]
+        if len(ln_idxs) >= tgt:
+            chosen = [ln_idxs[int(k)] for k in rng.choice(len(ln_idxs), size=tgt, replace=False)]
+        else:
+            need_r = tgt - len(ln_idxs)
+            pick_r = [rice_idxs[int(k)] for k in rng.choice(len(rice_idxs), size=need_r, replace=False)]
+            chosen = ln_idxs + pick_r
+        return [
+            (float(s[idx]), float(e[idx]), int(l[idx]), bool(ln[idx]), int(hs[idx]), int(vol[idx]))
+            for idx in chosen
+        ]
+    # tgt > old_sz: keep existing notes and add free-lane rice notes at the row anchor time
+    out = [
+        (float(s[idx]), float(e[idx]), int(l[idx]), bool(ln[idx]), int(hs[idx]), int(vol[idx]))
+        for idx in grp
+    ]
+    used_lanes = {int(l[idx]) & 3 for idx in grp}
+    free_lanes = [k for k in range(4) if k not in used_lanes]
+    add_n = min(tgt - old_sz, len(free_lanes))
+    if add_n > 0:
+        i0 = int(grp[0])
+        t_row = float(s[i0])
+        hs0 = int(hs[i0])
+        vol0 = int(vol[i0])
+        picked = [free_lanes[int(k)] for k in rng.choice(len(free_lanes), size=add_n, replace=False)]
+        for pl in picked:
+            out.append((t_row, t_row, int(pl), False, hs0, vol0))
+    return out
+
+
+def _corrupt_fill_accent_inversion(
+    chart: EvalChart,
+    salience: AudioSalience,
+    audio_ssm: AudioSSMResult,
+    rng: np.random.Generator,
+    *,
+    force_variant: Literal["auto", "fill_inversion", "brake_overrun"] = "auto",
+) -> CorruptedSample:
+    """v4.4 Family #14: invert sub-beat fill accents (42334->42244 / 42444->44244) OR inject brake overrun ghosts."""
+    s = np.asarray(chart.start_ms, dtype=np.float64)
+    e = np.asarray(chart.end_ms, dtype=np.float64)
+    l = np.asarray(chart.lane, dtype=np.uint8)
+    ln = np.asarray(chart.is_ln, dtype=bool)
+    hs = np.asarray(chart.hitsound, dtype=np.uint8)
+    vol = np.asarray(chart.volume, dtype=np.uint8)
+    if s.size < 8:
+        return CorruptedSample(chart=chart, salience=salience, audio_ssm=audio_ssm, ssm_beat_grid=chart.beat_grid)
+
+    row_groups = _group_row_indices_2ms(s)
+    n_rows = len(row_groups)
+    if n_rows < 6:
+        return CorruptedSample(chart=chart, salience=salience, audio_ssm=audio_ssm, ssm_beat_grid=chart.beat_grid)
+
+    r_times = np.array([float(np.mean(s[g])) for g in row_groups], dtype=np.float64)
+    r_sizes = np.array([len(g) for g in row_groups], dtype=np.int32)
+    beat_grid = chart.beat_grid
+    t_frames = np.asarray(salience.times_ms, dtype=np.float64)
+    kick, snare, _, _ = _resolve_drum_3band_curves(salience)
+    drum_imp = 0.55 * kick + 0.45 * snare
+
+    # Local quarter-beat duration and per-row +/-15 ms drum impulse
+    r_beats = beat_grid.ms_to_beat(r_times)
+    r_bars = beat_grid.bar_index(r_times)
+    r_bibs = beat_grid.beat_in_bar(r_times)
+    r_meters = beat_grid.meter_at(r_times)
+    bl_arr = np.maximum(
+        np.array([float(beat_grid.beat_to_ms(b + 1.0) - beat_grid.beat_to_ms(b)) for b in r_beats], dtype=np.float64),
+        60.0,
+    )
+    q_arr = bl_arr * 0.25
+
+    row_imp = np.zeros(n_rows, dtype=np.float64)
+    if t_frames.size > 0:
+        f_lo = np.searchsorted(t_frames, r_times - 15.0, side="left")
+        f_hi = np.searchsorted(t_frames, r_times + 15.0, side="right")
+        for ri in range(n_rows):
+            i0 = int(f_lo[ri])
+            i1 = int(f_hi[ri])
+            if i1 > i0:
+                row_imp[ri] = float(np.max(drum_imp[i0:i1]))
+
+    # 1) Identify abrupt musical brakes / stops (gap >= 2.2*q and >= 220 ms with post-note energy drop)
+    brake_candidates: list[tuple[int, float, float]] = []
+    rms_db = np.asarray(salience.frame_rms_db, dtype=np.float64)
+    sal_arr = np.asarray(salience.salience, dtype=np.float64)
+    for ri in range(n_rows - 1):
+        dt = float(r_times[ri + 1] - r_times[ri])
+        q_i = float(q_arr[ri])
+        if dt < max(2.2 * q_i, 220.0):
+            continue
+        if t_frames.size > 0:
+            p0 = int(np.searchsorted(t_frames, r_times[ri] - 120.0, side="left"))
+            p1 = int(np.searchsorted(t_frames, r_times[ri] + 15.0, side="right"))
+            a0 = int(np.searchsorted(t_frames, r_times[ri] + 40.0, side="left"))
+            a1 = int(np.searchsorted(t_frames, min(r_times[ri] + 320.0, r_times[ri + 1] - 30.0), side="right"))
+            if p1 > p0 and a1 > a0:
+                pre_rms = float(np.mean(rms_db[p0:p1]))
+                post_rms = float(np.mean(rms_db[a0:a1]))
+                pre_sal = float(np.max(sal_arr[p0:p1]))
+                post_sal = float(np.mean(sal_arr[a0:a1]))
+                pre_di = float(np.max(drum_imp[p0:p1]))
+                post_di = float(np.mean(drum_imp[a0:a1]))
+                is_brake = (
+                    (post_rms <= pre_rms - 3.5)
+                    or (pre_sal > 0.10 and post_sal <= 0.40 * pre_sal)
+                    or (pre_di > 0.10 and post_di <= 0.35 * pre_di)
+                )
+                if is_brake:
+                    brake_candidates.append((ri, dt, q_i))
+
+    # 2) Identify 1/4th-beat fill / accented beat windows
+    beat_rows_map: dict[tuple[int, int], list[int]] = {}
+    for ri in range(n_rows):
+        b_i = int(r_bars[ri])
+        m_i = max(1, int(r_meters[ri]))
+        q_slot = int(math.floor(float(r_bibs[ri]) * 4.0 + 0.5))
+        if q_slot >= m_i * 4:
+            b_i += 1
+            q_slot = 0
+        elif q_slot < 0:
+            q_slot = 0
+        beat_i = q_slot // 4
+        beat_rows_map.setdefault((b_i, beat_i), []).append(ri)
+
+    fill_beats: list[tuple[float, tuple[int, int], list[int]]] = []
+    for (b_i, beat_i), r_list in beat_rows_map.items():
+        if len(r_list) < 3:
+            continue
+        ts_b = r_times[r_list]
+        dts_b = np.diff(ts_b)
+        q_b = float(np.median(q_arr[r_list]))
+        q_frac = float(np.mean((dts_b >= 0.72 * q_b) & (dts_b <= 1.32 * q_b)))
+        if q_frac < 0.60:
+            continue
+        sz_b = r_sizes[r_list]
+        imp_b = row_imp[r_list]
+        is_phrase_end = (beat_i >= 2) or ((b_i % 4) == 3)
+        is_double_fill = len(r_list) >= 4 and int(sz_b[2]) >= 3 and int(sz_b[3]) >= 3
+        contrast = float(np.ptp(sz_b)) + 2.0 * float(np.ptp(imp_b))
+        prio = (4.0 if is_double_fill else 0.0) + (1.5 if is_phrase_end else 0.0) + contrast
+        fill_beats.append((prio, (b_i, beat_i), r_list))
+    fill_beats.sort(key=lambda item: (-item[0], item[1]))
+
+    # Choose variant cleanly
+    if force_variant == "brake_overrun" and brake_candidates:
+        do_fill = False
+        do_brake = True
+        variant_name = "brake_overrun"
+    elif force_variant == "fill_inversion" and fill_beats:
+        do_fill = True
+        do_brake = False
+        variant_name = "fill_inversion"
+    else:
+        if brake_candidates and fill_beats:
+            if len(brake_candidates) >= 4 and float(rng.random()) < 0.35:
+                do_fill = False
+                do_brake = True
+                variant_name = "brake_overrun"
+            elif float(rng.random()) < 0.35:
+                do_fill = True
+                do_brake = True
+                variant_name = "fill_and_brake_overrun"
+            else:
+                do_fill = True
+                do_brake = False
+                variant_name = "fill_inversion"
+        elif brake_candidates:
+            do_fill = False
+            do_brake = True
+            variant_name = "brake_overrun"
+        else:
+            do_fill = True
+            do_brake = False
+            variant_name = "fill_inversion"
+
+    row_target_sz: dict[int, int] = {}
+    n_inverted_beats = 0
+    if do_fill and fill_beats:
+        n_pick = min(len(fill_beats), max(4, int(round(0.45 * len(fill_beats)))))
+        n_pick = min(n_pick, 64)
+        # Prioritize top phrase-ending double-snare fills, plus random sample of remaining accented 1/4th beats
+        n_top = min(n_pick, max(2, n_pick // 2))
+        selected = fill_beats[:n_top]
+        if n_pick > n_top and len(fill_beats) > n_top:
+            rem = fill_beats[n_top:]
+            idxs = rng.choice(len(rem), size=min(n_pick - n_top, len(rem)), replace=False)
+            selected.extend(rem[int(i)] for i in idxs)
+        for _, _, r_list in selected:
+            sz_b = [int(r_sizes[ri]) for ri in r_list]
+            imp_b = np.array([row_imp[ri] for ri in r_list], dtype=np.float64)
+            k_len = len(r_list)
+            if max(sz_b) > min(sz_b):
+                if k_len >= 4 and sz_b[2] >= 3 and sz_b[3] >= 3 and sz_b[1] <= 2:
+                    # Exact double-snare inversion: 4233(4) -> 4224(4), 4244(4) -> 4424(4) (0 note-count delta!)
+                    new_sz = list(sz_b)
+                    if sz_b[2] == 3 and sz_b[3] == 3:
+                        new_sz[2] = 2
+                        new_sz[3] = 4
+                    else:
+                        new_sz[1] = sz_b[2]
+                        new_sz[2] = sz_b[1]
+                else:
+                    # Anti-sort chord sizes against local drum impulse (exact same beat note count -> preserves SR!)
+                    order_imp = np.argsort(imp_b, kind="stable")
+                    desc_sz = sorted(sz_b, reverse=True)
+                    new_sz = [0] * k_len
+                    for pos_rank, loc_idx in enumerate(order_imp):
+                        new_sz[int(loc_idx)] = desc_sz[pos_rank]
+                    if new_sz == sz_b:
+                        # Break tie deterministically by swapping strong/weak adjacent subdivisions
+                        new_sz = sz_b[1:] + sz_b[:1]
+                for ri, nsz in zip(r_list, new_sz):
+                    row_target_sz[ri] = int(nsz)
+                n_inverted_beats += 1
+            else:
+                # Flat chord-size beat (e.g., 1111 or 2222): spike lowest-impulse off-beat & thin peak slot
+                k_val = sz_b[0]
+                new_sz = list(sz_b)
+                weak_idx = int(np.argmin(imp_b))
+                strong_idx = int(np.argmax(imp_b))
+                if weak_idx == strong_idx:
+                    weak_idx = 1 if k_len > 1 else 0
+                    strong_idx = 0
+                if k_val == 1:
+                    new_sz[weak_idx] = 3
+                    if k_len >= 4:
+                        other_weak = 3 if weak_idx != 3 else 1
+                        new_sz[other_weak] = 2
+                else:
+                    new_sz[weak_idx] = min(4, k_val + 1)
+                    new_sz[strong_idx] = max(1, k_val - 1)
+                for ri, nsz in zip(r_list, new_sz):
+                    row_target_sz[ri] = int(nsz)
+                n_inverted_beats += 1
+
+    # Fallback if chart had neither 1/4th runs nor detected brakes
+    if (not row_target_sz) and (not do_brake):
+        step_pick = max(1, n_rows // 16)
+        for ri in range(1, n_rows, step_pick):
+            cur_sz = int(r_sizes[ri])
+            row_target_sz[ri] = 1 if cur_sz >= 3 else min(4, cur_sz + 2)
+            n_inverted_beats += 1
+
+    out_notes: list[tuple[float, float, int, bool, int, int]] = []
+    for ri, grp in enumerate(row_groups):
+        tgt = row_target_sz.get(ri, len(grp))
+        out_notes.extend(_resize_row_notes(grp, tgt, s, e, l, ln, hs, vol, rng))
+
+    # Inject 1-2 overrun ghost rows into abrupt musical brakes/stops
+    n_overrun_notes = 0
+    if do_brake and brake_candidates:
+        pick_b = brake_candidates
+        if len(pick_b) > 16:
+            idxs = sorted(int(i) for i in rng.choice(len(pick_b), size=16, replace=False))
+            pick_b = [pick_b[i] for i in idxs]
+        for ri, dt, q_i in pick_b:
+            t_base = float(r_times[ri])
+            i0 = int(row_groups[ri][0])
+            hs0 = int(hs[i0])
+            vol0 = int(vol[i0])
+            n_ghost_rows = 2 if (dt >= 3.2 * q_i and float(rng.random()) < 0.70) else 1
+            for k_g in range(1, n_ghost_rows + 1):
+                t_g = t_base + float(k_g) * q_i
+                if t_g >= float(r_times[ri + 1]) - 0.5 * q_i:
+                    break
+                g_sz = min(4, max(2, int(r_sizes[ri]))) if int(r_sizes[ri]) >= 2 else int(rng.integers(1, 3))
+                lanes_g = [int(k) for k in rng.choice(4, size=g_sz, replace=False)]
+                for lg in lanes_g:
+                    out_notes.append((t_g, t_g, lg, False, hs0, vol0))
+                    n_overrun_notes += 1
+
+    if not out_notes:
+        return CorruptedSample(chart=chart, salience=salience, audio_ssm=audio_ssm, ssm_beat_grid=chart.beat_grid)
+
+    cor = _rebuild_chart(
+        chart,
+        np.array([n[0] for n in out_notes], dtype=np.float64),
+        np.array([n[1] for n in out_notes], dtype=np.float64),
+        np.array([n[2] for n in out_notes], dtype=np.uint8),
+        np.array([n[3] for n in out_notes], dtype=bool),
+        np.array([n[4] for n in out_notes], dtype=np.uint8),
+        np.array([n[5] for n in out_notes], dtype=np.uint8),
+    )
+    return CorruptedSample(
+        chart=cor,
+        salience=salience,
+        audio_ssm=audio_ssm,
+        ssm_beat_grid=chart.beat_grid,
+        meta={
+            "variant": variant_name,
+            "n_inverted_beats": int(n_inverted_beats),
+            "n_overrun_notes": int(n_overrun_notes),
+        },
+    )
+
+
+def _corrupt_inconsistent_repeat_motif(
+    chart: EvalChart,
+    salience: AudioSalience,
+    audio_ssm: AudioSSMResult,
+    rng: np.random.Generator,
+) -> CorruptedSample:
+    """v4.4 Family #15: perturb chord-size contour on one occurrence of repeated beats (sim_beat >= 0.97)."""
+    s = np.asarray(chart.start_ms, dtype=np.float64)
+    e = np.asarray(chart.end_ms, dtype=np.float64)
+    l = np.asarray(chart.lane, dtype=np.uint8)
+    ln = np.asarray(chart.is_ln, dtype=bool)
+    hs = np.asarray(chart.hitsound, dtype=np.uint8)
+    vol = np.asarray(chart.volume, dtype=np.uint8)
+    if s.size < 8:
+        return CorruptedSample(chart=chart, salience=salience, audio_ssm=audio_ssm, ssm_beat_grid=chart.beat_grid)
+
+    row_groups = _group_row_indices_2ms(s)
+    n_rows = len(row_groups)
+    if n_rows < 6:
+        return CorruptedSample(chart=chart, salience=salience, audio_ssm=audio_ssm, ssm_beat_grid=chart.beat_grid)
+
+    r_times = np.array([float(np.mean(s[g])) for g in row_groups], dtype=np.float64)
+    r_sizes = np.array([len(g) for g in row_groups], dtype=np.int32)
+    beat_grid = chart.beat_grid
+    r_bars = beat_grid.bar_index(r_times)
+    r_bibs = beat_grid.beat_in_bar(r_times)
+    r_meters = beat_grid.meter_at(r_times)
+
+    # Map rows into (bar, beat_in_bar) -> list of (row_idx, sub4)
+    beat_rows: dict[tuple[int, int], list[tuple[int, int]]] = {}
+    for ri in range(n_rows):
+        b_i = int(r_bars[ri])
+        m_i = max(1, int(r_meters[ri]))
+        q_slot = int(math.floor(float(r_bibs[ri]) * 4.0 + 0.5))
+        if q_slot >= m_i * 4:
+            b_i += 1
+            q_slot = 0
+        elif q_slot < 0:
+            q_slot = 0
+        beat_i = q_slot // 4
+        sub_j = q_slot % 4
+        beat_rows.setdefault((b_i, beat_i), []).append((ri, sub_j))
+
+    mp_bar = np.asarray(audio_ssm.matched_prior_bar, dtype=np.int32)
+    mp_sim = np.asarray(audio_ssm.matched_prior_sim, dtype=np.float32)
+    beat_sim = getattr(audio_ssm, "matched_prior_beat_sim", None)
+    beat_sim_arr = np.asarray(beat_sim, dtype=np.float32) if beat_sim is not None else None
+    n_bars = int(mp_bar.size)
+
+    def _collect_candidates(min_beat_sim: float | None, min_bar_sim: float | None) -> list[tuple[int, int, int]]:
+        cands: list[tuple[int, int, int]] = []
+        for b_i in range(n_bars):
+            bp = int(mp_bar[b_i])
+            if bp < 0 or bp >= n_bars:
+                continue
+            if min_bar_sim is not None and float(mp_sim[b_i]) < min_bar_sim:
+                continue
+            max_m = int(beat_sim_arr.shape[1]) if (beat_sim_arr is not None and beat_sim_arr.ndim == 2) else 4
+            for beat_i in range(max_m):
+                if min_beat_sim is not None:
+                    if beat_sim_arr is None or beat_sim_arr.ndim != 2 or b_i >= beat_sim_arr.shape[0]:
+                        continue
+                    if not (beat_sim_arr[b_i, beat_i] >= np.float32(min_beat_sim)):
+                        continue
+                if len(beat_rows.get((b_i, beat_i), ())) >= 2 and len(beat_rows.get((bp, beat_i), ())) >= 1:
+                    cands.append((b_i, bp, beat_i))
+        return cands
+
+    candidates = _collect_candidates(0.97, None)
+    tier_used = "sim_beat_0.97"
+    if not candidates:
+        candidates = _collect_candidates(0.92, None)
+        tier_used = "sim_beat_0.92"
+    if not candidates:
+        candidates = _collect_candidates(None, 0.78)
+        tier_used = "sim_bar_0.78"
+    if not candidates:
+        # Synthetic fallback for songs without matched_prior_bar repeats
+        adj = np.asarray(audio_ssm.adjacent_bar_sim, dtype=np.float32)
+        for (b_i, beat_i), lst in sorted(beat_rows.items()):
+            if len(lst) >= 2 and b_i > 0 and (b_i < adj.size and float(adj[b_i]) >= 0.75 or (b_i % 2 == 1)):
+                candidates.append((b_i, max(0, b_i - 1), beat_i))
+        tier_used = "fallback_adj"
+
+    # Protect prior occurrences so every perturbed beat diverges strictly from its matched prior!
+    protected_priors: set[tuple[int, int]] = set()
+    selected_beats: list[tuple[int, int]] = []
+    perm_idx = rng.permutation(len(candidates)) if candidates else np.zeros(0, dtype=np.int64)
+    for pi in perm_idx:
+        b_i, bp, beat_i = candidates[int(pi)]
+        if (b_i, beat_i) in protected_priors:
+            continue
+        if (bp, beat_i) in set(selected_beats):
+            continue
+        selected_beats.append((b_i, beat_i))
+        protected_priors.add((bp, beat_i))
+
+    # Perturb ~75% of independent repeated beats (at least all if <= 8) so motif consistency drops cleanly
+    if len(selected_beats) > 8:
+        n_keep = max(8, int(round(0.75 * len(selected_beats))))
+        selected_beats = selected_beats[:n_keep]
+
+    row_target_sz: dict[int, int] = {}
+    dropped_rows: set[int] = set()
+    n_perturbed = 0
+
+    for key in selected_beats:
+        entries = beat_rows.get(key)
+        if not entries or len(entries) < 2:
+            continue
+        r_list = [ri for ri, _ in entries]
+        sz_list = [int(r_sizes[ri]) for ri in r_list]
+        k_len = len(r_list)
+        if max(sz_list) > min(sz_list):
+            # Contour perturbation: strongly distort [n_0, n_1, n_2, n_3] while keeping note count nearly constant!
+            old_v = np.zeros(4, dtype=np.float64)
+            for ri, sj in entries:
+                old_v[sj] += float(r_sizes[ri])
+            old_norm = max(float(np.linalg.norm(old_v)), 1e-6)
+
+            cand_patterns: list[list[int]] = []
+            # 1) Direct Spec examples: 4233 -> 4224 / 2424, 4232 -> 4222 / 2414 / reversed contour
+            cand_patterns.append(list(reversed(sz_list)))
+            cand_patterns.append(sz_list[1:] + sz_list[:1])
+            cand_patterns.append(sz_list[2:] + sz_list[:2])
+            if k_len >= 4:
+                p_inv = [min(4, max(1, 5 - x)) for x in sz_list]
+                cand_patterns.append(p_inv)
+                p_flat = list(sz_list)
+                p_flat[2] = max(1, p_flat[2] - 1)
+                p_flat[3] = min(4, p_flat[3] + 1)
+                cand_patterns.append(p_flat)
+
+            best_pat = cand_patterns[0]
+            best_cos = 2.0
+            for pat in cand_patterns:
+                if pat == sz_list:
+                    continue
+                nv = np.zeros(4, dtype=np.float64)
+                for (_, sj), val in zip(entries, pat):
+                    nv[sj] += float(val)
+                nn = max(float(np.linalg.norm(nv)), 1e-6)
+                cos_val = float(np.dot(old_v, nv) / (old_norm * nn))
+                if cos_val < best_cos:
+                    best_cos = cos_val
+                    best_pat = pat
+            for ri, nsz in zip(r_list, best_pat):
+                row_target_sz[ri] = int(nsz)
+            n_perturbed += 1
+        else:
+            # Uniform chord-size beat (e.g., 1111 or 2222): break contour symmetry by thinning + spiking
+            k_val = sz_list[0]
+            if k_len >= 3:
+                drop_pos = int(rng.integers(1, k_len))
+                dropped_rows.add(r_list[drop_pos])
+                bump_pos = 0 if drop_pos != 0 else 1
+                row_target_sz[r_list[bump_pos]] = min(4, k_val + 2)
+            else:
+                row_target_sz[r_list[0]] = max(1, k_val - 1) if k_val > 1 else 1
+                row_target_sz[r_list[1]] = min(4, k_val + 2)
+            n_perturbed += 1
+
+    out_notes: list[tuple[float, float, int, bool, int, int]] = []
+    for ri, grp in enumerate(row_groups):
+        if ri in dropped_rows:
+            continue
+        tgt = row_target_sz.get(ri, len(grp))
+        out_notes.extend(_resize_row_notes(grp, tgt, s, e, l, ln, hs, vol, rng))
+
+    if not out_notes:
+        return CorruptedSample(chart=chart, salience=salience, audio_ssm=audio_ssm, ssm_beat_grid=chart.beat_grid)
+
+    cor = _rebuild_chart(
+        chart,
+        np.array([n[0] for n in out_notes], dtype=np.float64),
+        np.array([n[1] for n in out_notes], dtype=np.float64),
+        np.array([n[2] for n in out_notes], dtype=np.uint8),
+        np.array([n[3] for n in out_notes], dtype=bool),
+        np.array([n[4] for n in out_notes], dtype=np.uint8),
+        np.array([n[5] for n in out_notes], dtype=np.uint8),
+    )
+    return CorruptedSample(
+        chart=cor,
+        salience=salience,
+        audio_ssm=audio_ssm,
+        ssm_beat_grid=chart.beat_grid,
+        meta={
+            "tier_used": tier_used,
+            "n_perturbed_beats": int(n_perturbed),
+            "n_candidate_beats": int(len(candidates)),
+        },
+    )
+
+
 def corrupt_chart(
     family: str,
     chart: EvalChart,
@@ -3231,7 +3897,7 @@ def corrupt_chart(
     structure: StructureFeatures | None = None,
     style_vocab_version: str = "v4.2",
 ) -> CorruptedSample:
-    """Apply one of the deterministic Wave-2 (8), v4.2 (11), or v4.3 (13) corruption families."""
+    """Apply one of the deterministic Wave-2 (8), v4.2 (11), v4.3 (13), or v4.4 (15) corruption families."""
     if family == "time_shift":
         return _corrupt_time_shift(chart, salience, audio_ssm, rng)
     if family == "chorus_hole":
@@ -3275,7 +3941,11 @@ def corrupt_chart(
         return _corrupt_boundary_lag_smear(chart, salience, audio_ssm, rng, structure=structure)
     if family == "style_minijack_collapse":
         return _corrupt_style_minijack_collapse(chart, salience, audio_ssm, rng)
-    raise ValueError(f"Unknown corruption family {family!r}; expected one of {CORRUPTION_FAMILIES_V43}")
+    if family == "fill_accent_inversion":
+        return _corrupt_fill_accent_inversion(chart, salience, audio_ssm, rng)
+    if family == "inconsistent_repeat_motif":
+        return _corrupt_inconsistent_repeat_motif(chart, salience, audio_ssm, rng)
+    raise ValueError(f"Unknown corruption family {family!r}; expected one of {CORRUPTION_FAMILIES_V44}")
 
 
 # ---------------------------------------------------------------------------
@@ -3467,6 +4137,129 @@ def _prebuild_critic_dev_pairs(
     return items
 
 
+def _ensure_v44_salience_and_ssm(
+    sal: AudioSalience,
+    ssm: AudioSSMResult,
+    *,
+    audio_sha256: str,
+    beat_grid: BeatGrid,
+    loader: AudioLoader | None,
+    cache_dir: Path | None,
+    structure: StructureFeatures | None = None,
+    need_stems: bool = True,
+    sample_rate: int = 48000,
+) -> tuple[AudioSalience, AudioSSMResult]:
+    """Attach v4.4 3-band drum curves & beat-level matched_prior_beat_sim with optional disk cache."""
+    sha = str(audio_sha256).lower()
+    grid_hash = beat_grid.base_beat_grid_hash()
+    ssm_key = f"{grid_hash}_sf" if structure is not None else grid_hash
+    wav5: np.ndarray | None = None
+    wav_mono: np.ndarray | None = None
+    has_demucs = loader is not None and getattr(loader, "demucs_dir", None) is not None
+
+    # 1) 3-band 100 Hz drum curves [kick, snare, hat]
+    if sal.drums_3band_100hz is None and need_stems and has_demucs:
+        d3_arr: np.ndarray | None = None
+        d3_path = (Path(cache_dir) / "drums_3band_v44" / f"{sha}.npz") if cache_dir is not None else None
+        if d3_path is not None and d3_path.is_file():
+            try:
+                with np.load(d3_path, allow_pickle=False) as data:
+                    if "drums_3band_100hz" in data:
+                        d3_arr = np.asarray(data["drums_3band_100hz"], dtype=np.float32)
+            except Exception:
+                d3_arr = None
+        if d3_arr is None and loader is not None:
+            try:
+                wav5 = loader.load_5ch_48k(sha)
+                d3_arr = compute_drums_3band_100hz(
+                    wav5[1], sample_rate=sample_rate, n_frames=int(sal.times_ms.size)
+                )
+                if d3_path is not None:
+                    _atomic_savez_compressed(
+                        d3_path,
+                        drums_3band_100hz=np.asarray(d3_arr, dtype=np.float16),
+                    )
+            except Exception:
+                d3_arr = None
+        if d3_arr is not None:
+            sal = attach_drums_3band_to_salience(sal, d3_arr)
+
+    # 2) Beat-level matched_prior_beat_sim (stem-aware when stems available; consistent across cold/warm cache!)
+    want_stem_ssm = bool(need_stems and has_demucs)
+    ssm_has_beat_field = hasattr(ssm, "matched_prior_beat_sim")
+    if ssm_has_beat_field:
+        ssm_tag = f"{ssm_key}_stems" if want_stem_ssm else ssm_key
+        ssm_path = (Path(cache_dir) / "ssm_v44" / f"{sha}_{ssm_tag}.npz") if cache_dir is not None else None
+        need_v44_ssm = (getattr(ssm, "matched_prior_beat_sim", None) is None) or want_stem_ssm
+        if need_v44_ssm:
+            ssm_v44: AudioSSMResult | None = None
+            if ssm_path is not None and ssm_path.is_file():
+                try:
+                    with np.load(ssm_path, allow_pickle=False) as data:
+                        if "matched_prior_beat_sim" in data:
+                            ssm_v44 = AudioSSMResult(
+                                matched_prior_bar=np.asarray(data["matched_prior_bar"], dtype=np.int32),
+                                matched_prior_sim=np.asarray(data["matched_prior_sim"], dtype=np.float32),
+                                adjacent_bar_sim=np.asarray(data["adjacent_bar_sim"], dtype=np.float32),
+                                novelty=np.asarray(data["novelty"], dtype=np.float32),
+                                matched_prior_beat_sim=np.asarray(data["matched_prior_beat_sim"], dtype=np.float32),
+                            )
+                except Exception:
+                    ssm_v44 = None
+            if ssm_v44 is None and loader is not None:
+                try:
+                    drums_w: np.ndarray | None = None
+                    if wav5 is None and want_stem_ssm:
+                        try:
+                            wav5 = loader.load_5ch_48k(sha)
+                        except Exception:
+                            wav5 = None
+                    if wav5 is not None:
+                        wav_mono = wav5[0]
+                        drums_w = wav5[1]
+                    else:
+                        wav_mono = loader.load_mono_48k(sha)
+                    ssm_cand = _call_compute_audio_ssm(
+                        wav_mono,
+                        beat_grid,
+                        sample_rate=sample_rate,
+                        structure=structure,
+                        drums_waveform=drums_w,
+                    )
+                    bs = getattr(ssm_cand, "matched_prior_beat_sim", None)
+                    if bs is not None:
+                        ssm_v44 = ssm_cand
+                        if ssm_path is not None:
+                            _atomic_savez_compressed(
+                                ssm_path,
+                                matched_prior_bar=np.asarray(ssm_cand.matched_prior_bar, dtype=np.int32),
+                                matched_prior_sim=np.asarray(ssm_cand.matched_prior_sim, dtype=np.float32),
+                                adjacent_bar_sim=np.asarray(ssm_cand.adjacent_bar_sim, dtype=np.float32),
+                                novelty=np.asarray(ssm_cand.novelty, dtype=np.float32),
+                                matched_prior_beat_sim=np.asarray(bs, dtype=np.float32),
+                            )
+                except Exception:
+                    ssm_v44 = None
+            if ssm_v44 is not None:
+                ssm = ssm_v44
+        elif ssm_path is not None and not ssm_path.is_file():
+            bs_cur = getattr(ssm, "matched_prior_beat_sim", None)
+            if bs_cur is not None:
+                try:
+                    _atomic_savez_compressed(
+                        ssm_path,
+                        matched_prior_bar=np.asarray(ssm.matched_prior_bar, dtype=np.int32),
+                        matched_prior_sim=np.asarray(ssm.matched_prior_sim, dtype=np.float32),
+                        adjacent_bar_sim=np.asarray(ssm.adjacent_bar_sim, dtype=np.float32),
+                        novelty=np.asarray(ssm.novelty, dtype=np.float32),
+                        matched_prior_beat_sim=np.asarray(bs_cur, dtype=np.float32),
+                    )
+                except Exception:
+                    pass
+
+    return sal, ssm
+
+
 def _evaluate_critic_dev(
     model: CraftCriticV4,
     dev_entries: Sequence[_LoadedEntry],
@@ -3498,9 +4291,11 @@ def _evaluate_critic_dev(
     scores_by_idx = np.zeros(len(items), dtype=np.float64)
 
     with torch.no_grad():
+        need_g44 = int(model.global_align_dim) >= _GLOBAL_ALIGN_DIM_V44
         for b0 in range(0, len(order), max(1, int(batch_size))):
             chunk_idx = order[b0 : b0 + max(1, int(batch_size))]
             batch_feats: list[tuple[np.ndarray, int, int, list[int]]] = []
+            g44_rows: list[tuple[float, float]] = []
             for gi in chunk_idx:
                 _, _, _, ch, sal, ssm, ssm_g, crop_off, sf_e = items[gi]
                 feat = build_critic_frame_features(
@@ -3512,7 +4307,7 @@ def _evaluate_critic_dev(
                     structure=sf_e,
                     in_channels=model.in_channels,
                 )
-                s_toks = ch.effective_style_tokens if model.style_vocab_version == "v4.3" else ch.style_tags
+                s_toks = ch.effective_style_tokens if model.style_vocab_version in ("v4.3", "v4.4") else ch.style_tags
                 batch_feats.append(
                     (
                         feat,
@@ -3521,9 +4316,23 @@ def _evaluate_critic_dev(
                         encode_style_tokens(s_toks, style_vocab_version=model.style_vocab_version),
                     )
                 )
+                if need_g44:
+                    g44_rows.append(
+                        (
+                            compute_subbeat_accent_fidelity(ch, sal),
+                            compute_beat_gated_motif_consistency(
+                                ch, ssm, ssm_beat_grid=ssm_g, ssm_crop_offset_ms=crop_off
+                            ),
+                        )
+                    )
             x_b, m_b, d_b, mo_b, st_b = _collate_critic_batch(batch_feats, device)
+            g44_b = (
+                torch.tensor(g44_rows, dtype=torch.float32, device=device)
+                if need_g44
+                else None
+            )
             with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
-                logits = model(x_b, m_b, d_b, mo_b, st_b).float().cpu().numpy()
+                logits = model(x_b, m_b, d_b, mo_b, st_b, extra_global_v44=g44_b).float().cpu().numpy()
             for gi, z_val in zip(chunk_idx, logits):
                 scores_by_idx[gi] = float(z_val)
 
@@ -3574,16 +4383,29 @@ def train_craft_critic(
 
     cfg = yaml.safe_load(Path(config_path).read_text(encoding="utf-8"))
     critic_version = str(cfg.get("critic_version", "v4.0"))
-    is_v43 = critic_version == "v4.3"
-    is_v42 = critic_version in ("v4.2", "v4.3")
+    is_v44 = critic_version == "v4.4"
+    is_v43 = critic_version in ("v4.3", "v4.4")
+    is_v42 = critic_version in ("v4.2", "v4.3", "v4.4")
     active_families: tuple[str, ...] = (
-        CORRUPTION_FAMILIES_V43 if is_v43 else (CORRUPTION_FAMILIES_V42 if is_v42 else CORRUPTION_FAMILIES)
+        CORRUPTION_FAMILIES_V44
+        if is_v44
+        else (CORRUPTION_FAMILIES_V43 if is_v43 else (CORRUPTION_FAMILIES_V42 if is_v42 else CORRUPTION_FAMILIES))
     )
     target_in_channels = int(
-        cfg.get("in_channels", CRITIC_IN_CHANNELS_V43 if is_v43 else (CRITIC_IN_CHANNELS_V42 if is_v42 else CRITIC_IN_CHANNELS))
+        cfg.get(
+            "in_channels",
+            CRITIC_IN_CHANNELS_V44
+            if is_v44
+            else (CRITIC_IN_CHANNELS_V43 if is_v43 else (CRITIC_IN_CHANNELS_V42 if is_v42 else CRITIC_IN_CHANNELS)),
+        )
     )
     target_global_dim = int(
-        cfg.get("global_align_dim", _GLOBAL_ALIGN_DIM_V43 if is_v43 else (_GLOBAL_ALIGN_DIM_V42 if is_v42 else _GLOBAL_ALIGN_DIM))
+        cfg.get(
+            "global_align_dim",
+            _GLOBAL_ALIGN_DIM_V44
+            if is_v44
+            else (_GLOBAL_ALIGN_DIM_V43 if is_v43 else (_GLOBAL_ALIGN_DIM_V42 if is_v42 else _GLOBAL_ALIGN_DIM)),
+        )
     )
     style_vocab_ver = "v4.3" if is_v43 else "v4.2"
     target_num_styles = NUM_STYLE_TOKENS_V43 if is_v43 else NUM_STYLE_TOKENS
@@ -3608,13 +4430,23 @@ def train_craft_critic(
     cache_root = salience_cache_dir if salience_cache_dir is not None else (
         Path(cfg["salience_cache_dir"]) if cfg.get("salience_cache_dir") else None
     )
+    eff_demucs_dir = demucs_dir
+    if eff_demucs_dir is None and cfg.get("demucs_dir"):
+        cand_demucs = Path(cfg["demucs_dir"])
+        if cand_demucs.is_dir():
+            eff_demucs_dir = cand_demucs
+    eff_structure_dir = structure_dir
+    if eff_structure_dir is None and cfg.get("structure_dir"):
+        cand_struct = Path(cfg["structure_dir"])
+        if cand_struct.is_dir():
+            eff_structure_dir = cand_struct
     cache = FeatureCache(cache_root)
     loader = AudioLoader(
         mode=audio_mode,
         canonical_dir=cdir if audio_mode == "local_ref" else None,
         lazer_dir=lazer_dir,
         webdataset_dir=webdataset_dir,
-        demucs_dir=demucs_dir,
+        demucs_dir=eff_demucs_dir,
     )
 
     grids = load_beat_grids_for_charts(cdir, {r.chart_id for r in train_meta})
@@ -3622,7 +4454,7 @@ def train_craft_critic(
     raw_mma_map = load_raw_mma_map(cdir, chart_ids={r.chart_id for r in train_meta}) if is_v43 else {}
 
     # Preload (salience, ssm, optional structure) per unique song/grid from cache
-    need_stems = is_v42 and demucs_dir is not None
+    need_stems = is_v42 and eff_demucs_dir is not None
     sal_mem: dict[str, AudioSalience] = {}
     ssm_mem: dict[tuple[str, str], AudioSSMResult] = {}
     sf_mem: dict[str, StructureFeatures | None] = {}
@@ -3634,7 +4466,7 @@ def train_craft_critic(
         sha = meta.audio_sha256
         gh = chart.beat_grid.base_beat_grid_hash()
         if sha not in sf_mem:
-            sf_mem[sha] = load_structure_for_audio(structure_dir, sha) if is_v43 else None
+            sf_mem[sha] = load_structure_for_audio(eff_structure_dir, sha) if is_v43 else None
         sf_e = sf_mem[sha]
         sal = sal_mem.get(sha)
         ssm = ssm_mem.get((sha, gh))
@@ -3642,6 +4474,17 @@ def train_craft_critic(
             sal, ssm = cache.get_or_compute(
                 sha, chart.beat_grid, loader, need_stems=need_stems, structure=sf_e
             )
+            if is_v44:
+                sal, ssm = _ensure_v44_salience_and_ssm(
+                    sal,
+                    ssm,
+                    audio_sha256=sha,
+                    beat_grid=chart.beat_grid,
+                    loader=loader,
+                    cache_dir=cache_root,
+                    structure=sf_e,
+                    need_stems=need_stems,
+                )
             sal_mem[sha] = sal
             ssm_mem[(sha, gh)] = ssm
         t_len = int(sal.times_ms.size)
@@ -3786,7 +4629,9 @@ def train_craft_critic(
     if init_ckpt is not None:
         raw_init = torch.load(Path(init_ckpt), map_location="cpu", weights_only=True)
         init_weights = raw_init["weights"] if isinstance(raw_init, dict) and "weights" in raw_init else raw_init
-        if is_v43:
+        if is_v44:
+            init_weights = expand_critic_to_v44(init_weights, num_style_tokens=target_num_styles)
+        elif is_v43:
             init_weights = expand_critic_to_v43(init_weights, num_style_tokens=target_num_styles)
         elif is_v42:
             init_weights = expand_critic_v40_to_v42(init_weights)
@@ -3828,7 +4673,9 @@ def train_craft_critic(
 
     pad_tiers_used = _CUDA_PAD_TIERS if device.type == "cuda" else None
 
-    def _build_step_batch_cpu() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    need_g44 = int(target_global_dim) >= _GLOBAL_ALIGN_DIM_V44
+
+    def _build_step_batch_cpu() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
         b_idx = int(rng.choice(len(buckets), p=bucket_probs))
         bucket = buckets[b_idx]
         b_probs = bucket_item_probs[b_idx]
@@ -3865,12 +4712,18 @@ def train_craft_critic(
                     rem_sat = [f for f in sat_fams if f != drop_fam]
                     drop2 = rem_sat[int(rng.integers(0, len(rem_sat)))]
                     r2 = float(rng.random())
-                    fam_order[fam_order.index(drop2)] = (
-                        "broken_flow" if r2 < 0.40 else ("layer_flip" if r2 < 0.70 else "time_shift")
-                    )
+                    if is_v44 and r2 < 0.35:
+                        fam_order[fam_order.index(drop2)] = (
+                            "fill_accent_inversion" if float(rng.random()) < 0.50 else "inconsistent_repeat_motif"
+                        )
+                    else:
+                        fam_order[fam_order.index(drop2)] = (
+                            "broken_flow" if r2 < 0.55 else ("layer_flip" if r2 < 0.80 else "time_shift")
+                        )
         rng.shuffle(fam_order)
 
         batch_items: list[tuple[np.ndarray, int, int, list[int]]] = []
+        g44_items: list[tuple[float, float]] = []
         for p_i in range(n_pairs):
             entry = bucket[int(rng.choice(len(bucket), p=b_probs))]
             fam = fam_order[p_i % len(fam_order)]
@@ -3997,7 +4850,32 @@ def train_craft_critic(
             m_neg = encode_mode_token(neg_used.rc_ln_mode)
             batch_items.append((f_pos, d_pos, m_pos, s_pos))
             batch_items.append((f_neg, d_neg, m_neg, s_neg))
-        return _collate_critic_batch_cpu(batch_items, pad_tiers=pad_tiers_used)
+            if need_g44:
+                g44_items.append(
+                    (
+                        compute_subbeat_accent_fidelity(pos_used, entry.salience),
+                        compute_beat_gated_motif_consistency(
+                            pos_used,
+                            entry.audio_ssm,
+                            ssm_beat_grid=base_grid,
+                            ssm_crop_offset_ms=pos_ssm_offset,
+                        ),
+                    )
+                )
+                g44_items.append(
+                    (
+                        compute_subbeat_accent_fidelity(neg_used, cor.salience),
+                        compute_beat_gated_motif_consistency(
+                            neg_used,
+                            cor.audio_ssm,
+                            ssm_beat_grid=neg_ssm_grid,
+                            ssm_crop_offset_ms=neg_ssm_offset,
+                        ),
+                    )
+                )
+        x_cc, m_cc, d_cc, mo_cc, st_cc = _collate_critic_batch_cpu(batch_items, pad_tiers=pad_tiers_used)
+        g44_cc = torch.tensor(g44_items, dtype=torch.float32) if need_g44 else None
+        return x_cc, m_cc, d_cc, mo_cc, st_cc, g44_cc
 
     print(
         f"[critic] start training: device={device}, amp={amp_dtype}, fit={len(fit_entries)}, "
@@ -4016,7 +4894,7 @@ def train_craft_critic(
     with ThreadPoolExecutor(max_workers=1) as prefetch_pool:
         next_fut = prefetch_pool.submit(_build_step_batch_cpu) if total_steps > 0 else None
         for step in range(1, total_steps + 1):
-            x_c, m_c, d_c, mo_c, st_c = next_fut.result()  # type: ignore[union-attr]
+            x_c, m_c, d_c, mo_c, st_c, g44_c = next_fut.result()  # type: ignore[union-attr]
             if step < total_steps:
                 next_fut = prefetch_pool.submit(_build_step_batch_cpu)
 
@@ -4055,9 +4933,10 @@ def train_craft_critic(
                 d_b = d_c[i0:i1].to(device=device, non_blocking=True)
                 mo_b = mo_c[i0:i1].to(device=device, non_blocking=True)
                 st_b = st_c[i0:i1].to(device=device, non_blocking=True)
+                g44_b = g44_c[i0:i1].to(device=device, non_blocking=True) if g44_c is not None else None
 
                 with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
-                    logits = model(x_b, m_b, d_b, mo_b, st_b)
+                    logits = model(x_b, m_b, d_b, mo_b, st_b, extra_global_v44=g44_b)
                     z_pos = logits[0::2].float()
                     z_neg = logits[1::2].float()
                     t_pos = torch.full_like(z_pos, 1.0 - eps_ls)

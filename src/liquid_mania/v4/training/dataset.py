@@ -26,6 +26,7 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
+import inspect
 import json
 import math
 import os
@@ -43,7 +44,7 @@ import torch
 from torch import Tensor
 from torch.utils.data import Dataset, Sampler, WeightedRandomSampler
 
-from liquid_mania.v4.audio_ssm import AudioSSMResult
+from liquid_mania.v4.audio_ssm import AudioSSMResult, compute_audio_ssm
 from liquid_mania.v4.dataset.audio_loader import AudioLoader
 from liquid_mania.v4.dataset.build_sidecar import SUNNY_RATE_ANCHORS
 from liquid_mania.v4.eval._corpus_io import (
@@ -96,11 +97,106 @@ from liquid_mania.v4.timing.interface import BeatGrid
 # ---------------------------------------------------------------------------
 
 TARGET_ZERO_LAG_MS: float = 3.0
+TARGET_ZERO_LAG_MS_V44: float = 0.0
 STAGE1_CACHE_VERSION: str = "v4.0"
 STAGE1_CACHE_VERSION_U8: str = "v4.0-u8"
 STAGE1_CACHE_VERSION_U8Z: str = "v4.0-u8z"
+SSM_V44_CACHE_VERSION: str = "v4.4"
 _VALID_STAGE1_STORAGE_MODES: frozenset[str] = frozenset({"fp16", "u8", "u8z"})
 _ZSTD_TLS = threading.local()
+
+# Extended v4.4 SR target weights spanning 3.0*..11.5* (stronger high-SR Zeta+/Eta mass)
+RC_V44_SR_BINS: tuple[tuple[str, float, float, float], ...] = (
+    ("sr_3_4", 3.0, 4.0, 0.06),
+    ("sr_4_5", 4.0, 5.0, 0.10),
+    ("sr_5_6", 5.0, 6.0, 0.14),
+    ("sr_6_7", 6.0, 7.0, 0.18),
+    ("sr_7_8", 7.0, 8.0, 0.19),
+    ("sr_8_9", 8.0, 9.0, 0.16),
+    ("sr_9_10", 9.0, 10.0, 0.10),
+    ("sr_10_115", 10.0, 11.5001, 0.07),
+)
+
+
+def resolve_prefix_vocab(frontend_version: str) -> PrefixVocab:
+    """Resolve PrefixVocab cleanly for v4.0/v4.2 (77-tok) and v4.3/v4.4 (78-tok hierarchical)."""
+    ver = "v4.3" if str(frontend_version) in ("v4.3", "v4.4") else str(frontend_version)
+    return PrefixVocab.for_version(ver)
+
+
+def compute_audio_ssm_v44(
+    waveform: np.ndarray,
+    beat_grid: BeatGrid,
+    *,
+    sample_rate: int = 48000,
+    spectral: Any = None,
+    structure: StructureFeatures | None = None,
+    drums_waveform: np.ndarray | None = None,
+) -> AudioSSMResult:
+    """Call ``compute_audio_ssm`` passing ``drums_waveform`` when supported by the installed API."""
+    kwargs: dict[str, Any] = {
+        "sample_rate": int(sample_rate),
+        "spectral": spectral,
+        "structure": structure,
+    }
+    if drums_waveform is not None:
+        sig = inspect.signature(compute_audio_ssm)
+        if "drums_waveform" in sig.parameters:
+            kwargs["drums_waveform"] = np.ascontiguousarray(drums_waveform, dtype=np.float32)
+    return compute_audio_ssm(waveform, beat_grid, **kwargs)
+
+
+def save_v44_ssm_npz(path: Path, ssm: AudioSSMResult) -> None:
+    """Atomically save a v4.4 ``AudioSSMResult`` preserving ``matched_prior_beat_sim``."""
+    dest = Path(path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.parent / f".{dest.stem}.{os.getpid()}.{threading.get_ident()}.tmp"
+    payload: dict[str, np.ndarray] = {
+        "cache_version": np.asarray(SSM_V44_CACHE_VERSION),
+        "matched_prior_bar": np.asarray(ssm.matched_prior_bar, dtype=np.int32),
+        "matched_prior_sim": np.asarray(ssm.matched_prior_sim, dtype=np.float32),
+        "adjacent_bar_sim": np.asarray(ssm.adjacent_bar_sim, dtype=np.float32),
+        "novelty": np.asarray(ssm.novelty, dtype=np.float32),
+    }
+    beat_sim = getattr(ssm, "matched_prior_beat_sim", None)
+    if beat_sim is not None:
+        payload["matched_prior_beat_sim"] = np.asarray(beat_sim, dtype=np.float32)
+    try:
+        with open(tmp, "wb") as fh:
+            np.savez_compressed(fh, **payload)
+        try:
+            os.replace(tmp, dest)
+        except OSError:
+            if not dest.is_file():
+                raise
+    finally:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+
+
+def load_v44_ssm_npz(path: Path) -> AudioSSMResult | None:
+    """Load a v4.4 ``AudioSSMResult`` (including ``matched_prior_beat_sim``) or return ``None``."""
+    p = Path(path)
+    if not p.is_file():
+        return None
+    try:
+        with np.load(p, allow_pickle=False) as data:
+            if "cache_version" not in data or str(data["cache_version"].item()) != SSM_V44_CACHE_VERSION:
+                return None
+            kwargs: dict[str, Any] = {
+                "matched_prior_bar": np.asarray(data["matched_prior_bar"], dtype=np.int32),
+                "matched_prior_sim": np.asarray(data["matched_prior_sim"], dtype=np.float32),
+                "adjacent_bar_sim": np.asarray(data["adjacent_bar_sim"], dtype=np.float32),
+                "novelty": np.asarray(data["novelty"], dtype=np.float32),
+            }
+            if "matched_prior_beat_sim" in data:
+                beat_sim = np.asarray(data["matched_prior_beat_sim"], dtype=np.float32)
+                sig = inspect.signature(AudioSSMResult)
+                if "matched_prior_beat_sim" in sig.parameters:
+                    kwargs["matched_prior_beat_sim"] = beat_sim
+            return AudioSSMResult(**kwargs)
+    except Exception:
+        return None
 
 
 def _get_zstd_codec() -> tuple[Any, Any] | None:
@@ -131,6 +227,9 @@ _LAG_SEARCH_GRID_MS: np.ndarray = np.arange(-60.0, 81.0, 1.0, dtype=np.float64)
 
 NON_UNIT_ANCHOR_INDICES: tuple[int, ...] = tuple(
     i for i, r in enumerate(SUNNY_RATE_ANCHORS) if abs(r - 1.0) > 1e-6
+)
+UPSPEED_ANCHOR_INDICES: tuple[int, ...] = tuple(
+    i for i, r in enumerate(SUNNY_RATE_ANCHORS) if r > 1.0 + 1e-6
 )
 _UNIT_ANCHOR_INDEX: int = next(i for i, r in enumerate(SUNNY_RATE_ANCHORS) if abs(r - 1.0) <= 1e-6)
 
@@ -166,6 +265,7 @@ class V4ChartMeta:
     style_major: str | None = None
     style_subtype: str | None = None
     style_tech: bool = False
+    subbeat_accent_fidelity: float | None = None
 
     @property
     def rc_ln_mode(self) -> Literal["deco_ln_only", "pure_rice"]:
@@ -255,6 +355,7 @@ def load_v4_rc_corpus_metadata(
     drop_packs_le_epsilon: Sequence[str] | None = None,
     drop_packs_lt_epsilon: Sequence[str] | None = None,
     sidecar_filename: str | None = None,
+    musicality_scores_path: Path | str | None = None,
 ) -> list[V4ChartMeta]:
     """Load Wave-3 eligible RC metadata (left-joining read-only ``audio_sidecar_v4.parquet``)."""
     cdir = Path(canonical_dir)
@@ -296,14 +397,29 @@ def load_v4_rc_corpus_metadata(
             pack_text_map[str(cid)] = f"{art or ''} {tit or ''} {ver or ''} {cre or ''}".lower()
 
     sc_path_rates = cdir / (sidecar_filename if sidecar_filename is not None else "sidecar_v4.parquet")
-    sc_tbl = pq.read_table(sc_path_rates, columns=["chart_id", "sunny_sr_rates"])
+    sc_schema_names = set(pq.read_schema(sc_path_rates).names)
+    sc_cols = ["chart_id", "sunny_sr_rates"]
+    has_sc_mus = "subbeat_accent_fidelity" in sc_schema_names
+    if has_sc_mus:
+        sc_cols.append("subbeat_accent_fidelity")
+    sc_tbl = pq.read_table(sc_path_rates, columns=sc_cols)
     rates_map: dict[str, tuple[float, ...]] = {}
+    mus_map: dict[str, float] = {}
+    sc_ids_py = sc_tbl["chart_id"].to_pylist()
     for cid, rates in zip(
-        sc_tbl["chart_id"].to_pylist(),
+        sc_ids_py,
         sc_tbl["sunny_sr_rates"].to_pylist(),
     ):
         if rates is not None and len(rates) == len(SUNNY_RATE_ANCHORS):
             rates_map[str(cid)] = tuple(float(v) for v in rates)
+    if has_sc_mus:
+        for cid, val in zip(sc_ids_py, sc_tbl["subbeat_accent_fidelity"].to_pylist()):
+            if val is not None:
+                vf = float(val)
+                if math.isfinite(vf):
+                    mus_map[str(cid)] = vf
+    if musicality_scores_path is not None:
+        mus_map.update(load_musicality_scores_map(musicality_scores_path))
 
     bpm_map: dict[str, float] = {}
     tp_path = cdir / "timing_points.parquet"
@@ -383,9 +499,124 @@ def load_v4_rc_corpus_metadata(
                 style_major=r.style_major,
                 style_subtype=r.style_subtype,
                 style_tech=r.style_tech,
+                subbeat_accent_fidelity=mus_map.get(r.chart_id),
             )
         )
     return out
+
+
+def load_musicality_scores_map(path: Path | str | None) -> dict[str, float]:
+    """Load precomputed per-chart ``subbeat_accent_fidelity`` scores from Parquet or JSON (returns {} if absent)."""
+    if path is None:
+        return {}
+    p = Path(path)
+    if not p.is_file():
+        return {}
+    out: dict[str, float] = {}
+    suf = p.suffix.lower()
+    if suf == ".json":
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            return {}
+        if isinstance(raw, Mapping):
+            src = raw.get("scores", raw) if isinstance(raw.get("scores"), Mapping) else raw
+            for k, v in src.items():
+                if isinstance(v, (int, float)):
+                    vf = float(v)
+                    if math.isfinite(vf):
+                        out[str(k)] = vf
+        elif isinstance(raw, list):
+            for entry in raw:
+                if not isinstance(entry, Mapping) or "chart_id" not in entry:
+                    continue
+                v = entry.get("subbeat_accent_fidelity", entry.get("musicality_score"))
+                if v is not None and isinstance(v, (int, float)):
+                    vf = float(v)
+                    if math.isfinite(vf):
+                        out[str(entry["chart_id"])] = vf
+        return out
+    if suf == ".parquet":
+        try:
+            names = set(pq.read_schema(p).names)
+            score_col = (
+                "subbeat_accent_fidelity"
+                if "subbeat_accent_fidelity" in names
+                else ("musicality_score" if "musicality_score" in names else None)
+            )
+            if "chart_id" not in names or score_col is None:
+                return {}
+            tbl = pq.read_table(p, columns=["chart_id", score_col])
+            for cid, val in zip(tbl["chart_id"].to_pylist(), tbl[score_col].to_pylist()):
+                if val is not None:
+                    vf = float(val)
+                    if math.isfinite(vf):
+                        out[str(cid)] = vf
+        except Exception:
+            return {}
+    return out
+
+
+def compute_musicality_hygiene_multipliers(
+    rows: Sequence[V4ChartMeta],
+    *,
+    musicality_scores: Mapping[str, float] | Sequence[float] | None = None,
+    musicality_low_pct: float = 0.10,
+    musicality_low_weight: float = 0.40,
+) -> np.ndarray:
+    """Compute per-chart musicality multipliers downweighting bottom-``low_pct`` charts to ``low_weight``.
+
+    Returns all ``1.0`` cleanly when disabled (``musicality_low_pct <= 0``), unavailable (< 2 finite
+    scores), or constant across all charts. Missing individual scores default gracefully to ``1.0``.
+    """
+    n = len(rows)
+    if n == 0:
+        return np.zeros(0, dtype=np.float64)
+    low_pct = float(musicality_low_pct)
+    low_w = float(musicality_low_weight)
+    if not (0.0 <= low_pct < 1.0):
+        raise ValueError(f"musicality_low_pct must be in [0, 1), got {musicality_low_pct}")
+    if not (math.isfinite(low_w) and low_w > 0.0):
+        raise ValueError(f"musicality_low_weight must be finite and > 0, got {musicality_low_weight}")
+
+    mult = np.ones(n, dtype=np.float64)
+    if low_pct <= 0.0 or abs(low_w - 1.0) <= 1e-12:
+        return mult
+
+    scores = np.full(n, np.nan, dtype=np.float64)
+    if isinstance(musicality_scores, Mapping):
+        for i, r in enumerate(rows):
+            val = musicality_scores.get(r.chart_id, r.subbeat_accent_fidelity)
+            if val is not None and math.isfinite(float(val)):
+                scores[i] = float(val)
+    elif musicality_scores is not None:
+        seq_arr = np.asarray(musicality_scores, dtype=np.float64)
+        if seq_arr.ndim != 1 or seq_arr.size != n:
+            raise ValueError(
+                f"musicality_scores sequence length ({seq_arr.size}) != rows length ({n})"
+            )
+        scores = np.where(np.isfinite(seq_arr), seq_arr, np.nan)
+    else:
+        for i, r in enumerate(rows):
+            if r.subbeat_accent_fidelity is not None and math.isfinite(float(r.subbeat_accent_fidelity)):
+                scores[i] = float(r.subbeat_accent_fidelity)
+
+    finite_mask = np.isfinite(scores)
+    if int(np.sum(finite_mask)) < 2:
+        return mult
+    finite_vals = scores[finite_mask]
+    s_min = float(np.min(finite_vals))
+    s_max = float(np.max(finite_vals))
+    if (s_max - s_min) <= 1e-12:
+        return mult
+
+    thresh = float(np.quantile(finite_vals, low_pct))
+    if thresh >= s_max - 1e-12:
+        low_mask = finite_mask & (scores < thresh)
+    else:
+        low_mask = finite_mask & (scores <= thresh)
+    mult[low_mask] = low_w
+    return mult
 
 
 def load_section_labels_map(
@@ -477,11 +708,20 @@ def compute_v4_sampling_weights(
     high_bpm_chordjack_mult: float = 1.0,
     high_bpm_threshold: float = 195.0,
     rare_combo_boost: bool = False,
+    max_sunny_sr: float = 10.5,
+    high_sr_base_mult: float = 1.0,
+    high_sr_base_lo: float = 8.0,
+    high_sr_base_hi: float = 9.5,
+    musicality_scores: Mapping[str, float] | Sequence[float] | None = None,
+    musicality_low_pct: float = 0.0,
+    musicality_low_weight: float = 0.40,
 ) -> np.ndarray:
     """Compute non-contradictory dual-capped sampling probabilities summing to 1.0.
 
-    1. Build raw inverted-U SR bin (``RC_INVERTED_U_SR_BINS``) x ``CORE_RC_TIERS`` boost
-       (``2.0x`` Core vs ``1.0x`` graveyard/unsubmitted).
+    1. Build raw inverted-U SR bin (``RC_INVERTED_U_SR_BINS`` or extended ``RC_V44_SR_BINS``
+       when ``max_sunny_sr > 10.5``) x ``CORE_RC_TIERS`` boost (``2.0x`` Core vs ``1.0x``
+       graveyard/unsubmitted), optional ``8.0-9.5*`` high-SR boost, and optional bottom-10%
+       musicality hygiene downweighting (``0.4x``).
     2. Cap total raw weight per ``cluster_id`` at ``<= max_cluster_mult * max_chart_weight_in_cluster``
        FIRST, scaling charts inside that cluster proportionally.
     3. Apply iterative ``<= max_oversample_cap / N`` per-chart water-filling cap SECOND.
@@ -492,19 +732,25 @@ def compute_v4_sampling_weights(
     if n == 1:
         return np.ones(1, dtype=np.float64)
 
+    sr_bins = RC_V44_SR_BINS if float(max_sunny_sr) > 10.5 else RC_INVERTED_U_SR_BINS
     bin_members: dict[int, list[int]] = {}
     qual_w = np.ones(n, dtype=np.float64)
     for i, r in enumerate(rows):
         sr = float(r.sunny_sr)
-        b_idx = len(RC_INVERTED_U_SR_BINS) - 1
-        for k, (_, lo, hi, _) in enumerate(RC_INVERTED_U_SR_BINS):
+        b_idx = len(sr_bins) - 1
+        for k, (_, lo, hi, _) in enumerate(sr_bins):
             if lo <= sr < hi:
                 b_idx = k
                 break
-        if sr < RC_INVERTED_U_SR_BINS[0][1]:
+        if sr < sr_bins[0][1]:
             b_idx = 0
         bin_members.setdefault(b_idx, []).append(i)
         w_i = float(core_multiplier) if str(r.source_tier) in CORE_RC_TIERS else 1.0
+        if (
+            float(high_sr_base_mult) != 1.0
+            and float(high_sr_base_lo) <= sr <= float(high_sr_base_hi)
+        ):
+            w_i *= float(high_sr_base_mult)
         if (
             float(high_bpm_chordjack_mult) != 1.0
             and r.dominant_bpm is not None
@@ -526,7 +772,7 @@ def compute_v4_sampling_weights(
                 w_i *= 1.5
         qual_w[i] = w_i
 
-    present = [(k, RC_INVERTED_U_SR_BINS[k][3]) for k in sorted(bin_members)]
+    present = [(k, sr_bins[k][3]) for k in sorted(bin_members)]
     w_sum = sum(w for _, w in present)
     raw = np.zeros(n, dtype=np.float64)
     for k, bw in present:
@@ -538,6 +784,15 @@ def compute_v4_sampling_weights(
             raw[idxs] = target_p * (q_sub / q_tot)
         else:
             raw[idxs] = target_p / float(len(idxs))
+
+    if float(musicality_low_pct) > 0.0:
+        mus_mult = compute_musicality_hygiene_multipliers(
+            rows,
+            musicality_scores=musicality_scores,
+            musicality_low_pct=musicality_low_pct,
+            musicality_low_weight=musicality_low_weight,
+        )
+        raw = raw * mus_mult
 
     # Step 1: Cluster cap FIRST (<= max_cluster_mult * max_chart_weight_in_cluster, proportional)
     if float(max_cluster_mult) > 0.0:
@@ -830,23 +1085,31 @@ def build_or_load_sync_index(
     """Lazily compute/load ``<cache_dir>/sync_index_v4.parquet`` (never mutates ``audio_sidecar_v4.parquet``)."""
     c_dir = Path(cache_dir)
     c_dir.mkdir(parents=True, exist_ok=True)
-    sync_path = c_dir / "sync_index_v4.parquet"
+    tz = float(target_zero_lag_ms)
+    if abs(tz - TARGET_ZERO_LAG_MS) <= 1e-6:
+        sync_path = c_dir / "sync_index_v4.parquet"
+    else:
+        lag_tag = f"{tz:g}".replace("-", "m").replace(".", "p")
+        sync_path = c_dir / f"sync_index_v4_lag{lag_tag}.parquet"
 
     cached: dict[str, SyncIndexEntry] = {}
     if sync_path.is_file():
         tbl = pq.read_table(sync_path)
         for row in tbl.to_pylist():
             cid = str(row["chart_id"])
+            is_synced_v = bool(row["is_synced"])
+            lag_v = float(row["lag_ms"])
+            shift_v = float(lag_v - tz) if is_synced_v else float(row["shift_ms"])
             cached[cid] = SyncIndexEntry(
                 chart_id=cid,
                 audio_sha256=str(row["audio_sha256"]),
-                is_synced=bool(row["is_synced"]),
+                is_synced=is_synced_v,
                 sync_reason=str(row["sync_reason"]),
                 coverage=float(row["coverage"]),
                 offgrid_ratio=float(row["offgrid_ratio"]),
                 lame_mode=str(row["lame_mode"]),
-                lag_ms=float(row["lag_ms"]),
-                shift_ms=float(row["shift_ms"]),
+                lag_ms=lag_v,
+                shift_ms=shift_v,
                 contrast=float(row["contrast"]),
             )
 
@@ -1370,6 +1633,12 @@ class V4SFTDataset(Dataset[dict[str, Any]]):
         p_sec_song_drop: float = 0.35,
         p_sec_item_drop: float = 0.50,
         section_labels_filename: str = "section_labels_v4_3.parquet",
+        high_sr_varispeed_boost: bool = False,
+        high_sr_p_varispeed: float | None = None,
+        high_sr_upspeed_bias: float = 0.75,
+        high_sr_base_lo: float = 8.0,
+        high_sr_base_hi: float = 9.5,
+        max_sunny_sr: float = 10.5,
         seed: int = 42,
         stage1_max_workers: int | None = None,
         grids: Mapping[str, BeatGrid] | None = None,
@@ -1380,7 +1649,9 @@ class V4SFTDataset(Dataset[dict[str, Any]]):
         self.model_config = model_config
         self.frontend_cfg: CochlearFrontendConfig = model_config.to_frontend_config()
         self.cfg_hash: str = frontend_cfg_hash(self.frontend_cfg)
-        self.prefix_vocab = PrefixVocab.for_version(model_config.frontend_version)
+        self.prefix_vocab = resolve_prefix_vocab(model_config.frontend_version)
+        self._is_v44: bool = str(model_config.frontend_version) == "v4.4"
+        self._uses_structure: bool = str(model_config.frontend_version) in ("v4.3", "v4.4")
         self.structure_dir: Path | None = Path(structure_dir) if structure_dir is not None else None
         self.stage1_max_workers: int | None = (
             None if stage1_max_workers is None else max(1, int(stage1_max_workers))
@@ -1388,6 +1659,16 @@ class V4SFTDataset(Dataset[dict[str, Any]]):
 
         self.is_train = bool(is_train)
         self.p_varispeed = float(p_varispeed) if self.is_train else 0.0
+        self.high_sr_varispeed_boost = bool(high_sr_varispeed_boost) if self.is_train else False
+        self.high_sr_p_varispeed = (
+            float(high_sr_p_varispeed)
+            if high_sr_p_varispeed is not None
+            else min(0.85, max(self.p_varispeed, 0.70))
+        )
+        self.high_sr_upspeed_bias = float(np.clip(high_sr_upspeed_bias, 0.0, 1.0))
+        self.high_sr_base_lo = float(high_sr_base_lo)
+        self.high_sr_base_hi = float(high_sr_base_hi)
+        self.max_sunny_sr = float(max_sunny_sr)
         self.p_mirror = float(p_mirror) if self.is_train else 0.0
         self.p_grid_jitter = float(p_grid_jitter) if self.is_train else 0.0
         self.p_octave_relabel = float(p_octave_relabel) if self.is_train else 0.0
@@ -1408,6 +1689,9 @@ class V4SFTDataset(Dataset[dict[str, Any]]):
         eff_cache_mode: Literal["fp16", "u8", "u8z"] = cache_storage_mode if self.is_train else "fp16"
         self.stage1_cache = Stage1FeatureCache(cache_dir, max_gb=cache_max_gb, storage_mode=eff_cache_mode)
         self.feature_cache = FeatureCache(Path(salience_cache_dir) if salience_cache_dir is not None else None)
+        self._ssm_v44_dir: Path | None = (Path(cache_dir) / "ssm_v4_4") if cache_dir is not None else None
+        if self._ssm_v44_dir is not None and self._is_v44:
+            self._ssm_v44_dir.mkdir(parents=True, exist_ok=True)
 
         # Keep strictly synced charts that have audio (+ Demucs stems if D1)
         require_d1 = model_config.demucs_variant == "D1"
@@ -1516,6 +1800,36 @@ class V4SFTDataset(Dataset[dict[str, Any]]):
         structure: StructureFeatures | None = None,
     ) -> AudioSSMResult:
         g_hash = raw_grid.base_beat_grid_hash()
+        use_v44_ssm = self._is_v44 or (getattr(self.model_config, "ssm_version", None) == "v4.4")
+        if use_v44_ssm:
+            ssm_key = f"{g_hash}_sf_v44" if structure is not None else f"{g_hash}_v44"
+            ssm_path = (
+                (self._ssm_v44_dir / f"{audio_sha256.lower()}_{ssm_key}.npz")
+                if self._ssm_v44_dir is not None
+                else None
+            )
+            if ssm_path is not None:
+                cached = load_v44_ssm_npz(ssm_path)
+                if cached is not None:
+                    return cached
+            drums_wav: np.ndarray | None = None
+            if self.model_config.demucs_variant == "D1" and self.audio_loader.has_demucs(audio_sha256):
+                wav5 = self.audio_loader.load_5ch_48k(audio_sha256)
+                mix = np.ascontiguousarray(wav5[0], dtype=np.float32)
+                drums_wav = np.ascontiguousarray(wav5[1], dtype=np.float32)
+            else:
+                mix = self.audio_loader.load_mono_48k(audio_sha256)
+            ssm = compute_audio_ssm_v44(
+                mix,
+                raw_grid,
+                sample_rate=self.model_config.sample_rate,
+                structure=structure,
+                drums_waveform=drums_wav,
+            )
+            if ssm_path is not None:
+                save_v44_ssm_npz(ssm_path, ssm)
+            return ssm
+
         ssm_key = f"{g_hash}_sf" if structure is not None else g_hash
         ssm = self.feature_cache.load_ssm(audio_sha256, ssm_key)
         if ssm is not None:
@@ -1541,9 +1855,31 @@ class V4SFTDataset(Dataset[dict[str, Any]]):
         vol_al = chart.volume[keep]
         grid = raw_grid.shift_offset(shift_ms)
 
-        # Step 2: 6-Anchor cacheable varispeed (train only, p = 0.30)
-        if self.is_train and self.p_varispeed > 0.0 and float(rng.random()) < self.p_varispeed:
-            anchor_idx = int(NON_UNIT_ANCHOR_INDICES[int(rng.integers(0, len(NON_UNIT_ANCHOR_INDICES)))])
+        # Step 2: 6-Anchor cacheable varispeed (train only; v4.4 boosts upspeed anchors on 8.0-9.5* base charts)
+        is_high_sr_base = (
+            self.is_train
+            and self.high_sr_varispeed_boost
+            and (self.high_sr_base_lo <= float(meta.sunny_sr) <= self.high_sr_base_hi)
+        )
+        eff_p_varispeed = max(self.p_varispeed, self.high_sr_p_varispeed) if is_high_sr_base else self.p_varispeed
+        if self.is_train and eff_p_varispeed > 0.0 and float(rng.random()) < eff_p_varispeed:
+            if is_high_sr_base and UPSPEED_ANCHOR_INDICES:
+                up_cands = [
+                    i
+                    for i in UPSPEED_ANCHOR_INDICES
+                    if float(meta.sunny_sr_rates[i]) <= self.max_sunny_sr + 0.25
+                ] or list(UPSPEED_ANCHOR_INDICES)
+                all_cands = [
+                    i
+                    for i in NON_UNIT_ANCHOR_INDICES
+                    if float(meta.sunny_sr_rates[i]) <= self.max_sunny_sr + 0.25
+                ] or list(NON_UNIT_ANCHOR_INDICES)
+                if float(rng.random()) < self.high_sr_upspeed_bias:
+                    anchor_idx = int(up_cands[int(rng.integers(0, len(up_cands)))])
+                else:
+                    anchor_idx = int(all_cands[int(rng.integers(0, len(all_cands)))])
+            else:
+                anchor_idx = int(NON_UNIT_ANCHOR_INDICES[int(rng.integers(0, len(NON_UNIT_ANCHOR_INDICES)))])
             rate = float(SUNNY_RATE_ANCHORS[anchor_idx])
             s_al = s_al / rate
             e_al = e_al / rate
@@ -1618,7 +1954,7 @@ class V4SFTDataset(Dataset[dict[str, Any]]):
         enc_beats = grid.ms_to_beat(times_ms).astype(np.float64)
 
         sf_raw: StructureFeatures | None = None
-        if self.model_config.frontend_version == "v4.3":
+        if self._uses_structure:
             sf_raw = load_structure_for_audio(self.structure_dir, meta.audio_sha256)
             sf_use: StructureFeatures | None = None
             if sf_raw is not None and not (self.is_train and float(rng.random()) < self.p_struct_drop):
@@ -1630,7 +1966,7 @@ class V4SFTDataset(Dataset[dict[str, Any]]):
         ssm = self._get_or_compute_ssm(
             meta.audio_sha256,
             raw_grid,
-            structure=(sf_raw if self.model_config.frontend_version == "v4.3" else None),
+            structure=(sf_raw if self._uses_structure else None),
         )
 
         if self.prefix_vocab.is_hierarchical:
@@ -1737,6 +2073,15 @@ class V4SFTDataset(Dataset[dict[str, Any]]):
             step_active[note_pos] = active_lanes
             step_ln_end_beats[note_pos] = np.where(sustain_gate, ln_end_beats_rows, -math.inf)
 
+        n_bars_ssm = int(ssm.matched_prior_bar.size)
+        raw_beat_sim = getattr(ssm, "matched_prior_beat_sim", None)
+        if raw_beat_sim is not None:
+            beat_sim_arr = np.asarray(raw_beat_sim, dtype=np.float32)
+            if beat_sim_arr.ndim != 2 or beat_sim_arr.shape[0] != n_bars_ssm or beat_sim_arr.shape[1] < 1:
+                beat_sim_arr = np.zeros((n_bars_ssm, 4), dtype=np.float32)
+        else:
+            beat_sim_arr = np.zeros((n_bars_ssm, 4), dtype=np.float32)
+
         item_out: dict[str, Any] = {
             "chart_id": meta.chart_id,
             "enc_len": int(times_ms.size),
@@ -1766,8 +2111,10 @@ class V4SFTDataset(Dataset[dict[str, Any]]):
             "has_nontrivial_hitsounds": bool(meta.has_nontrivial_hitsounds),
             "ssm_matched_prior_bar": np.asarray(ssm.matched_prior_bar, dtype=np.int64),
             "ssm_matched_prior_sim": np.asarray(ssm.matched_prior_sim, dtype=np.float32),
+            "ssm_matched_prior_beat_sim": beat_sim_arr,
+            "matched_prior_beat_sim": beat_sim_arr,
             "ssm_novelty": np.asarray(ssm.novelty, dtype=np.float32),
-            "ssm_n_bars": int(ssm.matched_prior_bar.size),
+            "ssm_n_bars": n_bars_ssm,
             "ssm_disabled": bool(ssm_disabled),
             "rate": float(rate),
             "shift_ms": float(shift_ms),
@@ -1877,6 +2224,20 @@ def collate_v4_sft_batch(
 
     ssm_matched_prior_bar = torch.full((bsz, max_bars), -1, dtype=torch.long)
     ssm_matched_prior_sim = torch.zeros((bsz, max_bars), dtype=torch.float32)
+    item_beat_sims: list[np.ndarray | None] = []
+    max_meter = 4
+    for it in items:
+        raw_bs = it.get("ssm_matched_prior_beat_sim", it.get("matched_prior_beat_sim"))
+        if raw_bs is not None:
+            bs_arr = np.asarray(raw_bs, dtype=np.float32)
+            if bs_arr.ndim == 2 and bs_arr.shape[1] >= 1:
+                max_meter = max(max_meter, int(bs_arr.shape[1]))
+                item_beat_sims.append(bs_arr)
+            else:
+                item_beat_sims.append(None)
+        else:
+            item_beat_sims.append(None)
+    ssm_matched_prior_beat_sim = torch.zeros((bsz, max_bars, max_meter), dtype=torch.float32)
     ssm_novelty = torch.zeros((bsz, max_bars), dtype=torch.float32)
     ssm_n_bars = torch.zeros((bsz,), dtype=torch.long)
     ssm_disabled = torch.zeros((bsz,), dtype=torch.bool)
@@ -1936,6 +2297,13 @@ def collate_v4_sft_batch(
             ssm_matched_prior_sim[b, :nb] = torch.from_numpy(
                 np.asarray(it["ssm_matched_prior_sim"], dtype=np.float32)
             )
+            if item_beat_sims[b] is not None:
+                bs_arr = item_beat_sims[b]
+                assert bs_arr is not None
+                r_bars = min(nb, int(bs_arr.shape[0]))
+                r_met = int(bs_arr.shape[1])
+                if r_bars > 0 and r_met > 0:
+                    ssm_matched_prior_beat_sim[b, :r_bars, :r_met] = torch.from_numpy(bs_arr[:r_bars, :r_met])
             ssm_novelty[b, :nb] = torch.from_numpy(np.asarray(it["ssm_novelty"], dtype=np.float32))
 
     prefix_ids, prefix_mask = _COLLATE_PAD_VOCAB.pad_prefix_batch([it["prefix_ids"] for it in items])
@@ -1990,6 +2358,8 @@ def collate_v4_sft_batch(
         "step_meter": step_meter,
         "ssm_matched_prior_bar": ssm_matched_prior_bar,
         "ssm_matched_prior_sim": ssm_matched_prior_sim,
+        "ssm_matched_prior_beat_sim": ssm_matched_prior_beat_sim,
+        "matched_prior_beat_sim": ssm_matched_prior_beat_sim,
         "ssm_novelty": ssm_novelty,
         "ssm_n_bars": ssm_n_bars,
         "ssm_disabled": ssm_disabled,
@@ -2126,8 +2496,12 @@ class V4WindowedLengthBucketBatchSampler(Sampler[list[int]]):
 __all__ = [
     "LAME_MODE_WINDOWS",
     "NON_UNIT_ANCHOR_INDICES",
+    "RC_V44_SR_BINS",
+    "SSM_V44_CACHE_VERSION",
     "STAGE1_CACHE_VERSION",
     "TARGET_ZERO_LAG_MS",
+    "TARGET_ZERO_LAG_MS_V44",
+    "UPSPEED_ANCHOR_INDICES",
     "Stage1FeatureCache",
     "SyncIndexEntry",
     "V4ChartMeta",
@@ -2137,11 +2511,17 @@ __all__ = [
     "apply_trimodal_alignment_to_notes",
     "build_or_load_sync_index",
     "collate_v4_sft_batch",
+    "compute_audio_ssm_v44",
+    "compute_musicality_hygiene_multipliers",
     "compute_v4_sampling_weights",
     "estimate_discrete_lame_lag_ms",
     "group_notes_to_rows_1ms",
     "is_v4_rc_eligible",
+    "load_musicality_scores_map",
+    "load_v44_ssm_npz",
     "load_v4_rc_corpus_metadata",
     "resample_varispeed_anchor",
+    "resolve_prefix_vocab",
+    "save_v44_ssm_npz",
     "split_batch_to_token_budget",
 ]

@@ -7,12 +7,15 @@ is installed (probed via is_rosu_pp_available()).
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import importlib.util
+import inspect
 import math
 from typing import Sequence
 
 import numpy as np
+from scipy.fft import irfft as scipy_irfft, rfft as scipy_rfft
+from scipy.signal import find_peaks
 from scipy.stats import spearmanr
 
 from liquid_mania.protocol.sunny_rebirth import analyze_sunny_rebirth
@@ -54,6 +57,50 @@ def _safe_spearman(x: np.ndarray, y: np.ndarray) -> float:
     if not math.isfinite(rho):
         return 0.0
     return float(np.clip(rho, -1.0, 1.0))
+
+
+def _safe_pearson(x: np.ndarray, y: np.ndarray) -> float:
+    if x.size < 2 or y.size < 2 or x.size != y.size:
+        return 0.0
+    if float(np.ptp(x)) <= 1e-12 or float(np.ptp(y)) <= 1e-12:
+        return 0.0
+    dx = x.astype(np.float64) - float(np.mean(x))
+    dy = y.astype(np.float64) - float(np.mean(y))
+    den = math.sqrt(float(np.dot(dx, dx) * np.dot(dy, dy)))
+    if den <= 1e-12:
+        return 0.0
+    rho = float(np.dot(dx, dy) / den)
+    if not math.isfinite(rho):
+        return 0.0
+    return float(np.clip(rho, -1.0, 1.0))
+
+
+def _call_compute_audio_ssm(
+    waveform: np.ndarray | None,
+    beat_grid: BeatGrid,
+    *,
+    sample_rate: int = 48000,
+    spectral: SharedSpectralFeatures | None = None,
+    structure: StructureFeatures | None = None,
+    drums_waveform: np.ndarray | None = None,
+) -> AudioSSMResult:
+    """Invoke compute_audio_ssm while gracefully supporting both v4.3 and v4.4 signatures."""
+    if drums_waveform is not None and "drums_waveform" in inspect.signature(compute_audio_ssm).parameters:
+        return compute_audio_ssm(
+            waveform,
+            beat_grid,
+            sample_rate=sample_rate,
+            spectral=spectral,
+            structure=structure,
+            drums_waveform=drums_waveform,
+        )
+    return compute_audio_ssm(
+        waveform,
+        beat_grid,
+        sample_rate=sample_rate,
+        spectral=spectral,
+        structure=structure,
+    )
 
 
 @dataclass(frozen=True)
@@ -577,25 +624,48 @@ def compute_offline_diagnostics(
     spectral: SharedSpectralFeatures | None = None,
     structure: StructureFeatures | None = None,
     osu_text: str | None = None,
+    drums_3band_100hz: np.ndarray | None = None,
+    matched_prior_beat_sim: np.ndarray | None = None,
 ) -> OfflineDiagnostics:
-    """Compute all Layer-A diagnostics (v4.0/v4.2/v4.3; zero training gradients)."""
+    """Compute all Layer-A diagnostics (v4.0/v4.2/v4.3/v4.4; zero training gradients)."""
     sal = salience
     ssm = audio_ssm
     spec = spectral
 
+    drums_wav_auto: np.ndarray | None = None
+    mix_wav = waveform
+    if waveform is not None:
+        raw_w = np.asarray(waveform, dtype=np.float32)
+        if raw_w.ndim == 2 and raw_w.shape[0] >= 2:
+            mix_wav = raw_w[0]
+            drums_wav_auto = raw_w[1]
+
     if sal is None or ssm is None:
         if spec is None:
-            if waveform is None:
+            if mix_wav is None:
                 raise ValueError(
                     "compute_offline_diagnostics requires waveform or spectral when salience/audio_ssm is None"
                 )
-            spec = extract_shared_100hz_features(waveform, sample_rate=sample_rate)
+            spec = extract_shared_100hz_features(mix_wav, sample_rate=sample_rate)
         if sal is None:
-            sal = compute_audio_salience(None, sample_rate=sample_rate, spectral=spec)
+            sal = compute_audio_salience(waveform if drums_wav_auto is not None else None, sample_rate=sample_rate, spectral=spec)
         if ssm is None:
-            ssm = compute_audio_ssm(
-                waveform, chart.beat_grid, sample_rate=sample_rate, spectral=spec, structure=structure
+            ssm = _call_compute_audio_ssm(
+                mix_wav,
+                chart.beat_grid,
+                sample_rate=sample_rate,
+                spectral=spec,
+                structure=structure,
+                drums_waveform=drums_wav_auto,
             )
+
+    eff_drums_3band = drums_3band_100hz
+    if eff_drums_3band is None and sal.drums_3band_100hz is not None:
+        eff_drums_3band = sal.drums_3band_100hz
+    elif eff_drums_3band is None and drums_wav_auto is not None and sal.times_ms.size > 0:
+        eff_drums_3band = compute_drums_3band_100hz(
+            drums_wav_auto, sample_rate=sample_rate, n_frames=int(sal.times_ms.size)
+        )
 
     beat_grid = chart.beat_grid
     start_ms, end_ms, lane, is_ln, hitsound, _ = _extract_valid_notes(chart)
@@ -820,6 +890,20 @@ def compute_offline_diagnostics(
         _compute_gentle_local_ergonomics(rows)
     )
 
+    # 12) v4.4 Sub-Beat Accent Fidelity & Beat-Gated Motif Consistency
+    subbeat_accent_fidelity = _compute_subbeat_accent_fidelity_from_rows(
+        rows,
+        beat_grid,
+        sal,
+        drums_3band_100hz=eff_drums_3band,
+    )
+    beat_gated_motif_consistency = _compute_beat_gated_motif_consistency_from_rows(
+        rows,
+        beat_grid,
+        ssm,
+        matched_prior_beat_sim=matched_prior_beat_sim,
+    )
+
     return OfflineDiagnostics(
         prec_no_air=float(prec_no_air),
         recall_skeleton=float(recall_skeleton),
@@ -864,6 +948,8 @@ def compute_offline_diagnostics(
         ohjump_ratio=float(ohjump_ratio),
         jump_row_count=int(jump_row_count),
         fast_gap1_anchor_max_run=int(fast_gap1_anchor_max_run),
+        subbeat_accent_fidelity=float(subbeat_accent_fidelity),
+        beat_gated_motif_consistency=float(beat_gated_motif_consistency),
     )
 
 
@@ -1475,3 +1561,535 @@ def _compute_gentle_local_ergonomics(rows: _GroupedRows) -> tuple[float, float, 
                 cur_run = 1
 
     return oht_excess_ratio, ohjump_ratio, jump_row_count, int(max_anc_run)
+
+
+# ---------------------------------------------------------------------------
+# v4.4 Pure-DSP 3-Band Drum Curves, Sub-Beat Accent Fidelity,
+# Beat-Gated Motif Consistency & Live Timing Self-Audit
+# ---------------------------------------------------------------------------
+
+_DRUM_3BAND_HZ: tuple[tuple[float, float], ...] = (
+    (20.0, 160.0),     # Kick
+    (340.0, 2800.0),   # Snare / Clap / Tom
+    (2800.0, 16000.0), # Hi-Hat / Cymbal
+)
+
+
+def _align_3band_length(arr: np.ndarray, n_frames: int) -> np.ndarray:
+    """Coerce (T, 3) or (T, 6) cochlear drums_3band slice to exact (n_frames, 3) float32."""
+    a = np.asarray(arr, dtype=np.float32)
+    if a.ndim == 2 and a.shape[1] == 6:
+        # Cochlear v4.4 drums_3band layout: [kick_env, kick_slope, snare_env, snare_slope, hat_env, hat_slope]
+        a = a[:, [1, 3, 5]]
+    if a.ndim != 2 or a.shape[1] != 3:
+        raise ValueError(f"Expected drums_3band_100hz shape (T, 3) or (T, 6), got {tuple(a.shape)}")
+    t_cur = int(a.shape[0])
+    if t_cur == int(n_frames):
+        return a.astype(np.float32, copy=False)
+    out = np.zeros((int(n_frames), 3), dtype=np.float32)
+    n_copy = min(t_cur, int(n_frames))
+    if n_copy > 0:
+        out[:n_copy] = a[:n_copy]
+    return out
+
+
+def compute_drums_3band_100hz(
+    drums_waveform: np.ndarray,
+    sample_rate: int = 48000,
+    *,
+    n_frames: int | None = None,
+) -> np.ndarray:
+    """Compute pure-DSP 100 Hz 3-band drum onset impulses ``[kick, snare, hat]`` of shape ``(T, 3)``.
+
+    Uses zero-phase overlap-save FFT LR8-style bandpass filters matching the locked v4.4 crossovers
+    (20-160 Hz kick, 340-2800 Hz snare/clap/tom, 2800-16000 Hz hi-hat/cymbal), 500 Hz (2 ms)
+    log-energy onset slopes, centered 10 ms bin-max-pooling, and active-P95 normalization.
+    Zero Wave-3 or external DSP dependencies.
+    """
+    wav = np.asarray(drums_waveform, dtype=np.float32)
+    if wav.ndim > 1:
+        wav = np.mean(wav, axis=0, dtype=np.float32)
+    sr = max(1, int(sample_rate))
+    n_samp = int(wav.size)
+    hop_100 = max(1, int(round(float(sr) / 100.0)))
+    target_t = int(n_frames) if n_frames is not None else int(math.ceil(float(n_samp) / float(hop_100)))
+    if target_t <= 0:
+        return np.zeros((0, 3), dtype=np.float32)
+    if n_samp == 0:
+        return np.zeros((target_t, 3), dtype=np.float32)
+
+    global_rms = float(np.sqrt(np.mean(wav.astype(np.float64) ** 2)))
+    if not math.isfinite(global_rms) or global_rms < 1e-4:
+        return np.zeros((target_t, 3), dtype=np.float32)
+
+    # Zero-phase overlap-save 8th-order Linkwitz-Riley frequency-domain bandpass per band
+    n_fft = 16384
+    pad = 2048
+    hop_blk = n_fft - 2 * pad
+    freqs = np.fft.rfftfreq(n_fft, d=1.0 / float(sr))
+    nyq = 0.5 * float(sr)
+    f_safe = np.maximum(freqs, 1e-3)
+    masks = np.empty((3, freqs.size), dtype=np.float32)
+    for bi, (f_lo, f_hi) in enumerate(_DRUM_3BAND_HZ):
+        hi_c = min(float(f_hi), nyq * 0.98)
+        lo_c = min(float(f_lo), hi_c * 0.5)
+        hp = 1.0 / (1.0 + np.power(lo_c / f_safe, 8.0))
+        lp = 1.0 / (1.0 + np.power(f_safe / hi_c, 8.0))
+        m = (hp * lp).astype(np.float32)
+        m[0] = 0.0
+        masks[bi] = m
+
+    # 500 Hz (2 ms) sub-frame envelopes accumulated directly per block (bounded RAM)
+    hop_500 = max(1, int(round(float(sr) / 500.0)))
+    n_500 = max(1, int(math.ceil(float(n_samp) / float(hop_500))))
+    env_500 = np.zeros((n_500, 3), dtype=np.float32)
+
+    pos = 0
+    while pos < n_samp:
+        blk_end = min(n_samp, pos + hop_blk)
+        src_lo = pos - pad
+        src_hi = pos + hop_blk + pad
+        buf = np.zeros(n_fft, dtype=np.float32)
+        c_lo = max(0, src_lo)
+        c_hi = min(n_samp, src_hi)
+        if c_hi > c_lo:
+            buf[c_lo - src_lo : c_hi - src_lo] = wav[c_lo:c_hi]
+        spec_blk = scipy_rfft(buf)
+        valid_len = blk_end - pos
+        f0_500 = pos // hop_500
+        f1_500 = min(n_500, int(math.ceil(float(blk_end) / float(hop_500))))
+        for bi in range(3):
+            band_sig = scipy_irfft(spec_blk * masks[bi], n=n_fft)[pad : pad + valid_len]
+            # Vectorized 2 ms RMS frames within this block
+            rel_start = f0_500 * hop_500 - pos
+            n_loc = f1_500 - f0_500
+            if n_loc <= 0:
+                continue
+            full_end = rel_start + n_loc * hop_500
+            if rel_start == 0 and full_end <= valid_len:
+                blk2d = band_sig[:full_end].reshape(n_loc, hop_500)
+                rms_v = np.sqrt(np.mean(blk2d * blk2d, axis=1, dtype=np.float64) + 1e-12)
+                env_500[f0_500:f1_500, bi] = rms_v.astype(np.float32)
+            else:
+                for k_i in range(n_loc):
+                    s0 = max(0, rel_start + k_i * hop_500)
+                    s1 = min(valid_len, rel_start + (k_i + 1) * hop_500)
+                    if s1 > s0:
+                        seg = band_sig[s0:s1]
+                        env_500[f0_500 + k_i, bi] = float(
+                            math.sqrt(float(np.mean(seg.astype(np.float64) ** 2)) + 1e-12)
+                        )
+        pos = blk_end
+
+    # Log-compress normalized to track RMS so dynamics scale cleanly across -30..0 dBFS masters
+    norm_env = env_500.astype(np.float64) / max(global_rms, 1e-4)
+    log_e = np.log1p(12.0 * norm_env)
+
+    # Multi-scale half-wave-rectified positive onset slope at 500 Hz (2 ms & 6 ms lookback)
+    slope_500 = np.zeros_like(log_e)
+    if n_500 > 1:
+        slope_500[1:] += np.maximum(0.0, log_e[1:] - log_e[:-1])
+    if n_500 > 3:
+        slope_500[3:] += 0.65 * np.maximum(0.0, log_e[3:] - log_e[:-3])
+
+    # Centered 10 ms bin-max-pooling over [t_k - 5 ms, t_k + 5 ms] (5 sub-frames @ 500 Hz)
+    out = np.zeros((target_t, 3), dtype=np.float32)
+    for k in range(target_t):
+        c500 = k * 5
+        lo5 = max(0, c500 - 2)
+        hi5 = min(n_500, c500 + 3)
+        if hi5 > lo5:
+            out[k] = np.max(slope_500[lo5:hi5], axis=0).astype(np.float32)
+
+    # Dead-band-safe active-P95 normalization per band
+    p95 = np.zeros(3, dtype=np.float64)
+    for bi in range(3):
+        col = out[:, bi]
+        pos_v = col[col > 1e-4]
+        if pos_v.size > 0:
+            p95[bi] = float(np.percentile(pos_v, 95))
+    max_p95 = float(np.max(p95))
+    if max_p95 > 1e-6:
+        scale = np.maximum(np.maximum(p95, 0.12 * max_p95), 0.03)
+        out = np.clip(out.astype(np.float64) / scale[None, :], 0.0, 4.0).astype(np.float32)
+    return out
+
+
+def attach_drums_3band_to_salience(
+    sal: AudioSalience,
+    drums_3band_100hz: np.ndarray | None = None,
+    *,
+    drums_waveform: np.ndarray | None = None,
+    sample_rate: int = 48000,
+) -> AudioSalience:
+    """Attach 100 Hz 3-band drum onset impulses ``(T, 3)`` to an ``AudioSalience``."""
+    t_len = int(sal.times_ms.size)
+    if drums_3band_100hz is not None:
+        arr = _align_3band_length(drums_3band_100hz, t_len)
+    elif drums_waveform is not None:
+        arr = compute_drums_3band_100hz(drums_waveform, sample_rate=sample_rate, n_frames=t_len)
+    else:
+        return sal
+    return replace(sal, drums_3band_100hz=arr)
+
+
+def _resolve_drum_3band_curves(
+    salience: AudioSalience,
+    drums_3band_100hz: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, bool]:
+    """Resolve 100 Hz ``(kick_imp, snare_imp, hat_imp, has_stems)`` aligned to ``salience.times_ms``."""
+    t_len = int(salience.times_ms.size)
+    src = drums_3band_100hz if drums_3band_100hz is not None else salience.drums_3band_100hz
+    if src is not None:
+        arr = _align_3band_length(src, t_len)
+        kick = np.maximum(0.0, arr[:, 0].astype(np.float64))
+        snare = np.maximum(0.0, arr[:, 1].astype(np.float64))
+        hat = np.maximum(0.0, arr[:, 2].astype(np.float64))
+        if float(np.max(kick)) > 1e-6 or float(np.max(snare)) > 1e-6 or float(np.max(hat)) > 1e-6:
+            return kick, snare, hat, True
+    # Fallback to mix 4-band flux when stems are unavailable (SPEC-v4_4 §3.4 #1)
+    bf = np.asarray(salience.band_flux, dtype=np.float64)
+    if bf.ndim == 2 and bf.shape[0] == t_len and bf.shape[1] >= 4:
+        kick = np.maximum(0.0, bf[:, 0])
+        snare = np.maximum(0.0, 0.35 * bf[:, 1] + 0.65 * bf[:, 2])
+        hat = np.maximum(0.0, bf[:, 3])
+        return kick, snare, hat, False
+    z = np.zeros(t_len, dtype=np.float64)
+    return z, z, z, False
+
+
+def _compute_subbeat_accent_fidelity_from_rows(
+    rows: _GroupedRows,
+    beat_grid: BeatGrid,
+    salience: AudioSalience,
+    *,
+    drums_3band_100hz: np.ndarray | None = None,
+    window_ms: float = 15.0,
+) -> float:
+    """Sub-beat accent fidelity in [0, 1] on active 1/4th-beat runs (SPEC-v4_4 §3.4 #1)."""
+    r_times = rows.times_ms
+    n_r = int(r_times.size)
+    t_frames = np.asarray(salience.times_ms, dtype=np.float64)
+    if n_r < 4 or t_frames.size == 0:
+        return 0.5
+
+    kick, snare, _, _ = _resolve_drum_3band_curves(salience, drums_3band_100hz=drums_3band_100hz)
+    bl_arr = _local_beat_ms_array(beat_grid, r_times)
+    q_arr = np.maximum(bl_arr * 0.25, 10.0)
+    dt = np.diff(r_times)
+    q_mid = 0.5 * (q_arr[:-1] + q_arr[1:])
+    is_q_step = (dt >= 0.80 * q_mid) & (dt <= 1.25 * q_mid)
+
+    # Mark rows belonging to contiguous 1/4th-beat runs of >= 4 rows (>= 3 quarter-beat steps)
+    in_q_run = np.zeros(n_r, dtype=bool)
+    i = 0
+    while i < n_r - 1:
+        if not bool(is_q_step[i]):
+            i += 1
+            continue
+        j = i
+        while j < n_r - 1 and bool(is_q_step[j]):
+            j += 1
+        if (j - i) >= 3:
+            in_q_run[i : j + 1] = True
+        i = j + 1
+
+    if not bool(np.any(in_q_run)):
+        return 0.5
+
+    # Gate to active audio mask when available (graceful fallback if mask is all-False in tiny synthetic fixtures)
+    act_mask = np.asarray(salience.active_mask, dtype=bool)
+    if act_mask.size == t_frames.size and bool(np.any(act_mask)):
+        near_f = np.clip(np.searchsorted(t_frames, r_times), 0, t_frames.size - 1)
+        in_active_q = in_q_run & act_mask[near_f]
+        if int(np.count_nonzero(in_active_q)) >= 4:
+            in_q_run = in_active_q
+
+    q_idx = np.flatnonzero(in_q_run)
+    if q_idx.size < 4:
+        return 0.5
+
+    # Extract local drum onset impulse 0.55 * kick_imp + 0.45 * snare_imp within +/-15 ms
+    win_ms = max(1.0, float(window_ms))
+    qt = r_times[q_idx]
+    f_lo = np.searchsorted(t_frames, qt - win_ms, side="left")
+    f_hi = np.searchsorted(t_frames, qt + win_ms, side="right")
+    q_imp = np.zeros(q_idx.size, dtype=np.float64)
+    for k_i in range(q_idx.size):
+        i0 = int(f_lo[k_i])
+        i1 = int(f_hi[k_i])
+        if i1 > i0:
+            k_max = float(np.max(kick[i0:i1]))
+            s_max = float(np.max(snare[i0:i1]))
+            q_imp[k_i] = 0.55 * k_max + 0.45 * s_max
+
+    q_chords = rows.chord_sizes[q_idx].astype(np.float64)
+    q_beats = beat_grid.ms_to_beat(qt)
+    win_ids = np.floor(q_beats / 4.0 + 1e-6).astype(np.int64)
+
+    win_scores: list[float] = []
+    for wid in np.unique(win_ids):
+        sel = np.flatnonzero(win_ids == wid)
+        if sel.size < 4:
+            continue
+        a_w = q_imp[sel]
+        if float(np.ptp(a_w)) <= 1e-9:
+            continue
+        c_w = q_chords[sel]
+        rho_s = _safe_spearman(c_w, a_w)
+        rho_p = _safe_pearson(c_w, a_w)
+        corr = 0.5 * (rho_s + rho_p)
+        win_scores.append(float(np.clip(0.5 * (1.0 + corr), 0.0, 1.0)))
+
+    if not win_scores:
+        return 0.5
+    return float(np.clip(float(np.mean(win_scores)), 0.0, 1.0))
+
+
+def compute_subbeat_accent_fidelity(
+    chart: EvalChart,
+    salience: AudioSalience,
+    *,
+    drums_3band_100hz: np.ndarray | None = None,
+    window_ms: float = 15.0,
+) -> float:
+    """Compute v4.4 ``subbeat_accent_fidelity`` in ``[0, 1]`` on active 1/4th-beat runs.
+
+    Aligns row chord sizes (1..4) against ``0.55 * kick_imp + 0.45 * snare_imp`` within
+    ``+/-window_ms`` (default 15 ms), falling back to mix spectral flux when stems are absent.
+    Strictly ranks ``42334 > 42244`` on double-snare beats.
+    """
+    start_ms, _, lane, _, hitsound, _ = _extract_valid_notes(chart)
+    if start_ms.size < 4:
+        return 0.5
+    rows = _group_rows_2ms(start_ms, lane, hitsound)
+    return _compute_subbeat_accent_fidelity_from_rows(
+        rows,
+        chart.beat_grid,
+        salience,
+        drums_3band_100hz=drums_3band_100hz,
+        window_ms=window_ms,
+    )
+
+
+def _compute_beat_gated_motif_consistency_from_rows(
+    rows: _GroupedRows,
+    beat_grid: BeatGrid,
+    audio_ssm: AudioSSMResult,
+    *,
+    matched_prior_beat_sim: np.ndarray | None = None,
+    sim_threshold: float = 0.96,
+    ssm_beat_grid: BeatGrid | None = None,
+    ssm_crop_offset_ms: float = 0.0,
+) -> float:
+    """Mirror-invariant 4-subdivision chord-size contour cosine strictly on matched beats >= sim_threshold."""
+    beat_sim = (
+        matched_prior_beat_sim
+        if matched_prior_beat_sim is not None
+        else getattr(audio_ssm, "matched_prior_beat_sim", None)
+    )
+    if beat_sim is None:
+        return 0.5
+    beat_sim_arr = np.asarray(beat_sim, dtype=np.float32)
+    mp_bar = np.asarray(audio_ssm.matched_prior_bar, dtype=np.int32)
+    if beat_sim_arr.ndim != 2 or beat_sim_arr.shape[0] == 0 or beat_sim_arr.shape[1] == 0 or mp_bar.size == 0:
+        return 0.5
+
+    n_bars = min(int(mp_bar.size), int(beat_sim_arr.shape[0]))
+    max_meter = int(beat_sim_arr.shape[1])
+    grid_eff = ssm_beat_grid if ssm_beat_grid is not None else beat_grid
+
+    # Build lane-invariant (mirror-invariant!) 4-subdivision chord-size contour [n_0, n_1, n_2, n_3] per (bar, beat)
+    contour = np.zeros((n_bars, max_meter, 4), dtype=np.float64)
+    r_times = rows.times_ms + float(ssm_crop_offset_ms)
+    r_sizes = rows.chord_sizes
+    if r_times.size > 0:
+        t0_bar0 = float(grid_eff.bar_bounds_ms(0)[0])
+        r_bars = grid_eff.bar_index(r_times)
+        r_bibs = grid_eff.beat_in_bar(r_times)
+        r_meters = grid_eff.meter_at(r_times)
+        for i in range(int(r_times.size)):
+            b_i = -1 if float(r_times[i]) < t0_bar0 else int(r_bars[i])
+            m_i = max(1, int(r_meters[i]))
+            q_slot = int(math.floor(float(r_bibs[i]) * 4.0 + 0.5))
+            if q_slot >= m_i * 4:
+                b_i += 1
+                q_slot = 0
+            elif q_slot < 0:
+                q_slot = 0
+            beat_i = q_slot // 4
+            sub_j = q_slot % 4
+            if 0 <= b_i < n_bars and 0 <= beat_i < max_meter:
+                contour[b_i, beat_i, sub_j] += float(r_sizes[i])
+
+    thr_f32 = np.float32(sim_threshold)
+    sims: list[float] = []
+    for b_i in range(n_bars):
+        bp = int(mp_bar[b_i])
+        if bp < 0 or bp >= n_bars:
+            continue
+        t0_b, t1_b = grid_eff.bar_bounds_ms(b_i)
+        m_b = min(max_meter, max(1, int(grid_eff.meter_at(0.5 * float(t0_b + t1_b)))))
+        for beat_i in range(m_b):
+            if not (beat_sim_arr[b_i, beat_i] >= thr_f32):
+                continue
+            va = contour[b_i, beat_i]
+            vb = contour[bp, beat_i]
+            na = float(np.linalg.norm(va))
+            nb = float(np.linalg.norm(vb))
+            if na <= 1e-12 and nb <= 1e-12:
+                sims.append(1.0)
+            elif na <= 1e-12 or nb <= 1e-12:
+                sims.append(0.0)
+            else:
+                sims.append(float(np.clip(float(np.dot(va, vb)) / (na * nb), 0.0, 1.0)))
+
+    if not sims:
+        return 0.5
+    return float(np.clip(float(np.mean(sims)), 0.0, 1.0))
+
+
+def compute_beat_gated_motif_consistency(
+    chart: EvalChart,
+    audio_ssm: AudioSSMResult,
+    *,
+    matched_prior_beat_sim: np.ndarray | None = None,
+    sim_threshold: float = 0.96,
+    ssm_beat_grid: BeatGrid | None = None,
+    ssm_crop_offset_ms: float = 0.0,
+) -> float:
+    """Compute v4.4 ``beat_gated_motif_consistency`` in ``[0, 1]`` (SPEC-v4_4 §3.4 #1).
+
+    Strictly filters to matched beat pairs where ``matched_prior_beat_sim >= 0.96`` (ignoring
+    variation beats ``< 0.96``) and computes cosine similarity of the 4-subdivision chord-size
+    contour ``[n_0, n_1, n_2, n_3]`` — strictly invariant to horizontal lane mirroring (0123 <-> 3210).
+    """
+    start_ms, _, lane, _, hitsound, _ = _extract_valid_notes(chart)
+    rows = _group_rows_2ms(start_ms, lane, hitsound)
+    return _compute_beat_gated_motif_consistency_from_rows(
+        rows,
+        chart.beat_grid,
+        audio_ssm,
+        matched_prior_beat_sim=matched_prior_beat_sim,
+        sim_threshold=sim_threshold,
+        ssm_beat_grid=ssm_beat_grid,
+        ssm_crop_offset_ms=ssm_crop_offset_ms,
+    )
+
+
+def compute_note_attack_lag_ms(
+    chart: EvalChart,
+    salience: AudioSalience,
+    *,
+    drums_3band_100hz: np.ndarray | None = None,
+    max_match_ms: float = 35.0,
+) -> dict[str, float | int]:
+    """Live timing self-audit helper for training eval and Studio inference.
+
+    Sign convention: ``lag = t_note - t_ref`` (negative = note early before grid/attack,
+    positive = note late after grid/attack).
+    """
+    start_ms, _, lane, _, hitsound, _ = _extract_valid_notes(chart)
+    if start_ms.size == 0:
+        return {
+            "note_vs_grid_median_ms": 0.0,
+            "note_vs_grid_abs_median_ms": 0.0,
+            "note_vs_drum_attack_median_ms": 0.0,
+            "note_vs_drum_attack_abs_median_ms": 0.0,
+            "n_matched_drum_rows": 0,
+        }
+
+    rows = _group_rows_2ms(start_ms, lane, hitsound)
+    r_times = rows.times_ms
+    beat_grid = chart.beat_grid
+
+    # 1) Note vs nearest rhythmic grid (1/4th or 1/6th beat, whichever is closer)
+    beats = beat_grid.ms_to_beat(r_times)
+    b4 = np.rint(beats * 4.0) / 4.0
+    b6 = np.rint(beats * 6.0) / 6.0
+    b_near = np.where(np.abs(beats - b4) <= np.abs(beats - b6), b4, b6)
+    grid_ms = beat_grid.beat_to_ms(b_near)
+    err_grid = r_times - grid_ms
+    note_vs_grid_median_ms = float(np.median(err_grid))
+    note_vs_grid_abs_median_ms = float(np.median(np.abs(err_grid)))
+
+    # 2) Note vs nearest drum attack peak (3-band Kick+Snare peaks when available, else salience.peak_times_ms)
+    t_frames = np.asarray(salience.times_ms, dtype=np.float64)
+    kick, snare, _, has_3band = _resolve_drum_3band_curves(salience, drums_3band_100hz=drums_3band_100hz)
+    attack_times_ms: np.ndarray
+    if has_3band and t_frames.size >= 3:
+        imp = 0.55 * kick + 0.45 * snare
+        dt_ms = float(t_frames[1] - t_frames[0]) if t_frames.size > 1 else 10.0
+        dist = max(1, int(round(30.0 / max(dt_ms, 1e-6))))
+        pos_imp = imp[imp > 1e-4]
+        p95 = float(np.percentile(pos_imp, 95)) if pos_imp.size > 0 else 0.0
+        med = float(np.median(imp))
+        mad = float(np.median(np.abs(imp - med)))
+        h_thr = max(med + 2.0 * 1.4826 * mad, 0.15 * p95, 1e-4)
+        pks, _ = find_peaks(imp, height=h_thr, distance=dist)
+        if pks.size > 0:
+            refined = np.empty(pks.size, dtype=np.float64)
+            for idx_p, k in enumerate(pks):
+                ki = int(k)
+                delta = 0.0
+                if 0 < ki < t_frames.size - 1:
+                    y_l = float(imp[ki - 1])
+                    y_c = float(imp[ki])
+                    y_r = float(imp[ki + 1])
+                    denom = y_l - 2.0 * y_c + y_r
+                    if denom < -1e-12:
+                        delta = float(np.clip(0.5 * (y_l - y_r) / denom, -0.5, 0.5))
+                refined[idx_p] = float(t_frames[ki]) + delta * dt_ms
+            attack_times_ms = refined
+        else:
+            attack_times_ms = np.asarray(salience.peak_times_ms, dtype=np.float64)
+    else:
+        attack_times_ms = np.asarray(salience.peak_times_ms, dtype=np.float64)
+
+    if attack_times_ms.size == 0:
+        return {
+            "note_vs_grid_median_ms": note_vs_grid_median_ms,
+            "note_vs_grid_abs_median_ms": note_vs_grid_abs_median_ms,
+            "note_vs_drum_attack_median_ms": 0.0,
+            "note_vs_drum_attack_abs_median_ms": 0.0,
+            "n_matched_drum_rows": 0,
+        }
+
+    # Match each row to nearest attack peak within +/-max_match_ms
+    idx = np.searchsorted(attack_times_ms, r_times)
+    matched_signed: list[float] = []
+    max_m = max(1.0, float(max_match_ms))
+    for i in range(int(r_times.size)):
+        pi = int(idx[i])
+        best_abs = float("inf")
+        best_signed = 0.0
+        if pi > 0:
+            s_l = float(r_times[i] - attack_times_ms[pi - 1])
+            if abs(s_l) < best_abs:
+                best_abs = abs(s_l)
+                best_signed = s_l
+        if pi < attack_times_ms.size:
+            s_r = float(r_times[i] - attack_times_ms[pi])
+            if abs(s_r) < best_abs:
+                best_abs = abs(s_r)
+                best_signed = s_r
+        if best_abs <= max_m:
+            matched_signed.append(best_signed)
+
+    if not matched_signed:
+        return {
+            "note_vs_grid_median_ms": note_vs_grid_median_ms,
+            "note_vs_grid_abs_median_ms": note_vs_grid_abs_median_ms,
+            "note_vs_drum_attack_median_ms": 0.0,
+            "note_vs_drum_attack_abs_median_ms": 0.0,
+            "n_matched_drum_rows": 0,
+        }
+
+    m_arr = np.asarray(matched_signed, dtype=np.float64)
+    return {
+        "note_vs_grid_median_ms": note_vs_grid_median_ms,
+        "note_vs_grid_abs_median_ms": note_vs_grid_abs_median_ms,
+        "note_vs_drum_attack_median_ms": float(np.median(m_arr)),
+        "note_vs_drum_attack_abs_median_ms": float(np.median(np.abs(m_arr))),
+        "n_matched_drum_rows": int(m_arr.size),
+    }

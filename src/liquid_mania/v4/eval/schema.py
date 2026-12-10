@@ -54,6 +54,11 @@ LAYER_A_QUANTILE_KEYS_V43: tuple[str, ...] = LAYER_A_QUANTILE_KEYS_V42 + (
     "rest_section_compliance",
 )
 
+LAYER_A_QUANTILE_KEYS_V44: tuple[str, ...] = LAYER_A_QUANTILE_KEYS_V43 + (
+    "subbeat_accent_fidelity",
+    "beat_gated_motif_consistency",
+)
+
 
 @dataclass(frozen=True)
 class EvalChart:
@@ -120,6 +125,7 @@ class AudioSalience:
     melody_pitch_hz: np.ndarray    # (T,) float32 FFT-bin C4-B6 centroid (65.0 Hz floor)
     drums_rms_db_10hz: np.ndarray | None = None  # optional (T_10hz,) float32 D1 drums 10 Hz RMS dBFS
     bass_rms_db_10hz: np.ndarray | None = None   # optional (T_10hz,) float32 D1 bass 10 Hz RMS dBFS
+    drums_3band_100hz: np.ndarray | None = None  # optional (T, 3) float32 100 Hz [kick_imp, snare_imp, hat_imp]
 
 
 @dataclass(frozen=True)
@@ -174,6 +180,9 @@ class OfflineDiagnostics:
     ohjump_ratio: float = 0.0
     jump_row_count: int = 0
     fast_gap1_anchor_max_run: int = 0
+    # --- v4.4 Sub-Beat Musicality & Beat-Gated Coherence Diagnostics (defaults preserve all prior constructors) ---
+    subbeat_accent_fidelity: float = 0.5
+    beat_gated_motif_consistency: float = 0.5
 
 
 @dataclass(frozen=True)
@@ -187,7 +196,7 @@ class CalibrationConfig:
     dan_median_sunny_sr: dict[str, float]
     layer_a_quantiles: dict[str, dict[str, float]]
     train_ref_lag_ms: float = 0.0
-    reward_version: Literal["v4.0", "v4.2", "v4.3"] = "v4.0"
+    reward_version: Literal["v4.0", "v4.2", "v4.3", "v4.4"] = "v4.0"
     fast_vibro_p99_streak_75: int = 3
     fast_vibro_p99_streak_95: int = 5
     drumless_4k_p99: float = 0.22
@@ -213,7 +222,7 @@ class CalibrationConfig:
             out["fast_vibro_p99_streak_75"] = int(self.fast_vibro_p99_streak_75)
             out["fast_vibro_p99_streak_95"] = int(self.fast_vibro_p99_streak_95)
             out["drumless_4k_p99"] = float(self.drumless_4k_p99)
-        if self.reward_version == "v4.3":
+        if self.reward_version in ("v4.3", "v4.4"):
             out["train_mj_p25"] = float(self.train_mj_p25)
             out["train_lj_p25"] = float(self.train_lj_p25)
             out["train_tech_p25"] = float(self.train_tech_p25)
@@ -278,3 +287,4 @@ class GrpoRewardOutput:
     r_energy: float = 1.0
     r_style: float = 1.0
     r_struct: float = 0.5
+    r_ergo_soft: float = 1.0

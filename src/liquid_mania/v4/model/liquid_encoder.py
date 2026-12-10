@@ -42,6 +42,18 @@ ENCODER_TIMESCALE_TIERS: tuple[tuple[tuple[float, float], tuple[float, float]], 
     _TIER_SCHEDULE[2],
 )
 
+# Locked v4.4 M2 Asymmetric 8-Layer Schedule: 3 Fast (2-50 ms) + 3 Mid (0.1-1.5 s) + 2 Slow (2-30 s)
+ENCODER_TIMESCALE_TIERS_M2: tuple[tuple[tuple[float, float], tuple[float, float]], ...] = (
+    _TIER_SCHEDULE[0],
+    _TIER_SCHEDULE[0],
+    _TIER_SCHEDULE[0],
+    _TIER_SCHEDULE[1],
+    _TIER_SCHEDULE[1],
+    _TIER_SCHEDULE[1],
+    _TIER_SCHEDULE[2],
+    _TIER_SCHEDULE[2],
+)
+
 
 def _resolve_layer_timescales(
     n_layers: int,
@@ -50,6 +62,8 @@ def _resolve_layer_timescales(
         raise ValueError(f"n_layers must be positive, got {n_layers}")
     if n_layers == 6:
         return list(ENCODER_TIMESCALE_TIERS)
+    if n_layers == 8:
+        return list(ENCODER_TIMESCALE_TIERS_M2)
     return [_TIER_SCHEDULE[min(2, (idx * 3) // n_layers)] for idx in range(n_layers)]
 
 

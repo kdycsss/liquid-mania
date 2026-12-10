@@ -23,7 +23,11 @@ from liquid_mania.v4.audio_ssm import (
 from liquid_mania.v4.eval._corpus_io import sha256_file
 from liquid_mania.v4.eval.audio_salience import compute_audio_salience
 from liquid_mania.v4.eval.critic import CraftCriticV4
-from liquid_mania.v4.eval.diagnostics import compute_offline_diagnostics
+from liquid_mania.v4.eval.diagnostics import (
+    _call_compute_audio_ssm,
+    compute_drums_3band_100hz,
+    compute_offline_diagnostics,
+)
 from liquid_mania.v4.eval.schema import (
     AudioSalience,
     CalibrationConfig,
@@ -87,7 +91,7 @@ def compute_hard_vetoes(
         "mechanical_loop": float(veto_mechanical_loop),
     }
 
-    if getattr(calibration, "reward_version", "v4.0") in ("v4.2", "v4.3"):
+    if getattr(calibration, "reward_version", "v4.0") in ("v4.2", "v4.3", "v4.4"):
         thr75 = max(3, int(calibration.fast_vibro_p99_streak_75))
         thr95 = max(5, int(calibration.fast_vibro_p99_streak_95))
         v75 = (float(int(diag.fast_vibro_max_streak) - thr75)) / 3.0
@@ -124,11 +128,11 @@ def compute_grpo_reward(
     calibration: CalibrationConfig,
     *,
     has_active_audio: bool = True,
-    reward_profile: Literal["v4.3", "v4.3.1"] = "v4.3",
+    reward_profile: Literal["v4.3", "v4.3.1", "v4.4"] = "v4.3",
 ) -> GrpoRewardOutput:
-    """Single canonical stateless GRPO v4 / v4.2 / v4.3 / v4.3.1 reward assembly."""
-    if reward_profile not in ("v4.3", "v4.3.1"):
-        raise ValueError(f"Unsupported reward_profile={reward_profile!r}; expected 'v4.3' or 'v4.3.1'")
+    """Single canonical stateless GRPO v4 / v4.2 / v4.3 / v4.3.1 / v4.4 reward assembly."""
+    if reward_profile not in ("v4.3", "v4.3.1", "v4.4"):
+        raise ValueError(f"Unsupported reward_profile={reward_profile!r}; expected 'v4.3', 'v4.3.1', or 'v4.4'")
     target_sr = resolve_target_sunny_sr(chart, calibration)
     r_craft_f = float(r_craft)
     if not math.isfinite(r_craft_f):
@@ -142,7 +146,11 @@ def compute_grpo_reward(
         raise ValueError(
             f"reward_profile='v4.3.1' requires calibration.reward_version='v4.3', got {rev!r}"
         )
-    if rev not in ("v4.2", "v4.3"):
+    if reward_profile == "v4.4" and rev not in ("v4.3", "v4.4"):
+        raise ValueError(
+            f"reward_profile='v4.4' requires calibration.reward_version in ('v4.3', 'v4.4'), got {rev!r}"
+        )
+    if rev not in ("v4.2", "v4.3", "v4.4"):
         if target_sr is None:
             r_diff = 1.0
         else:
@@ -211,7 +219,8 @@ def compute_grpo_reward(
             elif t_l in ("style:tech", "tech"):
                 s_tech = True
 
-    use_v431 = reward_profile == "v4.3.1"
+    use_v44 = reward_profile == "v4.4"
+    use_v431 = reward_profile in ("v4.3.1", "v4.4")
     r_diff_eff = r_diff_v42
     if use_v431 and target_sr is not None:
         err = float(diag.sunny_sr) - target_sr
@@ -305,6 +314,7 @@ def compute_grpo_reward(
     r_struct = float(
         np.clip(0.55 * float(diag.structure_boundary_alignment) + 0.45 * float(diag.section_consistency), 0.0, 1.0)
     )
+    r_ergo_soft = 1.0
     if use_v431:
         p_oht = float(np.clip((float(diag.oht_excess_ratio) - 0.04) / 0.16, 0.0, 1.0))
         p_ohj = (
@@ -314,13 +324,34 @@ def compute_grpo_reward(
         )
         p_anc = float(np.clip((float(diag.fast_gap1_anchor_max_run) - 10.0) / 8.0, 0.0, 1.0))
         r_ergo_soft = float(np.clip(1.0 - (0.40 * p_oht + 0.30 * p_ohj + 0.30 * p_anc), 0.0, 1.0))
-        r_quality = float(
-            np.clip(
-                0.60 * r_craft_c + 0.09 * r_energy + 0.17 * r_style + 0.08 * r_struct + 0.06 * r_ergo_soft,
-                0.0,
-                1.0,
+        if use_v44:
+            subbeat_fid = float(np.clip(float(diag.subbeat_accent_fidelity), 0.0, 1.0))
+            motif_cons = float(np.clip(float(diag.beat_gated_motif_consistency), 0.0, 1.0))
+            r_energy = float(np.clip(0.55 * r_energy + 0.45 * subbeat_fid, 0.0, 1.0))
+            r_struct = float(
+                np.clip(
+                    0.45 * float(diag.structure_boundary_alignment)
+                    + 0.25 * float(diag.section_consistency)
+                    + 0.30 * motif_cons,
+                    0.0,
+                    1.0,
+                )
             )
-        )
+            r_quality = float(
+                np.clip(
+                    0.56 * r_craft_c + 0.12 * r_energy + 0.16 * r_style + 0.10 * r_struct + 0.06 * r_ergo_soft,
+                    0.0,
+                    1.0,
+                )
+            )
+        else:
+            r_quality = float(
+                np.clip(
+                    0.60 * r_craft_c + 0.09 * r_energy + 0.17 * r_style + 0.08 * r_struct + 0.06 * r_ergo_soft,
+                    0.0,
+                    1.0,
+                )
+            )
     else:
         r_quality = float(
             np.clip(0.65 * r_craft_c + 0.10 * r_energy + 0.17 * r_style + 0.08 * r_struct, 0.0, 1.0)
@@ -337,6 +368,7 @@ def compute_grpo_reward(
         r_energy=r_energy,
         r_style=r_style,
         r_struct=r_struct,
+        r_ergo_soft=r_ergo_soft,
     )
 
 
@@ -418,7 +450,9 @@ class GrpoRewardEngine:
         audio_ssm: AudioSSMResult | None = None,
         salience: AudioSalience | None = None,
         structure: StructureFeatures | None = None,
-        reward_profile: Literal["v4.3", "v4.3.1"] = "v4.3",
+        drums_3band_100hz: np.ndarray | None = None,
+        matched_prior_beat_sim: np.ndarray | None = None,
+        reward_profile: Literal["v4.3", "v4.3.1", "v4.4"] = "v4.3",
     ) -> GrpoRewardOutput:
         """Score a generated v4-RC rollout (< 0.4 s cached; osu_text=None -> zero rosu_pp overhead)."""
         if chart.is_generated_v4_rc is not True:
@@ -427,17 +461,40 @@ class GrpoRewardEngine:
         sal = salience
         ssm = audio_ssm
         spec = spectral
+        drums_wav_auto: np.ndarray | None = None
+        mix_wav = waveform
+        if waveform is not None:
+            raw_w = np.asarray(waveform, dtype=np.float32)
+            if raw_w.ndim == 2 and raw_w.shape[0] >= 2:
+                mix_wav = raw_w[0]
+                drums_wav_auto = raw_w[1]
+
         if sal is None or ssm is None:
             if spec is None:
-                if waveform is None:
+                if mix_wav is None:
                     raise ValueError("score_rollout requires waveform or spectral when salience/audio_ssm is None")
-                spec = extract_shared_100hz_features(waveform, sample_rate=sample_rate)
+                spec = extract_shared_100hz_features(mix_wav, sample_rate=sample_rate)
             if sal is None:
-                sal = compute_audio_salience(None, sample_rate=sample_rate, spectral=spec)
-            if ssm is None:
-                ssm = compute_audio_ssm(
-                    waveform, chart.beat_grid, sample_rate=sample_rate, spectral=spec, structure=structure
+                sal = compute_audio_salience(
+                    waveform if drums_wav_auto is not None else None, sample_rate=sample_rate, spectral=spec
                 )
+            if ssm is None:
+                ssm = _call_compute_audio_ssm(
+                    mix_wav,
+                    chart.beat_grid,
+                    sample_rate=sample_rate,
+                    spectral=spec,
+                    structure=structure,
+                    drums_waveform=drums_wav_auto,
+                )
+
+        eff_drums_3b = drums_3band_100hz
+        if eff_drums_3b is None and sal.drums_3band_100hz is not None:
+            eff_drums_3b = sal.drums_3band_100hz
+        elif eff_drums_3b is None and drums_wav_auto is not None and sal.times_ms.size > 0:
+            eff_drums_3b = compute_drums_3band_100hz(
+                drums_wav_auto, sample_rate=sample_rate, n_frames=int(sal.times_ms.size)
+            )
 
         diag = compute_offline_diagnostics(
             chart,
@@ -447,6 +504,8 @@ class GrpoRewardEngine:
             salience=sal,
             structure=structure,
             osu_text=None,
+            drums_3band_100hz=eff_drums_3b,
+            matched_prior_beat_sim=matched_prior_beat_sim,
         )
 
         # Map dan_tier-only prompts to train median sunny_sr before calling CraftCriticV4
@@ -456,7 +515,14 @@ class GrpoRewardEngine:
             if (chart.target_sunny_sr is None and resolved_sr is not None)
             else chart
         )
-        r_craft = self._critic.score(critic_chart, sal, ssm, structure=structure)
+        r_craft = self._critic.score(
+            critic_chart,
+            sal,
+            ssm,
+            structure=structure,
+            drums_3band_100hz=eff_drums_3b,
+            matched_prior_beat_sim=matched_prior_beat_sim,
+        )
         has_active = bool(np.any(sal.active_mask))
         return compute_grpo_reward(
             chart,

@@ -67,6 +67,12 @@ SAME_LANE_REFRACTORY_MS: float = 25.0  # 600 BPM 1/4 jack physical floor; blocks
 
 SSM_MAX_NOTES_PER_CHUNK: int = 64
 SSM_DROPOUT_P: float = 0.30
+SSM_DROPOUT_P_V44: float = 0.15
+SSM_KV_ENC_DIM: int = 64
+SSM_KV_DIM_V44: int = EMIT_EMB_DIM + SSM_KV_ENC_DIM  # 208
+SSM_BEAT_GATE_LOW: float = 0.92
+SSM_BEAT_GATE_HIGH: float = 0.98
+DEFAULT_EMIT_DROP_PROB_V44: float = 0.12
 
 PTR_BIAS_BINS: int = 64
 PTR_BIAS_T_MAX: float = math.log1p(3000.0)
@@ -156,6 +162,60 @@ _CHORD_CLASS_TO_LANES_NP: np.ndarray = np.array(
 )
 _CHORD_CLASS_TO_LANES_NP.setflags(write=False)
 _CHORD_CLASS_TO_LANES_T: Tensor = torch.tensor(_CHORD_CLASS_TO_LANES_NP.tolist(), dtype=torch.bool)
+
+# Precomputed 4K horizontal mirror table (lanes 0123 <-> 3210; BOS=15, SKIP=16 preserved)
+_MIRROR_CHORD_TABLE_TUPLE: tuple[int, ...] = tuple(
+    [
+        ((((cid + 1) & 1) << 3) | (((cid + 1) & 2) << 1) | (((cid + 1) & 4) >> 1) | (((cid + 1) & 8) >> 3)) - 1
+        for cid in range(N_CHORD_CLASSES)
+    ]
+    + [CHORD_BOS_ID, CHORD_SKIP_ID]
+)
+_MIRROR_CHORD_TABLE_T: Tensor = torch.tensor(_MIRROR_CHORD_TABLE_TUPLE, dtype=torch.long)
+
+
+def mirror_chord_class(chord_id: int | Tensor) -> int | Tensor:
+    """Mirror 4K LSB-first chord class/token horizontally (0123 <-> 3210; BOS/SKIP preserved)."""
+    if isinstance(chord_id, Tensor):
+        tbl = _MIRROR_CHORD_TABLE_T.to(device=chord_id.device)
+        idx = chord_id.to(dtype=torch.long).clamp(0, CHORD_VOCAB_SIZE - 1)
+        return tbl[idx]
+    cid = int(chord_id)
+    if 0 <= cid < CHORD_VOCAB_SIZE:
+        return _MIRROR_CHORD_TABLE_TUPLE[cid]
+    raise ValueError(f"chord_id out of range [0, {CHORD_VOCAB_SIZE - 1}], got {chord_id}")
+
+
+def interpolate_encoder_anchor(
+    enc_seq: Tensor,       # (..., L, d_model)
+    times_ms: Tensor,      # (..., L) float64
+    k_star: Tensor,        # (..., N) long in [0, L-1]
+    t_cur_ms: Tensor,      # (..., N) float64
+    lengths: Tensor | None = None,  # (...,) valid sequence lengths L_b
+) -> Tensor:
+    """Linearly interpolate bidirectional encoder features at exact sub-frame note timestamp (Spec §6.1)."""
+    max_idx = max(0, times_ms.shape[-1] - 1)
+    k_raw = k_star.to(dtype=torch.long)
+    if lengths is not None:
+        per_max = (lengths.to(device=k_raw.device, dtype=torch.long) - 1).clamp(0, max_idx)
+        while per_max.ndim < k_raw.ndim:
+            per_max = per_max.unsqueeze(-1)
+        k0 = torch.minimum(k_raw.clamp_min(0), per_max)
+        k_next = torch.minimum(k0 + 1, per_max)
+    else:
+        k0 = k_raw.clamp(0, max_idx)
+        k_next = (k0 + 1).clamp_max(max_idx)
+    t_ms_f64 = times_ms.to(dtype=torch.float64)
+    t_cur_f64 = t_cur_ms.to(device=t_ms_f64.device, dtype=torch.float64)
+    t0 = t_ms_f64.gather(-1, k0)
+    t1 = t_ms_f64.gather(-1, k_next)
+    alpha = ((t_cur_f64 - t0) / (t1 - t0).clamp_min(1e-3)).clamp(0.0, 1.0)
+    idx0 = k0.unsqueeze(-1).expand(*k0.shape, enc_seq.shape[-1])
+    idx1 = k_next.unsqueeze(-1).expand(*k_next.shape, enc_seq.shape[-1])
+    e0 = enc_seq.gather(-2, idx0)
+    e1 = enc_seq.gather(-2, idx1)
+    a = alpha.unsqueeze(-1).to(dtype=e0.dtype)
+    return e0 + a * (e1 - e0)
 
 
 if hasattr(torch, "compiler") and hasattr(torch.compiler, "disable"):
@@ -971,7 +1031,14 @@ class MultiHeadCrossAttention(nn.Module):
 
 
 class BarGroupedSSMRecall(nn.Module):
-    """K=1 sub-chunked (<= 64 notes/chunk) bar-grouped Audio-SSM memory recall (§3.4)."""
+    """K=1 sub-chunked (<= 64 notes/chunk) bar-grouped Audio-SSM memory recall (§3.4 & v4.4 §3.3).
+
+    - ``ssm_version in ("v4.2", "v4.3")``: Legacy 144D KV source scaled by flat bar ``sim_bar``.
+    - ``ssm_version == "v4.4"``: 208D KV source (144D emit_emb + 64D ``e_anc_prior`` projection +
+      bar phase) with dual direct/mirrored (0123<->3210) KV channels + per-head learned mirror
+      toggle, ``[g_beat, sim_bar]`` query injection, and sharp per-beat gate ``g_beat`` residual
+      scaling (strictly ``0.0`` perturbation whenever ``g_beat == 0.0``).
+    """
 
     def __init__(
         self,
@@ -981,6 +1048,7 @@ class BarGroupedSSMRecall(nn.Module):
         *,
         max_notes_per_chunk: int = SSM_MAX_NOTES_PER_CHUNK,
         dropout_p: float = SSM_DROPOUT_P,
+        ssm_version: Literal["v4.2", "v4.3", "v4.4"] = "v4.3",
         eps: float = 1e-6,
     ) -> None:
         super().__init__()
@@ -989,15 +1057,30 @@ class BarGroupedSSMRecall(nn.Module):
         self.emit_dim = int(emit_dim)
         self.max_notes_per_chunk = int(max_notes_per_chunk)
         self.dropout_p = float(dropout_p)
+        self.ssm_version = str(ssm_version)
+        self.is_v44 = self.ssm_version == "v4.4"
+        self.kv_dim = (self.emit_dim + SSM_KV_ENC_DIM) if self.is_v44 else self.emit_dim
 
         self.q_norm = RMSNorm(self.d_model, eps=eps)
-        self.phase_enc = nn.Linear(8, self.emit_dim, bias=True)
+        self.phase_enc = nn.Linear(8, self.kv_dim, bias=True)
         self.attn = MultiHeadCrossAttention(
             d_model=self.d_model,
             n_heads=self.n_heads,
-            d_kv_in=self.emit_dim,
+            d_kv_in=self.kv_dim,
             bias=False,
         )
+        if self.is_v44:
+            self.enc_kv_proj: nn.Linear | None = nn.Linear(self.d_model, SSM_KV_ENC_DIM, bias=True)
+            self.q_sim_proj: nn.Linear | None = nn.Linear(2, self.d_model, bias=True)
+            self.mirror_toggle: nn.Linear | None = nn.Linear(self.d_model, self.n_heads, bias=True)
+            nn.init.normal_(self.q_sim_proj.weight, mean=0.0, std=0.02)
+            nn.init.zeros_(self.q_sim_proj.bias)
+            nn.init.normal_(self.mirror_toggle.weight, mean=0.0, std=0.02)
+            nn.init.zeros_(self.mirror_toggle.bias)
+        else:
+            self.enc_kv_proj = None
+            self.q_sim_proj = None
+            self.mirror_toggle = None
 
     @staticmethod
     def compute_bar_phase_features(beat_in_bar: Tensor, meter: Tensor) -> Tensor:
@@ -1023,27 +1106,126 @@ class BarGroupedSSMRecall(nn.Module):
             dim=-1,
         )
 
-    def build_kv_source(self, emit_emb: Tensor, beat_in_bar: Tensor, meter: Tensor) -> Tensor:
-        """Build 144-dim K/V source ``emit_emb + phase_enc(bar_phase)`` (never hidden states)."""
+    def build_kv_source(
+        self,
+        emit_emb: Tensor,
+        beat_in_bar: Tensor,
+        meter: Tensor,
+        *,
+        e_anc_prior: Tensor | None = None,
+        emit_emb_mirror: Tensor | None = None,
+    ) -> Tensor:
+        """Build K/V source (144D for <=v4.3; 208D or (..., 2, 208) direct+mirror for v4.4)."""
         phase_feat = self.compute_bar_phase_features(beat_in_bar, meter)
         phase_proj = self.phase_enc(_match_linear_dtype(phase_feat, self.phase_enc))
-        return emit_emb.to(dtype=phase_proj.dtype) + phase_proj
+        if not self.is_v44:
+            return emit_emb.to(dtype=phase_proj.dtype) + phase_proj
 
-    def project_kv(self, kv_src: Tensor) -> tuple[Tensor, Tensor]:
-        return self.attn.project_kv(kv_src)
+        assert self.enc_kv_proj is not None
+        if e_anc_prior is not None:
+            enc_64 = self.enc_kv_proj(_match_linear_dtype(e_anc_prior, self.enc_kv_proj)).to(
+                dtype=phase_proj.dtype
+            )
+        else:
+            enc_64 = torch.zeros(
+                (*emit_emb.shape[:-1], SSM_KV_ENC_DIM),
+                device=emit_emb.device,
+                dtype=phase_proj.dtype,
+            )
+        kv_dir = torch.cat([emit_emb.to(dtype=phase_proj.dtype), enc_64], dim=-1) + phase_proj
+        if emit_emb_mirror is None:
+            return kv_dir
+        kv_mir = torch.cat([emit_emb_mirror.to(dtype=phase_proj.dtype), enc_64], dim=-1) + phase_proj
+        return torch.stack([kv_dir, kv_mir], dim=-2)
+
+    def project_kv(self, kv_src: Tensor) -> tuple[Tensor, ...]:
+        """Project KV source into cached tensors: ``(K, V)`` for <=v4.3 or ``(K_d, V_d, K_m, V_m)`` for v4.4."""
+        if not self.is_v44:
+            return self.attn.project_kv(kv_src)
+        if kv_src.ndim == 4 and kv_src.shape[-2] == 2:
+            k_dir, v_dir = self.attn.project_kv(kv_src[..., 0, :])
+            k_mir, v_mir = self.attn.project_kv(kv_src[..., 1, :])
+            return (k_dir, v_dir, k_mir, v_mir)
+        k_dir, v_dir = self.attn.project_kv(kv_src)
+        return (k_dir, v_dir, k_dir, v_dir)
+
+    def _attend_v44(
+        self,
+        q_in: Tensor,
+        k_dir: Tensor,
+        v_dir: Tensor,
+        k_mir: Tensor,
+        v_mir: Tensor,
+        *,
+        kv_valid_mask: Tensor | None = None,
+    ) -> Tensor:
+        assert self.mirror_toggle is not None
+        bsz, s_q, _ = q_in.shape
+        x_q = _match_linear_dtype(q_in, self.attn.w_q)
+        q = self.attn.w_q(x_q).view(bsz, s_q, self.n_heads, self.attn.d_head).transpose(1, 2)
+
+        if k_dir.shape[0] == 1 and bsz > 1:
+            k_dir = k_dir.expand(bsz, -1, -1, -1)
+            v_dir = v_dir.expand(bsz, -1, -1, -1)
+            k_mir = k_mir.expand(bsz, -1, -1, -1)
+            v_mir = v_mir.expand(bsz, -1, -1, -1)
+        if q.dtype != k_dir.dtype:
+            k_dir = k_dir.to(dtype=q.dtype)
+            v_dir = v_dir.to(dtype=q.dtype)
+            k_mir = k_mir.to(dtype=q.dtype)
+            v_mir = v_mir.to(dtype=q.dtype)
+
+        attn_mask: Tensor | None = None
+        if kv_valid_mask is not None:
+            attn_mask = kv_valid_mask.to(device=q.device, dtype=torch.bool)[:, None, None, :]
+
+        o_dir = F.scaled_dot_product_attention(q, k_dir, v_dir, attn_mask=attn_mask, is_causal=False)
+        o_mir = F.scaled_dot_product_attention(q, k_mir, v_mir, attn_mask=attn_mask, is_causal=False)
+        m_gate = torch.sigmoid(
+            self.mirror_toggle(_match_linear_dtype(q_in, self.mirror_toggle)).float()
+        ).to(dtype=o_dir.dtype)
+        m_gate = m_gate.transpose(1, 2).unsqueeze(-1)  # (B, n_heads, S_q, 1)
+        out = o_dir + m_gate * (o_mir - o_dir)
+        out = out.transpose(1, 2).contiguous().view(bsz, s_q, self.d_model)
+        return self.attn.w_o(_match_linear_dtype(out, self.attn.w_o))
 
     def recall_step(
         self,
         h_pre_step: Tensor,
-        cached_kv: tuple[Tensor, Tensor] | None,
+        cached_kv: tuple[Tensor, ...] | None,
         sim_weight: float,
+        *,
+        g_beat: float | None = None,
     ) -> Tensor:
-        """Single-step inference recall: ``h_pre + sim * ssm_attn(RMSNorm(h_pre), KV_{b'*})``."""
+        """Single-step inference recall: ``h_pre + w * ssm_attn(...)`` (exact 0.0 when gated off)."""
         if cached_kv is None or float(sim_weight) <= 0.0:
             return h_pre_step
-        q_norm = self.q_norm(h_pre_step).unsqueeze(1)  # (B, 1, d_model)
-        attn_out = self.attn(q_norm, cached_kv=cached_kv).squeeze(1)
-        return h_pre_step + float(sim_weight) * attn_out.to(dtype=h_pre_step.dtype)
+        if not self.is_v44:
+            q_norm = self.q_norm(h_pre_step).unsqueeze(1)  # (B, 1, d_model)
+            attn_out = self.attn(q_norm, cached_kv=(cached_kv[0], cached_kv[1])).squeeze(1)
+            return h_pre_step + float(sim_weight) * attn_out.to(dtype=h_pre_step.dtype)
+
+        g_val = float(sim_weight) if g_beat is None else float(g_beat)
+        if g_val <= 0.0:
+            return h_pre_step
+        assert self.q_sim_proj is not None
+        bsz = h_pre_step.shape[0]
+        q_base = self.q_norm(h_pre_step).unsqueeze(1)  # (B, 1, d_model)
+        sim_pair = (
+            h_pre_step.new_tensor([g_val, float(sim_weight)], dtype=torch.float32)
+            .view(1, 1, 2)
+            .expand(bsz, 1, 2)
+        )
+        q_in = q_base + self.q_sim_proj(_match_linear_dtype(sim_pair, self.q_sim_proj)).to(
+            dtype=q_base.dtype
+        )
+        if len(cached_kv) == 4:
+            k_dir, v_dir, k_mir, v_mir = cached_kv
+        else:
+            k_dir, v_dir = cached_kv[0], cached_kv[1]
+            k_mir, v_mir = k_dir, v_dir
+        attn_out = self._attend_v44(q_in, k_dir, v_dir, k_mir, v_mir).squeeze(1)
+        return h_pre_step + g_val * attn_out.to(dtype=h_pre_step.dtype)
 
     def forward(
         self,
@@ -1064,6 +1246,9 @@ class BarGroupedSSMRecall(nn.Module):
         ssm_k_mask: Tensor | None = None,
         ssm_group_sim: Tensor | None = None,
         ssm_chunk_group_id: Tensor | None = None,
+        e_anchor: Tensor | None = None,
+        emit_emb_mirror: Tensor | None = None,
+        ssm_matched_prior_beat_sim: Tensor | None = None,
     ) -> Tensor:
         """Sub-chunked (<= 64 notes/chunk) parallel SFT bar-grouped SSM recall (zero GPU->CPU syncs)."""
         bsz, n_steps, _ = h_pre.shape
@@ -1110,19 +1295,64 @@ class BarGroupedSSMRecall(nn.Module):
             keep_group = torch.rand(group_sim.shape, device=device, dtype=torch.float32) >= self.dropout_p
             eff_group_sim = torch.where(keep_group, group_sim, torch.zeros_like(group_sim))
         else:
+            keep_group = torch.ones(group_sim.shape, device=device, dtype=torch.bool)
             eff_group_sim = group_sim
-        sim_w = eff_group_sim[chunk_group_id].to(dtype=h_pre.dtype).view(-1, 1, 1)
 
         q_norm_flat = self.q_norm(h_pre).reshape(bsz * n_steps, self.d_model)
-        kv_src_flat = self.build_kv_source(emit_emb, step_beat_in_bar, step_meter).reshape(
-            bsz * n_steps, self.emit_dim
-        )
+        if not self.is_v44:
+            sim_w = eff_group_sim[chunk_group_id].to(dtype=h_pre.dtype).view(-1, 1, 1)
+            kv_src_flat = self.build_kv_source(emit_emb, step_beat_in_bar, step_meter).reshape(
+                bsz * n_steps, self.kv_dim
+            )
+            q_packed = q_norm_flat[q_idx]  # (C, q_max, d_model)
+            kv_packed = kv_src_flat[k_idx]  # (C, k_max, 144)
+            attn_out = self.attn(q_packed, kv_packed, kv_valid_mask=k_mask)
+            attn_out = (attn_out * sim_w).to(dtype=h_pre.dtype)
+        else:
+            assert self.q_sim_proj is not None
+            sim_bar_q = eff_group_sim[chunk_group_id].unsqueeze(1).expand_as(q_idx)  # (C, q_max) float32
+            if ssm_matched_prior_beat_sim is not None and ssm_matched_prior_beat_sim.shape[1] > 0 and ssm_matched_prior_beat_sim.shape[2] > 0:
+                beat_sim_t = ssm_matched_prior_beat_sim.to(device=device, dtype=torch.float32)
+                max_b_idx = beat_sim_t.shape[1] - 1
+                max_m_idx = beat_sim_t.shape[2] - 1
+                b_safe = step_bars.clamp(0, max_b_idx)
+                beat_raw = step_beat_in_bar.floor().to(dtype=torch.long)
+                beat_safe = beat_raw.clamp(0, max_m_idx)
+                valid_b = (
+                    (step_bars >= 0)
+                    & (step_bars < ssm_n_bars.unsqueeze(1))
+                    & (step_bars <= max_b_idx)
+                    & (beat_raw >= 0)
+                    & (beat_raw <= max_m_idx)
+                )
+                b_ar = torch.arange(bsz, device=device, dtype=torch.long).unsqueeze(1)
+                raw_bsim = torch.where(valid_b, beat_sim_t[b_ar, b_safe, beat_safe], torch.zeros_like(step_beat_in_bar))
+                g_step = ((raw_bsim - SSM_BEAT_GATE_LOW) / max(SSM_BEAT_GATE_HIGH - SSM_BEAT_GATE_LOW, 1e-4)).clamp(0.0, 1.0)
+                g_beat_q = g_step.reshape(bsz * n_steps)[q_idx]
+                keep_q = keep_group[chunk_group_id].unsqueeze(1).expand_as(q_idx)
+                g_beat_q = torch.where(keep_q, g_beat_q, torch.zeros_like(g_beat_q))
+            else:
+                g_beat_q = sim_bar_q
 
-        q_packed = q_norm_flat[q_idx]  # (C, q_max, d_model)
-        kv_packed = kv_src_flat[k_idx]  # (C, k_max, 144)
+            q_base_packed = q_norm_flat[q_idx]  # (C, q_max, d_model)
+            sim_pair = torch.stack([g_beat_q, sim_bar_q], dim=-1)  # (C, q_max, 2)
+            q_packed = q_base_packed + self.q_sim_proj(_match_linear_dtype(sim_pair, self.q_sim_proj)).to(
+                dtype=q_base_packed.dtype
+            )
 
-        attn_out = self.attn(q_packed, kv_packed, kv_valid_mask=k_mask)  # (C, q_max, d_model)
-        attn_out = (attn_out * sim_w).to(dtype=h_pre.dtype)
+            kv_dual = self.build_kv_source(
+                emit_emb,
+                step_beat_in_bar,
+                step_meter,
+                e_anc_prior=e_anchor,
+                emit_emb_mirror=emit_emb_mirror if emit_emb_mirror is not None else emit_emb,
+            )  # (B, N, 2, 208)
+            kv_flat = kv_dual.reshape(bsz * n_steps, 2, self.kv_dim)
+            kv_packed = kv_flat[k_idx]  # (C, k_max, 2, 208)
+            k_dir, v_dir = self.attn.project_kv(kv_packed[:, :, 0, :])
+            k_mir, v_mir = self.attn.project_kv(kv_packed[:, :, 1, :])
+            attn_out = self._attend_v44(q_packed, k_dir, v_dir, k_mir, v_mir, kv_valid_mask=k_mask)
+            attn_out = (attn_out * g_beat_q.unsqueeze(-1).to(dtype=attn_out.dtype)).to(dtype=h_pre.dtype)
 
         # Static-shape branchless scatter (eliminates q_idx[q_mask] boolean-index nonzero sync!)
         masked_out = torch.where(q_mask.unsqueeze(-1), attn_out, torch.zeros_like(attn_out))
@@ -1307,6 +1537,11 @@ class LiquidDecoder(nn.Module):
         d_z: int = 64,
         *,
         ssm_dropout_p: float = SSM_DROPOUT_P,
+        ssm_version: Literal["v4.2", "v4.3", "v4.4"] = "v4.3",
+        use_subframe_anchor_lerp: bool = False,
+        use_aux_future_size_head: bool = False,
+        emit_drop_prob: float = 0.0,
+        has_chord_drop_emb: bool | None = None,
         residual_dropout: float = 0.0,
         use_section_channel: bool = False,
         eps: float = 1e-6,
@@ -1316,6 +1551,8 @@ class LiquidDecoder(nn.Module):
             raise ValueError("d_model, d_ptr, and n_layers must be positive")
         if d_z < 0 or d_z > d_model:
             raise ValueError(f"d_z must satisfy 0 <= d_z <= d_model ({d_model}), got {d_z}")
+        if not (0.0 <= float(emit_drop_prob) < 1.0):
+            raise ValueError(f"emit_drop_prob must be in [0, 1), got {emit_drop_prob}")
 
         self.prefix_vocab_size = int(prefix_vocab_size)
         self.d_model = int(d_model)
@@ -1329,6 +1566,10 @@ class LiquidDecoder(nn.Module):
         self.d_z = int(d_z)
         self.residual_dropout = float(residual_dropout)
         self.use_section_channel = bool(use_section_channel)
+        self.ssm_version = str(ssm_version)
+        self.use_subframe_anchor_lerp = bool(use_subframe_anchor_lerp)
+        self.use_aux_future_size_head = bool(use_aux_future_size_head)
+        self.emit_drop_prob = float(emit_drop_prob)
         self._ptr_scale = 1.0 / math.sqrt(float(self.d_ptr))
 
         # Stage-3 Prefix Embedding & Step-0 Readout Initialization
@@ -1356,6 +1597,14 @@ class LiquidDecoder(nn.Module):
         self.chord_emb = nn.Embedding(CHORD_VOCAB_SIZE, CHORD_EMB_DIM)
         self.sustain_proj = nn.Linear(2 * N_LANES, SUSTAIN_PROJ_DIM, bias=True)
         self.in_proj = nn.Linear(self.d_model + EMIT_EMB_DIM + N_LANES, self.d_model, bias=True)
+        use_drop_param = (
+            bool(has_chord_drop_emb) if has_chord_drop_emb is not None else (self.emit_drop_prob > 0.0)
+        )
+        if use_drop_param:
+            self.chord_drop_emb: nn.Parameter | None = nn.Parameter(torch.empty(EMIT_EMB_DIM))
+            nn.init.normal_(self.chord_drop_emb, mean=0.0, std=0.02)
+        else:
+            self.chord_drop_emb = None
         if self.use_section_channel:
             # 14-entry per-section style/rest channel (padding_idx=0 -> exact zero for <SEC_AUTO>!)
             self.section_style_emb: nn.Embedding | None = nn.Embedding(
@@ -1393,12 +1642,19 @@ class LiquidDecoder(nn.Module):
             n_heads=self.n_heads,
             emit_dim=EMIT_EMB_DIM,
             dropout_p=ssm_dropout_p,
+            ssm_version=ssm_version,
             eps=eps,
         )
 
         # Output Heads (Chord 15-class, DECO_LN Sustain + Duration, Hitsound/Volume) & Readout Fold
         self.head_norm = RMSNorm(self.d_model, eps=eps)
         self.chord_head = nn.Linear(self.d_model, N_CHORD_CLASSES, bias=True)
+        if self.use_aux_future_size_head:
+            # v4.4 2-step lookahead auxiliary head predicting chord_size(t+1) & chord_size(t+2) in {1..4}
+            # Executed ONLY during SFT forward() -> zero inference overhead!
+            self.aux_future_size_head: nn.Linear | None = nn.Linear(self.d_model, 8, bias=True)
+        else:
+            self.aux_future_size_head = None
 
         cond_dim = 2 * self.d_model + CHORD_EMB_DIM
         self.sustain_head = nn.Sequential(
@@ -1891,6 +2147,18 @@ class LiquidDecoder(nn.Module):
         else:
             emit_emb_prev = torch.cat([bos_emb, emit_emb_cur[:, :-1, :]], dim=1)
 
+        # v4.4 SFT train-only emit_emb_prev dropout (strictly disabled in eval() / inference!)
+        if (
+            self.training
+            and self.emit_drop_prob > 0.0
+            and self.chord_drop_emb is not None
+            and n_steps > 1
+        ):
+            drop_mask = torch.rand((bsz, n_steps), device=device, dtype=torch.float32) < self.emit_drop_prob
+            drop_mask[:, 0] = False
+            drop_vec = self.chord_drop_emb.to(dtype=emit_emb_prev.dtype).view(1, 1, EMIT_EMB_DIM)
+            emit_emb_prev = torch.where(drop_mask.unsqueeze(-1), drop_vec, emit_emb_prev)
+
         # 1-step right-shifted causal lane hold state & remaining_ln_hold_b (zero step-i leakage!)
         ln_end_beats = batch.get("ln_end_beats")
         lane_hold_end_b_prev = compute_causal_lane_hold_end_b(
@@ -1903,9 +2171,18 @@ class LiquidDecoder(nn.Module):
         )
         remaining_ln_hold_b = compute_remaining_ln_hold_b(lane_hold_end_b_prev, b_after)
 
-        # Gather E_anchor_i
-        batch_idx = torch.arange(bsz, device=device, dtype=torch.long).unsqueeze(1)
-        e_anchor = encoder_out[batch_idx, k_anchor_safe]
+        # Gather or linearly interpolate E_anchor_i (v4.4 continuous sub-frame anchor lerp, Spec §6.1)
+        if self.use_subframe_anchor_lerp and "times_ms" in batch and seq_l > 0:
+            e_anchor = interpolate_encoder_anchor(
+                encoder_out,
+                batch["times_ms"].to(device=device, dtype=torch.float64),
+                k_anchor_safe,
+                t_after_ms,
+                lengths=batch.get("enc_lengths"),
+            )
+        else:
+            batch_idx = torch.arange(bsz, device=device, dtype=torch.long).unsqueeze(1)
+            e_anchor = encoder_out[batch_idx, k_anchor_safe]
 
         dec_in = torch.cat(
             [
@@ -1964,6 +2241,22 @@ class LiquidDecoder(nn.Module):
         ssm_matched_prior_bar = batch["ssm_matched_prior_bar"].to(device=device, dtype=torch.long)
         ssm_matched_prior_sim = batch["ssm_matched_prior_sim"].to(device=device, dtype=torch.float32)
 
+        emit_emb_cur_mirror: Tensor | None = None
+        ssm_beat_sim: Tensor | None = None
+        if self.ssm_recall.is_v44:
+            mir_tok_cur = mirror_chord_class(chord_tok_cur)
+            assert isinstance(mir_tok_cur, Tensor)
+            note_sustain_mir = torch.flip(note_sustain_eff, dims=[-1])
+            dur_mir = torch.flip(
+                torch.where(note_sustain_eff, dur_beats, torch.zeros_like(dur_beats)), dims=[-1]
+            )
+            emit_emb_cur_mirror = self.build_emit_embedding(mir_tok_cur, note_sustain_mir, dur_mir)
+            raw_bsim = batch.get("ssm_matched_prior_beat_sim")
+            if raw_bsim is None:
+                raw_bsim = batch.get("matched_prior_beat_sim")
+            if raw_bsim is not None:
+                ssm_beat_sim = raw_bsim.to(device=device, dtype=torch.float32)
+
         h_pre = self.ssm_recall(
             x,
             emit_emb_cur,
@@ -1981,6 +2274,9 @@ class LiquidDecoder(nn.Module):
             ssm_k_mask=batch.get("ssm_k_mask"),
             ssm_group_sim=batch.get("ssm_group_sim"),
             ssm_chunk_group_id=batch.get("ssm_chunk_group_id"),
+            e_anchor=e_anchor if self.ssm_recall.is_v44 else None,
+            emit_emb_mirror=emit_emb_cur_mirror,
+            ssm_matched_prior_beat_sim=ssm_beat_sim,
         )
 
         h_post = self.fold_readout(h_pre, emit_emb_cur)
@@ -2084,7 +2380,7 @@ class LiquidDecoder(nn.Module):
             t_cur=t_before_ms,
         )
 
-        return {
+        out_core: dict[str, Tensor] = {
             "h_prev": h_prev,
             "enc_k": enc_k,
             "alpha_pred": alpha_pred,
@@ -2101,6 +2397,13 @@ class LiquidDecoder(nn.Module):
             "lane_hold_end_b_prev": lane_hold_end_b_prev,
             "legal_chord_mask": legal_chord_mask,
         }
+        if self.aux_future_size_head is not None:
+            h_normed = self.head_norm(h_pre)
+            aux_logits = self.aux_future_size_head(
+                _match_linear_dtype(h_normed, self.aux_future_size_head)
+            ).view(bsz, h_pre.shape[1], 2, 4)
+            out_core["aux_future_size_logits"] = aux_logits
+        return out_core
 
     def forward(self, encoder_out: Tensor, batch: dict[str, Tensor]) -> dict[str, Tensor]:
         """Run full parallel SFT forward pass returning chunked ``pointer_nll`` + all head outputs."""
@@ -2141,7 +2444,7 @@ class LiquidDecoder(nn.Module):
             ptr_chunk_s_max=batch.get("ptr_chunk_s_max"),  # type: ignore[arg-type]
         )
 
-        return {
+        out: dict[str, Tensor] = {
             "pointer_nll": pointer_nll,
             "alpha_pred": core["alpha_pred"],
             "t_hat_ms": core["t_hat_ms"],
@@ -2157,6 +2460,9 @@ class LiquidDecoder(nn.Module):
             "lane_hold_end_b_prev": core["lane_hold_end_b_prev"],
             "legal_chord_mask": core["legal_chord_mask"],
         }
+        if "aux_future_size_logits" in core:
+            out["aux_future_size_logits"] = core["aux_future_size_logits"]
+        return out
 
 
 def __getattr__(name: str) -> Any:  # pragma: no cover
@@ -2186,7 +2492,13 @@ __all__ = [
     "SEC_SUBTYPE_TO_ID",
     "SEC_TECH_ID",
     "SECTION_STYLE_VOCAB_SIZE",
+    "DEFAULT_EMIT_DROP_PROB_V44",
+    "SSM_BEAT_GATE_HIGH",
+    "SSM_BEAT_GATE_LOW",
     "SSM_DROPOUT_P",
+    "SSM_DROPOUT_P_V44",
+    "SSM_KV_DIM_V44",
+    "SSM_KV_ENC_DIM",
     "SSM_MAX_NOTES_PER_CHUNK",
     "STEP_EOS",
     "STEP_NOTE",
@@ -2212,7 +2524,9 @@ __all__ = [
     "encode_section_style_triplet",
     "encode_volume_bucket",
     "enforce_deco_ln_inference_constraints",
+    "interpolate_encoder_anchor",
     "lanes_to_chord_class",
+    "mirror_chord_class",
     "precompute_pointer_chunk_spans",
     "precompute_ssm_recall_plan",
     "resolve_step_section_ids",

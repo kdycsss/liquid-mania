@@ -538,7 +538,7 @@
                 <div class="field-group span-2">
                   <div class="slider-header">
                     <label class="field-label" for="temperature-slider">Sampling Temperature (0.20&ndash;1.50)</label>
-                    <output id="temperature-output" class="slider-value mono" for="temperature-slider">0.85</output>
+                    <output id="temperature-output" class="slider-value mono" for="temperature-slider">0.70</output>
                   </div>
                   <input
                     id="temperature-slider"
@@ -547,9 +547,48 @@
                     min="0.2"
                     max="1.5"
                     step="0.05"
-                    value="0.85"
-                    aria-valuetext="0.85 temperature"
+                    value="0.70"
+                    aria-valuetext="0.70 temperature"
                   >
+                </div>
+                <div class="field-group span-2">
+                  <div class="slider-header">
+                    <span id="best-of-n-label" class="field-label">Best-of-N Auto-Select (Encoder-Once)</span>
+                    <span class="micro-hint">Ignored when explicit Seed is set</span>
+                  </div>
+                  <div id="best-of-n-group" class="segmented-control segmented-4" role="radiogroup" aria-labelledby="best-of-n-label">
+                    <label class="segment-option">
+                      <input id="best-of-n-1" type="radio" name="best_of_n" value="1">
+                      <span>1&times; Fast</span>
+                    </label>
+                    <label class="segment-option">
+                      <input id="best-of-n-2" type="radio" name="best_of_n" value="2">
+                      <span>2&times;</span>
+                    </label>
+                    <label class="segment-option">
+                      <input id="best-of-n-3" type="radio" name="best_of_n" value="3" checked>
+                      <span>3&times; Auto</span>
+                    </label>
+                    <label class="segment-option">
+                      <input id="best-of-n-4" type="radio" name="best_of_n" value="4">
+                      <span>4&times; Max</span>
+                    </label>
+                  </div>
+                </div>
+                <div class="field-group">
+                  <label class="field-label" for="stem-quality-select">Stem Quality</label>
+                  <select id="stem-quality-select" name="stem_quality" class="select-input" aria-label="Demucs stem separation quality">
+                    <option value="auto" selected>Auto (High v4.4 / Fast v4.3)</option>
+                    <option value="high">High (htdemucs_ft)</option>
+                    <option value="fast">Fast (htdemucs)</option>
+                  </select>
+                </div>
+                <div class="field-group">
+                  <label class="field-label" for="repeat-coherence-select">Repeat Coherence</label>
+                  <select id="repeat-coherence-select" name="repeat_coherence" class="select-input" aria-label="Repeat phrase coherence mode">
+                    <option value="natural" selected>Natural (SSM)</option>
+                    <option value="consistent_mirror">Consistent Mirror (Beat-Gated)</option>
+                  </select>
                 </div>
                 <div class="field-group">
                   <label class="field-label" for="seed-input">Random Seed (Optional)</label>
@@ -823,6 +862,26 @@
               <article class="kpi-card">
                 <span class="kpi-label">LN Structure</span>
                 <strong id="kpi-ln-summary" class="kpi-value kpi-value-sm mono">--</strong>
+              </article>
+            </div>
+
+            <!-- v4.4 Live Timing Self-Audit & Best-of-N Telemetry -->
+            <div id="v44-audit-kpis" class="kpi-grid" aria-label="Timing self-audit and Best-of-N metrics">
+              <article class="kpi-card">
+                <span class="kpi-label">Drum Attack Lag</span>
+                <strong id="kpi-attack-lag" class="kpi-value kpi-value-sm mono">--</strong>
+              </article>
+              <article class="kpi-card">
+                <span class="kpi-label">Grid Median Lag</span>
+                <strong id="kpi-grid-lag" class="kpi-value kpi-value-sm mono">--</strong>
+              </article>
+              <article class="kpi-card">
+                <span class="kpi-label">Sub-Beat Accent</span>
+                <strong id="kpi-subbeat-accent" class="kpi-value kpi-value-sm mono">--</strong>
+              </article>
+              <article class="kpi-card">
+                <span class="kpi-label">Best-of-N Winner</span>
+                <strong id="kpi-best-of-n" class="kpi-value kpi-value-sm mono">--</strong>
               </article>
             </div>
 

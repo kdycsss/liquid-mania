@@ -27,9 +27,12 @@ from collections import deque
 from collections.abc import Mapping, Sequence
 import contextlib
 from dataclasses import dataclass
+import inspect
 import json
 import math
+import os
 from pathlib import Path
+import threading
 import time
 from typing import Any, Literal
 
@@ -51,6 +54,7 @@ from liquid_mania.v4.eval._corpus_io import (
     configure_off_c_temp,
     load_structure_for_audio,
 )
+from liquid_mania.v4.eval import diagnostics as _diag_mod
 from liquid_mania.v4.eval.audio_salience import attach_stem_envelopes_to_salience, compute_audio_salience
 from liquid_mania.v4.eval.diagnostics import compute_offline_diagnostics
 from liquid_mania.v4.eval.grpo_reward import GrpoRewardEngine, compute_grpo_reward
@@ -78,17 +82,27 @@ from liquid_mania.v4.model.liquid_v4_net import LiquidManiaV4Net, V4RolloutTraje
 from liquid_mania.v4.model.prefix_cond import PR_POL_POS, PrefixVocab, apply_legality_mask, dtype_mask_value
 from liquid_mania.v4.structure import StructureFeatures, evaluate_structure_at_events
 from liquid_mania.v4.timing.interface import BeatGrid
+from liquid_mania.v4.dataset.build_sidecar import SUNNY_RATE_ANCHORS
 from liquid_mania.v4.training.dataset import (
     TARGET_ZERO_LAG_MS,
+    TARGET_ZERO_LAG_MS_V44,
+    UPSPEED_ANCHOR_INDICES,
     V4ChartMeta,
     V4SFTDataset,
     build_or_load_sync_index,
+    compute_audio_ssm_v44,
     compute_v4_sampling_weights,
+    load_musicality_scores_map,
     load_section_labels_map,
+    load_v44_ssm_npz,
     load_v4_rc_corpus_metadata,
+    resample_varispeed_anchor,
+    save_v44_ssm_npz,
 )
 from liquid_mania.v4.training.trainer_sft import (
     _append_jsonl,
+    _attach_drums_3band_compat,
+    _compute_offline_diagnostics_compat,
     _cuda_sync,
     _load_yaml_config,
     _resolve_device_and_amp,
@@ -99,6 +113,115 @@ from liquid_mania.v4.training.trainer_sft import (
     load_val_eval_chart_ids,
     score_rollout_with_critic_bridge,
 )
+
+
+DRUMS_3BAND_CACHE_VERSION: str = "v4.4"
+
+
+def save_drums_3band_v44_npz(path: Path, drums_3band_100hz: np.ndarray) -> None:
+    """Atomically cache pure-DSP ``compute_drums_3band_100hz`` ``(T, 3)`` curves for GRPO Critic parity."""
+    dest = Path(path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.parent / f".{dest.stem}.{os.getpid()}.{threading.get_ident()}.tmp"
+    arr = np.ascontiguousarray(drums_3band_100hz, dtype=np.float32)
+    try:
+        with open(tmp, "wb") as fh:
+            np.savez_compressed(
+                fh,
+                cache_version=np.asarray(DRUMS_3BAND_CACHE_VERSION),
+                drums_3band_100hz=arr,
+            )
+        try:
+            os.replace(tmp, dest)
+        except OSError:
+            if not dest.is_file():
+                raise
+    finally:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+
+
+def load_drums_3band_v44_npz(path: Path) -> np.ndarray | None:
+    """Load cached pure-DSP ``drums_3band_100hz`` ``(T, 3)`` float32 array or return ``None``."""
+    p = Path(path)
+    if not p.is_file():
+        return None
+    try:
+        with np.load(p, allow_pickle=False) as data:
+            if "cache_version" not in data or str(data["cache_version"].item()) != DRUMS_3BAND_CACHE_VERSION:
+                return None
+            arr = np.asarray(data["drums_3band_100hz"], dtype=np.float32)
+            if arr.ndim != 2 or arr.shape[1] != 3:
+                return None
+            return np.ascontiguousarray(arr, dtype=np.float32)
+    except Exception:
+        return None
+
+
+def _normalize_cochlear_drums_3band_fallback(raw_3band: np.ndarray) -> np.ndarray:
+    """Active-P95 normalize raw cochlear 3-band slopes to match ``compute_drums_3band_100hz`` ``[0, 4.0]`` scale."""
+    arr = np.maximum(0.0, np.asarray(raw_3band, dtype=np.float64))
+    if arr.ndim != 2 or arr.shape[1] != 3 or arr.shape[0] == 0:
+        return np.zeros((0, 3), dtype=np.float32)
+    p95 = np.zeros(3, dtype=np.float64)
+    for bi in range(3):
+        col = arr[:, bi]
+        pos_v = col[col > 1e-4]
+        if pos_v.size > 0:
+            p95[bi] = float(np.percentile(pos_v, 95))
+    max_p95 = float(np.max(p95))
+    if max_p95 > 1e-6:
+        scale = np.maximum(np.maximum(p95, 0.12 * max_p95), 0.03)
+        arr = np.clip(arr / scale[None, :], 0.0, 4.0)
+    else:
+        arr = np.zeros_like(arr)
+    return arr.astype(np.float32, copy=False)
+
+
+def resolve_prompt_drums_3band_100hz(
+    *,
+    sal: AudioSalience,
+    sal_key: str,
+    drums_3band_cache_dir: Path | None,
+    wav5: np.ndarray | None,
+    sample_rate: int,
+    acoustic_u_np: np.ndarray | None = None,
+    times_ms_np: np.ndarray | None = None,
+    is_v44_d1: bool = False,
+    preloaded_d3: np.ndarray | None = None,
+) -> tuple[AudioSalience, np.ndarray | None]:
+    """Resolve and attach pure-DSP ``drums_3band_100hz`` with disk caching and active-P95 fallback.
+
+    Mirrors ``eval/critic.py`` and ``trainer_sft.evaluate_val_rollouts`` so Critic ch 34..36
+    sees identical ``compute_drums_3band_100hz(wav[1])`` distributions during GRPO rollouts.
+    """
+    t_sal_len = int(sal.times_ms.shape[0])
+    d3_path = (drums_3band_cache_dir / f"{sal_key}.npz") if drums_3band_cache_dir is not None else None
+    d3: np.ndarray | None = (
+        preloaded_d3
+        if preloaded_d3 is not None
+        else (load_drums_3band_v44_npz(d3_path) if d3_path is not None else None)
+    )
+
+    if d3 is None and wav5 is not None and np.asarray(wav5).ndim == 2 and np.asarray(wav5).shape[0] >= 2:
+        compute_fn = getattr(_diag_mod, "compute_drums_3band_100hz", None)
+        if compute_fn is not None:
+            d3 = compute_fn(wav5[1], sample_rate=int(sample_rate), n_frames=t_sal_len)
+            if d3_path is not None:
+                save_drums_3band_v44_npz(d3_path, d3)
+
+    if d3 is None and is_v44_d1 and acoustic_u_np is not None and acoustic_u_np.shape[1] >= 424 and t_sal_len > 0:
+        d3_raw = np.ascontiguousarray(acoustic_u_np[:, [419, 421, 423]], dtype=np.float32)
+        if d3_raw.shape[0] != t_sal_len and d3_raw.shape[0] > 0 and times_ms_np is not None:
+            d3_raw = np.column_stack(
+                [np.interp(sal.times_ms, times_ms_np, d3_raw[:, c]) for c in range(3)]
+            ).astype(np.float32)
+        d3 = _normalize_cochlear_drums_3band_fallback(d3_raw)
+
+    if d3 is not None:
+        sal = _attach_drums_3band_compat(sal, drums_3band_100hz=d3)
+        d3 = getattr(sal, "drums_3band_100hz", d3)
+    return sal, d3
 
 
 # ---------------------------------------------------------------------------
@@ -115,6 +238,12 @@ def freeze_non_grpo_parameters(policy: LiquidManiaV4Net) -> list[nn.Parameter]:
     dec = policy.decoder
     for p in dec.mlp_alpha.parameters():
         p.requires_grad_(False)
+
+    # Freeze SFT-only 2-step lookahead auxiliary head (if present on v4.4 decoder)
+    aux_head = getattr(dec, "aux_future_size_head", None)
+    if aux_head is not None:
+        for p in aux_head.parameters():
+            p.requires_grad_(False)
 
     # Freeze shared hidden layer of sustain_head so dur_beats continuous readout cannot drift
     sh_in = dec.sustain_head[0]
@@ -202,6 +331,7 @@ def collate_grpo_trajectories(
     style_tech: bool = False,
     q_chunk_size: int = 128,
     w_look_ms: float = 3000.0,
+    matched_prior_beat_sim: np.ndarray | None = None,
 ) -> dict[str, Any]:
     """Collate ``G`` trajectories of a single song into exact parallel Phase-B + chunked Phase-A tensors."""
     bsz = len(trajectories)
@@ -302,6 +432,16 @@ def collate_grpo_trajectories(
     ssm_novelty = ssm_nov_1.expand(bsz, -1).contiguous()
     ssm_matched_prior_bar = ssm_prior_1.expand(bsz, -1).contiguous()
     ssm_matched_prior_sim = ssm_sim_1.expand(bsz, -1).contiguous()
+    raw_beat_sim = (
+        matched_prior_beat_sim
+        if matched_prior_beat_sim is not None
+        else getattr(audio_ssm, "matched_prior_beat_sim", None)
+    )
+    ssm_matched_prior_beat_sim: Tensor | None = None
+    if raw_beat_sim is not None:
+        bs_np = np.asarray(raw_beat_sim, dtype=np.float32)
+        if bs_np.ndim == 2 and bs_np.shape[0] == n_bars and bs_np.shape[1] >= 1:
+            ssm_matched_prior_beat_sim = torch.from_numpy(bs_np).unsqueeze(0).expand(bsz, -1, -1).contiguous()
     ssm_n_bars = torch.full((bsz,), n_bars, dtype=torch.long)
 
     times_ms = torch.from_numpy(t_enc).unsqueeze(0).expand(bsz, -1).contiguous()
@@ -364,6 +504,9 @@ def collate_grpo_trajectories(
         "old_logp_hs": old_logp_hs,
         "old_logp_vol": old_logp_vol,
     }
+    if ssm_matched_prior_beat_sim is not None:
+        out_batch["ssm_matched_prior_beat_sim"] = ssm_matched_prior_beat_sim
+        out_batch["matched_prior_beat_sim"] = ssm_matched_prior_beat_sim
     if step_section_ids is not None:
         out_batch["step_section_ids"] = step_section_ids
     return out_batch
@@ -403,9 +546,15 @@ def _slice_grpo_batch(batch: Mapping[str, Any], indices: Sequence[int]) -> dict[
 
 def _move_grpo_batch(batch: Mapping[str, Any], device: torch.device) -> dict[str, Any]:
     out: dict[str, Any] = {}
+    moved_cache: dict[int, Tensor] = {}
     for k, v in batch.items():
         if isinstance(v, Tensor) and k != "ptr_chunk_k_min":
-            out[k] = v.to(device=device, non_blocking=(device.type == "cuda"))
+            vid = id(v)
+            mv = moved_cache.get(vid)
+            if mv is None:
+                mv = v.to(device=device, non_blocking=(device.type == "cuda"))
+                moved_cache[vid] = mv
+            out[k] = mv
         else:
             out[k] = v
     return out
@@ -953,17 +1102,25 @@ def score_grpo_rollout_bridged(
     sample_rate: int = 48000,
     target_zero_lag_ms: float = TARGET_ZERO_LAG_MS,
     structure: StructureFeatures | None = None,
-    reward_profile: Literal["v4.3", "v4.3.1"] = "v4.3",
+    reward_profile: Literal["v4.3", "v4.3.1", "v4.4"] = "v4.3",
+    drums_3band_100hz: np.ndarray | None = None,
+    matched_prior_beat_sim: np.ndarray | None = None,
 ) -> GrpoRewardOutput:
-    """Score a 0 ms-aligned GRPO rollout with Wave-2 diagnostics + bridged CraftCriticV4."""
-    diag = compute_offline_diagnostics(
+    """Score a 0 ms-aligned GRPO rollout with Wave-2/v4.4 diagnostics + bridged CraftCriticV4."""
+    eff_d3 = drums_3band_100hz if drums_3band_100hz is not None else getattr(salience, "drums_3band_100hz", None)
+    eff_bsim = (
+        matched_prior_beat_sim
+        if matched_prior_beat_sim is not None
+        else getattr(audio_ssm, "matched_prior_beat_sim", None)
+    )
+    diag = _compute_offline_diagnostics_compat(
         eval_chart,
-        waveform=None,
         sample_rate=sample_rate,
         audio_ssm=audio_ssm,
         salience=salience,
         structure=structure,
-        osu_text=None,
+        drums_3band_100hz=eff_d3,
+        matched_prior_beat_sim=eff_bsim,
     )
     r_craft = score_rollout_with_critic_bridge(
         engine._critic,  # gate-verified CraftCriticV4 loaded via from_verified_gate
@@ -973,6 +1130,8 @@ def score_grpo_rollout_bridged(
         engine.calibration,
         target_zero_lag_ms=target_zero_lag_ms,
         structure=structure,
+        drums_3band_100hz=eff_d3,
+        matched_prior_beat_sim=eff_bsim,
     )
     has_active = bool(np.any(salience.active_mask))
     return compute_grpo_reward(
@@ -1012,7 +1171,9 @@ def collect_song_grpo_group(
     amp_dtype: torch.dtype | None = None,
     target_zero_lag_ms: float = TARGET_ZERO_LAG_MS,
     use_cuda_graphs: bool = True,
-    reward_profile: Literal["v4.3", "v4.3.1"] = "v4.3",
+    reward_profile: Literal["v4.3", "v4.3.1", "v4.4"] = "v4.3",
+    matched_prior_beat_sim: np.ndarray | None = None,
+    drums_3band_100hz: np.ndarray | None = None,
 ) -> dict[str, Any]:
     """Run 1x frozen encode + ``G`` on-policy rollouts + bridged Critic scoring + collation for one song."""
     first_p = next(policy.parameters())
@@ -1024,11 +1185,20 @@ def collect_song_grpo_group(
         else contextlib.nullcontext()
     )
 
+    eff_beat_sim = (
+        matched_prior_beat_sim
+        if matched_prior_beat_sim is not None
+        else getattr(audio_ssm, "matched_prior_beat_sim", None)
+    )
     beats_np = beat_grid.ms_to_beat(times_ms_np).astype(np.float64)
     u_t = torch.from_numpy(acoustic_u_np).unsqueeze(0).to(device=device, dtype=model_dtype)
     t_t = torch.from_numpy(times_ms_np).unsqueeze(0).to(device=device, dtype=torch.float64)
     b_t = torch.from_numpy(beats_np).unsqueeze(0).to(device=device, dtype=torch.float64)
     len_t = torch.tensor([times_ms_np.size], dtype=torch.long, device=device)
+
+    rollout_extra: dict[str, Any] = {}
+    if eff_beat_sim is not None and "matched_prior_beat_sim" in inspect.signature(policy.rollout_from_encoded).parameters:
+        rollout_extra["matched_prior_beat_sim"] = eff_beat_sim
 
     policy.eval()
     with torch.no_grad(), amp_ctx:
@@ -1052,6 +1222,7 @@ def collect_song_grpo_group(
             seeds=[int(seed) + i for i in range(int(group_size))],
             max_steps=int(max_steps),
             use_cuda_graphs=use_cuda_graphs,
+            **rollout_extra,
         )
 
     outputs: list[GrpoRewardOutput] = []
@@ -1078,6 +1249,8 @@ def collect_song_grpo_group(
                 target_zero_lag_ms=target_zero_lag_ms,
                 structure=structure,
                 reward_profile=reward_profile,
+                drums_3band_100hz=drums_3band_100hz,
+                matched_prior_beat_sim=eff_beat_sim,
             )
         )
 
@@ -1104,6 +1277,7 @@ def collect_song_grpo_group(
             style_tech=style_tech,
             q_chunk_size=policy.config.q_chunk_size,
             w_look_ms=policy.config.w_look_sec * 1000.0,
+            matched_prior_beat_sim=eff_beat_sim,
         )
 
     return {
@@ -1209,10 +1383,17 @@ def apply_grpo_ppo_updates(
         "mean_r_style": float(np.mean([o.r_style for o in all_outputs])),
         "mean_r_struct": float(np.mean([o.r_struct for o in all_outputs])),
         "mean_r_energy": float(np.mean([o.r_energy for o in all_outputs])),
+        "mean_r_ergo_soft": float(np.mean([float(getattr(o, "r_ergo_soft", 1.0)) for o in all_outputs])),
         "mean_p_floor": float(np.mean([o.p_floor for o in all_outputs])),
         "mean_notes": float(np.mean([o.diagnostics.note_count for o in all_outputs])),
         "mean_prec_no_air": float(np.mean([o.diagnostics.prec_no_air for o in all_outputs])),
         "mean_recall_skeleton": float(np.mean([o.diagnostics.recall_skeleton for o in all_outputs])),
+        "mean_subbeat_accent_fidelity": float(
+            np.mean([float(getattr(o.diagnostics, "subbeat_accent_fidelity", 0.5)) for o in all_outputs])
+        ),
+        "mean_beat_gated_motif_consistency": float(
+            np.mean([float(getattr(o.diagnostics, "beat_gated_motif_consistency", 0.5)) for o in all_outputs])
+        ),
         "diagnostics": [o.diagnostics for o in all_outputs],
     }
 
@@ -1251,7 +1432,9 @@ def run_grpo_step_on_song(
     micro_batch_rollouts: int = 3,
     target_zero_lag_ms: float = TARGET_ZERO_LAG_MS,
     use_cuda_graphs: bool = True,
-    reward_profile: Literal["v4.3", "v4.3.1"] = "v4.3",
+    reward_profile: Literal["v4.3", "v4.3.1", "v4.4"] = "v4.3",
+    matched_prior_beat_sim: np.ndarray | None = None,
+    drums_3band_100hz: np.ndarray | None = None,
 ) -> dict[str, Any]:
     """Run ``G`` on-policy rollouts on 1 song, score via bridged Critic, and execute ``ppo_epochs`` GRPO updates."""
     grp = collect_song_grpo_group(
@@ -1281,6 +1464,8 @@ def run_grpo_step_on_song(
         target_zero_lag_ms=target_zero_lag_ms,
         use_cuda_graphs=use_cuda_graphs,
         reward_profile=reward_profile,
+        matched_prior_beat_sim=matched_prior_beat_sim,
+        drums_3band_100hz=drums_3band_100hz,
     )
     return apply_grpo_ppo_updates(
         policy=policy,
@@ -1308,13 +1493,22 @@ def run_grpo_trainer(args: argparse.Namespace) -> dict[str, Any]:
     gcfg = dict(cfg.get("grpo", {}))
     dcfg = dict(cfg.get("data", {}))
 
-    out_dir = Path(args.out_dir)
+    eff_out_dir = args.out_dir or gcfg.get("out_dir")
+    if not eff_out_dir:
+        raise ValueError("out_dir is required via --out-dir or grpo.out_dir")
+    eff_canonical_dir = args.canonical_dir or dcfg.get("canonical_dir")
+    if not eff_canonical_dir:
+        raise ValueError("canonical_dir is required via --canonical-dir or data.canonical_dir")
+    eff_webdataset_dir = args.webdataset_dir or dcfg.get("webdataset_dir")
+    eff_demucs_dir = args.demucs_dir or dcfg.get("demucs_dir")
+
+    out_dir = Path(str(eff_out_dir))
     out_dir.mkdir(parents=True, exist_ok=True)
     cache_dir = Path(args.cache_dir) if args.cache_dir else (out_dir / "cache_v4_stage1")
     cache_dir.mkdir(parents=True, exist_ok=True)
     cache_max_gb = float(args.cache_max_gb) if args.cache_max_gb is not None else float(dcfg.get("cache_max_gb", 165.0))
 
-    canonical_dir = Path(args.canonical_dir)
+    canonical_dir = Path(str(eff_canonical_dir))
     configure_off_c_temp(canonical_dir=canonical_dir, temp_dir=cache_dir / "_tmp")
 
     seed = int(gcfg.get("seed", 42))
@@ -1356,10 +1550,12 @@ def run_grpo_trainer(args: argparse.Namespace) -> dict[str, Any]:
         mode=args.audio_mode,
         canonical_dir=canonical_dir if args.audio_mode == "local_ref" else None,
         lazer_dir=Path(args.lazer_dir) if args.lazer_dir else None,
-        webdataset_dir=Path(args.webdataset_dir) if args.webdataset_dir else None,
-        demucs_dir=Path(args.demucs_dir) if args.demucs_dir else None,
+        webdataset_dir=Path(str(eff_webdataset_dir)) if eff_webdataset_dir else None,
+        demucs_dir=Path(str(eff_demucs_dir)) if eff_demucs_dir else None,
     )
-    is_v43 = policy.config.frontend_version == "v4.3"
+    is_v43 = str(policy.config.frontend_version) == "v4.3"
+    is_v44 = str(policy.config.frontend_version) == "v4.4"
+    is_v43_or_v44 = is_v43 or is_v44
     if is_v43:
         if engine.calibration.reward_version != "v4.3":
             raise RuntimeError(
@@ -1371,24 +1567,40 @@ def run_grpo_trainer(args: argparse.Namespace) -> dict[str, Any]:
                 f"v4.3 SFT policy requires v4.3 Critic (style_vocab_version='v4.3'), "
                 f"got {getattr(engine._critic, 'style_vocab_version', None)!r}"
             )
+    elif is_v44:
+        if engine.calibration.reward_version not in ("v4.3", "v4.4"):
+            raise RuntimeError(
+                f"v4.4 SFT policy requires v4.4/v4.3 calibration, got {engine.calibration.reward_version!r}"
+            )
+        if getattr(engine._critic, "style_vocab_version", "v4.2") not in ("v4.3", "v4.4"):
+            raise RuntimeError(
+                f"v4.4 SFT policy requires v4.4/v4.3 Critic (style_vocab_version in {{'v4.3','v4.4'}}), "
+                f"got {getattr(engine._critic, 'style_vocab_version', None)!r}"
+            )
     eff_sidecar = getattr(args, "sidecar_name", None) or dcfg.get("sidecar_name")
-    if eff_sidecar is None and is_v43 and (canonical_dir / "sidecar_v4_3.parquet").is_file():
+    if eff_sidecar is None and is_v43_or_v44 and (canonical_dir / "sidecar_v4_3.parquet").is_file():
         eff_sidecar = "sidecar_v4_3.parquet"
     structure_dir_val = getattr(args, "structure_dir", None) or dcfg.get("structure_dir")
     structure_dir_path = Path(str(structure_dir_val)) if structure_dir_val else None
-    section_labels_map = load_section_labels_map(canonical_dir) if is_v43 else {}
+    musicality_scores_path = getattr(args, "musicality_scores_path", None) or dcfg.get("musicality_scores_path")
+    section_labels_map = load_section_labels_map(canonical_dir) if is_v43_or_v44 else {}
+
+    max_sunny_sr = float(dcfg.get("max_sunny_sr", 11.5 if is_v44 else 9.5))
+    default_zero_lag = TARGET_ZERO_LAG_MS_V44 if is_v44 else TARGET_ZERO_LAG_MS
+    target_zero_lag_ms = float(dcfg.get("target_zero_lag_ms", default_zero_lag))
 
     all_meta = load_v4_rc_corpus_metadata(
         canonical_dir,
         splits=("train", "val"),
         min_sunny_sr=float(dcfg.get("min_sunny_sr", 3.0)),
-        max_sunny_sr=float(dcfg.get("max_sunny_sr", 9.5)),
+        max_sunny_sr=max_sunny_sr,
         min_note_count=int(dcfg.get("min_note_count", 100)),
         max_grouped_rows=int(dcfg.get("max_grouped_rows", 8000)),
         drop_packs_all=dcfg.get("drop_packs_all"),
         drop_packs_le_epsilon=dcfg.get("drop_packs_le_epsilon"),
         drop_packs_lt_epsilon=dcfg.get("drop_packs_lt_epsilon"),
         sidecar_filename=str(eff_sidecar) if eff_sidecar else None,
+        musicality_scores_path=musicality_scores_path,
     )
     sync_index = build_or_load_sync_index(
         all_meta,
@@ -1396,7 +1608,7 @@ def run_grpo_trainer(args: argparse.Namespace) -> dict[str, Any]:
         salience_cache_dir=Path(args.salience_cache_dir) if args.salience_cache_dir else None,
         cache_dir=cache_dir,
         audio_loader=audio_loader,
-        target_zero_lag_ms=float(dcfg.get("target_zero_lag_ms", TARGET_ZERO_LAG_MS)),
+        target_zero_lag_ms=target_zero_lag_ms,
         min_coverage=float(dcfg.get("min_coverage", 0.50)),
         max_offgrid_ratio=float(dcfg.get("max_offgrid_ratio", 0.50)),
         min_contrast=float(dcfg.get("min_sync_contrast", 3.0)),
@@ -1444,19 +1656,28 @@ def run_grpo_trainer(args: argparse.Namespace) -> dict[str, Any]:
     if not prompt_rows:
         prompt_rows = list(train_ds.meta_rows)
 
+    mus_scores_map = load_musicality_scores_map(musicality_scores_path) if musicality_scores_path else None
     weights = compute_v4_sampling_weights(
         prompt_rows,
         core_multiplier=float(dcfg.get("core_multiplier", 2.0)),
         max_cluster_mult=float(dcfg.get("max_cluster_mult", 2.5)),
         max_oversample_cap=float(dcfg.get("max_oversample_cap", 3.5)),
         high_bpm_chordjack_mult=float(dcfg.get("high_bpm_chordjack_mult", 1.0)),
-        rare_combo_boost=bool(dcfg.get("rare_combo_boost", is_v43)),
+        rare_combo_boost=bool(dcfg.get("rare_combo_boost", is_v43_or_v44)),
+        max_sunny_sr=max_sunny_sr,
+        high_sr_base_mult=float(dcfg.get("high_sr_base_mult", 1.5 if is_v44 else 1.0)),
+        musicality_scores=mus_scores_map,
+        musicality_low_pct=float(dcfg.get("musicality_low_pct", 0.10 if is_v44 else 0.0)),
+        musicality_low_weight=float(dcfg.get("musicality_low_weight", 0.40)),
     )
     balance_style_major = bool(gcfg.get("balance_style_major", False))
-    reward_profile_str = str(gcfg.get("reward_profile", "v4.3"))
-    if reward_profile_str not in ("v4.3", "v4.3.1"):
-        raise ValueError(f"Unsupported grpo.reward_profile={reward_profile_str!r}; expected 'v4.3' or 'v4.3.1'")
-    reward_profile: Literal["v4.3", "v4.3.1"] = reward_profile_str  # type: ignore[assignment]
+    reward_profile_str = str(gcfg.get("reward_profile", "v4.4" if is_v44 else "v4.3"))
+    if reward_profile_str not in ("v4.3", "v4.3.1", "v4.4"):
+        raise ValueError(
+            f"Unsupported grpo.reward_profile={reward_profile_str!r}; expected 'v4.3', 'v4.3.1', or 'v4.4'"
+        )
+    reward_profile: Literal["v4.3", "v4.3.1", "v4.4"] = reward_profile_str  # type: ignore[assignment]
+    high_sr_varispeed_prob = float(gcfg.get("high_sr_varispeed_prob", 0.35 if is_v44 else 0.0))
     probs = (
         compute_style_balanced_probs(prompt_rows, weights)
         if balance_style_major
@@ -1464,7 +1685,7 @@ def run_grpo_trainer(args: argparse.Namespace) -> dict[str, Any]:
     )
     print(
         f"[grpo] prompt_pool={len(prompt_rows)} | reward_profile={reward_profile} | "
-        f"balance_style_major={balance_style_major}",
+        f"balance_style_major={balance_style_major} | max_sunny_sr={max_sunny_sr:.1f}",
         flush=True,
     )
 
@@ -1486,9 +1707,8 @@ def run_grpo_trainer(args: argparse.Namespace) -> dict[str, Any]:
     grad_clip = float(gcfg.get("grad_clip", 1.0))
     max_steps = int(gcfg.get("max_steps", 6000))
     eval_every = max(1, int(gcfg.get("eval_every", 40)))
-    eval_temp = float(gcfg.get("eval_temperature", 0.85))
+    eval_temp = float(gcfg.get("eval_temperature", 0.70 if is_v44 else 0.85))
     eval_top_p = float(gcfg.get("eval_top_p", 0.92))
-    target_zero_lag_ms = float(dcfg.get("target_zero_lag_ms", TARGET_ZERO_LAG_MS))
 
     optimizer = make_grpo_optimizer(policy, lr=lr, weight_decay=weight_decay)
     kill_switch = OnlineLayerAKillSwitch(
@@ -1499,10 +1719,25 @@ def run_grpo_trainer(args: argparse.Namespace) -> dict[str, Any]:
     )
 
     aligned_ssm_cache = FeatureCache(cache_dir / "aligned_ssm")
+    v44_ssm_cache_dir = cache_dir / "aligned_ssm" / "ssm_v4_4"
+    drums_3band_cache_dir = cache_dir / "aligned_ssm" / "drums_3band_v44"
+    need_v44_ssm = (
+        is_v44
+        or (reward_profile == "v4.4")
+        or (getattr(policy.config, "resolved_ssm_version", None) == "v4.4")
+    )
+    if need_v44_ssm:
+        v44_ssm_cache_dir.mkdir(parents=True, exist_ok=True)
     need_stems = (
-        getattr(engine.calibration, "reward_version", "v4.0") in ("v4.2", "v4.3")
+        getattr(engine.calibration, "reward_version", "v4.0") in ("v4.2", "v4.3", "v4.4")
+        or is_v44
         or int(getattr(engine._critic, "in_channels", 23)) >= 25
-    ) and (args.demucs_dir is not None)
+    ) and (eff_demucs_dir is not None)
+    need_drums_3band = need_stems and (
+        need_v44_ssm or int(getattr(engine._critic, "in_channels", 23)) >= 37
+    )
+    if need_drums_3band:
+        drums_3band_cache_dir.mkdir(parents=True, exist_ok=True)
     rng = np.random.default_rng(seed)
     log_path = out_dir / "grpo_log.jsonl"
 
@@ -1535,6 +1770,8 @@ def run_grpo_trainer(args: argparse.Namespace) -> dict[str, Any]:
     print(
         f"[grpo] step=0 baseline | S_val={best_s_val:.4f} R_craft={eval0.get('r_craft', 0.0):.4f} "
         f"R_env={best_r_env:.4f} LayerA_t={eval0.get('LayerA_timing', 0.0):.4f} "
+        f"accent={eval0.get('subbeat_accent_fidelity', 0.5):.3f} "
+        f"motif={eval0.get('beat_gated_motif_consistency', 0.5):.3f} "
         f"p_floor={eval0.get('p_floor', 0.0):.4f} quads={eval0.get('quad_4k_ratio', 0.0):.4f}",
         flush=True,
     )
@@ -1553,6 +1790,9 @@ def run_grpo_trainer(args: argparse.Namespace) -> dict[str, Any]:
         "p_floor",
         "LayerA_timing",
         "LayerA_composite",
+        "subbeat_accent_fidelity",
+        "beat_gated_motif_consistency",
+        "note_vs_drum_attack_median_ms",
         "quad_4k_ratio",
         "fast_minijack_ratio",
         "structure_boundary_alignment",
@@ -1583,29 +1823,76 @@ def run_grpo_trainer(args: argparse.Namespace) -> dict[str, Any]:
             raw_grid = train_ds.get_raw_grid(meta.chart_id)
             aligned_grid = raw_grid.shift_offset(sync_entry.shift_ms)
 
-            # Fast 100%-cached Stage-1 load (+ dynamic 12-dim v4.3 StructureFeatures when v4.3!)
-            times_ms_np, acoustic_u_np, duration_ms = train_ds._get_or_compute_stage1(sha, 1.0)
-            sf_p = load_structure_for_audio(structure_dir_path, sha) if is_v43 else None
-            if is_v43:
-                struct_12 = evaluate_structure_at_events(sf_p, times_ms_np, beat_grid=aligned_grid)
+            # Optional v4.4 high-SR varispeed prompt upsampling on 8.0-9.5* base charts (Zeta+/Eta coverage)
+            prompt_rate = 1.0
+            prompt_dan_tier = meta.dan_tier
+            prompt_target_sr: float | None = meta.sunny_sr if meta.dan_tier is None else None
+            if (
+                high_sr_varispeed_prob > 0.0
+                and 8.0 <= float(meta.sunny_sr) <= 9.5
+                and UPSPEED_ANCHOR_INDICES
+                and float(rng.random()) < high_sr_varispeed_prob
+            ):
+                up_cands = [
+                    i
+                    for i in UPSPEED_ANCHOR_INDICES
+                    if float(meta.sunny_sr_rates[i]) <= max_sunny_sr + 0.25
+                ]
+                if up_cands:
+                    a_idx = int(up_cands[int(rng.integers(0, len(up_cands)))])
+                    prompt_rate = float(SUNNY_RATE_ANCHORS[a_idx])
+                    prompt_dan_tier = None
+                    prompt_target_sr = float(meta.sunny_sr_rates[a_idx])
+            rate_pct = int(round(prompt_rate * 100.0))
+            eff_grid = aligned_grid.scale_tempo(prompt_rate) if rate_pct != 100 else aligned_grid
+
+            # Fast 100%-cached Stage-1 load (+ dynamic 12-dim v4.3/v4.4 StructureFeatures!)
+            times_ms_np, acoustic_u_np, duration_ms = train_ds._get_or_compute_stage1(sha, prompt_rate)
+            sf_p = load_structure_for_audio(structure_dir_path, sha) if is_v43_or_v44 else None
+            if is_v43_or_v44:
+                sf_use = sf_p.remap_time(rate=prompt_rate, shift_ms=0.0) if (sf_p is not None and rate_pct != 100) else sf_p
+                struct_12 = evaluate_structure_at_events(sf_use, times_ms_np, beat_grid=eff_grid)
                 acoustic_u_np = np.concatenate([acoustic_u_np, struct_12], axis=1)
+            else:
+                sf_use = None
 
             # Cached salience & aligned Audio-SSM (computed once per song across all G rollouts; attaches D1 stems!)
-            aligned_hash = aligned_grid.base_beat_grid_hash()
-            aligned_ssm_key = f"{aligned_hash}_sf" if sf_p is not None else aligned_hash
+            sal_key = sha if rate_pct == 100 else f"{sha}_r{rate_pct:03d}"
+            aligned_hash = eff_grid.base_beat_grid_hash()
+            aligned_ssm_key = f"{aligned_hash}_sf" if sf_use is not None else aligned_hash
             if need_stems:
-                sal = aligned_ssm_cache.load_salience(sha) or train_ds.feature_cache.load_salience(sha)
+                sal = aligned_ssm_cache.load_salience(sal_key) or (
+                    train_ds.feature_cache.load_salience(sha) if rate_pct == 100 else None
+                )
             else:
-                sal = train_ds.feature_cache.load_salience(sha) or aligned_ssm_cache.load_salience(sha)
-            ssm = train_ds.feature_cache.load_ssm(sha, aligned_ssm_key) or aligned_ssm_cache.load_ssm(sha, aligned_ssm_key)
+                sal = (
+                    train_ds.feature_cache.load_salience(sha) if rate_pct == 100 else None
+                ) or aligned_ssm_cache.load_salience(sal_key)
+
+            ssm: AudioSSMResult | None = None
+            v44_ssm_p = (v44_ssm_cache_dir / f"{sal_key}_{aligned_ssm_key}_v44.npz") if need_v44_ssm else None
+            if v44_ssm_p is not None:
+                ssm = load_v44_ssm_npz(v44_ssm_p)
+            elif not need_v44_ssm:
+                ssm = (
+                    train_ds.feature_cache.load_ssm(sha, aligned_ssm_key) if rate_pct == 100 else None
+                ) or aligned_ssm_cache.load_ssm(sal_key, aligned_ssm_key)
+
             need_sal_upgrade = need_stems and (sal is not None) and (sal.drums_rms_db_10hz is None)
-            if sal is None or ssm is None or need_sal_upgrade:
+            d3_cache_p = (drums_3band_cache_dir / f"{sal_key}.npz") if need_drums_3band else None
+            d3_preloaded = load_drums_3band_v44_npz(d3_cache_p) if d3_cache_p is not None else None
+            need_d3_compute = need_drums_3band and (d3_preloaded is None)
+            wav5: np.ndarray | None = None
+            if sal is None or ssm is None or need_sal_upgrade or need_d3_compute:
                 if need_stems:
                     wav5 = audio_loader.load_5ch_48k(sha)
+                    if rate_pct != 100:
+                        wav5 = resample_varispeed_anchor(wav5, prompt_rate)
                     mix = np.ascontiguousarray(wav5[0], dtype=np.float32)
                 else:
-                    wav5 = None
                     mix = audio_loader.load_mono_48k(sha)
+                    if rate_pct != 100:
+                        mix = resample_varispeed_anchor(mix, prompt_rate)
                 if sal is None or ssm is None:
                     spec = extract_shared_100hz_features(mix, sample_rate=policy.config.sample_rate)
                     if sal is None:
@@ -1614,28 +1901,56 @@ def run_grpo_trainer(args: argparse.Namespace) -> dict[str, Any]:
                             sample_rate=policy.config.sample_rate,
                             spectral=spec,
                         )
-                        aligned_ssm_cache.save_salience(sha, sal)
+                        aligned_ssm_cache.save_salience(sal_key, sal)
                     if ssm is None:
-                        ssm = compute_audio_ssm(
-                            mix, aligned_grid, sample_rate=policy.config.sample_rate, spectral=spec, structure=sf_p
-                        )
-                        aligned_ssm_cache.save_ssm(sha, aligned_ssm_key, ssm)
+                        drums_w = np.ascontiguousarray(wav5[1], dtype=np.float32) if wav5 is not None else None
+                        if need_v44_ssm:
+                            ssm = compute_audio_ssm_v44(
+                                mix,
+                                eff_grid,
+                                sample_rate=policy.config.sample_rate,
+                                spectral=spec,
+                                structure=sf_use,
+                                drums_waveform=drums_w,
+                            )
+                            if v44_ssm_p is not None:
+                                save_v44_ssm_npz(v44_ssm_p, ssm)
+                        else:
+                            ssm = compute_audio_ssm(
+                                mix, eff_grid, sample_rate=policy.config.sample_rate, spectral=spec, structure=sf_use
+                            )
+                            aligned_ssm_cache.save_ssm(sal_key, aligned_ssm_key, ssm)
                 if wav5 is not None and sal.drums_rms_db_10hz is None:
                     sal = attach_stem_envelopes_to_salience(
                         sal, wav5[1], wav5[2], sample_rate=policy.config.sample_rate
                     )
-                    aligned_ssm_cache.save_salience(sha, sal)
+                    aligned_ssm_cache.save_salience(sal_key, sal)
+
+            # Attach v4.4 pure-DSP 3-band drum curves (cached under drums_3band_v44/; active-P95 cochlear fallback)
+            prompt_d3: np.ndarray | None = None
+            if need_drums_3band or need_v44_ssm:
+                sal, prompt_d3 = resolve_prompt_drums_3band_100hz(
+                    sal=sal,
+                    sal_key=sal_key,
+                    drums_3band_cache_dir=(drums_3band_cache_dir if need_drums_3band else None),
+                    wav5=wav5,
+                    sample_rate=policy.config.sample_rate,
+                    acoustic_u_np=acoustic_u_np,
+                    times_ms_np=times_ms_np,
+                    is_v44_d1=(is_v44 and policy.config.demucs_variant == "D1"),
+                    preloaded_d3=d3_preloaded,
+                )
 
             diff_tok = (
-                policy.prefix_vocab.format_dan_token(meta.dan_tier)
-                if meta.dan_tier is not None
-                else policy.prefix_vocab.format_sunny_token(meta.sunny_sr)
+                policy.prefix_vocab.format_dan_token(prompt_dan_tier)
+                if prompt_dan_tier is not None
+                else policy.prefix_vocab.format_sunny_token(float(prompt_target_sr if prompt_target_sr is not None else meta.sunny_sr))
             )
-            p_major = meta.style_major if is_v43 else None
-            p_sub = meta.style_subtype if is_v43 else None
-            p_tech = bool(meta.style_tech) if is_v43 else False
+            p_major = meta.style_major if is_v43_or_v44 else None
+            p_sub = meta.style_subtype if is_v43_or_v44 else None
+            p_tech = bool(meta.style_tech) if is_v43_or_v44 else False
             p_sec_overrides: list[dict[str, Any]] = []
-            if is_v43:
+            if is_v43_or_v44:
                 # Reinforce all user selection modes in GRPO (full combo, major-only, standalone Tech, explicit <SEC_REST>)
                 if p_tech and p_major is not None and float(rng.random()) < 0.15:
                     p_major, p_sub = None, None
@@ -1647,8 +1962,8 @@ def run_grpo_trainer(args: argparse.Namespace) -> dict[str, Any]:
                     shift_s = float(sync_entry.shift_ms) / 1000.0
                     p_sec_overrides = [
                         {
-                            "start_sec": max(0.0, float(rs["start_sec"]) + shift_s),
-                            "end_sec": max(0.0, float(rs["end_sec"]) + shift_s),
+                            "start_sec": max(0.0, (float(rs["start_sec"]) + shift_s) / prompt_rate),
+                            "end_sec": max(0.0, (float(rs["end_sec"]) + shift_s) / prompt_rate),
                             "mode": "rest",
                         }
                         for rs in rest_secs[:2]
@@ -1661,19 +1976,19 @@ def run_grpo_trainer(args: argparse.Namespace) -> dict[str, Any]:
                     times_ms_np=times_ms_np,
                     acoustic_u_np=acoustic_u_np,
                     duration_ms=duration_ms,
-                    beat_grid=aligned_grid,
+                    beat_grid=eff_grid,
                     salience=sal,
                     audio_ssm=ssm,
                     diff_token=diff_tok,
-                    dan_tier=meta.dan_tier,
-                    target_sunny_sr=(meta.sunny_sr if meta.dan_tier is None else None),
+                    dan_tier=prompt_dan_tier,
+                    target_sunny_sr=(prompt_target_sr if prompt_dan_tier is None else None),
                     rc_ln_mode=meta.rc_ln_mode,
-                    style_tags=() if is_v43 else meta.merged_style_tags,
+                    style_tags=() if is_v43_or_v44 else meta.merged_style_tags,
                     style_major=p_major,
                     style_subtype=p_sub,
                     style_tech=p_tech,
                     section_overrides=p_sec_overrides,
-                    structure=sf_p,
+                    structure=sf_use,
                     group_size=group_size,
                     temperature=temperature,
                     max_steps=max_steps,
@@ -1682,6 +1997,8 @@ def run_grpo_trainer(args: argparse.Namespace) -> dict[str, Any]:
                     target_zero_lag_ms=target_zero_lag_ms,
                     use_cuda_graphs=(device.type == "cuda"),
                     reward_profile=reward_profile,
+                    matched_prior_beat_sim=getattr(ssm, "matched_prior_beat_sim", None),
+                    drums_3band_100hz=prompt_d3,
                 )
             )
 
@@ -1717,16 +2034,23 @@ def run_grpo_trainer(args: argparse.Namespace) -> dict[str, Any]:
             "mean_r_diff": float(step_m["mean_r_diff"]),
             "mean_r_style": float(step_m["mean_r_style"]),
             "mean_r_struct": float(step_m["mean_r_struct"]),
+            "mean_r_energy": float(step_m["mean_r_energy"]),
+            "mean_r_ergo_soft": float(step_m["mean_r_ergo_soft"]),
             "mean_p_floor": float(step_m["mean_p_floor"]),
             "mean_notes": float(step_m["mean_notes"]),
             "mean_prec_no_air": float(step_m["mean_prec_no_air"]),
             "mean_recall_skeleton": float(step_m["mean_recall_skeleton"]),
+            "mean_subbeat_accent_fidelity": float(step_m["mean_subbeat_accent_fidelity"]),
+            "mean_beat_gated_motif_consistency": float(step_m["mean_beat_gated_motif_consistency"]),
+            "subbeat_accent_fidelity": float(step_m["mean_subbeat_accent_fidelity"]),
+            "beat_gated_motif_consistency": float(step_m["mean_beat_gated_motif_consistency"]),
         }
         _append_jsonl(log_path, rec)
         if step % int(gcfg.get("log_every", 5)) == 0 or step == 1:
             print(
                 f"[grpo] step={step}/{total_steps} lr={cur_lr:.2e} R_env={rec['mean_r_env']:.4f}(±{rec['std_r_env']:.3f}) "
                 f"R_craft={rec['mean_r_craft']:.4f} R_diff={rec['mean_r_diff']:.4f} p_fl={rec['mean_p_floor']:.3f} "
+                f"accent={rec['subbeat_accent_fidelity']:.3f} motif={rec['beat_gated_motif_consistency']:.3f} "
                 f"kl={rec['mean_kl']:.4f} clip={rec['clip_frac']:.3f} prec={rec['mean_prec_no_air']:.3f} "
                 f"sec={dt_step:.1f}s",
                 flush=True,
@@ -1771,8 +2095,10 @@ def run_grpo_trainer(args: argparse.Namespace) -> dict[str, Any]:
             print(
                 f"[grpo-eval] step={step} | S_val={s_val:.4f} (best={best_s_val:.4f}) "
                 f"R_craft={ev_rep.get('r_craft', 0.0):.4f} R_env={r_env_v:.4f} "
-                f"LayerA_t={ev_rep.get('LayerA_timing', 0.0):.4f} p_floor={ev_rep.get('p_floor', 0.0):.4f} "
-                f"quads={ev_rep.get('quad_4k_ratio', 0.0):.4f}",
+                f"LayerA_t={ev_rep.get('LayerA_timing', 0.0):.4f} "
+                f"accent={ev_rep.get('subbeat_accent_fidelity', 0.5):.3f} "
+                f"motif={ev_rep.get('beat_gated_motif_consistency', 0.5):.3f} "
+                f"p_floor={ev_rep.get('p_floor', 0.0):.4f} quads={ev_rep.get('quad_4k_ratio', 0.0):.4f}",
                 flush=True,
             )
             # Composite champion check: strictly higher S_val OR equal S_val (+-0.002) with strictly better R_env
@@ -1815,16 +2141,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--calibration-path", type=str, required=True, help="Frozen Wave-2 calibration_v4.json")
     parser.add_argument("--audio-mode", type=str, choices=("webdataset", "local_ref"), default="webdataset")
     parser.add_argument("--lazer-dir", type=str, default=None)
-    parser.add_argument("--canonical-dir", type=str, required=True)
+    parser.add_argument("--canonical-dir", type=str, default=None)
     parser.add_argument("--webdataset-dir", type=str, default=None)
     parser.add_argument("--demucs-dir", type=str, default=None)
     parser.add_argument("--salience-cache-dir", type=str, default=None)
     parser.add_argument("--structure-dir", type=str, default=None)
     parser.add_argument("--sidecar-name", type=str, default=None)
+    parser.add_argument("--musicality-scores-path", type=str, default=None)
     parser.add_argument("--cache-dir", type=str, default=None)
     parser.add_argument("--cache-max-gb", type=float, default=None)
     parser.add_argument("--val-eval-ids", type=str, default=None)
-    parser.add_argument("--out-dir", type=str, required=True)
+    parser.add_argument("--out-dir", type=str, default=None)
     parser.add_argument("--device", type=str, default="auto")
     return parser
 
@@ -1837,6 +2164,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 __all__ = [
+    "DRUMS_3BAND_CACHE_VERSION",
     "GrpoLossBreakdown",
     "OnlineLayerAKillSwitch",
     "apply_grpo_ppo_updates",
@@ -1848,11 +2176,14 @@ __all__ = [
     "compute_v4_grpo_loss",
     "evaluate_grpo_policy_and_kl",
     "freeze_non_grpo_parameters",
+    "load_drums_3band_v44_npz",
     "main",
     "make_grpo_optimizer",
+    "resolve_prompt_drums_3band_100hz",
     "restore_frozen_dur_beats_slices",
     "run_grpo_step_on_song",
     "run_grpo_trainer",
+    "save_drums_3band_v44_npz",
     "score_grpo_rollout_bridged",
 ]
 
