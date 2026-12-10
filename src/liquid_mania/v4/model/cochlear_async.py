@@ -22,9 +22,9 @@ import os
 from typing import Any, Literal
 
 import numpy as np
-from scipy.fft import fftfreq, ifft, irfft, rfft
+from scipy.fft import fftfreq, ifft, irfft, rfft, rfftfreq
 from scipy.interpolate import CubicSpline
-from scipy.ndimage import gaussian_filter1d
+from scipy.ndimage import gaussian_filter1d, maximum_filter1d
 from scipy.signal import bilinear_zpk, butter, find_peaks, lfilter, sosfilt, sosfreqz, zpk2sos
 
 from liquid_mania.v4.audio_ssm import build_semitone_filterbank
@@ -43,7 +43,73 @@ ACOUSTIC_DIM_D0_V42: int = 220
 ACOUSTIC_DIM_D1_V42: int = 354
 ACOUSTIC_DIM_D0_V43: int = 232
 ACOUSTIC_DIM_D1_V43: int = 366
-FRONTEND_VERSIONS: tuple[str, ...] = ("v4.0", "v4.2", "v4.3")
+ACOUSTIC_DIM_D0_V44_STAGE1: int = 221
+ACOUSTIC_DIM_D1_V44_STAGE1: int = 429
+ACOUSTIC_DIM_D0_V44: int = 233  # 221 Stage-1 + 12 dynamic SongFormer
+ACOUSTIC_DIM_D1_V44: int = 441  # 429 Stage-1 + 12 dynamic SongFormer
+FRONTEND_VERSIONS: tuple[str, ...] = ("v4.0", "v4.2", "v4.3", "v4.4")
+
+# Locked v4.4 Stage-1 channel slice map (SPEC-v4_4 Rev 3 §3.2)
+V44_D1_CHANNEL_SLICES: dict[str, slice] = {
+    "mix_fast": slice(0, 64),
+    "mix_harm": slice(64, 128),
+    "mix_slope": slice(128, 192),
+    "mix_chroma": slice(192, 216),
+    "drums": slice(216, 264),
+    "drums_fast": slice(216, 232),
+    "drums_harm": slice(232, 248),
+    "drums_slope": slice(248, 264),
+    "bass": slice(264, 312),
+    "bass_fast": slice(264, 280),
+    "bass_harm": slice(280, 296),
+    "bass_slope": slice(296, 312),
+    "vocals": slice(312, 360),
+    "vocals_fast": slice(312, 328),
+    "vocals_harm": slice(328, 344),
+    "vocals_slope": slice(344, 360),
+    "other": slice(360, 408),
+    "other_fast": slice(360, 376),
+    "other_harm": slice(376, 392),
+    "other_slope": slice(392, 408),
+    "macro_v42": slice(408, 418),
+    "macro_mix": slice(408, 412),
+    "macro_stems": slice(412, 418),
+    "drums_3band": slice(418, 424),
+    "drums_kick_env": slice(418, 419),
+    "drums_kick_slope": slice(419, 420),
+    "drums_snare_env": slice(420, 421),
+    "drums_snare_slope": slice(421, 422),
+    "drums_hat_env": slice(422, 423),
+    "drums_hat_slope": slice(423, 424),
+    "subframe_peak_offset": slice(424, 429),
+    "peak_offset_mix": slice(424, 425),
+    "peak_offset_drums": slice(425, 426),
+    "peak_offset_bass": slice(426, 427),
+    "peak_offset_vocals": slice(427, 428),
+    "peak_offset_other": slice(428, 429),
+}
+
+V44_D0_CHANNEL_SLICES: dict[str, slice] = {
+    "mix_fast": slice(0, 64),
+    "mix_harm": slice(64, 128),
+    "mix_slope": slice(128, 192),
+    "mix_chroma": slice(192, 216),
+    "macro_mix": slice(216, 220),
+    "macro_v42": slice(216, 220),
+    "subframe_peak_offset": slice(220, 221),
+    "peak_offset_mix": slice(220, 221),
+}
+
+V44_CHANNEL_SLICES: dict[str, slice] = V44_D1_CHANNEL_SLICES
+
+
+def get_v44_channel_map(demucs_variant: Literal["D0", "D1"] = "D1") -> dict[str, slice]:
+    """Return a fresh copy of the locked v4.4 Stage-1 channel slice map for ``D0`` or ``D1``."""
+    if demucs_variant == "D1":
+        return dict(V44_D1_CHANNEL_SLICES)
+    if demucs_variant == "D0":
+        return dict(V44_D0_CHANNEL_SLICES)
+    raise ValueError(f"Unsupported demucs_variant={demucs_variant!r}; expected 'D0' or 'D1'")
 M_MAX_ASYNC: int = 24000
 M_MAX_A3: int = 42000
 TAU_MAX_HEARTBEAT_MS: float = 60.0
@@ -111,7 +177,41 @@ class CochlearFrontendConfig:
     tau_chroma_ema_ms: float = 50.0
     refractory_samples_2khz: int = 3
     slope_lag_ms: float = 2.0
-    frontend_version: Literal["v4.0", "v4.2", "v4.3"] = "v4.0"
+    frontend_version: Literal["v4.0", "v4.2", "v4.3", "v4.4"] = "v4.0"
+    # v4.4 Pillar B DSP parameters (ignored by v4.0/v4.2/v4.3 and excluded from their cache hashes)
+    slope_body_lag_ms: float = 6.0
+    slope_body_weight: float = 0.85
+    stem_active_dbfs: float = -45.0
+    stem_std_floor_ratio: float = 0.15
+    stem_std_floor_min: float = 0.06
+    drum_kick_lo_hz: float = 20.0
+    drum_kick_hi_hz: float = 160.0
+    drum_kick_punch_lo_hz: float = 90.0
+    drum_kick_punch_hi_hz: float = 180.0
+    drum_kick_punch_blend: float = 0.28
+    drum_snare_lo_hz: float = 340.0
+    drum_snare_hi_hz: float = 2800.0
+    drum_snare_wire_lo_hz: float = 750.0
+    drum_hat_hi_hz: float = 16000.0
+    drum_crossover_order: int = 4
+    drum_kick_gamma: float = 7.5
+    drum_snare_gamma: float = 8.0
+    drum_hat_gamma: float = 8.0
+    drum_kick_cancel_ratio_lo: float = 2.35
+    drum_kick_cancel_ratio_span: float = 0.45
+    drum_kick_cancel_wire_hi: float = 1.6
+    drum_kick_cancel_wire_span: float = 0.6
+    drum_kick_cancel_alpha: float = 0.42
+    drum_kick_cancel_bridge_mult: float = 2.1
+    drum_superflux_kick_weight: float = 0.0
+    drum_superflux_snare_weight: float = 0.70
+    harmonic_other_smooth_ms: float = 0.5
+    harmonic_vocal_smooth_ms: float = 0.9
+    harmonic_superflux_weight: float = 0.20
+    vocal_p95_margin_db: float = 22.0
+    vocal_erb_narrowband_offset_db: float = 10.0
+    peak_offset_gate_lo: float = 0.15
+    peak_offset_gate_hi: float = 0.35
 
     def __post_init__(self) -> None:
         if int(self.sample_rate) != CANONICAL_SAMPLE_RATE:
@@ -133,17 +233,68 @@ class CochlearFrontendConfig:
             raise ValueError("tau_max_ms must be > 0")
         if self.n_erb_bands != N_ERB_BANDS:
             raise ValueError(f"Only n_erb_bands={N_ERB_BANDS} is supported, got {self.n_erb_bands}")
+        if self.slope_body_lag_ms < 0.0 or self.slope_body_weight < 0.0:
+            raise ValueError("slope_body_lag_ms and slope_body_weight must be >= 0")
+        if self.stem_std_floor_ratio < 0.0 or self.stem_std_floor_min <= 0.0:
+            raise ValueError("stem_std_floor_ratio must be >= 0 and stem_std_floor_min > 0")
+        if not (
+            0.0
+            < self.drum_kick_lo_hz
+            < self.drum_kick_hi_hz
+            <= self.drum_snare_lo_hz
+            < self.drum_snare_hi_hz
+            < self.drum_hat_hi_hz
+            < 0.5 * float(self.sample_rate)
+        ):
+            raise ValueError(
+                "Drum 3-band crossover frequencies must satisfy "
+                "0 < kick_lo < kick_hi <= snare_lo < snare_hi < hat_hi < Nyquist"
+            )
+        if int(self.drum_crossover_order) < 1:
+            raise ValueError(f"drum_crossover_order must be >= 1, got {self.drum_crossover_order}")
+        if self.drum_kick_gamma <= 0.0 or self.drum_snare_gamma <= 0.0 or self.drum_hat_gamma <= 0.0:
+            raise ValueError("drum_kick_gamma, drum_snare_gamma, and drum_hat_gamma must be > 0")
+        if self.harmonic_other_smooth_ms < 0.0 or self.harmonic_vocal_smooth_ms < 0.0:
+            raise ValueError("harmonic_other_smooth_ms and harmonic_vocal_smooth_ms must be >= 0")
+        if not (0.0 <= self.drum_superflux_kick_weight <= 1.0 and 0.0 <= self.drum_superflux_snare_weight <= 1.0 and 0.0 <= self.harmonic_superflux_weight <= 1.0):
+            raise ValueError("SuperFlux weights must be in [0.0, 1.0]")
+        if self.peak_offset_gate_lo < 0.0 or self.peak_offset_gate_hi <= self.peak_offset_gate_lo:
+            raise ValueError("peak_offset_gate_lo/hi must satisfy 0 <= gate_lo < gate_hi")
 
     @property
     def acoustic_dim(self) -> int:
         # Stage-1 offline cochlear DSP dim: v4.3 reuses exact v4.2 Stage-1 caches (220/354);
-        # the 12-dim SongFormer macro-structure channels are appended dynamically in Stage-2!
+        # v4.4 produces 221 (D0) / 429 (D1) Stage-1 dims (+12 SongFormer appended in Stage-2 = 233/441).
+        if self.frontend_version == "v4.4":
+            return ACOUSTIC_DIM_D0_V44_STAGE1 if self.demucs_variant == "D0" else ACOUSTIC_DIM_D1_V44_STAGE1
         if self.frontend_version in ("v4.2", "v4.3"):
             return ACOUSTIC_DIM_D0_V42 if self.demucs_variant == "D0" else ACOUSTIC_DIM_D1_V42
         return ACOUSTIC_DIM_D0 if self.demucs_variant == "D0" else ACOUSTIC_DIM_D1
 
     def cfg_hash(self) -> str:
         return frontend_cfg_hash(self)
+
+
+_LEGACY_CFG_HASH_KEYS: tuple[str, ...] = (
+    "sample_rate",
+    "trigger_variant",
+    "demucs_variant",
+    "theta_trig",
+    "theta_pitch",
+    "m_max",
+    "m_max_a3",
+    "tau_max_ms",
+    "gamma",
+    "n_erb_bands",
+    "f_min_hz",
+    "f_max_hz",
+    "sigma_harm_ms",
+    "tau_ref_ema_ms",
+    "tau_chroma_ema_ms",
+    "refractory_samples_2khz",
+    "slope_lag_ms",
+    "frontend_version",
+)
 
 
 @dataclass(frozen=True)
@@ -190,12 +341,17 @@ def frontend_cfg_hash(
 
     # Validate merged config to guarantee canonical field types and invariants
     cfg = CochlearFrontendConfig(**fields)
-    payload = asdict(cfg)
-    if cfg.frontend_version == "v4.0":
-        payload["frontend_version"] = _FRONTEND_VERSION
-    elif cfg.frontend_version == "v4.3":
-        # v4.3 reuses exact v4.2 Stage-1 offline cochlear caches (zero rebuild!)
-        payload["frontend_version"] = "v4.2"
+    full_payload = asdict(cfg)
+    if cfg.frontend_version in ("v4.0", "v4.2", "v4.3"):
+        # Preserve bit-identical cache keys for v4.0, v4.2, and v4.3 Stage-1 caches
+        payload = {k: full_payload[k] for k in _LEGACY_CFG_HASH_KEYS}
+        if cfg.frontend_version == "v4.0":
+            payload["frontend_version"] = _FRONTEND_VERSION
+        elif cfg.frontend_version == "v4.3":
+            # v4.3 reuses exact v4.2 Stage-1 offline cochlear caches (zero rebuild!)
+            payload["frontend_version"] = "v4.2"
+    else:
+        payload = full_payload
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()[:16]
 
@@ -1122,6 +1278,926 @@ def _extract_stem_16group_features(
 
 
 # ---------------------------------------------------------------------------
+# v4.4 Pillar B DSP Helpers (Bin-Max Multi-Scale Slope, Active-Gated Stems,
+# Zero-Phase LR8 3-Band Drum Macro, 0.5 ms Sub-Frame Peak Offsets)
+# ---------------------------------------------------------------------------
+
+
+def _centered_diff_1d(z: np.ndarray, ahead: int, back: int, out: np.ndarray) -> None:
+    """Compute ``max(0, z[i + ahead] - z[i - back])`` with edge clamping into ``out``."""
+    t_len = z.size
+    if t_len == 0:
+        return
+    a = max(0, int(ahead))
+    b = max(0, int(back))
+    lag = a + b
+    if lag <= 0 or t_len == 1:
+        out.fill(0.0)
+        return
+    if t_len <= lag:
+        idx = np.arange(t_len, dtype=np.int64)
+        hi = np.minimum(idx + a, t_len - 1)
+        lo = np.maximum(idx - b, 0)
+        np.subtract(z[hi], z[lo], out=out)
+        np.maximum(out, np.float32(0.0), out=out)
+        return
+    if b > 0:
+        np.subtract(z[a : a + b], z[0], out=out[:b])
+    np.subtract(z[lag:], z[:-lag], out=out[b : t_len - a])
+    if a > 0:
+        np.subtract(z[-1], z[t_len - lag : t_len - lag + a], out=out[t_len - a :])
+    np.maximum(out, np.float32(0.0), out=out)
+
+
+def _shift_1d_clamp(arr: np.ndarray, shift: int) -> np.ndarray:
+    """Return ``out[i] = arr[clip(i + shift, 0, N - 1)]`` (positive shift looks forward, negative looks back)."""
+    t_len = arr.size
+    if t_len == 0 or shift == 0:
+        return arr
+    out = np.empty_like(arr)
+    if shift > 0:
+        k = min(int(shift), t_len)
+        if k < t_len:
+            out[:-k] = arr[k:]
+        out[t_len - k :] = arr[-1]
+    else:
+        k = min(int(-shift), t_len)
+        out[:k] = arr[0]
+        if k < t_len:
+            out[k:] = arr[:-k]
+    return out
+
+
+def _superflux_multiscale_slope_1d(
+    z: np.ndarray,
+    ahead_f: int,
+    back_f: int,
+    ahead_b: int,
+    back_b: int,
+    body_weight: float,
+    sf_weight: float,
+    out_total: np.ndarray,
+    out_fast: np.ndarray | None = None,
+) -> None:
+    """Compute multi-scale positive onset slope with optional SuperFlux preceding-8 ms max-baseline.
+
+    For fast slope ``(ahead_f, back_f)`` and body slope ``(ahead_b, back_b)``, when ``sf_weight > 0``:
+      - ``ref_fast`` is the max over ``[t - 10 ms, t - 2 ms]`` (17 samples @ 2 kHz), suppressing
+        ``+6..+15 ms`` snare-wire / glottal tail ripples while clearing ``31.25 ms`` ``1/8`` rolls!
+      - ``ref_body`` is the max over ``[t - 14 ms, t - 6 ms]`` so 6 ms rising attacks stay full height.
+    """
+    t_len = z.size
+    if t_len == 0:
+        return
+    if t_len == 1:
+        out_total.fill(0.0)
+        if out_fast is not None:
+            out_fast.fill(0.0)
+        return
+
+    w_sf = float(sf_weight)
+    z_max_17 = maximum_filter1d(z, size=min(17, t_len), mode="nearest") if w_sf > 0.0 else None
+
+    if (ahead_f + back_f) > 0:
+        if z_max_17 is None and ahead_f >= 0 and back_f >= 0:
+            _centered_diff_1d(z, ahead_f, back_f, out_total)
+        elif z_max_17 is None:
+            z_fwd = _shift_1d_clamp(z, ahead_f)
+            z_lag = _shift_1d_clamp(z, -back_f)
+            np.subtract(z_fwd, z_lag, out=out_total)
+            np.maximum(out_total, np.float32(0.0), out=out_total)
+        else:
+            z_fwd = _shift_1d_clamp(z, ahead_f)
+            z_lag = _shift_1d_clamp(z, -back_f)
+            ref_prev = _shift_1d_clamp(z_max_17, -(back_f + 8))  # 8 ms preceding max ending at t - back_f
+            base = np.float32(w_sf) * ref_prev + np.float32(1.0 - w_sf) * z_lag
+            np.subtract(z_fwd, base, out=out_total)
+            np.maximum(out_total, np.float32(0.0), out=out_total)
+    else:
+        out_total.fill(0.0)
+
+    if out_fast is not None:
+        np.copyto(out_fast, out_total)
+
+    if (ahead_b + back_b) > 0 and body_weight > 0.0:
+        body_buf = np.empty(t_len, dtype=np.float32)
+        if z_max_17 is None and ahead_b >= 0 and back_b >= 0:
+            _centered_diff_1d(z, ahead_b, back_b, body_buf)
+        elif z_max_17 is None:
+            z_fwd_b = _shift_1d_clamp(z, ahead_b)
+            z_lag_b = _shift_1d_clamp(z, -back_b)
+            np.subtract(z_fwd_b, z_lag_b, out=body_buf)
+            np.maximum(body_buf, np.float32(0.0), out=body_buf)
+        else:
+            z_fwd_b = _shift_1d_clamp(z, ahead_b)
+            z_lag_b = _shift_1d_clamp(z, -back_b)
+            ref_prev_b = _shift_1d_clamp(z_max_17, -(back_b + 8))  # 8 ms preceding max ending at t - back_b
+            base_b = np.float32(w_sf) * ref_prev_b + np.float32(1.0 - w_sf) * z_lag_b
+            np.subtract(z_fwd_b, base_b, out=body_buf)
+            np.maximum(body_buf, np.float32(0.0), out=body_buf)
+        if body_weight != 1.0:
+            body_buf *= np.float32(body_weight)
+        np.maximum(out_total, body_buf, out=out_total)
+
+
+def _centered_multiscale_slope_1d(
+    z: np.ndarray,
+    lag_fast: int,
+    lag_body: int,
+    body_weight: float,
+    out_total: np.ndarray,
+    out_fast: np.ndarray | None = None,
+    *,
+    symmetric: bool = False,
+) -> None:
+    """Compute zero-lag centered multi-scale positive onset slope (and optional fast-only slope)."""
+    lf = max(0, int(lag_fast))
+    lb = max(0, int(lag_body))
+    af = ((lf // 2) if symmetric else max(1, lf // 4)) if lf > 0 else 0
+    bf = lf - af
+    ab = ((lb // 2) if symmetric else max(1, lb // 4)) if lb > 0 else 0
+    bb = lb - ab
+    _superflux_multiscale_slope_1d(z, af, bf, ab, bb, body_weight, 0.0, out_total, out_fast=out_fast)
+
+
+def _centered_power_rms_db_2khz(power_2k: np.ndarray, *, win_ms: float = 20.0) -> np.ndarray:
+    """Zero-phase centered ``win_ms`` RMS in dBFS from 2 kHz instantaneous mean-square power."""
+    p = np.asarray(power_2k, dtype=np.float64)
+    t_len = p.size
+    if t_len == 0:
+        return np.zeros(0, dtype=np.float32)
+    half = max(1, int(round(float(win_ms) * 1.0)))  # win_ms * 2 samples / 2 -> exact symmetric 2*half + 1
+    win = 2 * half + 1
+    p_pad = np.pad(p, (half, half), mode="edge")
+    cs = np.empty(p_pad.size + 1, dtype=np.float64)
+    cs[0] = 0.0
+    np.cumsum(p_pad, out=cs[1:])
+    mean_p = (cs[win:] - cs[:-win]) * (1.0 / float(win))
+    np.maximum(mean_p, 1e-12, out=mean_p)
+    return (10.0 * np.log10(mean_p)).astype(np.float32)
+
+
+def _wav_centered_rms_db_2khz(wav_scaled: np.ndarray, t_2k: int, *, win_ms: float = 20.0) -> np.ndarray:
+    """Zero-phase centered ``win_ms`` RMS in dBFS at 2 kHz from a 48 kHz waveform."""
+    arr = np.asarray(wav_scaled, dtype=np.float32)
+    n_s = arr.size
+    p_2k = np.zeros(t_2k, dtype=np.float64)
+    n_full = min(n_s // _STRIDE_2KHZ, t_2k)
+    if n_full > 0:
+        blk = arr[: n_full * _STRIDE_2KHZ].reshape(n_full, _STRIDE_2KHZ).astype(np.float64, copy=False)
+        p_2k[:n_full] = np.mean(blk * blk, axis=1)
+        if n_full < t_2k and n_full * _STRIDE_2KHZ < n_s:
+            rem = arr[n_full * _STRIDE_2KHZ :].astype(np.float64, copy=False)
+            p_2k[n_full] = float(np.mean(rem * rem))
+            if n_full + 1 < t_2k:
+                p_2k[n_full + 1 :] = p_2k[n_full]
+        elif n_full < t_2k:
+            p_2k[n_full:] = p_2k[n_full - 1]
+    elif n_s > 0:
+        p_2k[:] = float(np.mean(arr.astype(np.float64) ** 2))
+    return _centered_power_rms_db_2khz(p_2k, win_ms=win_ms)
+
+
+def _stem_activity_gate_2khz(rms_db_2k: np.ndarray, active_dbfs: float) -> np.ndarray:
+    """Smooth zero-phase activity gate in [0, 1]: ~1.0 above -36 dBFS, <=0.12 below ``active_dbfs``."""
+    center = float(active_dbfs) + 3.0
+    z = np.clip((rms_db_2k.astype(np.float64) - center) / 1.5, -20.0, 20.0)
+    return (1.0 / (1.0 + np.exp(-z))).astype(np.float32)
+
+
+def _bin_max_pool_2khz(
+    grid_bm: np.ndarray,
+    times_ms: np.ndarray,
+    *,
+    oob_mode: Literal["zero", "ignore"] = "zero",
+) -> np.ndarray:
+    """Centered 10 ms bin max-pooling over ``[t_k - 5.0 ms, t_k + 4.5 ms]`` (20 samples @ 2 kHz).
+
+    Args:
+        grid_bm: ``(B, T_2k)`` float32 band-major array.
+        times_ms: ``(L,)`` float64 event timestamps in ms.
+        oob_mode: ``"zero"`` treats out-of-range samples as 0.0 (for non-negative slopes);
+            ``"ignore"`` ignores out-of-range samples (for signed envelopes), falling back to 0.0
+            if an entire bin is out of range.
+
+    Returns:
+        ``(L, B)`` float32 bin-max-pooled features.
+    """
+    n_bands, t_2k = grid_bm.shape
+    n_events = times_ms.size
+    out = np.zeros((n_events, n_bands), dtype=np.float32)
+    if n_events == 0 or t_2k == 0:
+        return out
+
+    # Fast exact zero-copy path when times_ms[:-1] is uniform 10.0 ms A3 grid [0, 10, 20, ...]
+    n_u = n_events - 1
+    is_a3_uniform = (
+        n_u >= 2
+        and float(times_ms[0]) == 0.0
+        and bool(np.allclose(times_ms[:n_u], np.arange(n_u, dtype=np.float64) * 10.0, atol=1e-6, rtol=0.0))
+    )
+    if is_a3_uniform:
+        pad_val = np.float32(0.0) if oob_mode == "zero" else np.float32(-np.inf)
+        total_needed = n_u * 20
+        padded = np.full((n_bands, total_needed), pad_val, dtype=np.float32)
+        n_copy = min(t_2k, total_needed - 10)
+        if n_copy > 0:
+            padded[:, 10 : 10 + n_copy] = grid_bm[:, :n_copy]
+        pooled = padded.reshape(n_bands, n_u, 20).max(axis=2)
+        if oob_mode == "ignore":
+            pooled = np.where(np.isfinite(pooled), pooled, np.float32(0.0))
+        out[:n_u] = pooled.T
+        start_idx = n_u
+    else:
+        start_idx = 0
+
+    # General vectorized chunked gather for remaining / non-uniform timestamps
+    offsets = np.arange(-10, 10, dtype=np.int64)
+    chunk_ev = 2048
+    pad_val = np.float32(0.0) if oob_mode == "zero" else np.float32(-np.inf)
+    for ev0 in range(start_idx, n_events, chunk_ev):
+        ev1 = min(n_events, ev0 + chunk_ev)
+        centers = np.rint(times_ms[ev0:ev1] * 2.0).astype(np.int64)
+        idx = centers[:, None] + offsets[None, :]  # (C, 20)
+        valid = (idx >= 0) & (idx < t_2k)
+        idx_clamped = np.clip(idx, 0, t_2k - 1)
+        gathered = grid_bm[:, idx_clamped]  # (B, C, 20)
+        if not bool(np.all(valid)):
+            gathered = np.where(valid[None, :, :], gathered, pad_val)
+        mx = gathered.max(axis=2)  # (B, C)
+        if oob_mode == "ignore":
+            mx = np.where(np.isfinite(mx), mx, np.float32(0.0))
+        out[ev0:ev1] = mx.T
+    return out
+
+
+def _topk_mean_2khz(grid_bm: np.ndarray, k: int, weights: np.ndarray | None = None) -> np.ndarray:
+    """Compute per-frame mean of the top-``k`` bands across ``(B, T_2k)`` in O(B*T)."""
+    n_bands, t_2k = grid_bm.shape
+    kk = min(max(1, int(k)), n_bands)
+    if t_2k == 0:
+        return np.zeros(0, dtype=np.float32)
+    out = np.empty(t_2k, dtype=np.float32)
+    w = weights.astype(np.float32, copy=False)[:, None] if weights is not None else None
+    step = 16384
+    for t0 in range(0, t_2k, step):
+        t1 = min(t_2k, t0 + step)
+        sl = grid_bm[:, t0:t1]
+        if w is not None:
+            sl = sl * w
+        if kk == 1:
+            out[t0:t1] = sl.max(axis=0)
+        elif kk == n_bands:
+            out[t0:t1] = sl.mean(axis=0)
+        else:
+            part = np.partition(sl, n_bands - kk, axis=0)
+            out[t0:t1] = part[n_bands - kk :].mean(axis=0)
+    return out
+
+
+def _compute_subframe_peak_offset(
+    s_1d: np.ndarray,
+    times_ms: np.ndarray,
+    *,
+    gate_lo: float,
+    gate_hi: float,
+) -> np.ndarray:
+    """Compute gated sub-frame peak offset ``(t_argmax - t_k) / 5.0`` in ``[-1, +1]`` per event."""
+    n_events = times_ms.size
+    t_2k = s_1d.size
+    if n_events == 0 or t_2k == 0:
+        return np.zeros(n_events, dtype=np.float32)
+
+    offsets = np.arange(-10, 10, dtype=np.int64)
+    centers = np.rint(times_ms * 2.0).astype(np.int64)
+    idx = centers[:, None] + offsets[None, :]  # (L, 20)
+    valid = (idx >= 0) & (idx < t_2k)
+    idx_clamped = np.clip(idx, 0, t_2k - 1)
+    vals = np.where(valid, s_1d[idx_clamped], np.float32(-1.0))
+
+    best_rel = np.argmax(vals, axis=1)
+    row_idx = np.arange(n_events, dtype=np.int64)
+    peak_val = vals[row_idx, best_rel].astype(np.float64)
+    j_best = centers + (best_rel - 10)
+
+    # 3-point quadratic sub-sample refinement on interior true local maxima
+    sub = np.zeros(n_events, dtype=np.float64)
+    interior = (j_best > 0) & (j_best < (t_2k - 1)) & (peak_val > 0.0)
+    if np.any(interior):
+        ji = j_best[interior]
+        y0 = s_1d[ji - 1].astype(np.float64)
+        y1 = s_1d[ji].astype(np.float64)
+        y2 = s_1d[ji + 1].astype(np.float64)
+        is_max = (y1 >= y0) & (y1 >= y2)
+        denom = y0 - 2.0 * y1 + y2
+        safe = is_max & (np.abs(denom) > 1e-12)
+        sub_i = np.zeros_like(denom)
+        sub_i[safe] = np.clip(0.5 * (y0[safe] - y2[safe]) / denom[safe], -0.5, 0.5)
+        sub[interior] = sub_i
+
+    t_peak_ms = (j_best.astype(np.float64) + sub) * 0.5
+    raw_delta = np.clip((t_peak_ms - times_ms) / 5.0, -1.0, 1.0)
+    gate = np.clip((peak_val - float(gate_lo)) / max(float(gate_hi) - float(gate_lo), 1e-6), 0.0, 1.0)
+    return (raw_delta * gate).astype(np.float32)
+
+
+@lru_cache(maxsize=8)
+def _build_drum_3band_filters_cached(
+    sample_rate: int,
+    kick_lo_hz: float,
+    kick_hi_hz: float,
+    kick_punch_lo_hz: float,
+    kick_punch_hi_hz: float,
+    snare_lo_hz: float,
+    snare_hi_hz: float,
+    snare_wire_lo_hz: float,
+    hat_hi_hz: float,
+    crossover_order: int,
+) -> np.ndarray:
+    """Precompute exact zero-phase Linkwitz-Riley analytic filters ``(6, N//2 + 1)`` complex64.
+
+    Row order:
+      0: Kick sub+body ``[kick_lo, kick_hi]`` (``20–185 Hz``)
+      1: Kick punch ``[kick_punch_lo, kick_punch_hi]`` (``90–220 Hz``, blended 0.25x for DnB kicks)
+      2: Kick-harmonic bridge ``[kick_hi, snare_lo]`` (``185–340 Hz``, internal bleed cancel)
+      3: Snare/Clap/Tom ``[snare_lo, snare_hi]`` (``340–2800 Hz``)
+      4: Snare wire crack ``[snare_wire_lo, snare_hi]`` (``750–2800 Hz``, bright-snare immunity guard)
+      5: Hi-Hat/Cymbal ``[snare_hi, hat_hi]`` (``2800–16000 Hz``)
+    Uses exact boxcar-center phase alignment (``-11.5`` samples @ 48 kHz) so 2 kHz sample ``j`` is centered at ``j * 0.5000 ms``.
+    """
+    n_tot = _CHUNK_TOTAL_SAMPLES
+    freqs = rfftfreq(n_tot, d=1.0 / float(sample_rate)).astype(np.float64)
+    f_safe = np.maximum(freqs, 1e-6)
+    p = 2.0 * float(crossover_order)
+
+    br_lo = float(kick_hi_hz) if float(snare_lo_hz) > float(kick_hi_hz) * 1.05 else float(kick_hi_hz) * 0.8
+    br_hi = float(snare_lo_hz) if float(snare_lo_hz) > float(kick_hi_hz) * 1.05 else float(snare_lo_hz) * 1.25
+
+    h_kick = (1.0 / (1.0 + np.power(float(kick_lo_hz) / f_safe, 4.0))) * (
+        1.0 / (1.0 + np.power(f_safe / float(kick_hi_hz), p))
+    )
+    h_punch = (1.0 / (1.0 + np.power(float(kick_punch_lo_hz) / f_safe, p))) * (
+        1.0 / (1.0 + np.power(f_safe / float(kick_punch_hi_hz), p))
+    )
+    h_bridge = (1.0 / (1.0 + np.power(br_lo / f_safe, p))) * (
+        1.0 / (1.0 + np.power(f_safe / br_hi, p))
+    )
+    h_snare = (1.0 / (1.0 + np.power(float(snare_lo_hz) / f_safe, p))) * (
+        1.0 / (1.0 + np.power(f_safe / float(snare_hi_hz), p))
+    )
+    h_wire = (1.0 / (1.0 + np.power(float(snare_wire_lo_hz) / f_safe, p))) * (
+        1.0 / (1.0 + np.power(f_safe / float(snare_hi_hz), p))
+    )
+    h_hat = (1.0 / (1.0 + np.power(float(snare_hi_hz) / f_safe, p))) * (
+        1.0 / (1.0 + np.power(f_safe / float(hat_hi_hz), p))
+    )
+    phase = 2.0 * np.exp(-1j * 2.0 * np.pi * freqs * (11.5 / float(sample_rate)))
+
+    h_bank = np.empty((6, freqs.size), dtype=np.complex64)
+    for idx, h_mag in enumerate((h_kick, h_punch, h_bridge, h_snare, h_wire, h_hat)):
+        h_c = h_mag * phase
+        h_c[0] = 0.0
+        h_c[-1] = 0.0
+        h_bank[idx] = h_c.astype(np.complex64)
+    h_bank.setflags(write=False)
+    return h_bank
+
+
+def _run_drums_3band_chunks(
+    drums_wav: np.ndarray,
+    norm_gain: float,
+    h_bank: np.ndarray,
+    out_env: np.ndarray,
+    chunk_indices: range,
+) -> None:
+    """Compute zero-phase analytic drum band envelopes ``(B, T_2k)`` in 2.0 s overlap-save chunks."""
+    n_tot = _CHUNK_TOTAL_SAMPLES
+    n_half_p1 = n_tot // 2 + 1
+    n_samples = drums_wav.size
+    n_bands = h_bank.shape[0]
+    t_2k_total = out_env.shape[1]
+    gain_f32 = np.float32(norm_gain)
+
+    chunk = np.empty(n_tot, dtype=np.float32)
+    z_spec = np.zeros(n_tot, dtype=np.complex64)
+
+    for c_idx in chunk_indices:
+        s_valid = c_idx * _CHUNK_VALID_SAMPLES
+        win_start = s_valid - _CHUNK_PAD_SAMPLES
+        win_end = s_valid + _CHUNK_VALID_SAMPLES + _CHUNK_PAD_SAMPLES
+
+        chunk.fill(0.0)
+        lo = max(0, win_start)
+        hi = min(n_samples, win_end)
+        if hi > lo:
+            np.multiply(drums_wav[lo:hi], gain_f32, out=chunk[lo - win_start : hi - win_start])
+
+        x_rfft = rfft(chunk, workers=1)
+        t0_2k = c_idx * _CHUNK_VALID_2KHZ
+        t1_2k = min(t_2k_total, t0_2k + _CHUNK_VALID_2KHZ)
+        valid_2k = t1_2k - t0_2k
+        val_samples = valid_2k * _STRIDE_2KHZ
+
+        for b in range(n_bands):
+            np.multiply(x_rfft, h_bank[b], out=z_spec[:n_half_p1])
+            z_spec[n_half_p1:] = 0.0
+            z_t = ifft(z_spec, overwrite_x=True, workers=1)
+            mag = np.abs(z_t[_CHUNK_PAD_SAMPLES : _CHUNK_PAD_SAMPLES + val_samples]).astype(np.float32, copy=False)
+            out_env[b, t0_2k:t1_2k] = mag.reshape(valid_2k, _STRIDE_2KHZ).mean(axis=1)
+
+
+def _extract_drums_3band_v44(
+    drums_wav: np.ndarray,
+    norm_gain: float,
+    cfg: CochlearFrontendConfig,
+    drums_active_2k: np.ndarray,
+    drums_has_active: bool,
+    drums_gate_10ms: np.ndarray,
+    mix_scaled_rms_db: float,
+    mix_fast_std: np.ndarray,
+    times_ms: np.ndarray,
+    *,
+    ex: ThreadPoolExecutor | None,
+    n_erb_w: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute v4.4 6D 3-band drum macro ``[kick_env, kick_slope, snare_env, snare_slope, hat_env, hat_slope]``.
+
+    Implements DSP-R3.1 (per-band zero-lag alignment + SuperFlux 8 ms preceding-peak baseline killing
+    ``+15 ms`` snare-wire tail steals) and DSP-R3.2 (forward-looking ``[-8,+14 ms]`` kick-dominance
+    bleed cancel with ``750–2800 Hz`` upper snare-wire immunity guard, ``drum_kick_gamma=1.0`` brickwall
+    headroom, and ``0.25x`` ``90–220 Hz`` DnB kick-punch blend).
+    Returns ``(out_6d, fast_slope_3b_2k)`` where ``fast_slope_3b_2k`` drives ``peak_offset_drums``.
+    """
+    t_2k = max(1, (drums_wav.size + _STRIDE_2KHZ - 1) // _STRIDE_2KHZ)
+    n_chunks = (drums_wav.size + _CHUNK_VALID_SAMPLES - 1) // _CHUNK_VALID_SAMPLES
+    h_bank = _build_drum_3band_filters_cached(
+        cfg.sample_rate,
+        cfg.drum_kick_lo_hz,
+        cfg.drum_kick_hi_hz,
+        cfg.drum_kick_punch_lo_hz,
+        cfg.drum_kick_punch_hi_hz,
+        cfg.drum_snare_lo_hz,
+        cfg.drum_snare_hi_hz,
+        cfg.drum_snare_wire_lo_hz,
+        cfg.drum_hat_hi_hz,
+        cfg.drum_crossover_order,
+    )
+    env_6b = np.empty((6, t_2k), dtype=np.float32)
+
+    if ex is None or n_erb_w <= 1:
+        _run_drums_3band_chunks(drums_wav, norm_gain, h_bank, env_6b, range(n_chunks))
+    else:
+        futs = [
+            ex.submit(_run_drums_3band_chunks, drums_wav, norm_gain, h_bank, env_6b, range(w, n_chunks, n_erb_w))
+            for w in range(n_erb_w)
+        ]
+        for fut in futs:
+            fut.result()
+
+    # DSP-R3.2: Forward-looking [-8 ms, +14 ms] kick dominance + 750-2800 Hz snare-wire immunity guard
+    eb_kick = env_6b[0]
+    eb_punch = env_6b[1]
+    eb_bridge = env_6b[2]
+    eb_snare = env_6b[3]
+    eb_wire = env_6b[4]
+    eb_hat = env_6b[5]
+    if t_2k >= 3 and cfg.drum_kick_cancel_alpha > 0.0:
+        win_45 = min(45, t_2k)
+        # Forward-looking [-8 ms, +14 ms] captures pre-kick beater click occurring 5 ms before sub-kick peak
+        ek_win = _shift_1d_clamp(maximum_filter1d(eb_kick, size=win_45, mode="nearest"), 6)
+        ebr_win = _shift_1d_clamp(maximum_filter1d(eb_bridge, size=win_45, mode="nearest"), 6)
+        # Matched 45-sample snare window prevents an adjacent kick from erasing a real snare's leading edge
+        es_win = maximum_filter1d(eb_snare, size=win_45, mode="nearest")
+        ewire_win = maximum_filter1d(eb_wire, size=win_45, mode="nearest")
+
+        r_k = ek_win / (es_win + np.float32(1e-6))
+        r_wire = ewire_win / (ebr_win + np.float32(1e-6))
+        mask_k = np.clip(
+            (r_k - np.float32(cfg.drum_kick_cancel_ratio_lo))
+            / np.float32(max(cfg.drum_kick_cancel_ratio_span, 1e-4)),
+            np.float32(0.0),
+            np.float32(1.0),
+        )
+        mask_wire = np.clip(
+            (np.float32(cfg.drum_kick_cancel_wire_hi) - r_wire)
+            / np.float32(max(cfg.drum_kick_cancel_wire_span, 1e-4)),
+            np.float32(0.0),
+            np.float32(1.0),
+        )
+        cancel = (
+            np.minimum(
+                np.float32(cfg.drum_kick_cancel_alpha) * ek_win,
+                np.float32(cfg.drum_kick_cancel_bridge_mult) * ebr_win,
+            )
+            * (mask_k * mask_wire)
+        )
+        eb_snare_clean = np.maximum(np.float32(0.0), eb_snare - cancel)
+    else:
+        eb_snare_clean = eb_snare
+
+    # Reference mix std floors per drum band (ERB groups: kick 0..2, snare 3..11, hat 12..15)
+    mix_band_std_ref = (
+        float(np.mean(mix_fast_std[:3])),
+        float(np.mean(mix_fast_std[3:12])),
+        float(np.mean(mix_fast_std[12:16])),
+    )
+    e_floor_3b = np.float32(10.0 ** ((float(mix_scaled_rms_db) - 46.0) / 20.0))
+    band_thresh_db = max(-54.0, float(mix_scaled_rms_db) - 40.0)
+
+    def _band_z_and_slope(
+        eb: np.ndarray,
+        gamma_val: float,
+        std_ref: float,
+        ahead_f: int,
+        back_f: int,
+        ahead_b: int,
+        back_b: int,
+        body_w: float,
+        sf_w: float,
+        *,
+        min_std_override: float = 0.0,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+        band_power_2k = 0.5 * (eb.astype(np.float64) ** 2)
+        band_rms_db_2k = _centered_power_rms_db_2khz(band_power_2k, win_ms=20.0)
+        eff_gate_2k = drums_gate_10ms * _stem_activity_gate_2khz(band_rms_db_2k, band_thresh_db)
+        band_has_active = drums_has_active and bool(np.any(band_rms_db_2k > band_thresh_db))
+
+        eb_floored = np.maximum(eb - e_floor_3b, np.float32(0.0))
+        log_e = np.log1p(eb_floored * np.float32(gamma_val))
+        std_floor = max(float(cfg.stem_std_floor_ratio) * std_ref, float(cfg.stem_std_floor_min), float(min_std_override))
+        if band_has_active:
+            act_vals = log_e[drums_active_2k]
+            mean_b = float(act_vals.mean(dtype=np.float64))
+            centered = act_vals - np.float32(mean_b)
+            std_b = max(
+                math.sqrt(max(0.0, float(np.dot(centered, centered)) / float(max(act_vals.size, 1)))),
+                std_floor,
+            )
+            zb = ((log_e - np.float32(mean_b)) * np.float32(1.0 / std_b)).astype(np.float32, copy=False)
+        else:
+            std_b = max(1.0, std_floor)
+            zb = (log_e * np.float32(1.0 / std_b)).astype(np.float32, copy=False)
+
+        sl_tot = np.empty(t_2k, dtype=np.float32)
+        sl_fast = np.empty(t_2k, dtype=np.float32)
+        _superflux_multiscale_slope_1d(
+            zb,
+            ahead_f,
+            back_f,
+            ahead_b,
+            back_b,
+            body_w,
+            sf_w,
+            sl_tot,
+            out_fast=sl_fast,
+        )
+        sl_tot *= eff_gate_2k
+        sl_fast *= eff_gate_2k
+        zb_gated = zb * eff_gate_2k
+        return zb_gated, sl_tot, sl_fast, std_b
+
+    # DSP-R6.3 & DSP-R5.1 per-band alignment:
+    # Kick (20-160 Hz + 0.28x 90-180 Hz punch): excludes 180-220 Hz snare shell fundamental (locking brickwall accent >=0.9816
+    #       and +11 pp real snare recall on nin_letting_you); delayed -3/-7 (-1.5/-3.5 ms) fast + -3/-13 body (0.85w) compensates
+    #       narrower 160 Hz LR8 pre-ring -> <=0.34 ms drift across ALL 6 synthetic tracks on BOTH Dyn & BW+MP3!
+    # Snare & Hat: +0.5/-1.5 ms fast + 4.0 ms (+0.5/-3.5 ms) body (0.45w) + 0.70 SuperFlux
+    z_kick, s_kick, sf_kick, std_kick = _band_z_and_slope(
+        eb_kick,
+        cfg.drum_kick_gamma,
+        mix_band_std_ref[0],
+        -3,
+        7,
+        -3,
+        13,
+        0.85,
+        cfg.drum_superflux_kick_weight,
+    )
+    if cfg.drum_kick_punch_blend > 0.0:
+        _, s_punch, sf_punch, _ = _band_z_and_slope(
+            eb_punch,
+            cfg.drum_kick_gamma,
+            mix_band_std_ref[0],
+            -3,
+            7,
+            -3,
+            13,
+            0.85,
+            cfg.drum_superflux_kick_weight,
+            min_std_override=std_kick,
+        )
+        pb = np.float32(cfg.drum_kick_punch_blend)
+        s_kick = s_kick + pb * s_punch
+        sf_kick = sf_kick + pb * sf_punch
+
+    z_snare, s_snare, sf_snare, _ = _band_z_and_slope(
+        eb_snare_clean,
+        cfg.drum_snare_gamma,
+        mix_band_std_ref[1],
+        1,
+        3,
+        1,
+        7,
+        0.45,
+        cfg.drum_superflux_snare_weight,
+    )
+    z_hat, s_hat, sf_hat, _ = _band_z_and_slope(
+        eb_hat,
+        cfg.drum_hat_gamma,
+        mix_band_std_ref[2],
+        1,
+        3,
+        1,
+        7,
+        0.45,
+        cfg.drum_superflux_snare_weight,
+        min_std_override=max(0.25 * mix_band_std_ref[2], 0.12),
+    )
+
+    z_3b = np.stack([z_kick, z_snare, z_hat], axis=0)
+    slope_3b = np.stack([s_kick, s_snare, s_hat], axis=0)
+    fast_slope_3b = np.stack([sf_kick, sf_snare, sf_hat], axis=0)
+
+    env_ev = _bin_max_pool_2khz(z_3b, times_ms, oob_mode="ignore")  # (L, 3)
+    slope_ev = _bin_max_pool_2khz(slope_3b, times_ms, oob_mode="zero")  # (L, 3)
+
+    out_6d = np.empty((times_ms.size, 6), dtype=np.float32)
+    out_6d[:, 0] = env_ev[:, 0]
+    out_6d[:, 1] = slope_ev[:, 0]
+    out_6d[:, 2] = env_ev[:, 1]
+    out_6d[:, 3] = slope_ev[:, 1]
+    out_6d[:, 4] = env_ev[:, 2]
+    out_6d[:, 5] = slope_ev[:, 2]
+    return out_6d, fast_slope_3b
+
+
+def _extract_stem_16group_features_v44(
+    stem_wav: np.ndarray,
+    norm_gain: float,
+    mix_scaled_rms_db: float,
+    bank: _CachedGammatoneBank,
+    mix_fast_std: np.ndarray,
+    mix_harm_std: np.ndarray,
+    times_ms: np.ndarray,
+    pos_2k: np.ndarray,
+    pos_harm: np.ndarray,
+    n_frames_100: int,
+    cfg: CochlearFrontendConfig,
+    *,
+    stem_name: str,
+    sigma_2khz: float,
+    use_harm_decim: bool,
+    ex: ThreadPoolExecutor | None,
+    n_erb_w: int,
+    return_peak_offset: bool = True,
+) -> tuple[np.ndarray, np.ndarray, bool, np.ndarray, np.ndarray | None]:
+    """Compute v4.4 ``(L, 48)`` = ``[fast_self(16), harm_self(16), slope_peak_self(16)]`` for one stem.
+
+    Implements DSP-R3.3 (relaxed quiet-stem mid/low gating + 40 ms sustained gate on vocals/other +
+    strict >6 kHz 43.07 Hz STFT suppression + absent-stem global damping) and DSP-R3.4 (light 0.5/1.0 ms
+    pre-smooth + causal-leaning 2 ms / 6 ms SuperFlux slopes eliminating -2.35 ms Gammatone early bias).
+    Returns ``(stem_48d, active_2k, stem_has_active, stem_gate_10ms, peak_offset_or_none)``.
+    """
+    n_bands = N_ERB_BANDS
+    t_2k = max(1, (stem_wav.size + _STRIDE_2KHZ - 1) // _STRIDE_2KHZ)
+    n_chunks = (stem_wav.size + _CHUNK_VALID_SAMPLES - 1) // _CHUNK_VALID_SAMPLES
+    e_stem = np.empty((n_bands, t_2k), dtype=np.float32)
+
+    if ex is None or n_erb_w <= 1:
+        _run_erb_chunks_band_major(stem_wav, norm_gain, bank, e_stem, range(n_chunks))
+    else:
+        futs = [
+            ex.submit(_run_erb_chunks_band_major, stem_wav, norm_gain, bank, e_stem, range(w, n_chunks, n_erb_w))
+            for w in range(n_erb_w)
+        ]
+        for fut in futs:
+            fut.result()
+
+    # DSP-R3.3: Mix-relative (-30 dB broadband) + stem-P95-relative (-26 dB) active floor & sustained 40 ms blip guard
+    stem_scaled = stem_wav * np.float32(norm_gain)
+    base_active_db = max(float(cfg.stem_active_dbfs), float(mix_scaled_rms_db) - 30.0)
+    rms_db_100, _ = _local_energy_100hz(stem_scaled, n_frames_100, win_frames=10)
+    idx_100_for_2k = np.minimum(np.arange(t_2k, dtype=np.int64) // 20, max(0, n_frames_100 - 1))
+    rms_db_20ms_2k = _wav_centered_rms_db_2khz(stem_scaled, t_2k, win_ms=20.0)
+    rms_db_10ms_2k = _wav_centered_rms_db_2khz(stem_scaled, t_2k, win_ms=10.0)
+    pre_active_2k = rms_db_100[idx_100_for_2k] > base_active_db
+    # DSP-R6.2 / DSP-R7.1: Tighter vocal broadband P95 floor (-22.0 dB vs -26.0 dB for other stems) keeps
+    # heroic_remix [9760-11280] silent leak <= 0.10 while 10 dB narrower ERB offset prevents early formant clipping.
+    p95_margin_db = float(cfg.vocal_p95_margin_db) if stem_name == "vocals" else 26.0
+    if bool(np.any(pre_active_2k)):
+        active_p95_db = float(np.percentile(rms_db_20ms_2k[pre_active_2k], 95))
+        stem_active_db_eff = max(base_active_db, active_p95_db - p95_margin_db)
+    else:
+        active_p95_db = -120.0
+        stem_active_db_eff = base_active_db
+    active_2k = rms_db_100[idx_100_for_2k] > stem_active_db_eff
+    stem_gate_10ms = _stem_activity_gate_2khz(rms_db_10ms_2k, stem_active_db_eff)
+    stem_gate_20ms = _stem_activity_gate_2khz(rms_db_20ms_2k, stem_active_db_eff)
+
+    if stem_name == "other":
+        rms_db_40ms_2k = _wav_centered_rms_db_2khz(stem_scaled, t_2k, win_ms=40.0)
+        stem_gate_40ms = _stem_activity_gate_2khz(rms_db_40ms_2k, stem_active_db_eff)
+        eff_stem_gate_slope = np.minimum(stem_gate_10ms, stem_gate_40ms)
+        eff_stem_gate_env = np.minimum(stem_gate_20ms, stem_gate_40ms)
+    elif stem_name == "vocals":
+        # 20 ms gate on vocal slopes avoids delaying soft consonant-to-vowel attacks by +10..15 ms;
+        # keep 40 ms sustained gate on vocal envelopes so silent vocal sections stay <= 0.10.
+        rms_db_40ms_2k = _wav_centered_rms_db_2khz(stem_scaled, t_2k, win_ms=40.0)
+        stem_gate_40ms = _stem_activity_gate_2khz(rms_db_40ms_2k, stem_active_db_eff)
+        eff_stem_gate_slope = np.minimum(stem_gate_10ms, stem_gate_20ms)
+        eff_stem_gate_env = np.minimum(stem_gate_20ms, stem_gate_40ms)
+    else:
+        eff_stem_gate_slope = stem_gate_10ms
+        eff_stem_gate_env = stem_gate_20ms
+
+    n_harm = ((t_2k + _HARM_DECIM - 1) // _HARM_DECIM) if use_harm_decim else t_2k
+    if use_harm_decim:
+        idx_2k_harm = np.minimum(
+            np.rint(np.arange(n_harm, dtype=np.float64) * float(_HARM_DECIM) + 0.5 * float(_HARM_DECIM - 1)).astype(
+                np.int64
+            ),
+            t_2k - 1,
+        )
+        active_harm = active_2k[idx_2k_harm]
+    else:
+        idx_2k_harm = None
+        active_harm = active_2k
+
+    active_frac = float(np.mean(active_2k)) if t_2k > 0 else 0.0
+    peak_20ms_db = float(np.max(rms_db_20ms_2k)) if t_2k > 0 else -120.0
+    stem_has_active_2k = (active_frac >= 0.015) and (peak_20ms_db > stem_active_db_eff + 3.0)
+    stem_has_active_harm = stem_has_active_2k and bool(np.any(active_harm))
+    # Globally absent stem (e.g., silent 'other' in hardstyle or silent 'vocals' in instrumental):
+    # damp residual single-blip Demucs leakage cleanly well below 0.35.
+    absent_scale = np.float32(1.0) if stem_has_active_2k else np.float32(min(1.0, active_frac / 0.015) * 0.08)
+
+    z_g_fast = np.empty((16, t_2k), dtype=np.float32)
+    z_g_harm = np.empty((16, n_harm), dtype=np.float32)
+    s_g_2k = np.empty((16, t_2k), dtype=np.float32)
+    s_g_fast_2k = np.empty((16, t_2k), dtype=np.float32) if return_peak_offset else None
+
+    gamma_f32 = np.float32(cfg.gamma)
+    if stem_name == "drums":
+        ahead_f, back_f = 1, 3
+        ahead_b, back_b = 3, 9
+        body_w = 0.70
+        sf_w = 0.45
+        smooth_sigma_2k = 0.0
+    elif stem_name == "other":
+        # DSP-R6.1: Zero-lag +1.0/-1.0 ms fast & +1.0/-4.0 ms (0.65w) body aligns Gammatone 'other' right onto ~+0.25 ms
+        ahead_f, back_f = 2, 2
+        ahead_b, back_b = 2, 8
+        body_w = 0.65
+        sf_w = float(cfg.harmonic_superflux_weight)
+        smooth_sigma_2k = float(cfg.harmonic_other_smooth_ms) * 2.0
+    elif stem_name == "vocals":
+        # DSP-R7.1: Causal 0/-2 ms fast & +0.5/-5.5 ms (0.75w) body + 0.65 SuperFlux aligns vocal chops onto ~0.0 ms
+        # with 26/26 recall and <=0.40 ms phase drift on both Dynamic & Brickwall+MP3 masters
+        ahead_f, back_f = 0, 4
+        ahead_b, back_b = 1, 11
+        body_w = 0.75
+        sf_w = 0.65
+        smooth_sigma_2k = float(cfg.harmonic_vocal_smooth_ms) * 2.0
+    else:
+        # bass: +0.5/-1.5 ms fast & +1.0/-5.0 ms body slopes
+        ahead_f, back_f = 1, 3
+        ahead_b, back_b = 2, 10
+        body_w = 0.70
+        sf_w = float(cfg.harmonic_superflux_weight)
+        smooth_sigma_2k = float(cfg.harmonic_other_smooth_ms) * 2.0
+
+    floor_ratio = float(cfg.stem_std_floor_ratio)
+    floor_min = float(cfg.stem_std_floor_min)
+    # 2.8x calibrates 4-band mean one-sided Gammatone envelope to broadband RMS dBFS within ±1 dB
+    e_floor_erb = np.float32((10.0 ** ((float(mix_scaled_rms_db) - 46.0) / 20.0)) / 2.8)
+    if stem_has_active_2k:
+        # DSP-R7.1: Individual <=6 kHz vocal ERB groups (1/16th spectrum) sit ~10 dB below broadband vocal RMS;
+        # offsetting vocal grp_thresh_lo by vocal_erb_narrowband_offset_db prevents secondary formants from turning
+        # on 18 ms late while broadband stem_active_db_eff + >6 kHz STFT hop gate keep all silent sections <= 0.10.
+        nb_off = float(cfg.vocal_erb_narrowband_offset_db) if stem_name == "vocals" else 0.0
+        grp_thresh_lo = max(-52.0, float(mix_scaled_rms_db) - (42.0 if stem_name == "vocals" else 40.0), active_p95_db - (p95_margin_db + nb_off))
+    else:
+        grp_thresh_lo = max(-48.0, float(mix_scaled_rms_db) - 32.0)
+    grp_thresh_hi = max(-44.0, float(mix_scaled_rms_db) - 32.0)
+
+    def _proc_stem_groups_v44(g0: int, g1: int) -> None:
+        ef_tmp = np.empty(t_2k, dtype=np.float32)
+        eg_acc = np.empty(t_2k, dtype=np.float32)
+        for g in range(g0, g1):
+            b0 = g * 4
+            _align_single_band_2khz(e_stem[b0], float(bank.t_peak_sec[b0]), eg_acc)
+            for off in range(1, 4):
+                _align_single_band_2khz(e_stem[b0 + off], float(bank.t_peak_sec[b0 + off]), ef_tmp)
+                eg_acc += ef_tmp
+            eg_acc *= np.float32(0.25)
+
+            # Per-ERB-group 20 ms activity gate (kills Demucs 43.07 Hz STFT hop blowup in empty >6 kHz bands)
+            grp_power_2k = (eg_acc.astype(np.float64) * 2.8) ** 2
+            grp_rms_db_2k = _centered_power_rms_db_2khz(grp_power_2k, win_ms=20.0)
+            fc_grp = float(np.mean(bank.fc_hz[b0 : b0 + 4]))
+            is_hi_stft = fc_grp > 6000.0
+            g_thresh = grp_thresh_hi if is_hi_stft else grp_thresh_lo
+            grp_floor_ratio = max(floor_ratio, 0.25) if is_hi_stft else floor_ratio
+            grp_floor_min = max(floor_min, 0.15) if is_hi_stft else floor_min
+            grp_gate_2k = _stem_activity_gate_2khz(grp_rms_db_2k, g_thresh)
+            comb_gate_slope_2k = eff_stem_gate_slope * grp_gate_2k
+            comb_gate_env_2k = eff_stem_gate_env * grp_gate_2k
+            if absent_scale < np.float32(1.0):
+                comb_gate_slope_2k = comb_gate_slope_2k * absent_scale
+                comb_gate_env_2k = comb_gate_env_2k * absent_scale
+            comb_gate_harm = comb_gate_env_2k[idx_2k_harm] if idx_2k_harm is not None else comb_gate_env_2k
+
+            # Perceptual amplitude floor subtraction before log1p
+            np.maximum(eg_acc - e_floor_erb, np.float32(0.0), out=eg_acc)
+
+            eg_harm = _smooth_harm_1d(eg_acc, sigma_2khz, use_harm_decim)
+            eg_harm *= gamma_f32
+            np.log1p(eg_harm, out=eg_harm)
+            std_floor_h = max(grp_floor_ratio * float(mix_harm_std[g]), grp_floor_min)
+            if stem_has_active_harm:
+                ah = eg_harm[active_harm]
+                mh = float(ah.mean(dtype=np.float64))
+                ch = ah - np.float32(mh)
+                sh = max(math.sqrt(max(0.0, float(np.dot(ch, ch)) / float(max(ah.size, 1)))), std_floor_h)
+                eg_harm -= np.float32(mh)
+                eg_harm *= np.float32(1.0 / sh)
+            else:
+                sh = max(1.0, std_floor_h)
+                eg_harm *= np.float32(1.0 / sh)
+            eg_harm *= comb_gate_harm
+            z_g_harm[g] = eg_harm
+
+            # DSP-R4.3: light zero-phase harmonic-beating pre-smooth on vocals ONLY (0.5 ms; 0.0 ms on drums/other/bass)
+            if smooth_sigma_2k > 0.0 and t_2k >= 4:
+                eg_work = gaussian_filter1d(eg_acc, sigma=smooth_sigma_2k, mode="nearest").astype(
+                    np.float32, copy=False
+                )
+                np.maximum(eg_work, np.float32(0.0), out=eg_work)
+            else:
+                eg_work = eg_acc
+
+            eg_work *= gamma_f32
+            np.log1p(eg_work, out=eg_work)
+            std_floor_f = max(grp_floor_ratio * float(mix_fast_std[g]), grp_floor_min)
+            if stem_has_active_2k:
+                af = eg_work[active_2k]
+                mf = float(af.mean(dtype=np.float64))
+                cf = af - np.float32(mf)
+                sf = max(math.sqrt(max(0.0, float(np.dot(cf, cf)) / float(max(af.size, 1)))), std_floor_f)
+                eg_work -= np.float32(mf)
+                eg_work *= np.float32(1.0 / sf)
+            else:
+                sf = max(1.0, std_floor_f)
+                eg_work *= np.float32(1.0 / sf)
+
+            # Compute SuperFlux multi-scale slope BEFORE noise-floor gating so silent-to-active edges stay clean
+            fast_dst = s_g_fast_2k[g] if s_g_fast_2k is not None else None
+            _superflux_multiscale_slope_1d(
+                eg_work,
+                ahead_f,
+                back_f,
+                ahead_b,
+                back_b,
+                body_w,
+                sf_w,
+                s_g_2k[g],
+                out_fast=fast_dst,
+            )
+            s_g_2k[g] *= comb_gate_slope_2k
+            if fast_dst is not None:
+                fast_dst *= comb_gate_slope_2k
+            eg_work *= comb_gate_env_2k
+            z_g_fast[g] = eg_work
+
+    if ex is None or t_2k < 16_000:
+        _proc_stem_groups_v44(0, 16)
+    else:
+        n_gw = min(8, n_erb_w)
+        step = max(1, (16 + n_gw - 1) // n_gw)
+        futs_g = [ex.submit(_proc_stem_groups_v44, g0, min(16, g0 + step)) for g0 in range(0, 16, step)]
+        for fut in futs_g:
+            fut.result()
+
+    out = np.empty((times_ms.size, 48), dtype=np.float32)
+    out[:, :16] = _interp_band_major(z_g_fast, pos_2k)
+    out[:, 16:32] = _interp_band_major(z_g_harm, pos_harm)
+    out[:, 32:48] = _bin_max_pool_2khz(s_g_2k, times_ms, oob_mode="zero")
+
+    peak_off: np.ndarray | None = None
+    if return_peak_offset and s_g_fast_2k is not None:
+        t_peak_grp_ms = bank.t_peak_sec.reshape(16, 4).mean(axis=1) * 1000.0
+        grp_w = (1.0 / (1.0 + t_peak_grp_ms / 8.0)).astype(np.float32)
+        grp_w *= np.float32(1.0 / max(float(grp_w.max()), 1e-6))
+        s_1d = _topk_mean_2khz(s_g_fast_2k, k=2, weights=grp_w)
+        peak_off = _compute_subframe_peak_offset(
+            s_1d,
+            times_ms,
+            gate_lo=cfg.peak_offset_gate_lo,
+            gate_hi=cfg.peak_offset_gate_hi,
+        )
+    return out, active_2k, stem_has_active_2k, stem_gate_10ms, peak_off
+
+
+# ---------------------------------------------------------------------------
 # Main Stage-1 Entry Point
 # ---------------------------------------------------------------------------
 
@@ -1137,7 +2213,7 @@ def extract_cochlear_events(
     theta_pitch: float | None = None,
     m_max: int | None = None,
     m_max_a3: int | None = None,
-    frontend_version: Literal["v4.0", "v4.2", "v4.3"] | None = None,
+    frontend_version: Literal["v4.0", "v4.2", "v4.3", "v4.4"] | None = None,
     max_workers: int | None = None,
 ) -> CochlearFrontendOutput:
     """Run frozen Stage-1 cochlear frontend producing ``(times_ms, acoustic_u)``.
@@ -1201,7 +2277,7 @@ def extract_cochlear_events(
         raise ValueError("waveform must be non-empty")
 
     duration_ms = float(n_samples) / float(cfg.sample_rate) * 1000.0
-    if cfg.frontend_version in ("v4.2", "v4.3"):
+    if cfg.frontend_version in ("v4.2", "v4.3", "v4.4"):
         norm_gain = compute_perceptual_loudness_gain(mix, sample_rate=cfg.sample_rate)
     else:
         norm_gain = compute_loudness_norm_gain(mix)
@@ -1430,12 +2506,11 @@ def extract_cochlear_events(
                 refractory_samples=cfg.refractory_samples_2khz,
             )
 
-        # Step 4: Assemble exact BeatGrid-independent acoustic_u payload (216 D0 / 344 D1)
+        # Step 4: Assemble exact BeatGrid-independent acoustic_u payload
         n_events = times_ms.size
         acoustic_u = np.empty((n_events, cfg.acoustic_dim), dtype=np.float32)
 
         pos_2k = times_ms * 2.0  # 2 kHz -> 0.5 ms per sample
-        pos_2k_lag = np.maximum(0.0, times_ms - float(cfg.slope_lag_ms)) * 2.0
         if use_harm_decim:
             pos_harm = (pos_2k - 0.5 * float(_HARM_DECIM - 1)) / float(_HARM_DECIM)
         else:
@@ -1443,38 +2518,49 @@ def extract_cochlear_events(
         pos_chroma = times_ms * 0.1  # 100 Hz -> 10.0 ms per frame
 
         fast_ev = _interp_band_major(e_buf, pos_2k)
-        fast_lag = _interp_band_major(e_buf, pos_2k_lag)
         acoustic_u[:, :64] = fast_ev
         acoustic_u[:, 64:128] = _interp_band_major(z_harm, pos_harm)
-        np.subtract(fast_ev, fast_lag, out=acoustic_u[:, 128:192])
-        np.maximum(acoustic_u[:, 128:192], np.float32(0.0), out=acoustic_u[:, 128:192])
         acoustic_u[:, 192:216] = _interp_time_major(chroma_100, pos_chroma)
 
-        # Step 5: Optional D1 4-stem 16-group [fast_env(16) + harm_env(16)] x 4 standardized with mix stats
-        if need_d1:
-            assert mix_fast_mean is not None and mix_fast_std is not None
-            assert mix_harm_mean is not None and mix_harm_std is not None
-            for s_idx, stem_wav in enumerate(stems):
-                col0 = ACOUSTIC_DIM_D0 + s_idx * 32
-                acoustic_u[:, col0 : col0 + 32] = _extract_stem_16group_features(
-                    stem_wav,
-                    norm_gain,
-                    bank,
-                    mix_fast_mean,
-                    mix_fast_std,
-                    mix_harm_mean,
-                    mix_harm_std,
-                    pos_2k,
-                    pos_harm,
-                    gamma=cfg.gamma,
-                    sigma_2khz=sigma_2khz,
-                    use_harm_decim=use_harm_decim,
-                    ex=ex,
-                    n_erb_w=n_erb_w,
-                )
+        if cfg.frontend_version == "v4.4":
+            lag_fast = int(round(float(cfg.slope_lag_ms) * 2.0))
+            lag_body = int(round(float(cfg.slope_body_lag_ms) * 2.0))
+            body_w = float(cfg.slope_body_weight)
 
-        # Step 6: Optional v4.2/v4.3 macro-energy (4 mix dims) + D1 stem-dominance (6 stem dims)
-        if cfg.frontend_version in ("v4.2", "v4.3"):
+            mix_scaled_rms = compute_global_rms(mix) * float(norm_gain)
+            mix_scaled_rms_db = (
+                20.0 * math.log10(max(mix_scaled_rms, 1e-6)) if mix_scaled_rms > 0.0 else -120.0
+            )
+            # Zero-phase 10 ms (±5 ms) raw-waveform brake gate prevents low-ERB Gammatone -19 ms pre-ringing
+            mix_10ms_db = _wav_centered_rms_db_2khz(mix * np.float32(norm_gain), t_2k, win_ms=10.0)
+            mix_brake_gate = _stem_activity_gate_2khz(mix_10ms_db, mix_scaled_rms_db - 42.0)
+
+            mix_slope_2k = np.empty((cfg.n_erb_bands, t_2k), dtype=np.float32)
+            mix_fast_slope_2k = np.empty((cfg.n_erb_bands, t_2k), dtype=np.float32)
+            for b in range(cfg.n_erb_bands):
+                _centered_multiscale_slope_1d(
+                    e_buf[b],
+                    lag_fast,
+                    lag_body,
+                    body_w,
+                    mix_slope_2k[b],
+                    out_fast=mix_fast_slope_2k[b],
+                    symmetric=False,
+                )
+            mix_slope_2k *= mix_brake_gate[None, :]
+            mix_fast_slope_2k *= mix_brake_gate[None, :]
+            acoustic_u[:, 128:192] = _bin_max_pool_2khz(mix_slope_2k, times_ms, oob_mode="zero")
+
+            mix_band_w = (1.0 / (1.0 + (bank.t_peak_sec * 1000.0) / 8.0)).astype(np.float32)
+            mix_band_w *= np.float32(1.0 / max(float(mix_band_w.max()), 1e-6))
+            s_1d_mix = _topk_mean_2khz(mix_fast_slope_2k, k=4, weights=mix_band_w)
+            peak_offset_mix = _compute_subframe_peak_offset(
+                s_1d_mix,
+                times_ms,
+                gate_lo=cfg.peak_offset_gate_lo,
+                gate_hi=cfg.peak_offset_gate_hi,
+            )
+
             macro_100 = _extract_v42_macro_features_100hz(
                 mix,
                 stems,
@@ -1482,8 +2568,126 @@ def extract_cochlear_events(
                 n_frames_100,
                 sample_rate=cfg.sample_rate,
             )
-            base_dim = ACOUSTIC_DIM_D1 if need_d1 else ACOUSTIC_DIM_D0
-            acoustic_u[:, base_dim:] = _interp_time_major(macro_100, pos_chroma)
+
+            if need_d1:
+                assert mix_fast_std is not None and mix_harm_std is not None
+                drums_active_2k: np.ndarray | None = None
+                drums_has_active: bool = False
+                drums_gate_10ms: np.ndarray | None = None
+                stem_peak_offsets: list[np.ndarray] = [peak_offset_mix]
+                for s_idx, stem_wav in enumerate(stems):
+                    col0 = ACOUSTIC_DIM_D0 + s_idx * 48
+                    stem_feat, active_2k_s, has_act_s, gate_10ms_s, stem_po = _extract_stem_16group_features_v44(
+                        stem_wav,
+                        norm_gain,
+                        mix_scaled_rms_db,
+                        bank,
+                        mix_fast_std,
+                        mix_harm_std,
+                        times_ms,
+                        pos_2k,
+                        pos_harm,
+                        n_frames_100,
+                        cfg,
+                        stem_name=STEM_CHANNEL_ORDER[s_idx + 1],
+                        sigma_2khz=sigma_2khz,
+                        use_harm_decim=use_harm_decim,
+                        ex=ex,
+                        n_erb_w=n_erb_w,
+                        return_peak_offset=(s_idx != 0),
+                    )
+                    acoustic_u[:, col0 : col0 + 48] = stem_feat
+                    if s_idx == 0:
+                        drums_active_2k = active_2k_s
+                        drums_has_active = has_act_s
+                        drums_gate_10ms = gate_10ms_s
+                        stem_peak_offsets.append(np.zeros(n_events, dtype=np.float32))
+                    else:
+                        assert stem_po is not None
+                        stem_peak_offsets.append(stem_po)
+
+                # 408:418 v4.2 macro (10D)
+                acoustic_u[:, 408:418] = _interp_time_major(macro_100, pos_chroma)
+
+                # 418:424 Drums 3-subband zero-phase macro (6D) + cymbal-guarded peak_offset_drums
+                assert drums_active_2k is not None and drums_gate_10ms is not None
+                drums_3b_6d, drums_3b_fast_slope_2k = _extract_drums_3band_v44(
+                    stems[0],
+                    norm_gain,
+                    cfg,
+                    drums_active_2k,
+                    drums_has_active,
+                    drums_gate_10ms,
+                    mix_scaled_rms_db,
+                    mix_fast_std,
+                    times_ms,
+                    ex=ex,
+                    n_erb_w=n_erb_w,
+                )
+                acoustic_u[:, 418:424] = drums_3b_6d
+
+                # DSP-R3.1 Cymbal guard: prevent cymbal wash (hat) from hijacking kick/snare timing
+                s_1d_drums = np.maximum(
+                    drums_3b_fast_slope_2k[0] * np.float32(1.15),
+                    np.maximum(
+                        drums_3b_fast_slope_2k[1],
+                        drums_3b_fast_slope_2k[2] * np.float32(0.35),
+                    ),
+                )
+                stem_peak_offsets[1] = _compute_subframe_peak_offset(
+                    s_1d_drums,
+                    times_ms,
+                    gate_lo=cfg.peak_offset_gate_lo,
+                    gate_hi=cfg.peak_offset_gate_hi,
+                )
+
+                # 424:429 Sub-frame 0.5 ms peak offsets (mix, drums, bass, vocals, other)
+                for p_idx, p_arr in enumerate(stem_peak_offsets):
+                    acoustic_u[:, 424 + p_idx] = p_arr
+            else:
+                # D0 v4.4 (221D): 216 mix + 4 macro_mix + 1 peak_offset_mix
+                acoustic_u[:, 216:220] = _interp_time_major(macro_100, pos_chroma)
+                acoustic_u[:, 220] = peak_offset_mix
+        else:
+            pos_2k_lag = np.maximum(0.0, times_ms - float(cfg.slope_lag_ms)) * 2.0
+            fast_lag = _interp_band_major(e_buf, pos_2k_lag)
+            np.subtract(fast_ev, fast_lag, out=acoustic_u[:, 128:192])
+            np.maximum(acoustic_u[:, 128:192], np.float32(0.0), out=acoustic_u[:, 128:192])
+
+            # Step 5: Optional D1 4-stem 16-group [fast_env(16) + harm_env(16)] x 4 standardized with mix stats
+            if need_d1:
+                assert mix_fast_mean is not None and mix_fast_std is not None
+                assert mix_harm_mean is not None and mix_harm_std is not None
+                for s_idx, stem_wav in enumerate(stems):
+                    col0 = ACOUSTIC_DIM_D0 + s_idx * 32
+                    acoustic_u[:, col0 : col0 + 32] = _extract_stem_16group_features(
+                        stem_wav,
+                        norm_gain,
+                        bank,
+                        mix_fast_mean,
+                        mix_fast_std,
+                        mix_harm_mean,
+                        mix_harm_std,
+                        pos_2k,
+                        pos_harm,
+                        gamma=cfg.gamma,
+                        sigma_2khz=sigma_2khz,
+                        use_harm_decim=use_harm_decim,
+                        ex=ex,
+                        n_erb_w=n_erb_w,
+                    )
+
+            # Step 6: Optional v4.2/v4.3 macro-energy (4 mix dims) + D1 stem-dominance (6 stem dims)
+            if cfg.frontend_version in ("v4.2", "v4.3"):
+                macro_100 = _extract_v42_macro_features_100hz(
+                    mix,
+                    stems,
+                    norm_gain,
+                    n_frames_100,
+                    sample_rate=cfg.sample_rate,
+                )
+                base_dim = ACOUSTIC_DIM_D1 if need_d1 else ACOUSTIC_DIM_D0
+                acoustic_u[:, base_dim:] = _interp_time_major(macro_100, pos_chroma)
     finally:
         if ex is not None:
             ex.shutdown(wait=True)
@@ -1504,9 +2708,13 @@ __all__ = [
     "ACOUSTIC_DIM_D0",
     "ACOUSTIC_DIM_D0_V42",
     "ACOUSTIC_DIM_D0_V43",
+    "ACOUSTIC_DIM_D0_V44",
+    "ACOUSTIC_DIM_D0_V44_STAGE1",
     "ACOUSTIC_DIM_D1",
     "ACOUSTIC_DIM_D1_V42",
     "ACOUSTIC_DIM_D1_V43",
+    "ACOUSTIC_DIM_D1_V44",
+    "ACOUSTIC_DIM_D1_V44_STAGE1",
     "CANONICAL_SAMPLE_RATE",
     "FRONTEND_VERSIONS",
     "M_MAX_A3",
@@ -1515,6 +2723,9 @@ __all__ = [
     "N_ERB_BANDS",
     "STEM_CHANNEL_ORDER",
     "TAU_MAX_HEARTBEAT_MS",
+    "V44_CHANNEL_SLICES",
+    "V44_D0_CHANNEL_SLICES",
+    "V44_D1_CHANNEL_SLICES",
     "CochlearFrontendConfig",
     "CochlearFrontendOutput",
     "apply_a_weighting_48k",
@@ -1527,4 +2738,5 @@ __all__ = [
     "frontend_cfg_hash",
     "gammatone_bandwidth_hz",
     "gammatone_peak_delay_sec",
+    "get_v44_channel_map",
 ]

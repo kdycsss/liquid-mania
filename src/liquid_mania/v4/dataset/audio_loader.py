@@ -20,7 +20,9 @@ from scipy.signal import resample_poly
 
 from liquid_mania.v4.dataset.schema import STEM_ORDER
 
-_HTDEMUCS_CACHE: dict[str, Any] = {}
+_HTDEMUCS_CACHE: dict[tuple[str, str], Any] = {}
+DEFAULT_DEMUCS_MODEL: str = "htdemucs"
+V44_DEMUCS_MODEL: str = "htdemucs_ft"
 _MAX_TAR_SLICE_BYTES: int = 200 * 1024 * 1024
 _VALID_SOURCE_ROOTS: frozenset[str] = frozenset({"lazer", "extra_blobs"})
 
@@ -419,19 +421,47 @@ def _redirect_demucs_caches(torch_home: Path) -> None:
             hf_const.HUGGINGFACE_HUB_CACHE = str(hf_hub_cache)
 
 
-def offload_htdemucs_cache(torch_home: Path | None = None) -> None:
-    """Offload cached htdemucs model(s) to CPU and clear CUDA cache if available."""
+def offload_htdemucs_cache(
+    torch_home: Path | None = None,
+    *,
+    model_name: str | None = None,
+) -> None:
+    """Offload cached Demucs model(s) to CPU and clear CUDA cache if available."""
     if not _HTDEMUCS_CACHE:
         return
     import torch
 
-    keys = [str(Path(torch_home).resolve())] if torch_home is not None else list(_HTDEMUCS_CACHE.keys())
-    for k in keys:
-        model = _HTDEMUCS_CACHE.get(k)
+    target_home = str(Path(torch_home).resolve()) if torch_home is not None else None
+    target_model = str(model_name).strip() if model_name is not None else None
+    for (k_home, k_model), model in list(_HTDEMUCS_CACHE.items()):
+        if target_home is not None and k_home != target_home:
+            continue
+        if target_model is not None and k_model != target_model:
+            continue
         if model is not None:
             model.to("cpu")
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
+
+
+def _resolve_demucs_params(
+    model_name: str,
+    shifts: int | None,
+    overlap: float,
+) -> tuple[str, int, float]:
+    resolved_model = str(model_name).strip()
+    if not resolved_model:
+        raise ValueError(f"model_name must be a non-empty string, got {model_name!r}")
+    if shifts is None:
+        resolved_shifts = 1 if resolved_model == V44_DEMUCS_MODEL else 0
+    else:
+        resolved_shifts = int(shifts)
+        if resolved_shifts < 0:
+            raise ValueError(f"shifts must be >= 0, got {shifts!r}")
+    resolved_overlap = float(overlap)
+    if not (math.isfinite(resolved_overlap) and 0.0 <= resolved_overlap < 1.0):
+        raise ValueError(f"overlap must be finite and in [0.0, 1.0), got {overlap!r}")
+    return resolved_model, resolved_shifts, resolved_overlap
 
 
 def separate_stereo_44k1_to_4stems_48k(
@@ -441,13 +471,27 @@ def separate_stereo_44k1_to_4stems_48k(
     device: str = "auto",
     torch_home: Path | None = None,
     offload_to_cpu: bool = True,
+    model_name: str = DEFAULT_DEMUCS_MODEL,
+    shifts: int | None = None,
+    overlap: float = 0.25,
 ) -> np.ndarray:
-    """Single source of truth for genuine-stereo htdemucs 4-stem separation -> (4, S) 48 kHz float32."""
+    """Single source of truth for genuine-stereo Demucs 4-stem separation -> (4, S) 48 kHz float32.
+
+    Supports both ``"htdemucs"`` (default, ``shifts=0`` for backward compatibility) and
+    v4.4 ``"htdemucs_ft"`` (defaults to ``shifts=1`` when ``shifts is None``), caching
+    loaded models independently by ``(torch_home, model_name)``.
+    """
     arr = np.asarray(stereo_44k1, dtype=np.float32)
     if arr.ndim != 2 or arr.shape[0] != 2 or arr.shape[1] == 0:
         raise ValueError(f"Expected non-empty 2D stereo (2, S) array, got shape={arr.shape}")
     if not np.all(np.isfinite(arr)):
         raise ValueError("stereo_44k1 contains NaN or Inf values")
+
+    resolved_model, resolved_shifts, resolved_overlap = _resolve_demucs_params(
+        model_name=model_name,
+        shifts=shifts,
+        overlap=overlap,
+    )
 
     if torch_home is not None:
         resolved_home = Path(torch_home)
@@ -466,10 +510,10 @@ def separate_stereo_44k1_to_4stems_48k(
     from demucs.pretrained import get_model
 
     resolved_device = ("cuda" if torch.cuda.is_available() else "cpu") if device == "auto" else str(device)
-    cache_key = str(resolved_home.resolve())
+    cache_key = (str(resolved_home.resolve()), resolved_model)
     model = _HTDEMUCS_CACHE.get(cache_key)
     if model is None:
-        model = get_model("htdemucs")
+        model = get_model(resolved_model)
         _HTDEMUCS_CACHE[cache_key] = model
 
     if resolved_device.startswith("cuda") and torch.cuda.is_available():
@@ -487,9 +531,9 @@ def separate_stereo_44k1_to_4stems_48k(
             separated = apply_model(
                 model,
                 wav_t,
-                shifts=0,
+                shifts=resolved_shifts,
                 split=True,
-                overlap=0.25,
+                overlap=resolved_overlap,
                 progress=False,
                 device=resolved_device,
             )[0]
@@ -520,6 +564,9 @@ def separate_file_5ch_48k(
     torch_home: Path | None = None,
     timeout_sec: float = 60.0,
     max_duration_sec: float | None = None,
+    model_name: str = DEFAULT_DEMUCS_MODEL,
+    shifts: int | None = None,
+    overlap: float = 0.25,
 ) -> np.ndarray:
     """Decode mix (48 kHz mono) + genuine stereo (44.1 kHz) and return (5, S) float32 in STEM_ORDER."""
     mix = decode_file_mono_48k(path, timeout_sec=timeout_sec, max_duration_sec=max_duration_sec)
@@ -530,5 +577,8 @@ def separate_file_5ch_48k(
         device=device,
         torch_home=torch_home,
         offload_to_cpu=True,
+        model_name=model_name,
+        shifts=shifts,
+        overlap=overlap,
     )
     return np.vstack([mix[None, :], stems]).astype(np.float32, copy=False)
