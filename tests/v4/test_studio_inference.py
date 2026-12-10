@@ -2711,13 +2711,23 @@ def test_phase7_anti_vibro_decode_guard_blocks_fast_single_lane_and_quad_spam() 
     assert _max_fast_lane_streak(guarded_chart, 95.0) <= 3
     assert guarded_chart.metadata["max_fast_jack_streak"] == 3
 
-    # 5. Studio build_generation_request enables anti-vibro guard (max_fast_jack_streak=3) by default
-    studio_req = build_generation_request(
+    # 5. Studio build_generation_request disables legacy jack-streak cap on v4.3+ (25 ms refractory + GRPO ergonomics)
+    #    while preserving max_fast_jack_streak=3 on legacy v4.0/v4.2 checkpoints.
+    studio_req_v43 = build_generation_request(
         CreateGenerationJobInput(audio_token=str(uuid.uuid4()), difficulty={"type": "dan", "tier": "zeta"}),
         wav,
         grid,
+        model_supports_v43=True,
     )
-    assert studio_req.max_fast_jack_streak == 3
+    assert studio_req_v43.max_fast_jack_streak is None
+
+    studio_req_legacy = build_generation_request(
+        CreateGenerationJobInput(audio_token=str(uuid.uuid4()), difficulty={"type": "dan", "tier": "zeta"}),
+        wav,
+        grid,
+        model_supports_v43=False,
+    )
+    assert studio_req_legacy.max_fast_jack_streak == 3
 
 
 def test_phase7_segment_quality_gate_and_adaptive_reroll(tmp_path: Path) -> None:
@@ -4042,6 +4052,119 @@ def test_pillar_e_review_regressions_straddling_rest_v43_heal_and_auto_long_mix(
     assert lm_auto["conditioning"]["style_tech"] is True
     assert lm_auto["conditioning"]["style_tags"] == []
     assert "v4.3" in Path(lm_auto["outputs"]["osu_path"]).name
+
+
+def test_v431_studio_no_legacy_jack_cap_and_closed_loop_sr_reroll(tmp_path: Path) -> None:
+    """TDD: v4.3 Studio drops legacy max_fast_jack_streak=3 cap and applies closed-loop diff_token compensation on SR miss."""
+    import numpy as np
+
+    from liquid_mania.v4.inference import V4InferenceEngine
+    from liquid_mania.v4.inference.schemas import CreateGenerationJobInput
+    from liquid_mania.v4.model.liquid_v4_net import V4GeneratedChart
+
+    wav_p = _write_click_wav(tmp_path / "fast_210_40s.wav", duration_sec=40.0, bpm=210.0)
+
+    def _make_chart(dur_ms: float, dt_ms: float, chord_k: int) -> V4GeneratedChart:
+        rows_t = np.arange(400.0, dur_ms - 400.0, dt_ms, dtype=np.float64)
+        s_list: list[float] = []
+        l_list: list[int] = []
+        for idx, t in enumerate(rows_t):
+            for j in range(chord_k):
+                s_list.append(float(t))
+                l_list.append((idx + j) % 4)
+        arr = np.asarray(s_list, dtype=np.float64)
+        return V4GeneratedChart(
+            note_start_ms=arr,
+            note_end_ms=arr.copy(),
+            lanes=np.asarray(l_list, dtype=np.uint8),
+            hitsound=np.zeros(arr.size, dtype=np.uint8),
+            volume=np.full(arr.size, 80, dtype=np.uint8),
+            metadata={},
+        )
+
+    # Case 1: Under-shoot on sunny:9.4 (205/210 BPM) -> max_fast_jack_streak is None AND reroll nudges diff_token UP (> sunny:9.50)
+    seen_under: list[tuple[str, int | None]] = []
+
+    def _undershoot_then_hit(req, _):
+        seen_under.append((req.diff_token, req.max_fast_jack_streak))
+        dur_ms = (float(req.waveform.shape[-1]) / 48000.0) * 1000.0
+        tok_sr = float(req.diff_token.split(":", 1)[1])
+        if tok_sr <= 9.50:
+            # Simulates ~4-5* under-shoot on pass 0
+            return _make_chart(dur_ms, dt_ms=160.0, chord_k=1)
+        # Compensated higher sunny bin hits much higher density
+        return _make_chart(dur_ms, dt_ms=72.0, chord_k=3)
+
+    eng_u = V4InferenceEngine(
+        checkpoint_path=None,
+        work_dir=tmp_path / "w_under",
+        torch_home=tmp_path / "th",
+        device="cpu",
+        model=_StubV4Model(demucs_variant="D0", frontend_version="v4.3", chart_fn=_undershoot_then_hit),
+        max_rerolls=2,
+    )
+    try:
+        t_u = eng_u.analyze_timing(wav_p, "fast_210_40s.wav")
+        _, job_u = eng_u.submit_job(
+            CreateGenerationJobInput(
+                audio_token=t_u.audio_token,
+                difficulty={"type": "sunny", "value": 9.4},
+                rc_ln_mode="pure_rice",
+                seed=None,
+            ),
+            idempotency_key=None,
+        )
+        done_u = _wait_for_job(eng_u, job_u.job_id)
+        assert done_u.status == "COMPLETED"
+        assert len(seen_under) >= 2
+        assert all(mjs is None for _, mjs in seen_under), f"v4.3 Studio must pass max_fast_jack_streak=None, got {seen_under}"
+        assert seen_under[0][0] == "sunny:9.50"
+        assert seen_under[1][0].startswith("sunny:")
+        assert float(seen_under[1][0].split(":", 1)[1]) > 9.50, f"Expected upward SR compensation, got {seen_under}"
+    finally:
+        eng_u.shutdown()
+
+    # Case 2: Over-shoot on sunny:4.0 -> reroll nudges diff_token DOWN (< sunny:4.00)
+    seen_over: list[str] = []
+
+    def _overshoot_then_hit(req, _):
+        seen_over.append(req.diff_token)
+        dur_ms = (float(req.waveform.shape[-1]) / 48000.0) * 1000.0
+        tok_sr = float(req.diff_token.split(":", 1)[1])
+        if tok_sr >= 4.00:
+            # Simulates dense ~7* over-shoot
+            return _make_chart(dur_ms, dt_ms=85.0, chord_k=2)
+        # Compensated lower sunny bin lands near ~3.5-4.5*
+        return _make_chart(dur_ms, dt_ms=220.0, chord_k=1)
+
+    eng_o = V4InferenceEngine(
+        checkpoint_path=None,
+        work_dir=tmp_path / "w_over",
+        torch_home=tmp_path / "th",
+        device="cpu",
+        model=_StubV4Model(demucs_variant="D0", frontend_version="v4.3", chart_fn=_overshoot_then_hit),
+        max_rerolls=2,
+    )
+    try:
+        t_o = eng_o.analyze_timing(wav_p, "fast_210_40s.wav")
+        _, job_o = eng_o.submit_job(
+            CreateGenerationJobInput(
+                audio_token=t_o.audio_token,
+                difficulty={"type": "sunny", "value": 4.0},
+                rc_ln_mode="pure_rice",
+                seed=None,
+            ),
+            idempotency_key=None,
+        )
+        done_o = _wait_for_job(eng_o, job_o.job_id)
+        assert done_o.status == "COMPLETED"
+        assert len(seen_over) >= 2
+        assert seen_over[0] == "sunny:4.00"
+        assert seen_over[1].startswith("sunny:")
+        assert float(seen_over[1].split(":", 1)[1]) < 4.00, f"Expected downward SR compensation, got {seen_over}"
+    finally:
+        eng_o.shutdown()
+
 
 
 

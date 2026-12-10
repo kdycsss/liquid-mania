@@ -365,7 +365,7 @@ def build_generation_request(
             top_p=0.92,
             seed=req.seed,
             audio_ssm=audio_ssm,
-            max_fast_jack_streak=3,
+            max_fast_jack_streak=None,
             fast_jack_dt_ms=95.0,
         )
     legacy_tags = _legacy_v42_tags_from_hierarchical(
@@ -2818,7 +2818,7 @@ class V4InferenceEngine:
         protected_spans_ms: tuple[tuple[float, float], ...] = (),
         supports_v43: bool = True,
         min_song_sec: float = 25.0,
-        sr_tolerance: float = 0.75,
+        sr_tolerance: float = 0.50,
     ) -> V4GeneratedChart:
         """Zero-Demucs single-song quality-gate reroll (auto-seed only; checks gaps, SR, and style adherence)."""
         if self.max_rerolls <= 0 or req.seed is not None:
@@ -2882,7 +2882,7 @@ class V4InferenceEngine:
             denom = float(n_r - 1)
             return float(jacks) / denom, float(fast_mj) / denom, float(c1)
 
-        def _score_candidate(chart: V4GeneratedChart) -> tuple[float, float, str] | None:
+        def _score_candidate(chart: V4GeneratedChart) -> tuple[float, float, float, float, str] | None:
             s = np.asarray(chart.note_start_ms, dtype=np.float64)
             e = np.asarray(chart.note_end_ms, dtype=np.float64)
             l = np.asarray(chart.lanes, dtype=np.uint8)
@@ -2947,7 +2947,7 @@ class V4InferenceEngine:
                 hint = "boost_jack"
 
             penalty = 10.0 * gap_sec + max(0.0, sr_err - sr_tolerance) + style_penalty
-            return penalty, sr_err, hint
+            return penalty, sr_err, sr_val, gap_sec, hint
 
         best_chart = raw_chart
         best_eval = _score_candidate(raw_chart)
@@ -2958,11 +2958,15 @@ class V4InferenceEngine:
         base_cfg = float(gen_req.cfg_scale)
         base_neg = tuple(gen_req.negative_style_tags)
         temp_offsets = (-0.05, 0.05, -0.08)
+        feedback_sr = float(best_eval[2])
+        feedback_gap_sec = float(best_eval[3])
+        feedback_diff_token = gen_req.diff_token
+        feedback_cond_sr = float(target_sr)
         for rr in range(1, self.max_rerolls + 1):
             cand_temp = float(min(1.05, max(0.70, base_temp + temp_offsets[(rr - 1) % len(temp_offsets)])))
             cand_neg = base_neg
             cand_cfg = base_cfg
-            hint = best_eval[2]
+            hint = best_eval[4]
             if hint == "boost_jack":
                 if not supports_v43 and not cand_neg:
                     cand_neg = tuple(t for t in ("stream", "speed") if t not in pos_tags)
@@ -2972,10 +2976,25 @@ class V4InferenceEngine:
                     cand_neg = tuple(t for t in ("chordjack", "minijack") if t not in pos_tags)
                 cand_cfg = float(min(2.2 if supports_v43 else 2.4, max(base_cfg, 1.35 if supports_v43 else 1.6) + 0.15 * rr))
 
+            # Closed-loop difficulty compensation when a gap-free pass misses target SR beyond tolerance
+            cand_diff_token = feedback_diff_token
+            cand_cond_sr = feedback_cond_sr
+            err_signed = float(target_sr) - feedback_sr
+            if feedback_gap_sec <= 5.0 and abs(err_signed) > float(sr_tolerance):
+                step_sr = float(min(1.50, max(-1.50, 0.85 * err_signed)))
+                raw_next = float(min(12.00, max(2.00, feedback_cond_sr + step_sr)))
+                cand_diff_token = PrefixVocab.format_sunny_token(raw_next)
+                if cand_diff_token == feedback_diff_token:
+                    nudge = 0.25 if err_signed > 0.0 else -0.25
+                    cand_diff_token = PrefixVocab.format_sunny_token(
+                        float(min(12.00, max(2.00, feedback_cond_sr + nudge)))
+                    )
+                cand_cond_sr = float(cand_diff_token.split(":", 1)[1])
+
             rr_req = V4GenerationRequest(
                 waveform=gen_req.waveform,
                 beat_grid=gen_req.beat_grid,
-                diff_token=gen_req.diff_token,
+                diff_token=cand_diff_token,
                 rc_ln_mode=gen_req.rc_ln_mode,
                 style_tags=gen_req.style_tags,
                 negative_style_tags=cand_neg,
@@ -3007,11 +3026,17 @@ class V4InferenceEngine:
                 protected_spans_ms=protected_spans_ms,
             )
             cand_eval = _score_candidate(cand_chart)
-            if cand_eval is not None and (cand_eval[0], cand_eval[1]) < (best_eval[0], best_eval[1]):
-                best_chart = cand_chart
-                best_eval = cand_eval
-                if best_eval[0] <= 0.0:
-                    break
+            if cand_eval is not None:
+                if cand_eval[3] <= 5.0:
+                    feedback_sr = float(cand_eval[2])
+                    feedback_gap_sec = float(cand_eval[3])
+                    feedback_diff_token = cand_diff_token
+                    feedback_cond_sr = cand_cond_sr
+                if (cand_eval[0], cand_eval[1]) < (best_eval[0], best_eval[1]):
+                    best_chart = cand_chart
+                    best_eval = cand_eval
+                    if best_eval[0] <= 0.0:
+                        break
 
         return best_chart
 
