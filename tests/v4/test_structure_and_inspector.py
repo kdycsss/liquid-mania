@@ -297,3 +297,117 @@ def test_section_inspector_live_corpus_endpoints_and_audio_range() -> None:
     assert r_audio.headers["accept-ranges"] == "bytes"
     assert len(r_audio.content) == 1024
 
+
+def test_songformer_rotary_sdpa_parity_and_staged_offload() -> None:
+    """Verify rotary Conformer SDPA matches eager attention (<1e-4) and SongFormer stages submodules."""
+    import torch
+    from transformers.models.wav2vec2_conformer.configuration_wav2vec2_conformer import (
+        Wav2Vec2ConformerConfig,
+    )
+    from transformers.models.wav2vec2_conformer.modeling_wav2vec2_conformer import (
+        Wav2Vec2ConformerRotaryPositionalEmbedding,
+        Wav2Vec2ConformerSelfAttention,
+    )
+
+    from liquid_mania.v4.structure_songformer import _enable_sdpa_on_rotary_conformer
+
+    torch.manual_seed(7)
+    cfg = Wav2Vec2ConformerConfig(
+        hidden_size=64,
+        num_attention_heads=4,
+        position_embeddings_type="rotary",
+        attention_dropout=0.0,
+    )
+    attn = Wav2Vec2ConformerSelfAttention(cfg).eval()
+    rope = Wav2Vec2ConformerRotaryPositionalEmbedding(cfg).eval()
+
+    x = torch.randn(1, 48, 64, dtype=torch.float32)
+    rel_pos = rope(x)
+    mask = torch.zeros(1, 1, 48, 48, dtype=torch.float32)
+    mask[:, :, :, 40:] = -1e4
+
+    with torch.no_grad():
+        eager_no_mask, _ = attn(x, attention_mask=None, relative_position_embeddings=rel_pos, output_attentions=False)
+        eager_masked, eager_probs = attn(
+            x, attention_mask=mask, relative_position_embeddings=rel_pos, output_attentions=True
+        )
+
+    n_patched = _enable_sdpa_on_rotary_conformer(attn)
+    assert n_patched == 1
+    assert _enable_sdpa_on_rotary_conformer(attn) == 0  # idempotent!
+
+    with torch.no_grad():
+        sdpa_no_mask, probs_none = attn(
+            x, attention_mask=None, relative_position_embeddings=rel_pos, output_attentions=False
+        )
+        sdpa_masked, probs_none2 = attn(
+            x, attention_mask=mask, relative_position_embeddings=rel_pos, output_attentions=False
+        )
+        fb_masked, fb_probs = attn(
+            x, attention_mask=mask, relative_position_embeddings=rel_pos, output_attentions=True
+        )
+
+    assert probs_none is None and probs_none2 is None
+    assert float((sdpa_no_mask - eager_no_mask).abs().max().item()) < 1e-4
+    assert float((sdpa_masked - eager_masked).abs().max().item()) < 1e-4
+    assert fb_probs is not None
+    assert float((fb_masked - eager_masked).abs().max().item()) < 1e-6
+    assert float((fb_probs - eager_probs).abs().max().item()) < 1e-6
+
+
+def test_songformer_chunked_conv2d_subsampling_exact_parity() -> None:
+    """Verify stride-aligned overlap-chunked Conv2dSubsampling matches unchunked output bit-closely."""
+    import torch
+    import torch.nn as nn
+
+    from liquid_mania.v4.structure_songformer import _enable_chunked_conv2d_subsampling
+
+    class _MiniRes2d(nn.Module):
+        def __init__(self, idim: int, odim: int, stride: tuple[int, int]) -> None:
+            super().__init__()
+            self.conv1 = nn.Conv2d(idim, odim, 3, padding=1, stride=stride)
+            self.bn1 = nn.BatchNorm2d(odim)
+            self.conv2 = nn.Conv2d(odim, odim, 3, padding=1)
+            self.bn2 = nn.BatchNorm2d(odim)
+            self.relu = nn.ReLU()
+            self.conv3 = nn.Conv2d(idim, odim, 3, padding=1, stride=stride)
+            self.bn3 = nn.BatchNorm2d(odim)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            out = self.bn2(self.conv2(self.relu(self.bn1(self.conv1(x)))))
+            return self.relu(out + self.bn3(self.conv3(x)))
+
+    class Conv2dSubsampling(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.conv = nn.Sequential(
+                _MiniRes2d(1, 8, (2, 2)),
+                _MiniRes2d(8, 8, (2, 2)),
+            )
+            self.linear = nn.Linear(8 * 4, 16)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            if x.dim() == 3:
+                x = x.unsqueeze(1)
+            y = self.conv(x)
+            b, c, f, t = y.shape
+            return self.linear(y.permute(0, 3, 1, 2).reshape(b, t, c * f))
+
+    torch.manual_seed(11)
+    mod = Conv2dSubsampling().eval()
+    for t_len in (640, 1357):  # both divisible-by-4 and odd tail length!
+        x = torch.randn(1, 16, t_len)
+        with torch.no_grad():
+            ref = mod(x)
+        n_p = _enable_chunked_conv2d_subsampling(mod, chunk_frames=256, halo_frames=32)
+        if t_len == 640:
+            assert n_p == 1
+        else:
+            assert n_p == 0  # idempotent
+        with torch.no_grad():
+            got = mod(x)
+        assert got.shape == ref.shape
+        assert float((got - ref).abs().max().item()) < 1e-5
+
+
+

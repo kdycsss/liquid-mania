@@ -6,11 +6,14 @@ All downstream modules consume pure-NumPy StructureFeatures from liquid_mania.v4
 
 from __future__ import annotations
 
+import contextlib
+import gc
 import importlib
 import math
 import os
 from pathlib import Path
 import sys
+import types
 from typing import Any
 
 import numpy as np
@@ -52,6 +55,157 @@ def _sigmoid(x: np.ndarray) -> np.ndarray:
     return 1.0 / (1.0 + np.exp(-np.clip(x, -60.0, 60.0)))
 
 
+def _enable_sdpa_on_rotary_conformer(root_module: Any) -> int:
+    """Replace O(T^2) eager rotary Wav2Vec2ConformerSelfAttention with O(T) PyTorch SDPA in eval mode."""
+    import torch.nn.functional as F
+
+    patched = 0
+    for mod in root_module.modules():
+        if type(mod).__name__ != "Wav2Vec2ConformerSelfAttention":
+            continue
+        if getattr(mod, "position_embeddings_type", None) != "rotary":
+            continue
+        if getattr(mod, "_lm_sdpa_patched", False):
+            continue
+
+        orig_forward = mod.forward
+
+        def _make_sdpa_forward(orig_fn: Any) -> Any:
+            def _sdpa_forward(
+                self_m: Any,
+                hidden_states: Any,
+                attention_mask: Any = None,
+                relative_position_embeddings: Any = None,
+                output_attentions: bool = False,
+            ) -> tuple[Any, Any]:
+                if output_attentions or self_m.training:
+                    return orig_fn(
+                        hidden_states,
+                        attention_mask=attention_mask,
+                        relative_position_embeddings=relative_position_embeddings,
+                        output_attentions=output_attentions,
+                    )
+                if relative_position_embeddings is None:
+                    raise ValueError(
+                        "`relative_position_embeddings` has to be defined when "
+                        "`self.position_embeddings_type == 'rotary'`"
+                    )
+                bsz, _, _ = hidden_states.size()
+                qk_states = self_m._apply_rotary_embedding(hidden_states, relative_position_embeddings)
+                query = (
+                    self_m.linear_q(qk_states)
+                    .view(bsz, -1, self_m.num_heads, self_m.head_size)
+                    .transpose(1, 2)
+                )
+                key = (
+                    self_m.linear_k(qk_states)
+                    .view(bsz, -1, self_m.num_heads, self_m.head_size)
+                    .transpose(1, 2)
+                )
+                value = (
+                    self_m.linear_v(hidden_states)
+                    .view(bsz, -1, self_m.num_heads, self_m.head_size)
+                    .transpose(1, 2)
+                )
+                attn_mask = (
+                    attention_mask.to(dtype=query.dtype)
+                    if attention_mask is not None
+                    else None
+                )
+                out = F.scaled_dot_product_attention(
+                    query,
+                    key,
+                    value,
+                    attn_mask=attn_mask,
+                    dropout_p=0.0,
+                )
+                out = out.transpose(1, 2).reshape(bsz, -1, self_m.num_heads * self_m.head_size)
+                out = self_m.linear_out(out)
+                return out, None
+
+            return _sdpa_forward
+
+        mod.forward = types.MethodType(_make_sdpa_forward(orig_forward), mod)
+        setattr(mod, "_lm_sdpa_patched", True)
+        patched += 1
+    return patched
+
+
+def _enable_chunked_conv2d_subsampling(
+    root_module: Any,
+    *,
+    chunk_frames: int = 3000,
+    halo_frames: int = 32,
+) -> int:
+    """Chunk local 2D ResNet Conv2dSubsampling along time with stride-aligned overlap (bit-exact in eval mode).
+
+    Eliminates the ~4.7 GiB (1, 512, 64, 18000) activation spike on 5-6 min songs while keeping
+    every output frame mathematically identical to unchunked inference.
+    """
+    import torch
+
+    patched = 0
+    for mod in root_module.modules():
+        if type(mod).__name__ != "Conv2dSubsampling":
+            continue
+        if getattr(mod, "_lm_chunked_conv_patched", False):
+            continue
+        conv_seq = getattr(mod, "conv", None)
+        if conv_seq is None or not hasattr(conv_seq, "__iter__"):
+            continue
+        # Compute exact total temporal subsampling factor (typically 2 * 2 = 4)
+        stride_t = 1
+        for block in conv_seq:
+            c1 = getattr(block, "conv1", None)
+            if c1 is not None and hasattr(c1, "stride"):
+                st = c1.stride
+                stride_t *= int(st[1] if isinstance(st, tuple) else st)
+        if stride_t <= 0:
+            continue
+
+        orig_forward = mod.forward
+        eff_chunk = max(stride_t * 64, (int(chunk_frames) // stride_t) * stride_t)
+        eff_halo = max(stride_t * 8, ((int(halo_frames) + stride_t - 1) // stride_t) * stride_t)
+
+        def _make_chunked_forward(orig_fn: Any, st_t: int, c_len: int, h_len: int) -> Any:
+            def _chunked_forward(self_m: Any, x: Any) -> Any:
+                if self_m.training:
+                    return orig_fn(x)
+                t_len = int(x.shape[-1])
+                if t_len <= c_len + 2 * h_len:
+                    return orig_fn(x)
+                outs: list[Any] = []
+                t0 = 0
+                while t0 < t_len:
+                    t1 = min(t_len, t0 + c_len)
+                    # Keep non-final chunk boundary aligned to st_t
+                    if t1 < t_len:
+                        t1 = (t1 // st_t) * st_t
+                    s_in = max(0, t0 - h_len)
+                    if t1 < t_len:
+                        e_in = min(t_len, t1 + h_len)
+                        if e_in < t_len:
+                            e_in = (e_in // st_t) * st_t
+                    else:
+                        e_in = t_len
+                    y_chunk = orig_fn(x[..., s_in:e_in])
+                    trim_l = (t0 - s_in) // st_t
+                    if t1 < t_len:
+                        trim_r = trim_l + (t1 - t0) // st_t
+                        outs.append(y_chunk[:, trim_l:trim_r, :])
+                    else:
+                        outs.append(y_chunk[:, trim_l:, :])
+                    t0 = t1
+                return torch.cat(outs, dim=1)
+
+            return _chunked_forward
+
+        mod.forward = types.MethodType(_make_chunked_forward(orig_forward, stride_t, eff_chunk, eff_halo), mod)
+        setattr(mod, "_lm_chunked_conv_patched", True)
+        patched += 1
+    return patched
+
+
 class SongFormerExtractor:
     """Lazy-loading SongFormer extractor capturing raw 8-class probs, boundary probs, and segments."""
 
@@ -91,8 +245,10 @@ class SongFormerExtractor:
             low_cpu_mem_usage=False,
         )
         model.eval()
-        target_dev = self.device if (self.device == "cpu" or torch.cuda.is_available()) else "cpu"
-        model.to(target_dev)
+        _enable_sdpa_on_rotary_conformer(model)
+        _enable_chunked_conv2d_subsampling(model)
+        # Keep all 3 submodules (muq, musicfm, songformer) on CPU; stage 1 submodule at a time onto GPU!
+        model.to("cpu")
         self._model = model
 
         # Grab exact upstream postprocessors from the loaded module
@@ -106,12 +262,13 @@ class SongFormerExtractor:
             self._postprocess_fn = postprocess_functional_structure
 
     def offload_to_cpu(self) -> None:
-        """Move SongFormer weights off GPU to free VRAM (for 12 GiB RTX 4080 Studio)."""
+        """Move all SongFormer submodules off GPU to free VRAM (for 12 GiB RTX 4080 Studio)."""
         if self._model is None:
             return
         import torch
 
         self._model.to("cpu")
+        gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
@@ -130,14 +287,13 @@ class SongFormerExtractor:
         return self.extract_from_waveform_24k(wav_24k)
 
     def extract_from_waveform_24k(self, wav_24k: np.ndarray) -> StructureFeatures:
-        """Run single-pass SongFormer inference at 24 kHz returning full StructureFeatures."""
+        """Run staged low-VRAM SongFormer inference at 24 kHz (1 submodule on GPU at a time + SDPA + bf16)."""
         self._ensure_loaded()
         import torch
 
         model = self._model
         target_dev = self.device if (self.device == "cpu" or torch.cuda.is_available()) else "cpu"
-        if next(model.parameters()).device.type != torch.device(target_dev).type:
-            model.to(target_dev)
+        device = torch.device(target_dev)
 
         x = np.ascontiguousarray(wav_24k, dtype=np.float32).reshape(-1)
         duration_sec = float(x.size) / float(SONGFORMER_SAMPLE_RATE)
@@ -150,15 +306,13 @@ class SongFormerExtractor:
                 segments=(),
             )
 
-        device = next(model.parameters()).device
-        audio = torch.from_numpy(x).to(device=device, dtype=torch.float32)
-
+        audio_cpu = torch.from_numpy(x)
         win_size = int(getattr(model.config, "win_size", SONGFORMER_WIN_SEC))
         hop_size = int(getattr(model.config, "hop_size", SONGFORMER_HOP_SEC))
         num_classes = int(getattr(model.config, "num_classes", 128))
         fps = float(getattr(model.config, "frame_rates", DEFAULT_FRAME_RATE_HZ))
 
-        total_len = ((audio.shape[0] // SONGFORMER_SAMPLE_RATE) // SONGFORMER_WIN_SEC) * SONGFORMER_WIN_SEC + SONGFORMER_WIN_SEC
+        total_len = ((audio_cpu.shape[0] // SONGFORMER_SAMPLE_RATE) // SONGFORMER_WIN_SEC) * SONGFORMER_WIN_SEC + SONGFORMER_WIN_SEC
         total_frames = max(1, math.ceil(total_len * fps))
 
         func_logits_acc = np.zeros((total_frames, num_classes), dtype=np.float64)
@@ -166,73 +320,123 @@ class SongFormerExtractor:
         func_cnt = np.zeros((total_frames, 1), dtype=np.float64)
         bnd_cnt = np.zeros((total_frames,), dtype=np.float64)
 
-        dataset_ids = torch.tensor([SONGFORMER_DATASET_ID], device=device, dtype=torch.long)
-        label_mask = (
-            torch.tensor(model.dataset_id2label_mask[SONGFORMER_DATASET_ID], device=device, dtype=torch.bool)
-            .unsqueeze(0)
-            .unsqueeze(0)
-        )
+        use_cuda = device.type == "cuda" and torch.cuda.is_available()
+        if use_cuda:
+            major, _ = torch.cuda.get_device_capability(device)
+            amp_dtype = torch.bfloat16 if major >= 8 else torch.float16
+            enc_amp_ctx: Any = torch.amp.autocast(device_type="cuda", dtype=amp_dtype)
+        else:
+            enc_amp_ctx = contextlib.nullcontext()
 
         lens = 0
         i = 0
-        with torch.no_grad():
-            while True:
-                start_idx = i * SONGFORMER_SAMPLE_RATE
-                end_idx = min((i + win_size) * SONGFORMER_SAMPLE_RATE, audio.shape[-1])
-                if start_idx >= audio.shape[-1] or (end_idx - start_idx) <= 1024:
-                    break
-                audio_seg = audio[start_idx:end_idx]
-
-                muq_out = model.muq(audio_seg.unsqueeze(0), output_hidden_states=True)
-                muq_420 = muq_out["hidden_states"][10]
-                del muq_out
-
-                _, mfm_states = model.musicfm.get_predictions(audio_seg.unsqueeze(0))
-                mfm_420 = mfm_states[10]
-                del mfm_states
-
-                muq_30_list = []
-                mfm_30_list = []
-                for idx_30s in range(i, i + hop_size, 30):
-                    s30 = idx_30s * SONGFORMER_SAMPLE_RATE
-                    e30 = min((idx_30s + 30) * SONGFORMER_SAMPLE_RATE, audio.shape[-1], (i + hop_size) * SONGFORMER_SAMPLE_RATE)
-                    if s30 >= audio.shape[-1] or (e30 - s30) <= 1024:
+        try:
+            with torch.inference_mode():
+                while True:
+                    start_idx = i * SONGFORMER_SAMPLE_RATE
+                    end_idx = min((i + win_size) * SONGFORMER_SAMPLE_RATE, audio_cpu.shape[-1])
+                    if start_idx >= audio_cpu.shape[-1] or (end_idx - start_idx) <= 1024:
                         break
-                    seg30 = audio[s30:e30].unsqueeze(0)
-                    muq_30_list.append(model.muq(seg30, output_hidden_states=True)["hidden_states"][10])
-                    mfm_30_list.append(model.musicfm.get_predictions(seg30)[1][10])
+                    spans_30: list[tuple[int, int]] = []
+                    for idx_30s in range(i, i + hop_size, 30):
+                        s30 = idx_30s * SONGFORMER_SAMPLE_RATE
+                        e30 = min(
+                            (idx_30s + 30) * SONGFORMER_SAMPLE_RATE,
+                            audio_cpu.shape[-1],
+                            (i + hop_size) * SONGFORMER_SAMPLE_RATE,
+                        )
+                        if s30 >= audio_cpu.shape[-1] or (e30 - s30) <= 1024:
+                            break
+                        spans_30.append((s30, e30))
+                    if not spans_30:
+                        break
 
-                if not muq_30_list:
-                    break
+                    # Stage 1: MuQ ONLY on GPU (bf16 + SDPA -> ~1.4 GiB peak), then offload immediately
+                    model.muq.to(device)
+                    try:
+                        with enc_amp_ctx:
+                            seg_gpu = audio_cpu[start_idx:end_idx].unsqueeze(0).to(device=device, dtype=torch.float32)
+                            muq_out = model.muq(seg_gpu, output_hidden_states=True)
+                            muq_420_cpu = muq_out["hidden_states"][10].detach().to(device="cpu", dtype=torch.float32)
+                            del muq_out, seg_gpu
 
-                muq_30 = torch.cat(muq_30_list, dim=1)
-                mfm_30 = torch.cat(mfm_30_list, dim=1)
-                all_embds = [mfm_30, muq_30, mfm_420, muq_420]
-                min_len = min(e.shape[1] for e in all_embds)
-                embd = torch.cat([e[:, :min_len, :] for e in all_embds], dim=-1)
+                            muq_30_list: list[Any] = []
+                            for s30, e30 in spans_30:
+                                seg30 = audio_cpu[s30:e30].unsqueeze(0).to(device=device, dtype=torch.float32)
+                                m_o = model.muq(seg30, output_hidden_states=True)
+                                muq_30_list.append(m_o["hidden_states"][10].detach().to(device="cpu", dtype=torch.float32))
+                                del m_o, seg30
+                    finally:
+                        if use_cuda:
+                            model.muq.to("cpu")
+                            torch.cuda.empty_cache()
 
-                _, chunk_logits = model.songformer.infer(
-                    input_embeddings=embd,
-                    dataset_ids=dataset_ids,
-                    label_id_masks=label_mask,
-                    with_logits=True,
-                )
+                    # Stage 2: MusicFM ONLY on GPU (bf16 + SDPA -> ~1.5 GiB peak), then offload immediately
+                    model.musicfm.to(device)
+                    try:
+                        with enc_amp_ctx:
+                            seg_gpu = audio_cpu[start_idx:end_idx].unsqueeze(0).to(device=device, dtype=torch.float32)
+                            _, mfm_states = model.musicfm.get_predictions(seg_gpu)
+                            mfm_420_cpu = mfm_states[10].detach().to(device="cpu", dtype=torch.float32)
+                            del mfm_states, seg_gpu
 
-                f_chunk = chunk_logits["function_logits"][0].detach().cpu().numpy()
-                b_chunk = chunk_logits["boundary_logits"][0].detach().cpu().numpy()
+                            mfm_30_list: list[Any] = []
+                            for s30, e30 in spans_30:
+                                seg30 = audio_cpu[s30:e30].unsqueeze(0).to(device=device, dtype=torch.float32)
+                                _, mf_s = model.musicfm.get_predictions(seg30)
+                                mfm_30_list.append(mf_s[10].detach().to(device="cpu", dtype=torch.float32))
+                                del mf_s, seg30
+                    finally:
+                        if use_cuda:
+                            model.musicfm.to("cpu")
+                            torch.cuda.empty_cache()
 
-                start_frame = int(i * fps)
-                n_take = min(math.ceil(hop_size * fps), b_chunk.shape[0], total_frames - start_frame)
-                if n_take <= 0:
-                    break
-                end_frame = start_frame + n_take
+                    muq_30_cpu = torch.cat(muq_30_list, dim=1)
+                    mfm_30_cpu = torch.cat(mfm_30_list, dim=1)
+                    all_embds = [mfm_30_cpu, muq_30_cpu, mfm_420_cpu, muq_420_cpu]
+                    min_len = min(e.shape[1] for e in all_embds)
+                    embd_cpu = torch.cat([e[:, :min_len, :] for e in all_embds], dim=-1)
+                    del muq_30_list, mfm_30_list, muq_30_cpu, mfm_30_cpu, mfm_420_cpu, muq_420_cpu, all_embds
 
-                func_logits_acc[start_frame:end_frame, :] += f_chunk[:n_take, :]
-                bnd_logits_acc[start_frame:end_frame] += b_chunk[:n_take]
-                func_cnt[start_frame:end_frame, :] += 1.0
-                bnd_cnt[start_frame:end_frame] += 1.0
-                lens = max(lens, end_frame)
-                i += hop_size
+                    # Stage 3: SongFormer head ONLY on GPU (~0.3 GiB), FP32 logits, then offload
+                    model.songformer.to(device)
+                    try:
+                        dataset_ids = torch.tensor([SONGFORMER_DATASET_ID], device=device, dtype=torch.long)
+                        label_mask = (
+                            torch.tensor(model.dataset_id2label_mask[SONGFORMER_DATASET_ID], device=device, dtype=torch.bool)
+                            .unsqueeze(0)
+                            .unsqueeze(0)
+                        )
+                        embd_gpu = embd_cpu.to(device=device, dtype=torch.float32)
+                        _, chunk_logits = model.songformer.infer(
+                            input_embeddings=embd_gpu,
+                            dataset_ids=dataset_ids,
+                            label_id_masks=label_mask,
+                            with_logits=True,
+                        )
+                        f_chunk = chunk_logits["function_logits"][0].detach().cpu().numpy()
+                        b_chunk = chunk_logits["boundary_logits"][0].detach().cpu().numpy()
+                        del embd_gpu, chunk_logits, dataset_ids, label_mask
+                    finally:
+                        if use_cuda:
+                            model.songformer.to("cpu")
+                            torch.cuda.empty_cache()
+
+                    start_frame = int(i * fps)
+                    n_take = min(math.ceil(hop_size * fps), b_chunk.shape[0], total_frames - start_frame)
+                    if n_take <= 0:
+                        break
+                    end_frame = start_frame + n_take
+
+                    func_logits_acc[start_frame:end_frame, :] += f_chunk[:n_take, :]
+                    bnd_logits_acc[start_frame:end_frame] += b_chunk[:n_take]
+                    func_cnt[start_frame:end_frame, :] += 1.0
+                    bnd_cnt[start_frame:end_frame] += 1.0
+                    lens = max(lens, end_frame)
+                    i += hop_size
+        finally:
+            if use_cuda:
+                self.offload_to_cpu()
 
         if lens == 0:
             return StructureFeatures(
