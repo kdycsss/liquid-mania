@@ -69,6 +69,80 @@ const MAJOR_SHORT_CODES = {
 };
 
 /**
+ * Monotonic 4K Reform Dan -> Sunny SR anchor table calibrated to the v4.3
+ * corpus (3rd..Zeta empirical medians with clean monotonic low/high anchors).
+ */
+const DAN_SR_ANCHORS = [
+  {tier: '1st', label: '1st Dan', sr: 2.30},
+  {tier: '2nd', label: '2nd Dan', sr: 2.90},
+  {tier: '3rd', label: '3rd Dan', sr: 3.50},
+  {tier: '4th', label: '4th Dan', sr: 4.10},
+  {tier: '5th', label: '5th Dan', sr: 4.65},
+  {tier: '6th', label: '6th Dan', sr: 5.15},
+  {tier: '7th', label: '7th Dan', sr: 5.40},
+  {tier: '8th', label: '8th Dan', sr: 5.60},
+  {tier: '9th', label: '9th Dan', sr: 5.80},
+  {tier: '10th', label: '10th Dan', sr: 6.10},
+  {tier: 'alpha', label: 'Alpha', sr: 6.50},
+  {tier: 'beta', label: 'Beta', sr: 6.80},
+  {tier: 'gamma', label: 'Gamma', sr: 7.25},
+  {tier: 'delta', label: 'Delta', sr: 7.85},
+  {tier: 'epsilon', label: 'Epsilon', sr: 8.65},
+  {tier: 'zeta', label: 'Zeta', sr: 9.25},
+  {tier: 'eta', label: 'Eta', sr: 9.85},
+  {tier: 'tachyon', label: 'Tachyon', sr: 10.55},
+];
+
+/**
+ * Resolves a Sunny SR value into formatted star rating, Dan± badge, and
+ * visual tier band.
+ * @param {number} sr
+ * @return {{srText: string, danText: string, displayText: string, ariaText: string, band: string}}
+ */
+function resolveDifficultyReadout(sr) {
+  const safe = Number.isFinite(sr) ? Math.min(12, Math.max(2, sr)) : 6.5;
+  const lastIdx = DAN_SR_ANCHORS.length - 1;
+  let idx = lastIdx;
+  for (let i = 0; i < lastIdx; i += 1) {
+    const mid = (DAN_SR_ANCHORS[i].sr + DAN_SR_ANCHORS[i + 1].sr) * 0.5;
+    if (safe < mid) {
+      idx = i;
+      break;
+    }
+  }
+  const anchor = DAN_SR_ANCHORS[idx];
+  const lo = idx > 0 ? (DAN_SR_ANCHORS[idx - 1].sr + anchor.sr) * 0.5 : anchor.sr - 0.30;
+  const hi = idx < lastIdx ? (anchor.sr + DAN_SR_ANCHORS[idx + 1].sr) * 0.5 : anchor.sr + 0.35;
+  const delta = safe - anchor.sr;
+  const tolLo = Math.max(0.03, (anchor.sr - lo) * 0.35);
+  const tolHi = Math.max(0.03, (hi - anchor.sr) * 0.35);
+  let mod = '';
+  if (delta < -tolLo) {
+    mod = '-';
+  } else if (delta > tolHi) {
+    mod = '+';
+  }
+  let band = 'extreme';
+  if (idx <= 4) {
+    band = 'low';
+  } else if (idx <= 9) {
+    band = 'mid';
+  } else if (idx <= 13) {
+    band = 'high';
+  }
+  const srText = `${safe.toFixed(2)}\u2605`;
+  const danText = `${anchor.label}${mod}`;
+  const modWord = mod === '+' ? ' plus' : (mod === '-' ? ' minus' : '');
+  return {
+    srText,
+    danText,
+    displayText: `${srText} (${danText})`,
+    ariaText: `${safe.toFixed(2)} stars, ${anchor.label}${modWord}`,
+    band,
+  };
+}
+
+/**
  * Clamps a numeric value to [0, 1].
  * @param {number} val
  * @return {number}
@@ -223,10 +297,14 @@ function formatDifficulty(diff) {
     return '--';
   }
   if (diff.type === 'dan') {
-    return `Dan ${diff.tier || '--'}`;
+    const rawTier = String(diff.tier || '').trim().toLowerCase();
+    const match = DAN_SR_ANCHORS.find((a) => a.tier === rawTier);
+    return match ? match.label : `Dan ${diff.tier || '--'}`;
   }
-  const val = typeof diff.value === 'number' ? diff.value.toFixed(2) : '--';
-  return `Sunny ${val}`;
+  if (typeof diff.value === 'number' && Number.isFinite(diff.value)) {
+    return resolveDifficultyReadout(diff.value).displayText;
+  }
+  return '--';
 }
 
 /**
@@ -423,13 +501,11 @@ class LiquidStudioApp {
       applyAlignedOffsetBtn: byId('apply-aligned-offset-btn'),
       mp3SuggestedValue: byId('mp3-suggested-value'),
       generationForm: byId('generation-form'),
-      diffModeDan: byId('diff-mode-dan'),
-      diffModeSunny: byId('diff-mode-sunny'),
-      danTargetPane: byId('dan-target-pane'),
-      sunnyTargetPane: byId('sunny-target-pane'),
-      danTierSelect: byId('dan-tier-select'),
+      difficultyCard: byId('difficulty-card'),
       sunnySrSlider: byId('sunny-sr-slider'),
       sunnySrOutput: byId('sunny-sr-output'),
+      sunnySrStars: byId('sunny-sr-stars'),
+      sunnySrDan: byId('sunny-sr-dan'),
       styleSelectionCount: byId('style-selection-count'),
       styleMajorGroup: byId('style-major-group'),
       styleMajorRadios: Array.from(document.querySelectorAll('input[name="style_major"]')),
@@ -733,12 +809,20 @@ class LiquidStudioApp {
     this.syncVolumeSlider();
   }
 
-  /** Syncs Sunny SR range slider output and CSS fill variables. */
+  /** Syncs unified Difficulty range slider live * / Dan± readout and CSS fill variables. */
   syncSunnySlider() {
     const val = Number.parseFloat(this.dom.sunnySrSlider.value);
-    const label = `${val.toFixed(2)} SR`;
-    this.dom.sunnySrOutput.textContent = label;
-    this.syncRangeInput(this.dom.sunnySrSlider, `${val.toFixed(2)} Sunny SR`);
+    const info = resolveDifficultyReadout(val);
+    if (this.dom.sunnySrStars && this.dom.sunnySrDan) {
+      this.dom.sunnySrStars.textContent = info.srText;
+      this.dom.sunnySrDan.textContent = info.danText;
+    } else if (this.dom.sunnySrOutput) {
+      this.dom.sunnySrOutput.textContent = info.displayText;
+    }
+    if (this.dom.difficultyCard) {
+      this.dom.difficultyCard.dataset.diffBand = info.band;
+    }
+    this.syncRangeInput(this.dom.sunnySrSlider, info.ariaText);
   }
 
   /** Syncs CFG Scale range slider CSS fill and readout. */
@@ -1071,13 +1155,7 @@ class LiquidStudioApp {
       }
     });
 
-    // Step 2: Difficulty Mode & Sliders
-    this.dom.diffModeDan.addEventListener('change', () => {
-      this.syncDifficultyMode();
-    });
-    this.dom.diffModeSunny.addEventListener('change', () => {
-      this.syncDifficultyMode();
-    });
+    // Step 2: Unified Difficulty & Sampling Sliders
     this.dom.sunnySrSlider.addEventListener('input', () => {
       this.syncSunnySlider();
     });
@@ -1375,34 +1453,9 @@ class LiquidStudioApp {
           this.state.isGenerating || this.state.isSwitchingModel;
     }
 
-    // Populate Dan Tiers dynamically (zero hardcoded UI drift)
-    this.populateDanTiers(Array.isArray(info.dan_tiers) ? info.dan_tiers : []);
-
     // Refresh Hierarchical v4.3 Style Console dynamically
     this.renderHierarchicalStyleUi();
     this.syncSynthesizeGuard();
-  }
-
-  /**
-   * Populates the Dan Tier dropdown from GET /api/v4/info.
-   * @param {!Array<string>} tiers
-   */
-  populateDanTiers(tiers) {
-    const prevValue = this.dom.danTierSelect.value;
-    this.dom.danTierSelect.replaceChildren();
-    for (const tier of tiers) {
-      const opt = document.createElement('option');
-      opt.value = tier;
-      opt.textContent = tier;
-      this.dom.danTierSelect.appendChild(opt);
-    }
-    if (prevValue && tiers.includes(prevValue)) {
-      this.dom.danTierSelect.value = prevValue;
-    } else if (tiers.includes('8th')) {
-      this.dom.danTierSelect.value = '8th';
-    } else if (tiers.length > 0) {
-      this.dom.danTierSelect.value = tiers[Math.floor(tiers.length / 2)];
-    }
   }
 
   /**
@@ -1668,13 +1721,6 @@ class LiquidStudioApp {
     } catch (err) {
       this.showToast(`.osu import failed: ${err.message}`, 'error');
     }
-  }
-
-  /** Toggles between mutually exclusive Dan Tier and Sunny SR panes. */
-  syncDifficultyMode() {
-    const isSunny = this.dom.diffModeSunny.checked;
-    this.dom.danTargetPane.hidden = isSunny;
-    this.dom.sunnyTargetPane.hidden = !isSunny;
   }
 
   /** Returns canonical subtypes dictionary from /api/v4/info or built-in defaults. */
@@ -2156,9 +2202,10 @@ class LiquidStudioApp {
       return;
     }
 
-    const difficulty = this.dom.diffModeSunny.checked ?
-        {type: 'sunny', value: Number.parseFloat(this.dom.sunnySrSlider.value)} :
-        {type: 'dan', tier: this.dom.danTierSelect.value};
+    const difficulty = {
+      type: 'sunny',
+      value: Number.parseFloat(this.dom.sunnySrSlider.value),
+    };
 
     const rcLnMode = this.dom.rcModeRice.checked ?
         'pure_rice' : 'deco_ln_only';

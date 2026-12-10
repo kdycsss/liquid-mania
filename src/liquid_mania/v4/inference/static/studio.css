@@ -1246,8 +1246,108 @@
     transition: border-color 160ms ease;
   }
 
-  .difficulty-card:has(input[value='sunny']:checked) {
-    border-color: color-mix(in oklab, var(--accent-violet) 42%, var(--border-subtle));
+  .difficulty-card {
+    --diff-accent: var(--accent-cyan);
+    --diff-pill-text: #a5f3fc;
+    gap: 8px;
+
+    &[data-diff-band='low'] {
+      --diff-accent: #38bdf8;
+      --diff-pill-text: #bae6fd;
+    }
+
+    &[data-diff-band='mid'] {
+      --diff-accent: var(--accent-cyan);
+      --diff-pill-text: #a5f3fc;
+    }
+
+    &[data-diff-band='high'] {
+      --diff-accent: var(--accent-violet);
+      --diff-pill-text: #ddd6fe;
+    }
+
+    &[data-diff-band='extreme'] {
+      --diff-accent: var(--accent-magenta);
+      --diff-pill-text: #fecdd3;
+    }
+
+    &:hover,
+    &:focus-within {
+      border-color: color-mix(in oklab, var(--diff-accent) 48%, var(--border-subtle));
+    }
+  }
+
+  .difficulty-readout {
+    align-items: center;
+    display: inline-flex;
+    flex-wrap: wrap;
+    gap: 7px;
+    justify-content: flex-end;
+  }
+
+  .diff-sr-value {
+    color: var(--text-primary);
+    font-size: 0.94rem;
+    font-variant-numeric: tabular-nums;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+  }
+
+  .diff-dan-pill {
+    background: color-mix(in oklab, var(--diff-accent) 18%, var(--surface-elevated));
+    border: 1px solid color-mix(in oklab, var(--diff-accent) 52%, transparent);
+    border-radius: var(--radius-pill);
+    color: var(--diff-pill-text);
+    font-size: 0.78rem;
+    font-variant-numeric: tabular-nums;
+    font-weight: 700;
+    line-height: 1.25;
+    padding-block: 3px;
+    padding-inline: 10px;
+    transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+  }
+
+  .difficulty-range {
+    --range-accent: var(--diff-accent);
+    block-size: 36px;
+  }
+
+  @media (pointer: coarse) {
+    .difficulty-range {
+      block-size: 48px;
+    }
+  }
+
+  .difficulty-scale {
+    gap: 4px;
+    margin-block-start: -2px;
+  }
+
+  .scale-tick {
+    align-items: center;
+    display: inline-flex;
+    flex-direction: column;
+    gap: 1px;
+    line-height: 1.15;
+
+    &:first-child {
+      align-items: flex-start;
+    }
+
+    &:last-child {
+      align-items: flex-end;
+    }
+
+    & strong {
+      color: var(--text-secondary);
+      font-size: 0.71rem;
+      font-weight: 600;
+    }
+
+    & span {
+      color: var(--text-muted);
+      font-size: 0.65rem;
+    }
   }
 
   .style-matrix:has(.tag-chip[aria-pressed='true']) {
@@ -1344,6 +1444,11 @@
     cursor: pointer;
     inline-size: 100%;
     margin: 0;
+
+    &:focus-visible {
+      outline: 2px solid var(--range-accent);
+      outline-offset: 4px;
+    }
 
     &:disabled {
       --range-accent: #64748b;
@@ -2745,6 +2850,7 @@
     .chip-btn,
     .chevron-icon,
     .radar-poly,
+    .diff-dan-pill,
     .ab-btn {
       transition: none;
     }
@@ -2787,6 +2893,8 @@
     .history-row,
     .advisory-banner,
     .upload-zone,
+    .difficulty-card,
+    .diff-dan-pill,
     .pipeline-rail {
       background: Canvas;
       border: 1px solid CanvasText;
@@ -2802,6 +2910,7 @@
     .section-pill-badge,
     .step-tab,
     .candidate-btn,
+    .diff-dan-pill,
     .ab-btn {
       background: ButtonFace;
       border: 1px solid ButtonBorder;

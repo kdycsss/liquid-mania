@@ -372,48 +372,34 @@
           </header>
 
           <form id="generation-form" class="intent-form" novalidate>
-            <!-- Mutually Exclusive Difficulty Target: Dan Tier OR Sunny SR -->
-            <fieldset class="control-block difficulty-card">
-              <legend class="field-label">Difficulty Target (Pick Exactly One)</legend>
-              <div class="segmented-control" role="radiogroup" aria-label="Difficulty target mode">
-                <label class="segment-option">
-                  <input id="diff-mode-dan" type="radio" name="difficulty_mode" value="dan" checked>
-                  <span>Dan Tier</span>
-                </label>
-                <label class="segment-option">
-                  <input id="diff-mode-sunny" type="radio" name="difficulty_mode" value="sunny">
-                  <span>Sunny SR</span>
-                </label>
+            <!-- Single Unified Difficulty Target Slider (* & Dan± Live Readout) -->
+            <div id="difficulty-card" class="control-block difficulty-card" data-diff-band="high">
+              <div class="slider-header">
+                <label class="field-label" for="sunny-sr-slider">Difficulty Target</label>
+                <output id="sunny-sr-output" class="difficulty-readout mono" for="sunny-sr-slider">
+                  <span id="sunny-sr-stars" class="diff-sr-value">6.50&#9733;</span>
+                  <span id="sunny-sr-dan" class="diff-dan-pill">Alpha</span>
+                </output>
               </div>
-
-              <div id="dan-target-pane" class="target-pane">
-                <label class="field-label" for="dan-tier-select">Select 4K Dan Tier</label>
-                <select id="dan-tier-select" class="select-input mono"></select>
+              <input
+                id="sunny-sr-slider"
+                name="difficulty_sr"
+                class="studio-range difficulty-range"
+                type="range"
+                min="2"
+                max="12"
+                step="0.05"
+                value="6.5"
+                aria-valuetext="6.50 stars, Alpha"
+              >
+              <div class="range-scale difficulty-scale mono" aria-hidden="true">
+                <span class="scale-tick"><strong>2.0&#9733;</strong><span>1st-</span></span>
+                <span class="scale-tick"><strong>4.5&#9733;</strong><span>5th</span></span>
+                <span class="scale-tick"><strong>7.0&#9733;</strong><span>Beta+</span></span>
+                <span class="scale-tick"><strong>9.5&#9733;</strong><span>Zeta+</span></span>
+                <span class="scale-tick"><strong>12.0&#9733;</strong><span>Tachyon+</span></span>
               </div>
-
-              <div id="sunny-target-pane" class="target-pane" hidden>
-                <div class="slider-header">
-                  <label class="field-label" for="sunny-sr-slider">Target Sunny SR (2.00&ndash;12.00)</label>
-                  <output id="sunny-sr-output" class="slider-value mono" for="sunny-sr-slider">6.00 SR</output>
-                </div>
-                <input
-                  id="sunny-sr-slider"
-                  class="studio-range"
-                  type="range"
-                  min="2"
-                  max="12"
-                  step="0.25"
-                  value="6"
-                  aria-valuetext="6.00 Sunny SR"
-                >
-                <div class="range-scale mono" aria-hidden="true">
-                  <span>2.0</span>
-                  <span>5.0</span>
-                  <span>8.0</span>
-                  <span>12.0</span>
-                </div>
-              </div>
-            </fieldset>
+            </div>
 
             <!-- v4.3 Clean Hierarchical Style Selector (Major -> Subtype + Independent Tech) -->
             <div class="control-block style-matrix" id="v43-style-console">

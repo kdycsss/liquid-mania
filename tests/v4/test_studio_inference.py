@@ -3499,7 +3499,17 @@ def test_phase9_v43_hierarchical_ui_and_minijack_reroll(tmp_path: Path) -> None:
     index_html = (static_dir / "index_v4.html").read_text(encoding="utf-8")
     studio_js = (static_dir / "studio.js").read_text(encoding="utf-8")
 
-    # 1. Clean v4.3 hierarchical UI + Section Director (zero legacy STYLE_PRESETS or negative-style-chips clutter!)
+    # 1. Clean v4.3 hierarchical UI + Section Director + single unified difficulty slider (zero dual-mode / neg-tag clutter!)
+    assert 'id="sunny-sr-slider"' in index_html
+    assert 'id="sunny-sr-output"' in index_html
+    assert 'id="sunny-sr-stars"' in index_html
+    assert 'id="sunny-sr-dan"' in index_html
+    assert 'id="diff-mode-dan"' not in index_html
+    assert 'id="diff-mode-sunny"' not in index_html
+    assert 'id="dan-tier-select"' not in index_html
+    assert "resolveDifficultyReadout" in studio_js
+    assert "syncDifficultyMode" not in studio_js
+    assert "populateDanTiers" not in studio_js
     assert 'id="style-major-group"' in index_html
     assert 'id="style-subtype-chips"' in index_html
     assert 'id="style-tech-toggle"' in index_html
