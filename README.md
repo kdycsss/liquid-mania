@@ -122,7 +122,13 @@ liquid-mania-v4-studio \
   - **Section Director**：点击乐段色条即可对任意乐段指定 `Auto`、`REST`（强制留白）或局部键型；支持 `Deco LN Only` 与 `Pure Rice` 两种长条策略。
 - **Step 03 · 60 fps 4K 试听与真值诊断**：实时下落预览、波形/FFT/密度热力图拖拽跳转、`Keysound Only / Stereo A/B` 音轨切换、真实后验 Sunny SR / `rosu-pp` 官方星数、8 维 Layer-A 雷达图、Slot A/B 对比与 `.osz` 下载。
 
-### 3. 长混音流式生成与空洞修补 CLI（`liquid-mania-v4-longmix`）
+### 3. Google Colab 云端 Web Studio（带 4K 预览界面）
+
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/kdycsss/liquid-mania/blob/main/notebooks/inference_colab.ipynb)
+
+直接打开 [`notebooks/inference_colab.ipynb`](notebooks/inference_colab.ipynb)（支持 T4 / L4 / G4 / A100 / H100），依次运行 Cell 1–3 即可挂载 Google Drive 中的 `v4_3_1_grpo_best.pt` 与 `calibration_v4_3.json`，自动拉起完整的 **v4.3.1 Web Studio**（支持 Colab 原生认证代理新标签页、单元格内嵌 iframe 及可选 Cloudflare 全屏临时链接），并附带一键 `.osz` 备份到 Drive 与无界面 / Long-Mix 单元格。
+
+### 4. 长混音流式生成与空洞修补 CLI（`liquid-mania-v4-longmix`）
 
 适用于 5 分钟以上的长混音 / 串烧曲目（支持 SongFormer 乐段标签感知切分、变速/相移自动切段与自适应重抽）：
 
