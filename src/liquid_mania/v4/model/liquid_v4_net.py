@@ -52,6 +52,7 @@ from liquid_mania.v4.model.liquid_decoder import (
     N_LANES,
     PTR_BIAS_B_MAX,
     PTR_BIAS_T_MAX,
+    SAME_LANE_REFRACTORY_MS,
     SEC_AUTO_ID,
     SEC_REST_ID,
     SSM_MAX_NOTES_PER_CHUNK,
@@ -407,13 +408,36 @@ def _compute_blocked_and_legal_np(
     lane_hold_end_b: np.ndarray,
     b_cur: float,
     release_buf_b: float,
+    *,
+    lane_last_hit_ms: np.ndarray | None = None,
+    t_cur_ms: float | None = None,
+    min_same_lane_ms: float = 0.0,
 ) -> tuple[np.ndarray, np.ndarray]:
-    blocked = b_cur < (lane_hold_end_b + float(release_buf_b))
-    if bool(np.all(blocked)) and release_buf_b > 0.0:
-        blocked = b_cur < lane_hold_end_b
-    if bool(np.all(blocked)):
-        blocked = np.ones(N_LANES, dtype=bool)
-        blocked[int(np.argmin(lane_hold_end_b))] = False
+    ln_hard = b_cur < lane_hold_end_b
+    ln_blocked = (b_cur < (lane_hold_end_b + float(release_buf_b))) if release_buf_b > 0.0 else ln_hard
+
+    if float(min_same_lane_ms) > 0.0 and lane_last_hit_ms is not None and t_cur_ms is not None:
+        tap_blocked = (float(t_cur_ms) - lane_last_hit_ms) < float(min_same_lane_ms)
+        blocked = ln_blocked | tap_blocked
+        if bool(np.all(blocked)) and release_buf_b > 0.0:
+            blocked = ln_hard | tap_blocked
+        if bool(np.all(blocked)):
+            if bool(np.all(ln_hard)):
+                ln_safe = np.ones(N_LANES, dtype=bool)
+                ln_safe[int(np.argmin(lane_hold_end_b))] = False
+            else:
+                ln_safe = ln_hard
+            tap_rank = np.where(ln_safe, math.inf, lane_last_hit_ms)
+            blocked = np.ones(N_LANES, dtype=bool)
+            blocked[int(np.argmin(tap_rank))] = False
+    else:
+        blocked = ln_blocked
+        if bool(np.all(blocked)) and release_buf_b > 0.0:
+            blocked = ln_hard
+        if bool(np.all(blocked)):
+            blocked = np.ones(N_LANES, dtype=bool)
+            blocked[int(np.argmin(lane_hold_end_b))] = False
+
     # _CHORD_CLASS_TO_LANES_NP: (15, 4)
     legal_15 = ~np.any(_CHORD_CLASS_TO_LANES_NP & blocked[None, :], axis=1)
     return blocked, legal_15
@@ -1095,7 +1119,7 @@ class LiquidManiaV4Net(nn.Module):
         bar_note_kv_src: dict[int, list[Tensor]] = {}
         bar_kv_proj_cache: dict[int, tuple[Tensor, Tensor]] = {}
         lane_hold_end_b = np.full(N_LANES, -math.inf, dtype=np.float64)
-        lane_last_hit_ms = np.full(N_LANES, -1e9, dtype=np.float64)
+        lane_last_hit_ms = np.full(N_LANES, -math.inf, dtype=np.float64)
         lane_fast_streak = np.zeros(N_LANES, dtype=np.int32)
 
         w_look_ms = self.config.w_look_sec * 1000.0
@@ -1345,7 +1369,12 @@ class LiquidManiaV4Net(nn.Module):
 
                 # Chord Head: blend RAW logits first, apply inference legality mask AFTER CFG!
                 blocked_np, legal_15_np = _compute_blocked_and_legal_np(
-                    lane_hold_end_b, b_cur, INFERENCE_RELEASE_BUF_BEATS
+                    lane_hold_end_b,
+                    b_cur,
+                    INFERENCE_RELEASE_BUF_BEATS,
+                    lane_last_hit_ms=lane_last_hit_ms,
+                    t_cur_ms=t_cur,
+                    min_same_lane_ms=SAME_LANE_REFRACTORY_MS,
                 )
                 if req.max_fast_jack_streak is not None:
                     legal_15_np = _apply_anti_vibro_mask_np(
@@ -1418,6 +1447,10 @@ class LiquidManiaV4Net(nn.Module):
                         lane_fast_streak,
                         req.fast_jack_dt_ms,
                     )
+                else:
+                    for lane in range(N_LANES):
+                        if bool(active_lanes_np[lane]):
+                            lane_last_hit_ms[lane] = float(t_cur)
                 # Unscaled debiased Bernoulli sampling for DECO_LN sustain gate (deterministic if temperature == 0)
                 debiased_logits_np = gate_logits_np - float(log_pos_weight)
                 if float(req.temperature) <= 0.0:
@@ -1426,10 +1459,15 @@ class LiquidManiaV4Net(nn.Module):
                     probs_s = 1.0 / (1.0 + np.exp(-np.clip(debiased_logits_np.astype(np.float64), -40.0, 40.0)))
                     sampled_sustain_np = (rng.random(N_LANES) < probs_s) & active_lanes_np
 
+                # Pass LN-only hold mask to DECO_LN simultaneous-hold cap (transient 25 ms Rice taps must not cancel LNs!)
+                ln_blocked_cap = b_cur < (lane_hold_end_b + INFERENCE_RELEASE_BUF_BEATS)
+                if bool(np.all(ln_blocked_cap)):
+                    ln_blocked_cap = b_cur < lane_hold_end_b
+
                 final_sustain_np, final_end_ms_np, final_dur_np = enforce_deco_ln_inference_constraints(
                     rc_ln_mode=req.rc_ln_mode,
                     active_lanes=active_lanes_np,
-                    currently_blocked=blocked_np,
+                    currently_blocked=ln_blocked_cap,
                     sampled_sustain=sampled_sustain_np,
                     debiased_logits=debiased_logits_np,
                     dur_beats_pred=dur_pred_np,
@@ -1672,6 +1710,7 @@ class LiquidManiaV4Net(nn.Module):
             bar_note_kv_src: dict[int, list[Tensor]] = {}
             bar_kv_proj_cache: dict[int, tuple[Tensor, Tensor]] = {}
             lane_hold_end_b = np.full(N_LANES, -math.inf, dtype=np.float64)
+            lane_last_hit_ms = np.full(N_LANES, -math.inf, dtype=np.float64)
 
             t_cur = -EPS_MIN_MS
             b_cur = float(beat_grid.ms_to_beat(t_cur))
@@ -1893,7 +1932,12 @@ class LiquidManiaV4Net(nn.Module):
                             did_ssm = True
 
                     blocked_np, legal_15_np = _compute_blocked_and_legal_np(
-                        lane_hold_end_b, b_cur, INFERENCE_RELEASE_BUF_BEATS
+                        lane_hold_end_b,
+                        b_cur,
+                        INFERENCE_RELEASE_BUF_BEATS,
+                        lane_last_hit_ms=lane_last_hit_ms,
+                        t_cur_ms=t_cur,
+                        min_same_lane_ms=SAME_LANE_REFRACTORY_MS,
                     )
                     chord_raw = (
                         chord_raw_no_ssm
@@ -1932,6 +1976,9 @@ class LiquidManiaV4Net(nn.Module):
                     vol_val = int(VOLUME_BUCKET_VALUES[vol_cls])
 
                     active_lanes_np = _CHORD_CLASS_TO_LANES_NP[chord_cls]
+                    for lane in range(N_LANES):
+                        if bool(active_lanes_np[lane]):
+                            lane_last_hit_ms[lane] = float(t_cur)
                     debiased_logits_np = gate_logits_np.astype(np.float64) - float(log_pos_weight)
                     probs_s = 1.0 / (1.0 + np.exp(-np.clip(debiased_logits_np, -40.0, 40.0)))
                     sampled_sustain_np = (rng.random(N_LANES) < probs_s) & active_lanes_np
@@ -1944,10 +1991,15 @@ class LiquidManiaV4Net(nn.Module):
                         0.0,
                     ).astype(np.float32)
 
+                    # Pass LN-only hold mask to DECO_LN simultaneous-hold cap (transient 25 ms Rice taps must not cancel LNs!)
+                    ln_blocked_cap = b_cur < (lane_hold_end_b + INFERENCE_RELEASE_BUF_BEATS)
+                    if bool(np.all(ln_blocked_cap)):
+                        ln_blocked_cap = b_cur < lane_hold_end_b
+
                     final_sustain_np, final_end_ms_np, final_dur_np = enforce_deco_ln_inference_constraints(
                         rc_ln_mode=rc_ln_mode,
                         active_lanes=active_lanes_np,
-                        currently_blocked=blocked_np,
+                        currently_blocked=ln_blocked_cap,
                         sampled_sustain=sampled_sustain_np,
                         debiased_logits=debiased_logits_np,
                         dur_beats_pred=dur_pred_np,

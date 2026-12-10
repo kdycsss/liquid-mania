@@ -169,6 +169,11 @@ class OfflineDiagnostics:
     active_fast_minijack_ratio: float = 0.0
     active_longjack_run_ratio: float = 0.0
     tech_complexity_score: float = 0.0
+    # --- v4.3.1 Gentle 4K Local Ergonomics Diagnostics (defaults preserve all prior constructors) ---
+    oht_excess_ratio: float = 0.0
+    ohjump_ratio: float = 0.0
+    jump_row_count: int = 0
+    fast_gap1_anchor_max_run: int = 0
 
 
 @dataclass(frozen=True)

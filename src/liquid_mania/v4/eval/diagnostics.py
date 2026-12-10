@@ -816,6 +816,9 @@ def compute_offline_diagnostics(
         active_longjack_run_ratio,
         tech_complexity_score,
     ) = _compute_active_style_metrics(rows, start_ms, lane, beat_grid, sal)
+    oht_excess_ratio, ohjump_ratio, jump_row_count, fast_gap1_anchor_max_run = (
+        _compute_gentle_local_ergonomics(rows)
+    )
 
     return OfflineDiagnostics(
         prec_no_air=float(prec_no_air),
@@ -857,6 +860,10 @@ def compute_offline_diagnostics(
         active_fast_minijack_ratio=float(active_fast_minijack_ratio),
         active_longjack_run_ratio=float(active_longjack_run_ratio),
         tech_complexity_score=float(tech_complexity_score),
+        oht_excess_ratio=float(oht_excess_ratio),
+        ohjump_ratio=float(ohjump_ratio),
+        jump_row_count=int(jump_row_count),
+        fast_gap1_anchor_max_run=int(fast_gap1_anchor_max_run),
     )
 
 
@@ -1340,3 +1347,131 @@ def _compute_active_style_metrics(
 
     tech_score = float(np.clip(0.45 * rhythm_score + 0.35 * trans_ent + 0.20 * chord_mod, 0.0, 1.0))
     return a_jack, a_c1, a_c2, a_c3p, a_mj, a_lj, tech_score
+
+
+def _compute_gentle_local_ergonomics(rows: _GroupedRows) -> tuple[float, float, int, int]:
+    """Pure-NumPy local 4K finger-flow diagnostics for extreme outlier guardrails (v4.3.1).
+
+    Returns ``(oht_excess_ratio, ohjump_ratio, jump_row_count, fast_gap1_anchor_max_run)``:
+      - ``oht_excess_ratio``: fraction of rows in fast (``dt <= 180 ms``) one-hand trill runs
+        of length ``>= 10`` OR split-trill runs (``0101<->1010`` / ``1001<->0110``) of length ``>= 8``.
+      - ``ohjump_ratio``: fraction of 2K rows that are same-hand jumps (``[0,1]`` or ``[2,3]``).
+      - ``jump_row_count``: total number of 2K rows.
+      - ``fast_gap1_anchor_max_run``: longest maximal alternating-row (``row_diff == 2``,
+        ``0 < dt <= 240 ms``) single-column anchor run excluding legitimate JumpTrill (``01<->23``) runs.
+    """
+    n_rows = int(rows.times_ms.size)
+    if n_rows == 0:
+        return 0.0, 0.0, 0, 0
+
+    times = rows.times_ms
+    masks = rows.lane_masks.astype(np.int32, copy=False)
+    bc = rows.chord_sizes.astype(np.int32, copy=False)
+    ml = masks & 0b0011
+    mr = (masks >> 2) & 0b0011
+    t_l = times.tolist()
+    m_l = masks.tolist()
+
+    # 1) Extreme fast one-hand trill (>= 10 rows) or split-trill (>= 8 rows), dt <= 140 ms (>= 107 BPM 16ths)
+    excess_rows = np.zeros(n_rows, dtype=bool)
+    if n_rows >= 8:
+        ml_l = ml.tolist()
+        mr_l = mr.tolist()
+        for mh_l in (ml_l, mr_l):
+            i = 0
+            while i < n_rows:
+                mh = mh_l[i]
+                if mh != 1 and mh != 2:
+                    i += 1
+                    continue
+                j = i + 1
+                prev = mh
+                while j < n_rows:
+                    cur = mh_l[j]
+                    if (cur == 1 or cur == 2) and cur != prev and 0.0 < (t_l[j] - t_l[j - 1]) <= 140.0:
+                        prev = cur
+                        j += 1
+                    else:
+                        break
+                if (j - i) >= 10:
+                    excess_rows[i:j] = True
+                i = j
+
+        for pair_set in ((0b0101, 0b1010), (0b1001, 0b0110)):
+            i = 0
+            while i < n_rows:
+                if m_l[i] not in pair_set:
+                    i += 1
+                    continue
+                j = i + 1
+                while (
+                    j < n_rows
+                    and m_l[j] in pair_set
+                    and m_l[j] != m_l[j - 1]
+                    and 0.0 < (t_l[j] - t_l[j - 1]) <= 140.0
+                ):
+                    j += 1
+                if (j - i) >= 8:
+                    excess_rows[i:j] = True
+                i = j
+    oht_excess_ratio = float(np.mean(excess_rows))
+
+    # 2) Same-hand 2K jump ratio
+    jump_idx = np.flatnonzero(bc == 2)
+    jump_row_count = int(jump_idx.size)
+    if jump_row_count > 0:
+        jm = masks[jump_idx]
+        ohjump_ratio = float(np.count_nonzero((jm == 0b0011) | (jm == 0b1100))) / float(jump_row_count)
+    else:
+        ohjump_ratio = 0.0
+
+    # 3) Fast gap-1 (alternating-row) single-column anchor run excluding JumpTrills (01<->23) & cross-hand trills
+    exempt_trill_mask = np.zeros(n_rows, dtype=bool)
+    if n_rows >= 4:
+        exempt_pairs = (
+            (0b0011, 0b1100),  # JumpTrill (01 <-> 23)
+            (0b0001, 0b0100),  # cross-hand trill 0 <-> 2
+            (0b0001, 0b1000),  # cross-hand trill 0 <-> 3
+            (0b0010, 0b0100),  # cross-hand trill 1 <-> 2
+            (0b0010, 0b1000),  # cross-hand trill 1 <-> 3
+        )
+        for pair_set in exempt_pairs:
+            i = 0
+            while i < n_rows:
+                if m_l[i] not in pair_set:
+                    i += 1
+                    continue
+                j = i + 1
+                while (
+                    j < n_rows
+                    and m_l[j] in pair_set
+                    and m_l[j] != m_l[j - 1]
+                    and 0.0 < (t_l[j] - t_l[j - 1]) <= 600.0
+                ):
+                    j += 1
+                if (j - i) >= 4:
+                    exempt_trill_mask[i:j] = True
+                i = j
+
+    max_anc_run = 0
+    for col in range(4):
+        pos = np.flatnonzero(((masks >> col) & 1) != 0)
+        if pos.size < 2:
+            continue
+        pos = pos[~exempt_trill_mask[pos]]
+        if pos.size < 2:
+            continue
+        dt_c = times[pos[1:]] - times[pos[:-1]]
+        ok = (np.diff(pos) == 2) & (dt_c > 0.0) & (dt_c <= 240.0)
+        if not bool(np.any(ok)):
+            continue
+        cur_run = 1
+        for flag in ok.tolist():
+            if flag:
+                cur_run += 1
+                if cur_run > max_anc_run:
+                    max_anc_run = cur_run
+            else:
+                cur_run = 1
+
+    return oht_excess_ratio, ohjump_ratio, jump_row_count, int(max_anc_run)

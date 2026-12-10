@@ -856,6 +856,7 @@ def evaluate_val_rollouts(
     amp_dtype: torch.dtype | None = None,
     aligned_ssm_cache_dir: Path | None = None,
     val_eval_chart_ids: Sequence[str] | None = None,
+    reward_profile: Literal["v4.3", "v4.3.1"] = "v4.3",
 ) -> dict[str, Any]:
     """Run unified autoregressive ``--eval-val-metrics`` on explicit or deterministic ``val`` subset."""
     if val_eval_chart_ids is not None:
@@ -1022,6 +1023,9 @@ def evaluate_val_rollouts(
                 "quad_4k_ratio": float(adv["quad_4k_ratio"]),
                 "fast_minijack_ratio": float(diag.fast_minijack_ratio),
                 "structure_boundary_alignment": float(diag.structure_boundary_alignment),
+                "oht_excess_ratio": float(diag.oht_excess_ratio),
+                "ohjump_ratio": float(diag.ohjump_ratio),
+                "fast_gap1_anchor_max_run": int(diag.fast_gap1_anchor_max_run),
             }
 
             if critic is not None and calibration is not None:
@@ -1041,6 +1045,7 @@ def evaluate_val_rollouts(
                     r_craft,
                     calibration,
                     has_active_audio=bool(np.any(sal.active_mask)),
+                    reward_profile=reward_profile,
                 )
                 rec["r_craft"] = float(r_craft)
                 rec["S_val"] = float(s_val)
@@ -1081,6 +1086,9 @@ def evaluate_val_rollouts(
         "quad_4k_ratio": _mean("quad_4k_ratio"),
         "fast_minijack_ratio": _mean("fast_minijack_ratio"),
         "structure_boundary_alignment": _mean("structure_boundary_alignment"),
+        "oht_excess_ratio": _mean("oht_excess_ratio"),
+        "ohjump_ratio": _mean("ohjump_ratio"),
+        "fast_gap1_anchor_max_run": _mean("fast_gap1_anchor_max_run"),
         "mean_note_count": _mean("note_count"),
         "mean_gen_sec": _mean("gen_sec"),
         "stub_ln_total": int(sum(int(r["stub_ln_count"]) for r in per_chart)),

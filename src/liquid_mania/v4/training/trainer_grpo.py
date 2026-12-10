@@ -61,12 +61,14 @@ from liquid_mania.v4.model.liquid_decoder import (
     N_LANES,
     PTR_BIAS_B_MAX,
     PTR_BIAS_T_MAX,
+    SAME_LANE_REFRACTORY_MS,
     STEP_NOTE,
     STEP_PAD,
     STEP_SKIP,
     LiquidDecoder,
     _interp_1d_table,
     chord_class_to_lane_mask,
+    compute_causal_lane_last_tap_ms,
     compute_chord_legality_mask,
     compute_crossed_bar_novelty,
     precompute_pointer_chunk_spans,
@@ -587,6 +589,7 @@ def evaluate_grpo_policy_and_kl(
     temperature: float = 0.9,
     sustain_pos_weight: float = 4.0,
     release_buf_b: float = INFERENCE_RELEASE_BUF_BEATS,
+    min_same_lane_ms: float = SAME_LANE_REFRACTORY_MS,
 ) -> dict[str, Tensor]:
     """Compute exact parallel log-probs & analytical KL across all discrete GRPO heads (dropout OFF)."""
     was_pol_train = policy_decoder.training
@@ -626,9 +629,20 @@ def evaluate_grpo_policy_and_kl(
             temperature=temperature,
         )
 
-        # Chord (note steps only, exact inference release_buf_b legality mask!)
+        # Chord (note steps only, exact inference release_buf_b + 25 ms same-lane refractory mask!)
+        active_lanes = chord_class_to_lane_mask(chord_tgt) & is_note.unsqueeze(-1)
+        t_after_ms_t: Tensor | None = None
+        lane_last_tap_prev: Tensor | None = None
+        if float(min_same_lane_ms) > 0.0 and "t_after_ms" in batch_d:
+            t_after_ms_t = batch_d["t_after_ms"].to(device=device, dtype=torch.float64)
+            lane_last_tap_prev = compute_causal_lane_last_tap_ms(t_after_ms_t, is_note, active_lanes)
         legal_chord_mask, _ = compute_chord_legality_mask(
-            pb_pol["lane_hold_end_b_prev"], pb_pol["b_after"], release_buf_b=float(release_buf_b)
+            pb_pol["lane_hold_end_b_prev"],
+            pb_pol["b_after"],
+            release_buf_b=float(release_buf_b),
+            lane_last_tap_ms_prev=lane_last_tap_prev,
+            cur_t_ms=t_after_ms_t,
+            min_same_lane_ms=float(min_same_lane_ms),
         )
         logits_chord_p = apply_legality_mask(logits_chord_raw_p, legal_chord_mask)
         logits_chord_r = apply_legality_mask(logits_chord_raw_r, legal_chord_mask)
@@ -649,7 +663,6 @@ def evaluate_grpo_policy_and_kl(
         kl_vol = torch.where(is_note, kl_vol, torch.zeros_like(kl_vol))
 
         # Sustain gate (unscaled debiased Bernoulli strictly masked to is_note & is_deco_ln & active_lane!)
-        active_lanes = chord_class_to_lane_mask(chord_tgt) & is_note.unsqueeze(-1)
         is_deco_ln = batch_d["is_deco_ln"].to(device=device, dtype=torch.bool).view(-1, 1, 1)
         gate_mask = active_lanes & is_deco_ln
         samp_sg = batch_d["sampled_sustain_gate"].to(device=device, dtype=torch.bool)
@@ -883,6 +896,54 @@ class OnlineLayerAKillSwitch:
 # ---------------------------------------------------------------------------
 
 
+def compute_style_balanced_probs(
+    prompt_rows: Sequence[Any],
+    base_weights: np.ndarray,
+) -> np.ndarray:
+    """Reweight GRPO prompt probabilities so major styles (stream/chordstream/jacks) receive equal mass."""
+    w = np.asarray(base_weights, dtype=np.float64)
+    n = len(prompt_rows)
+    if n == 0 or w.ndim != 1 or w.size != n:
+        raise ValueError(f"Expected matching non-empty 1D prompt_rows ({n}) and base_weights (shape={w.shape})")
+    w = np.where(np.isfinite(w) & (w > 0.0), w, 0.0)
+    total_w = float(np.sum(w))
+    if (not math.isfinite(total_w)) or total_w <= 0.0:
+        return np.full((n,), 1.0 / float(n), dtype=np.float64)
+
+    groups: dict[str, list[int]] = {}
+    other_idxs: list[int] = []
+    for i, row in enumerate(prompt_rows):
+        raw_m = getattr(row, "style_major", None)
+        m = str(raw_m).strip().lower() if raw_m is not None else ""
+        if m in ("stream", "chordstream", "jacks"):
+            groups.setdefault(m, []).append(i)
+        else:
+            other_idxs.append(i)
+
+    if len(groups) < 2:
+        return w / total_w
+
+    probs = np.zeros((n,), dtype=np.float64)
+    other_mass = 0.0
+    if other_idxs:
+        other_w = float(np.sum(w[other_idxs]))
+        other_mass = min(0.15, other_w / total_w)
+        if other_w > 0.0:
+            probs[other_idxs] = other_mass * (w[other_idxs] / other_w)
+
+    rem_mass = 1.0 - other_mass
+    active_groups = [idxs for idxs in groups.values() if float(np.sum(w[idxs])) > 0.0]
+    if not active_groups:
+        return w / total_w
+    per_group_mass = rem_mass / float(len(active_groups))
+    for idxs in active_groups:
+        gw = float(np.sum(w[idxs]))
+        probs[idxs] = per_group_mass * (w[idxs] / gw)
+
+    s = float(np.sum(probs))
+    return (probs / s) if s > 0.0 else (w / total_w)
+
+
 def score_grpo_rollout_bridged(
     engine: GrpoRewardEngine,
     eval_chart: Any,
@@ -892,6 +953,7 @@ def score_grpo_rollout_bridged(
     sample_rate: int = 48000,
     target_zero_lag_ms: float = TARGET_ZERO_LAG_MS,
     structure: StructureFeatures | None = None,
+    reward_profile: Literal["v4.3", "v4.3.1"] = "v4.3",
 ) -> GrpoRewardOutput:
     """Score a 0 ms-aligned GRPO rollout with Wave-2 diagnostics + bridged CraftCriticV4."""
     diag = compute_offline_diagnostics(
@@ -913,7 +975,14 @@ def score_grpo_rollout_bridged(
         structure=structure,
     )
     has_active = bool(np.any(salience.active_mask))
-    return compute_grpo_reward(eval_chart, diag, r_craft, engine.calibration, has_active_audio=has_active)
+    return compute_grpo_reward(
+        eval_chart,
+        diag,
+        r_craft,
+        engine.calibration,
+        has_active_audio=has_active,
+        reward_profile=reward_profile,
+    )
 
 
 def collect_song_grpo_group(
@@ -943,6 +1012,7 @@ def collect_song_grpo_group(
     amp_dtype: torch.dtype | None = None,
     target_zero_lag_ms: float = TARGET_ZERO_LAG_MS,
     use_cuda_graphs: bool = True,
+    reward_profile: Literal["v4.3", "v4.3.1"] = "v4.3",
 ) -> dict[str, Any]:
     """Run 1x frozen encode + ``G`` on-policy rollouts + bridged Critic scoring + collation for one song."""
     first_p = next(policy.parameters())
@@ -1007,6 +1077,7 @@ def collect_song_grpo_group(
                 sample_rate=policy.config.sample_rate,
                 target_zero_lag_ms=target_zero_lag_ms,
                 structure=structure,
+                reward_profile=reward_profile,
             )
         )
 
@@ -1180,6 +1251,7 @@ def run_grpo_step_on_song(
     micro_batch_rollouts: int = 3,
     target_zero_lag_ms: float = TARGET_ZERO_LAG_MS,
     use_cuda_graphs: bool = True,
+    reward_profile: Literal["v4.3", "v4.3.1"] = "v4.3",
 ) -> dict[str, Any]:
     """Run ``G`` on-policy rollouts on 1 song, score via bridged Critic, and execute ``ppo_epochs`` GRPO updates."""
     grp = collect_song_grpo_group(
@@ -1208,6 +1280,7 @@ def run_grpo_step_on_song(
         amp_dtype=amp_dtype,
         target_zero_lag_ms=target_zero_lag_ms,
         use_cuda_graphs=use_cuda_graphs,
+        reward_profile=reward_profile,
     )
     return apply_grpo_ppo_updates(
         policy=policy,
@@ -1379,7 +1452,21 @@ def run_grpo_trainer(args: argparse.Namespace) -> dict[str, Any]:
         high_bpm_chordjack_mult=float(dcfg.get("high_bpm_chordjack_mult", 1.0)),
         rare_combo_boost=bool(dcfg.get("rare_combo_boost", is_v43)),
     )
-    probs = weights / float(np.sum(weights))
+    balance_style_major = bool(gcfg.get("balance_style_major", False))
+    reward_profile_str = str(gcfg.get("reward_profile", "v4.3"))
+    if reward_profile_str not in ("v4.3", "v4.3.1"):
+        raise ValueError(f"Unsupported grpo.reward_profile={reward_profile_str!r}; expected 'v4.3' or 'v4.3.1'")
+    reward_profile: Literal["v4.3", "v4.3.1"] = reward_profile_str  # type: ignore[assignment]
+    probs = (
+        compute_style_balanced_probs(prompt_rows, weights)
+        if balance_style_major
+        else (weights / float(np.sum(weights)))
+    )
+    print(
+        f"[grpo] prompt_pool={len(prompt_rows)} | reward_profile={reward_profile} | "
+        f"balance_style_major={balance_style_major}",
+        flush=True,
+    )
 
     val_eval_ids_raw = args.val_eval_ids or gcfg.get("val_eval_ids")
     val_eval_chart_ids = load_val_eval_chart_ids(Path(str(val_eval_ids_raw))) if val_eval_ids_raw else None
@@ -1435,6 +1522,7 @@ def run_grpo_trainer(args: argparse.Namespace) -> dict[str, Any]:
         target_zero_lag_ms=target_zero_lag_ms,
         amp_dtype=amp_dtype,
         val_eval_chart_ids=val_eval_chart_ids,
+        reward_profile=reward_profile,
     )
     best_s_val = float(eval0.get("S_val", -1.0))
     best_r_env = float(eval0.get("r_env", -99.0))
@@ -1468,6 +1556,9 @@ def run_grpo_trainer(args: argparse.Namespace) -> dict[str, Any]:
         "quad_4k_ratio",
         "fast_minijack_ratio",
         "structure_boundary_alignment",
+        "oht_excess_ratio",
+        "ohjump_ratio",
+        "fast_gap1_anchor_max_run",
         "veto_active_hole_mean",
         "veto_mechanical_loop_mean",
     )
@@ -1590,6 +1681,7 @@ def run_grpo_trainer(args: argparse.Namespace) -> dict[str, Any]:
                     amp_dtype=amp_dtype,
                     target_zero_lag_ms=target_zero_lag_ms,
                     use_cuda_graphs=(device.type == "cuda"),
+                    reward_profile=reward_profile,
                 )
             )
 
@@ -1666,6 +1758,7 @@ def run_grpo_trainer(args: argparse.Namespace) -> dict[str, Any]:
                 target_zero_lag_ms=target_zero_lag_ms,
                 amp_dtype=amp_dtype,
                 val_eval_chart_ids=val_eval_chart_ids,
+                reward_profile=reward_profile,
             )
             atomic_write_text(out_dir / f"eval_step_{step:04d}.json", json.dumps(ev_rep, indent=2, sort_keys=True) + "\n")
             s_val = float(ev_rep.get("S_val", -1.0))
@@ -1699,6 +1792,8 @@ def run_grpo_trainer(args: argparse.Namespace) -> dict[str, Any]:
     summary = {
         "schema_version": "v4.0",
         "sft_ckpt": str(sft_ckpt),
+        "reward_profile": reward_profile,
+        "balance_style_major": balance_style_major,
         "best_step": best_step,
         "best_S_val": best_s_val,
         "best_r_env": best_r_env,
@@ -1749,6 +1844,7 @@ __all__ = [
     "collect_song_grpo_group",
     "collate_grpo_trajectories",
     "compute_grpo_group_advantages",
+    "compute_style_balanced_probs",
     "compute_v4_grpo_loss",
     "evaluate_grpo_policy_and_kl",
     "freeze_non_grpo_parameters",

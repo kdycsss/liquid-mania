@@ -63,6 +63,7 @@ EMIT_EMB_DIM: int = CHORD_EMB_DIM + SUSTAIN_PROJ_DIM  # 144
 LN_DUR_MIN_BEATS: float = 1.0
 LN_DUR_MAX_BEATS: float = 16.0
 INFERENCE_RELEASE_BUF_BEATS: float = 0.25
+SAME_LANE_REFRACTORY_MS: float = 25.0  # 600 BPM 1/4 jack physical floor; blocks impossible <25ms same-lane glitches
 
 SSM_MAX_NOTES_PER_CHUNK: int = 64
 SSM_DROPOUT_P: float = 0.30
@@ -377,32 +378,84 @@ def compute_remaining_ln_hold_b(
     return (diff.clamp(0.0, 8.0) / 8.0).to(dtype=torch.float32)
 
 
+def compute_causal_lane_last_tap_ms(
+    t_after_ms: Tensor,
+    is_note_step: Tensor,
+    active_lanes: Tensor,
+) -> Tensor:
+    """Compute 1-step right-shifted ``lane_last_tap_ms_prev`` of shape ``(B, N, 4)`` in ``float64``.
+
+    Step ``0`` is initialized to ``-inf``; step ``i`` observes the latest prior note timestamp
+    emitted on each lane across steps ``0..i-1`` (``<SKIP_BREAK>`` and inactive lanes contribute ``-inf``).
+    """
+    if t_after_ms.ndim != 2:
+        raise ValueError(f"Expected 2D (B, N) t_after_ms, got {tuple(t_after_ms.shape)}")
+    bsz, n_steps = t_after_ms.shape
+    device = t_after_ms.device
+    if n_steps == 0:
+        return torch.empty((bsz, 0, N_LANES), dtype=torch.float64, device=device)
+
+    hit = is_note_step.to(device=device, dtype=torch.bool).unsqueeze(-1) & active_lanes.to(
+        device=device, dtype=torch.bool
+    )
+    neg_inf = torch.full((bsz, n_steps, N_LANES), float("-inf"), dtype=torch.float64, device=device)
+    emitted_t = torch.where(hit, t_after_ms.to(device=device, dtype=torch.float64).unsqueeze(-1), neg_inf)
+    if n_steps == 1:
+        return neg_inf
+    cum_t = torch.cummax(emitted_t, dim=1).values
+    neg_inf_0 = torch.full((bsz, 1, N_LANES), float("-inf"), dtype=torch.float64, device=device)
+    return torch.cat([neg_inf_0, cum_t[:, :-1, :]], dim=1)
+
+
 def compute_chord_legality_mask(
     lane_hold_end_b_prev: Tensor,
     cur_beats: Tensor,
     *,
     release_buf_b: float = 0.0,
+    lane_last_tap_ms_prev: Tensor | None = None,
+    cur_t_ms: Tensor | None = None,
+    min_same_lane_ms: float = 0.0,
 ) -> tuple[Tensor, Tensor]:
     """Compute legal 15-class chord mask ``(..., 15)`` and blocked lane mask ``(..., 4)``.
 
-    Lane ``l`` is blocked iff ``b_cur < lane_hold_end_b_prev[l] + release_buf_b``.
-    If all 4 lanes are blocked when ``release_buf_b > 0``, relaxes ``release_buf_b -> 0.0``;
-    if still all 4 lanes are blocked, unblocks the lane with earliest ``lane_hold_end_b_prev``.
+    Lane ``l`` is LN-blocked iff ``b_cur < lane_hold_end_b_prev[l] + release_buf_b`` and
+    tap-refractory-blocked iff ``min_same_lane_ms > 0`` and ``cur_t_ms - lane_last_tap_ms_prev[l] < min_same_lane_ms``.
+    Fallback cascade preserves hard LN holds first (relaxing ``release_buf_b -> 0.0``), then unblocks
+    the oldest non-LN-blocked lane if all non-LN-blocked lanes are inside the refractory window.
     """
     end_b = lane_hold_end_b_prev.to(dtype=torch.float64)
     b_cur = cur_beats.to(device=end_b.device, dtype=torch.float64).unsqueeze(-1)
-    blocked = b_cur < (end_b + float(release_buf_b))
+    ln_hard = b_cur < end_b
+    ln_blocked = b_cur < (end_b + float(release_buf_b)) if release_buf_b > 0.0 else ln_hard
 
-    all_blocked = blocked.all(dim=-1, keepdim=True)
-    if release_buf_b > 0.0:
-        relaxed = b_cur < end_b
-        blocked = torch.where(all_blocked, relaxed, blocked)
+    if float(min_same_lane_ms) > 0.0 and lane_last_tap_ms_prev is not None and cur_t_ms is not None:
+        last_tap = lane_last_tap_ms_prev.to(device=end_b.device, dtype=torch.float64)
+        t_cur = cur_t_ms.to(device=end_b.device, dtype=torch.float64).unsqueeze(-1)
+        tap_blocked = (t_cur - last_tap) < float(min_same_lane_ms)
+        blocked = ln_blocked | tap_blocked
         all_blocked = blocked.all(dim=-1, keepdim=True)
-
-    # Branchless last-resort guard against empty chord support (zero GPU->CPU syncs / graph breaks)
-    earliest = end_b.argmin(dim=-1, keepdim=True)
-    unblock_one = torch.ones_like(blocked).scatter(-1, earliest, False)
-    blocked = torch.where(all_blocked, unblock_one, blocked)
+        if release_buf_b > 0.0:
+            blocked = torch.where(all_blocked, ln_hard | tap_blocked, blocked)
+            all_blocked = blocked.all(dim=-1, keepdim=True)
+        # If still all 4 blocked, preserve hard LN holds first and unblock the oldest non-LN-blocked lane
+        all_ln_hard = ln_hard.all(dim=-1, keepdim=True)
+        earliest_ln = end_b.argmin(dim=-1, keepdim=True)
+        ln_safe = torch.where(all_ln_hard, torch.ones_like(ln_hard).scatter(-1, earliest_ln, False), ln_hard)
+        pos_inf = torch.full_like(last_tap, float("inf"))
+        tap_rank = torch.where(ln_safe, pos_inf, last_tap)
+        oldest_free = tap_rank.argmin(dim=-1, keepdim=True)
+        unblock_oldest = torch.ones_like(blocked).scatter(-1, oldest_free, False)
+        blocked = torch.where(all_blocked, unblock_oldest, blocked)
+    else:
+        blocked = ln_blocked
+        all_blocked = blocked.all(dim=-1, keepdim=True)
+        if release_buf_b > 0.0:
+            blocked = torch.where(all_blocked, ln_hard, blocked)
+            all_blocked = blocked.all(dim=-1, keepdim=True)
+        # Branchless last-resort guard against empty chord support (zero GPU->CPU syncs / graph breaks)
+        earliest = end_b.argmin(dim=-1, keepdim=True)
+        unblock_one = torch.ones_like(blocked).scatter(-1, earliest, False)
+        blocked = torch.where(all_blocked, unblock_one, blocked)
 
     masks_15 = torch.arange(1, N_CHORD_CLASSES + 1, device=end_b.device, dtype=torch.long).unsqueeze(-1)
     shifts_4 = torch.arange(N_LANES, device=end_b.device, dtype=torch.long).unsqueeze(0)
@@ -2126,6 +2179,7 @@ __all__ = [
     "PTR_BIAS_BINS",
     "PTR_BIAS_B_MAX",
     "PTR_BIAS_T_MAX",
+    "SAME_LANE_REFRACTORY_MS",
     "SEC_AUTO_ID",
     "SEC_MAJOR_TO_ID",
     "SEC_REST_ID",
@@ -2148,6 +2202,7 @@ __all__ = [
     "build_decoder_step_targets",
     "chord_class_to_lane_mask",
     "compute_causal_lane_hold_end_b",
+    "compute_causal_lane_last_tap_ms",
     "compute_chord_legality_mask",
     "compute_crossed_bar_novelty",
     "compute_remaining_ln_hold_b",

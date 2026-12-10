@@ -10,6 +10,7 @@ from dataclasses import replace
 import json
 import math
 from pathlib import Path
+from typing import Literal
 
 import numpy as np
 
@@ -123,8 +124,11 @@ def compute_grpo_reward(
     calibration: CalibrationConfig,
     *,
     has_active_audio: bool = True,
+    reward_profile: Literal["v4.3", "v4.3.1"] = "v4.3",
 ) -> GrpoRewardOutput:
-    """Single canonical stateless GRPO v4 / v4.2 reward assembly reused by GrpoRewardEngine, Gate & Wave 3."""
+    """Single canonical stateless GRPO v4 / v4.2 / v4.3 / v4.3.1 reward assembly."""
+    if reward_profile not in ("v4.3", "v4.3.1"):
+        raise ValueError(f"Unsupported reward_profile={reward_profile!r}; expected 'v4.3' or 'v4.3.1'")
     target_sr = resolve_target_sunny_sr(chart, calibration)
     r_craft_f = float(r_craft)
     if not math.isfinite(r_craft_f):
@@ -134,6 +138,10 @@ def compute_grpo_reward(
     p_floor = float(sum(veto_flags.values()))
 
     rev = str(getattr(calibration, "reward_version", "v4.0"))
+    if reward_profile == "v4.3.1" and rev != "v4.3":
+        raise ValueError(
+            f"reward_profile='v4.3.1' requires calibration.reward_version='v4.3', got {rev!r}"
+        )
     if rev not in ("v4.2", "v4.3"):
         if target_sr is None:
             r_diff = 1.0
@@ -203,6 +211,21 @@ def compute_grpo_reward(
             elif t_l in ("style:tech", "tech"):
                 s_tech = True
 
+    use_v431 = reward_profile == "v4.3.1"
+    r_diff_eff = r_diff_v42
+    if use_v431 and target_sr is not None:
+        err = float(diag.sunny_sr) - target_sr
+        if err < 0.0:
+            under = -err
+            scale = 0.45 if s_major == "stream" else 0.52
+            severe = float(np.clip((under - 0.60) / 1.80, 0.0, 0.35))
+            r_diff_global = float(math.exp(-under / scale) * (1.0 - severe))
+        else:
+            r_diff_global = float(math.exp(-err / 0.70))
+        win_deficit = max(0.0, (target_sr - 1.35) - float(diag.windowed_sr_p10))
+        r_diff_win = float(math.exp(-win_deficit / 0.85))
+        r_diff_eff = float(0.65 * r_diff_global + 0.35 * r_diff_win)
+
     a_jack = float(diag.active_consec_jack_ratio)
     a_c1 = float(diag.active_chord_1k_ratio)
     a_c2 = float(diag.active_chord_2k_ratio)
@@ -213,7 +236,8 @@ def compute_grpo_reward(
     r_pattern = 1.0
     if s_major == "stream":
         low_jack = float(np.clip(1.0 - max(0.0, a_jack - 0.15) / 0.30, 0.0, 1.0))
-        high_1k = float(np.clip(a_c1 / 0.72, 0.0, 1.0))
+        c1_denom = 0.55 if use_v431 else 0.72
+        high_1k = float(np.clip(a_c1 / c1_denom, 0.0, 1.0))
         if s_sub == "rolls":
             low_mj = float(np.clip(1.0 - max(0.0, a_mj - 0.10) / 0.25, 0.0, 1.0))
             r_pattern = float(0.45 * low_jack + 0.35 * high_1k + 0.20 * low_mj)
@@ -254,7 +278,12 @@ def compute_grpo_reward(
             no_light = float(np.clip(1.0 - max(0.0, a_c1 - 0.45) / 0.35, 0.0, 1.0))
             r_pattern = float(0.60 * jk_ok + 0.40 * no_light)
 
-    r_tech = float(np.clip(float(diag.tech_complexity_score) / max(float(calibration.train_tech_p25), 0.30), 0.0, 1.0))
+    if use_v431:
+        r_tech = float(np.clip((float(diag.tech_complexity_score) - 0.55) / 0.30, 0.0, 1.0))
+    else:
+        r_tech = float(
+            np.clip(float(diag.tech_complexity_score) / max(float(calibration.train_tech_p25), 0.30), 0.0, 1.0)
+        )
     if s_major is not None and s_tech:
         r_style_base = float(0.70 * r_pattern + 0.30 * r_tech)
     elif s_major is None and s_tech:
@@ -276,14 +305,31 @@ def compute_grpo_reward(
     r_struct = float(
         np.clip(0.55 * float(diag.structure_boundary_alignment) + 0.45 * float(diag.section_consistency), 0.0, 1.0)
     )
-    r_quality = float(
-        np.clip(0.65 * r_craft_c + 0.10 * r_energy + 0.17 * r_style + 0.08 * r_struct, 0.0, 1.0)
-    )
-    r_env = float(min_soft(r_quality, r_diff_v42) - p_floor)
+    if use_v431:
+        p_oht = float(np.clip((float(diag.oht_excess_ratio) - 0.04) / 0.16, 0.0, 1.0))
+        p_ohj = (
+            float(np.clip((float(diag.ohjump_ratio) - 0.58) / 0.28, 0.0, 1.0))
+            if (s_major != "jacks" and int(diag.jump_row_count) >= 20)
+            else 0.0
+        )
+        p_anc = float(np.clip((float(diag.fast_gap1_anchor_max_run) - 10.0) / 8.0, 0.0, 1.0))
+        r_ergo_soft = float(np.clip(1.0 - (0.40 * p_oht + 0.30 * p_ohj + 0.30 * p_anc), 0.0, 1.0))
+        r_quality = float(
+            np.clip(
+                0.60 * r_craft_c + 0.09 * r_energy + 0.17 * r_style + 0.08 * r_struct + 0.06 * r_ergo_soft,
+                0.0,
+                1.0,
+            )
+        )
+    else:
+        r_quality = float(
+            np.clip(0.65 * r_craft_c + 0.10 * r_energy + 0.17 * r_style + 0.08 * r_struct, 0.0, 1.0)
+        )
+    r_env = float(min_soft(r_quality, r_diff_eff) - p_floor)
 
     return GrpoRewardOutput(
         r_craft=r_craft_c,
-        r_diff=r_diff_v42,
+        r_diff=r_diff_eff,
         p_floor=p_floor,
         r_env=r_env,
         veto_flags=veto_flags,
@@ -372,6 +418,7 @@ class GrpoRewardEngine:
         audio_ssm: AudioSSMResult | None = None,
         salience: AudioSalience | None = None,
         structure: StructureFeatures | None = None,
+        reward_profile: Literal["v4.3", "v4.3.1"] = "v4.3",
     ) -> GrpoRewardOutput:
         """Score a generated v4-RC rollout (< 0.4 s cached; osu_text=None -> zero rosu_pp overhead)."""
         if chart.is_generated_v4_rc is not True:
@@ -411,4 +458,11 @@ class GrpoRewardEngine:
         )
         r_craft = self._critic.score(critic_chart, sal, ssm, structure=structure)
         has_active = bool(np.any(sal.active_mask))
-        return compute_grpo_reward(chart, diag, r_craft, self._calibration, has_active_audio=has_active)
+        return compute_grpo_reward(
+            chart,
+            diag,
+            r_craft,
+            self._calibration,
+            has_active_audio=has_active,
+            reward_profile=reward_profile,
+        )
