@@ -35,6 +35,7 @@ import contextlib
 import csv
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import inspect
 import io
 import json
 import math
@@ -73,6 +74,37 @@ REQUIRED_STEMS: tuple[str, ...] = STEM_ORDER[1:]
 _DEMUCS_SHARD_RE = re.compile(r"^demucs_shard_(\d+)\.tar$")
 _OPUS_CODEC_RE = re.compile(r"^opus(?:_(\d+k))?(?:_mono_48k)?$")
 _INLINE_IPC_MAX_BYTES: int = 32 * 1024 * 1024
+_MULTIWORKER_THREAD_CAP_VARS: tuple[str, ...] = (
+    "OMP_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+)
+
+
+def _should_forward_chunk_batch_size(fn: Callable[..., Any], *, explicit_chunk_bs: bool) -> bool:
+    """Return True iff `chunk_batch_size` should be forwarded to `fn`.
+
+    Always forwards when `fn` explicitly declares `chunk_batch_size` (including production
+    `separate_stereo_44k1_to_4stems_48k`). For `**kwargs`-only wrapper callables, forwards
+    only when the caller explicitly specified `chunk_batch_size` so legacy test wrappers
+    forwarding `**kwargs` to fixed-signature mocks remain 100% backward compatible.
+    """
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    has_var_kw = False
+    for param in sig.parameters.values():
+        if param.name == "chunk_batch_size" and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            has_var_kw = True
+    return bool(has_var_kw and explicit_chunk_bs)
 
 
 @dataclass(frozen=True)
@@ -119,6 +151,8 @@ class _GpuWorkerConfig:
     model_name: str
     shifts: int
     overlap: float
+    chunk_batch_size: int | None
+    explicit_chunk_bs: bool
     device: str
     torch_home: str | None
     codec_spec: CodecSpec
@@ -128,6 +162,7 @@ class _GpuWorkerConfig:
     max_duration_sec: float | None
     temp_dir: str | None
     use_init_lock: bool
+    limit_blas_threads: bool
     separate_fn: Callable[..., np.ndarray] | None
     offload_fn: Callable[..., None] | None
 
@@ -464,6 +499,10 @@ def _gpu_worker_main(
     result_q: Any,
 ) -> None:
     """Spawned GPU worker process holding one dedicated Demucs model replica + CPU decode/encode pools."""
+    if cfg.limit_blas_threads:
+        for env_k in _MULTIWORKER_THREAD_CAP_VARS:
+            os.environ[env_k] = "1"
+
     if cfg.temp_dir:
         Path(cfg.temp_dir).mkdir(parents=True, exist_ok=True)
         os.environ["TMP"] = cfg.temp_dir
@@ -474,6 +513,7 @@ def _gpu_worker_main(
     resolved_torch_home = Path(cfg.torch_home) if cfg.torch_home is not None else None
     ipc_root = Path(cfg.ipc_dir)
     sep_callable = cfg.separate_fn or separate_stereo_44k1_to_4stems_48k
+    sep_has_chunk_bs = _should_forward_chunk_batch_size(sep_callable, explicit_chunk_bs=cfg.explicit_chunk_bs)
     offload_callable = cfg.offload_fn or offload_htdemucs_cache
 
     eff_dec = max(1, int(cfg.decode_workers))
@@ -607,31 +647,24 @@ def _gpu_worker_main(
                     continue
 
                 ran_sep = True
+                sep_kwargs: dict[str, Any] = {
+                    "target_len_48k": outcome.target_len_48k,
+                    "device": cfg.device,
+                    "torch_home": resolved_torch_home,
+                    "offload_to_cpu": False,
+                    "model_name": cfg.model_name,
+                    "shifts": cfg.shifts,
+                    "overlap": cfg.overlap,
+                }
+                if sep_has_chunk_bs:
+                    sep_kwargs["chunk_batch_size"] = cfg.chunk_batch_size
                 try:
                     if cfg.use_init_lock and not first_sep_done:
                         with _first_init_model_lock(resolved_torch_home, cfg.model_name):
-                            raw_stems = sep_callable(
-                                outcome.stereo_44k1,
-                                target_len_48k=outcome.target_len_48k,
-                                device=cfg.device,
-                                torch_home=resolved_torch_home,
-                                offload_to_cpu=False,
-                                model_name=cfg.model_name,
-                                shifts=cfg.shifts,
-                                overlap=cfg.overlap,
-                            )
+                            raw_stems = sep_callable(outcome.stereo_44k1, **sep_kwargs)
                         first_sep_done = True
                     else:
-                        raw_stems = sep_callable(
-                            outcome.stereo_44k1,
-                            target_len_48k=outcome.target_len_48k,
-                            device=cfg.device,
-                            torch_home=resolved_torch_home,
-                            offload_to_cpu=False,
-                            model_name=cfg.model_name,
-                            shifts=cfg.shifts,
-                            overlap=cfg.overlap,
-                        )
+                        raw_stems = sep_callable(outcome.stereo_44k1, **sep_kwargs)
                         first_sep_done = True
                 except Exception as exc:
                     result_q.put(
@@ -1049,6 +1082,7 @@ def build_demucs_ft_shards(
     model_name: str = V44_DEMUCS_MODEL,
     shifts: int = 1,
     overlap: float = 0.25,
+    chunk_batch_size: int | None = None,
     device: str = "cuda",
     torch_home: Path | None = None,
     shard_size: int = 200,
@@ -1077,6 +1111,17 @@ def build_demucs_ft_shards(
         raise ValueError(f"shifts must be >= 0, got {shifts!r}")
     if not (math.isfinite(float(overlap)) and 0.0 <= float(overlap) < 1.0):
         raise ValueError(f"overlap must be finite and in [0.0, 1.0), got {overlap!r}")
+    explicit_chunk_bs = chunk_batch_size is not None
+    if chunk_batch_size is None:
+        eff_chunk_batch_size: int | None = None
+    elif (
+        isinstance(chunk_batch_size, bool)
+        or not isinstance(chunk_batch_size, (int, np.integer))
+        or int(chunk_batch_size) < 1
+    ):
+        raise ValueError(f"chunk_batch_size must be >= 1, got {chunk_batch_size!r}")
+    else:
+        eff_chunk_batch_size = int(chunk_batch_size)
     if int(max_songs) < 0:
         raise ValueError(f"max_songs must be >= 0, got {max_songs!r}")
     if int(gpu_workers) < 1:
@@ -1170,6 +1215,7 @@ def build_demucs_ft_shards(
     )
 
     sep_callable = separate_fn or separate_stereo_44k1_to_4stems_48k
+    sep_has_chunk_bs = _should_forward_chunk_batch_size(sep_callable, explicit_chunk_bs=explicit_chunk_bs)
     offload_callable = offload_fn or offload_htdemucs_cache
 
     next_shard_idx = max_shard_idx + 1
@@ -1217,6 +1263,7 @@ def build_demucs_ft_shards(
             "model": str(model_name),
             "shifts": int(shifts),
             "overlap": float(overlap),
+            "chunk_batch_size": eff_chunk_batch_size if eff_chunk_batch_size is not None else "auto",
             "device": str(device),
             "gpu_workers": int(eff_gpu_workers),
             "codec": codec_spec.codec_label,
@@ -1494,16 +1541,18 @@ def build_demucs_ft_shards(
                         continue
 
                     try:
-                        raw_stems = sep_callable(
-                            outcome.stereo_44k1,
-                            target_len_48k=outcome.target_len_48k,
-                            device=device,
-                            torch_home=resolved_torch_home,
-                            offload_to_cpu=False,
-                            model_name=model_name,
-                            shifts=shifts,
-                            overlap=overlap,
-                        )
+                        sep_kwargs_single: dict[str, Any] = {
+                            "target_len_48k": outcome.target_len_48k,
+                            "device": device,
+                            "torch_home": resolved_torch_home,
+                            "offload_to_cpu": False,
+                            "model_name": model_name,
+                            "shifts": shifts,
+                            "overlap": overlap,
+                        }
+                        if sep_has_chunk_bs:
+                            sep_kwargs_single["chunk_batch_size"] = eff_chunk_batch_size
+                        raw_stems = sep_callable(outcome.stereo_44k1, **sep_kwargs_single)
                     except Exception as exc:
                         _record_failure(outcome.sha, "separate", f"{type(exc).__name__}: {exc}")
                         continue
@@ -1542,32 +1591,47 @@ def build_demucs_ft_shards(
             per_worker_prefetch = max(2, math.ceil(eff_prefetch / eff_gpu_workers))
             cur_tmp_env = os.environ.get("TEMP") or os.environ.get("TMP") or tempfile.gettempdir()
 
-            for wid in range(eff_gpu_workers):
-                wcfg = _GpuWorkerConfig(
-                    worker_id=wid,
-                    audio_mode=resolved_mode,
-                    canonical_dir=str(canonical_dir) if canonical_dir is not None else None,
-                    lazer_dir=str(lazer_dir) if lazer_dir is not None else None,
-                    webdataset_dir=str(webdataset_dir) if webdataset_dir is not None else None,
-                    ipc_dir=str(ipc_spill_dir),
-                    model_name=str(model_name),
-                    shifts=int(shifts),
-                    overlap=float(overlap),
-                    device=str(device),
-                    torch_home=str(resolved_torch_home) if resolved_torch_home is not None else None,
-                    codec_spec=codec_spec,
-                    decode_workers=eff_decode_workers,
-                    encode_workers=eff_encode_workers,
-                    prefetch=per_worker_prefetch,
-                    max_duration_sec=max_duration_sec,
-                    temp_dir=str(cur_tmp_env) if cur_tmp_env else None,
-                    use_init_lock=(separate_fn is None),
-                    separate_fn=separate_fn,
-                    offload_fn=offload_fn,
-                )
-                proc = ctx.Process(target=_gpu_worker_main, args=(wcfg, task_q, result_q), name=f"demucs-gpu-{wid}")
-                proc.start()
-                worker_procs.append(proc)
+            # Cap BLAS/OpenMP threads BEFORE spawning child workers so NumPy/PyArrow/Torch
+            # initialize single-threaded inside each spawned worker (zero context-switch thrashing).
+            saved_thread_env = {k: os.environ.get(k) for k in _MULTIWORKER_THREAD_CAP_VARS}
+            try:
+                for env_k in _MULTIWORKER_THREAD_CAP_VARS:
+                    os.environ[env_k] = "1"
+                for wid in range(eff_gpu_workers):
+                    wcfg = _GpuWorkerConfig(
+                        worker_id=wid,
+                        audio_mode=resolved_mode,
+                        canonical_dir=str(canonical_dir) if canonical_dir is not None else None,
+                        lazer_dir=str(lazer_dir) if lazer_dir is not None else None,
+                        webdataset_dir=str(webdataset_dir) if webdataset_dir is not None else None,
+                        ipc_dir=str(ipc_spill_dir),
+                        model_name=str(model_name),
+                        shifts=int(shifts),
+                        overlap=float(overlap),
+                        chunk_batch_size=eff_chunk_batch_size,
+                        explicit_chunk_bs=explicit_chunk_bs,
+                        device=str(device),
+                        torch_home=str(resolved_torch_home) if resolved_torch_home is not None else None,
+                        codec_spec=codec_spec,
+                        decode_workers=eff_decode_workers,
+                        encode_workers=eff_encode_workers,
+                        prefetch=per_worker_prefetch,
+                        max_duration_sec=max_duration_sec,
+                        temp_dir=str(cur_tmp_env) if cur_tmp_env else None,
+                        use_init_lock=(separate_fn is None),
+                        limit_blas_threads=True,
+                        separate_fn=separate_fn,
+                        offload_fn=offload_fn,
+                    )
+                    proc = ctx.Process(target=_gpu_worker_main, args=(wcfg, task_q, result_q), name=f"demucs-gpu-{wid}")
+                    proc.start()
+                    worker_procs.append(proc)
+            finally:
+                for env_k, prev_val in saved_thread_env.items():
+                    if prev_val is None:
+                        os.environ.pop(env_k, None)
+                    else:
+                        os.environ[env_k] = prev_val
 
             for t in todo_tasks:
                 task_q.put(t)
@@ -1720,6 +1784,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--model", type=str, default=V44_DEMUCS_MODEL, help="Demucs model name (default: htdemucs_ft).")
     parser.add_argument("--shifts", type=int, default=1, help="Demucs equivariant shift count (default: 1).")
     parser.add_argument("--overlap", type=float, default=0.25, help="Demucs segment overlap in [0, 1) (default: 0.25).")
+    parser.add_argument(
+        "--chunk-batch-size",
+        type=int,
+        default=None,
+        help="Concurrent Demucs chunks per GPU forward mini-batch (default: auto -> 4 on <24 GiB GPU, 8 on >=24 GiB GPU, 1 on CPU).",
+    )
     parser.add_argument("--device", type=str, default="cuda", help="Torch device (default: cuda; supports cpu/auto).")
     parser.add_argument("--torch-home", type=Path, default=None, help="Explicit TORCH_HOME / HF cache root.")
     parser.add_argument(
@@ -1840,6 +1910,7 @@ def main(argv: list[str] | None = None) -> int:
             model_name=args.model,
             shifts=args.shifts,
             overlap=args.overlap,
+            chunk_batch_size=args.chunk_batch_size,
             device=args.device,
             torch_home=args.torch_home,
             shard_size=args.shard_size,
