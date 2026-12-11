@@ -1374,8 +1374,11 @@ def run_sft_trainer(args: argparse.Namespace) -> dict[str, Any]:
     # Load Wave-3 RC eligible train & val metadata (benchmark_holdout stays 100% sealed!)
     splits_to_load: tuple[str, ...] = ("val",) if args.eval_only else ("train", "val")
     eff_sidecar = getattr(args, "sidecar_name", None) or data_cfg.get("sidecar_name")
-    if eff_sidecar is None and is_v43_or_v44 and (canonical_dir / "sidecar_v4_3.parquet").is_file():
-        eff_sidecar = "sidecar_v4_3.parquet"
+    if eff_sidecar is None:
+        if is_v44 and (canonical_dir / "sidecar_v4_4.parquet").is_file():
+            eff_sidecar = "sidecar_v4_4.parquet"
+        elif is_v43_or_v44 and (canonical_dir / "sidecar_v4_3.parquet").is_file():
+            eff_sidecar = "sidecar_v4_3.parquet"
     structure_dir_val = getattr(args, "structure_dir", None) or data_cfg.get("structure_dir")
     structure_dir_path = Path(str(structure_dir_val)) if structure_dir_val else None
     musicality_scores_path = getattr(args, "musicality_scores_path", None) or data_cfg.get("musicality_scores_path")
@@ -1520,6 +1523,11 @@ def run_sft_trainer(args: argparse.Namespace) -> dict[str, Any]:
         p_mirror=float(data_cfg.get("p_mirror", 0.50)),
         p_grid_jitter=float(data_cfg.get("p_grid_jitter", 0.30)),
         p_octave_relabel=float(data_cfg.get("p_octave_relabel", 0.05)),
+        p_tech_drop=(
+            float(data_cfg["p_tech_drop"])
+            if data_cfg.get("p_tech_drop") is not None
+            else None
+        ),
         structure_dir=structure_dir_path,
         p_struct_drop=float(data_cfg.get("p_struct_drop", 0.15)),
         p_sec_song_drop=float(data_cfg.get("p_sec_song_drop", 0.35)),

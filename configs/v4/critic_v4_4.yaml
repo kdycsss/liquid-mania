@@ -37,6 +37,7 @@ margin_weight: 0.3
 prob_margin: 0.35
 
 # Colab Blackwell G4 / cross-OS defaults (override via CLI: --demucs-dir, --structure-dir, --salience-cache-dir)
+sidecar_name: "sidecar_v4_4.parquet"
 demucs_dir: "/content/data/demucs_ft_v4_4"
 structure_dir: "/content/data/structure_v4_3"
 salience_cache_dir: null

@@ -537,6 +537,8 @@ class LiquidStudioApp {
       rcModeRice: byId('rc-mode-rice'),
       temperatureSlider: byId('temperature-slider'),
       temperatureOutput: byId('temperature-output'),
+      techCfgSlider: byId('tech-cfg-scale-slider'),
+      techCfgOutput: byId('tech-cfg-scale-output'),
       bestOfNRadios: Array.from(document.querySelectorAll('input[name="best_of_n"]')),
       stemQualitySelect: byId('stem-quality-select'),
       repeatCoherenceSelect: byId('repeat-coherence-select'),
@@ -811,6 +813,7 @@ class LiquidStudioApp {
     this.syncSunnySlider();
     this.syncCfgSliderVisual();
     this.syncTemperatureSlider();
+    this.syncTechCfgSlider();
     this.syncPlayfieldSpeedSlider();
     this.syncPlayfieldOffsetSlider();
     this.syncVolumeSlider();
@@ -852,6 +855,18 @@ class LiquidStudioApp {
     this.syncRangeInput(
         this.dom.temperatureSlider,
         `${val.toFixed(2)} sampling temperature`,
+    );
+  }
+
+  /** Syncs Dual-Axis Tech CFG Scale slider output and CSS fill variables. */
+  syncTechCfgSlider() {
+    if (!this.dom.techCfgSlider || !this.dom.techCfgOutput) return;
+    const val = Number.parseFloat(this.dom.techCfgSlider.value);
+    const label = val <= 0.0 ? 'Off (0.0x)' : `${val.toFixed(1)}x`;
+    this.dom.techCfgOutput.textContent = label;
+    this.syncRangeInput(
+        this.dom.techCfgSlider,
+        `${val.toFixed(1)}x Dual-Axis Tech CFG scale`,
     );
   }
 
@@ -1172,6 +1187,11 @@ class LiquidStudioApp {
     this.dom.temperatureSlider.addEventListener('input', () => {
       this.syncTemperatureSlider();
     });
+    if (this.dom.techCfgSlider) {
+      this.dom.techCfgSlider.addEventListener('input', () => {
+        this.syncTechCfgSlider();
+      });
+    }
     this.dom.generationForm.addEventListener('submit', (event) => {
       event.preventDefault();
       this.submitGenerationJob();
@@ -2233,6 +2253,9 @@ class LiquidStudioApp {
     const repeatCoherence = this.dom.repeatCoherenceSelect ?
         this.dom.repeatCoherenceSelect.value : 'natural';
 
+    const techCfgScale = this.dom.techCfgSlider ?
+        Number.parseFloat(this.dom.techCfgSlider.value) : 1.6;
+
     const payload = {
       audio_token: this.state.timing.audio_token,
       rc_ln_mode: rcLnMode,
@@ -2242,6 +2265,7 @@ class LiquidStudioApp {
       style_tech: Boolean(this.state.styleTech),
       section_overrides: sectionOverrides,
       cfg_scale: Number.parseFloat(this.dom.cfgSlider.value),
+      tech_cfg_scale: Number.isFinite(techCfgScale) ? techCfgScale : 1.6,
       temperature: Number.parseFloat(this.dom.temperatureSlider.value),
       best_of_n: Number.isFinite(bestOfN) ? bestOfN : 3,
       stem_quality: stemQuality,

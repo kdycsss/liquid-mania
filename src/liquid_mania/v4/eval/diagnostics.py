@@ -885,7 +885,14 @@ def compute_offline_diagnostics(
         active_fast_minijack_ratio,
         active_longjack_run_ratio,
         tech_complexity_score,
-    ) = _compute_active_style_metrics(rows, start_ms, lane, beat_grid, sal)
+    ) = _compute_active_style_metrics(
+        rows,
+        start_ms,
+        lane,
+        beat_grid,
+        sal,
+        drums_3band_100hz=eff_drums_3band,
+    )
     oht_excess_ratio, ohjump_ratio, jump_row_count, fast_gap1_anchor_max_run = (
         _compute_gentle_local_ergonomics(rows)
     )
@@ -1334,14 +1341,75 @@ def _compute_rest_section_compliance(
     return float(np.mean(scores)) if scores else 1.0
 
 
+def _detect_acoustic_onset_peaks_ms(
+    sal: AudioSalience,
+    drums_3band_100hz: np.ndarray | None = None,
+) -> tuple[np.ndarray, bool]:
+    """Detect 100 Hz active acoustic onset peaks (ms) from salience + optional 3-band drums."""
+    t_f = np.asarray(sal.times_ms, dtype=np.float64)
+    n_f = int(t_f.size)
+    if n_f < 3:
+        return np.zeros(0, dtype=np.float64), False
+
+    sal_v = np.maximum(0.0, np.asarray(sal.salience, dtype=np.float64))
+    if sal_v.size != n_f:
+        return np.zeros(0, dtype=np.float64), False
+
+    act = (
+        np.asarray(sal.active_mask, dtype=bool)
+        if sal.active_mask.size == n_f and bool(np.any(sal.active_mask))
+        else np.ones(n_f, dtype=bool)
+    )
+
+    # Normalize salience curve by active positive P95
+    sal_pos = sal_v[act & (sal_v > 1e-6)]
+    if sal_pos.size > 0:
+        sal_p95 = max(float(np.percentile(sal_pos, 95)), 1e-6)
+        onset_env = sal_v / sal_p95
+    else:
+        onset_env = np.zeros(n_f, dtype=np.float64)
+
+    # Fuse with 3-band drum onset impulses when available (catches masked snare/hat/tom tech fills)
+    src_d3 = drums_3band_100hz if drums_3band_100hz is not None else sal.drums_3band_100hz
+    if src_d3 is not None:
+        d3 = _align_3band_length(src_d3, n_f)
+        d3_max = np.max(np.maximum(0.0, d3.astype(np.float64)), axis=1)
+        d3_pos = d3_max[act & (d3_max > 1e-6)]
+        if d3_pos.size > 0:
+            d3_p95 = max(float(np.percentile(d3_pos, 95)), 1e-6)
+            onset_env = np.maximum(onset_env, d3_max / d3_p95)
+
+    if float(np.ptp(onset_env)) <= 1e-6:
+        return np.zeros(0, dtype=np.float64), False
+
+    act_pos = onset_env[act & (onset_env > 1e-6)]
+    if act_pos.size == 0:
+        return np.zeros(0, dtype=np.float64), False
+    p90 = float(np.percentile(act_pos, 90))
+    p50 = float(np.percentile(act_pos, 50))
+    thr = max(0.18 * p90, 0.45 * p50, 0.08)
+
+    is_peak = np.zeros(n_f, dtype=bool)
+    mid = onset_env[1:-1]
+    left = onset_env[:-2]
+    right = onset_env[2:]
+    is_peak[1:-1] = (mid >= thr) & (mid >= left) & (mid >= right) & ((mid > left) | (mid > right))
+    is_peak[0] = (onset_env[0] >= thr) and (onset_env[0] > onset_env[1])
+    is_peak[-1] = (onset_env[-1] >= thr) and (onset_env[-1] >= onset_env[-2])
+    peaks_ms = t_f[is_peak]
+    return peaks_ms, bool(peaks_ms.size > 0)
+
+
 def _compute_active_style_metrics(
     rows: _GroupedRows,
     start_ms: np.ndarray,
     lane: np.ndarray,
     beat_grid: BeatGrid,
     sal: AudioSalience,
+    *,
+    drums_3band_100hz: np.ndarray | None = None,
 ) -> tuple[float, float, float, float, float, float, float]:
-    """Compute acoustic-corroborated active-window style metrics + orthogonal tech complexity score.
+    """Compute acoustic-corroborated active-window style metrics + upgraded v4.4 4K Tech complexity score.
 
     Active windows are gated by ``mix_rms > -14 dBFS`` AND (when Demucs stems exist)
     ``drums_rms > -16 dBFS`` (falling back to ``active_mask`` / all rows if < 16 active rows).
@@ -1395,43 +1463,153 @@ def _compute_active_style_metrics(
     else:
         a_lj = _compute_longjack_run_ratio(start_ms, lane)
 
-    # Orthogonal Tech complexity index in [0, 1] (rhythm variety + pattern transition entropy + chord-size modulation)
+    # Upgraded v4.4 True 4K Tech Complexity Score in [0, 1] (SPEC-v4_4 Rev 5):
+    #   (a) 0.38 Audio-corroborated rhythm complexity (onset-aligned non-1/4th within +/-20ms)
+    #   (b) 0.38 Asymmetric hand-flow & pattern-shift complexity (trans_ent + L/R alternation + controlled shifts)
+    #   (c) 0.24 Dynamic chord-size modulation (global 1K..4K entropy + local transition modulation)
     m_sub = int(sub_rows.times_ms.size)
     if m_sub < 8:
         return a_jack, a_c1, a_c2, a_c3p, a_mj, a_lj, 0.0
 
-    # 1) Rhythmic subdivision entropy across quantized beat deltas (1/8, 1/6, 1/4, 1/3, 1/2, 3/4, 1/1+)
+    # Acoustic onset peak corroboration (+/-20 ms tolerance prevents offbeat spam hacking)
+    peaks_ms, has_peaks = _detect_acoustic_onset_peaks_ms(sal, drums_3band_100hz=drums_3band_100hz)
+    if has_peaks:
+        pos_p = np.searchsorted(peaks_ms, sub_rows.times_ms, side="left")
+        right_idx = np.clip(pos_p, 0, peaks_ms.size - 1)
+        left_idx = np.clip(pos_p - 1, 0, peaks_ms.size - 1)
+        dist_p = np.minimum(
+            np.abs(sub_rows.times_ms - peaks_ms[left_idx]),
+            np.abs(peaks_ms[right_idx] - sub_rows.times_ms),
+        )
+        row_onset_aligned = dist_p <= 20.0
+    else:
+        row_onset_aligned = np.zeros(m_sub, dtype=bool)
+
+    # (a) Audio-corroborated rhythm complexity (0.38)
     b_sub = beat_grid.ms_to_beat(sub_rows.times_ms)
     db = np.diff(b_sub)
-    db_pos = db[(db > 0.02) & (db <= 2.0)]
-    if db_pos.size >= 6:
+    valid_db = (db > 0.02) & (db <= 2.0)
+    unaligned_offbeat_frac = 0.0
+    if int(np.sum(valid_db)) >= 6:
+        db_pos = db[valid_db]
+        dst_aligned = row_onset_aligned[1:][valid_db]
         snap_centers = np.array([0.125, 0.1667, 0.25, 0.3333, 0.375, 0.5, 0.75, 1.0], dtype=np.float64)
-        q_idx = np.argmin(np.abs(db_pos[:, None] - snap_centers[None, :]), axis=1)
-        counts = np.bincount(q_idx, minlength=snap_centers.size).astype(np.float64)
-        probs = counts[counts > 0] / float(np.sum(counts))
-        rhythm_ent = float(-np.sum(probs * np.log(probs)) / math.log(float(snap_centers.size)))
-        non_std = float(np.mean((q_idx == 0) | (q_idx == 1) | (q_idx == 3) | (q_idx == 4) | (q_idx == 6)))
-        rhythm_score = float(np.clip(0.65 * rhythm_ent + 0.35 * min(1.0, non_std / 0.30), 0.0, 1.0))
+        diffs_q = np.abs(db_pos[:, None] - snap_centers[None, :])
+        q_idx = np.argmin(diffs_q, axis=1)
+        snap_err = diffs_q[np.arange(db_pos.size), q_idx]
+        snapped_ok = snap_err <= 0.045
+        is_non_std = (q_idx == 0) | (q_idx == 1) | (q_idx == 3) | (q_idx == 4) | (q_idx == 6)
+
+        # Non-1/4th transitions only count when destination row lands within +/-20ms of an onset peak
+        aligned_non_std_mask = is_non_std & snapped_ok & dst_aligned
+        corroborated_mask = ((~is_non_std) & snapped_ok) | aligned_non_std_mask
+        unaligned_offbeat_frac = float(np.mean((is_non_std | (~snapped_ok)) & (~dst_aligned)))
+
+        if int(np.sum(corroborated_mask)) >= 6:
+            counts = np.bincount(q_idx[corroborated_mask], minlength=snap_centers.size).astype(np.float64)
+            probs = counts[counts > 0] / float(np.sum(counts))
+            rhythm_ent = float(-np.sum(probs * np.log(probs)) / math.log(float(snap_centers.size)))
+        else:
+            rhythm_ent = 0.0
+        aligned_non_std_ratio = float(np.mean(aligned_non_std_mask))
+        raw_rhythm = 0.60 * rhythm_ent + 0.40 * min(1.0, aligned_non_std_ratio / 0.28)
+        rhythm_score = float(np.clip(raw_rhythm * (1.0 - 0.85 * unaligned_offbeat_frac), 0.0, 1.0))
     else:
         rhythm_score = 0.0
 
-    # 2) Pattern transition entropy over consecutive (lane_mask[i], lane_mask[i+1]) pairs
+    # (b) Asymmetric hand-flow & pattern-shift complexity (0.38)
     dt_sub = np.diff(sub_rows.times_ms)
-    close_tr = dt_sub <= 350.0
-    if int(np.sum(close_tr)) >= 6:
-        pair_ids = (sub_rows.lane_masks[:-1][close_tr].astype(np.int64) << 4) | sub_rows.lane_masks[1:][close_tr].astype(np.int64)
+    close_tr = (dt_sub > 0.0) & (dt_sub <= 350.0)
+    n_close = int(np.sum(close_tr))
+    masks_i32 = sub_rows.lane_masks.astype(np.int32, copy=False)
+
+    # b1) Consecutive transition entropy
+    if n_close >= 6:
+        pair_ids = (masks_i32[:-1][close_tr].astype(np.int64) << 4) | masks_i32[1:][close_tr].astype(np.int64)
         _, p_cnts = np.unique(pair_ids, return_counts=True)
         p_probs = p_cnts.astype(np.float64) / float(np.sum(p_cnts))
         trans_ent = float(np.clip(-np.sum(p_probs * np.log(p_probs)) / math.log(32.0), 0.0, 1.0))
     else:
         trans_ent = 0.0
 
-    # 3) Chord-size modulation entropy (mixing 1K/2K/3K accents rather than flat uniform chord size)
+    # b2) Short-window left/right hand-load alternation (4-row windows, stride 2)
+    l_cnt = (masks_i32 & 1) + ((masks_i32 >> 1) & 1)
+    r_cnt = ((masks_i32 >> 2) & 1) + ((masks_i32 >> 3) & 1)
+    win_imb: list[float] = []
+    for wi in range(0, m_sub - 3, 2):
+        lw = float(np.sum(l_cnt[wi : wi + 4]))
+        rw = float(np.sum(r_cnt[wi : wi + 4]))
+        tot_w = lw + rw
+        if tot_w > 0.0:
+            win_imb.append((lw - rw) / tot_w)
+    if len(win_imb) >= 3:
+        imb_arr = np.asarray(win_imb, dtype=np.float64)
+        imb_swing = float(np.mean(np.abs(np.diff(imb_arr))))
+        both_sides = min(float(np.mean(imb_arr > 0.12)), float(np.mean(imb_arr < -0.12)))
+        hand_alt_score = float(
+            np.clip(0.65 * min(1.0, imb_swing / 0.50) + 0.35 * min(1.0, both_sides / 0.25), 0.0, 1.0)
+        )
+    else:
+        hand_alt_score = 0.0
+
+    # b3) Controlled grace / shield / minijack-shift transitions (excluding >=4 fast vibro streaks)
+    if n_close >= 6:
+        lane_streak = np.zeros(4, dtype=np.int32)
+        for ln in range(4):
+            if (int(masks_i32[0]) >> ln) & 1:
+                lane_streak[ln] = 1
+        ctrl_shifts = 0
+        for i in range(m_sub - 1):
+            dt_i = float(dt_sub[i])
+            m0 = int(masks_i32[i])
+            m1 = int(masks_i32[i + 1])
+            # Update fast same-lane streak counters (<= 90ms)
+            max_str = 0
+            for ln in range(4):
+                if (m1 >> ln) & 1:
+                    if ((m0 >> ln) & 1) and 0.0 < dt_i <= 90.0:
+                        lane_streak[ln] += 1
+                    else:
+                        lane_streak[ln] = 1
+                    if int(lane_streak[ln]) > max_str:
+                        max_str = int(lane_streak[ln])
+                else:
+                    lane_streak[ln] = 0
+            if not (25.0 <= dt_i <= 260.0) or max_str >= 4:
+                continue
+            l0, l1 = m0 & 0b0011, m1 & 0b0011
+            r0, r1 = (m0 >> 2) & 0b0011, (m1 >> 2) & 0b0011
+            # One hand anchors/minijacks while the opposite hand shifts lanes
+            asym_mj_shift = (
+                ((l0 & l1) != 0 and r1 != 0 and r1 != r0)
+                or ((r0 & r1) != 0 and l1 != 0 and l1 != l0)
+            )
+            # Controlled grace/flam/shield shift (short 25..90ms non-identical transition)
+            grace_shield = (dt_i <= 90.0) and (m1 != m0) and (
+                asym_mj_shift or (((l0 & l1) == 0) and ((r0 & r1) == 0))
+            )
+            if asym_mj_shift or grace_shield:
+                ctrl_shifts += 1
+        shift_score = float(np.clip((float(ctrl_shifts) / float(n_close)) / 0.22, 0.0, 1.0))
+    else:
+        shift_score = 0.0
+
+    flow_score = float(np.clip(0.45 * trans_ent + 0.25 * hand_alt_score + 0.30 * shift_score, 0.0, 1.0))
+
+    # (c) Dynamic chord-size modulation (0.24): global 1K..4K entropy + local transition modulation
     cs_cnts = np.bincount(np.clip(sub_rows.chord_sizes, 1, 4) - 1, minlength=4).astype(np.float64)
     cs_probs = cs_cnts[cs_cnts > 0] / float(np.sum(cs_cnts))
-    chord_mod = float(np.clip(-np.sum(cs_probs * np.log(cs_probs)) / math.log(4.0), 0.0, 1.0))
+    cs_ent = float(np.clip(-np.sum(cs_probs * np.log(cs_probs)) / math.log(4.0), 0.0, 1.0))
+    cs_change = (
+        float(np.mean(sub_rows.chord_sizes[:-1][close_tr] != sub_rows.chord_sizes[1:][close_tr]))
+        if n_close > 0
+        else 0.0
+    )
+    chord_mod = float(np.clip(0.55 * cs_ent + 0.45 * min(1.0, cs_change / 0.50), 0.0, 1.0))
 
-    tech_score = float(np.clip(0.45 * rhythm_score + 0.35 * trans_ent + 0.20 * chord_mod, 0.0, 1.0))
+    raw_tech = 0.38 * rhythm_score + 0.38 * flow_score + 0.24 * chord_mod
+    spam_guard = float(np.clip(1.0 - 0.90 * unaligned_offbeat_frac, 0.20, 1.0)) if has_peaks else 1.0
+    tech_score = float(np.clip(raw_tech * spam_guard, 0.0, 1.0))
     return a_jack, a_c1, a_c2, a_c3p, a_mj, a_lj, tech_score
 
 

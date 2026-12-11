@@ -58,6 +58,7 @@ from liquid_mania.v4.eval._corpus_io import (
     load_corpus_metadata,
     load_eval_charts,
     load_structure_for_audio,
+    resolve_sidecar_path,
 )
 from liquid_mania.v4.eval.schema import AudioSalience, EvalChart
 from liquid_mania.v4.model.cochlear_async import (
@@ -85,6 +86,8 @@ from liquid_mania.v4.model.prefix_cond import (
     DEFAULT_P_DIFF_DROP,
     DEFAULT_P_STYLE_DROP_ALL,
     DEFAULT_P_STYLE_DROP_EACH,
+    DEFAULT_V43_P_TECH_DROP,
+    DEFAULT_V44_P_TECH_DROP,
     PR_POL_NEG,
     PR_POL_POS,
     PrefixVocab,
@@ -396,7 +399,7 @@ def load_v4_rc_corpus_metadata(
         ):
             pack_text_map[str(cid)] = f"{art or ''} {tit or ''} {ver or ''} {cre or ''}".lower()
 
-    sc_path_rates = cdir / (sidecar_filename if sidecar_filename is not None else "sidecar_v4.parquet")
+    sc_path_rates = resolve_sidecar_path(cdir, sidecar_filename)
     sc_schema_names = set(pq.read_schema(sc_path_rates).names)
     sc_cols = ["chart_id", "sunny_sr_rates"]
     has_sc_mus = "subbeat_accent_fidelity" in sc_schema_names
@@ -1628,6 +1631,7 @@ class V4SFTDataset(Dataset[dict[str, Any]]):
         p_diff_drop: float = DEFAULT_P_DIFF_DROP,
         p_style_drop_all: float = DEFAULT_P_STYLE_DROP_ALL,
         p_style_drop_each: float = DEFAULT_P_STYLE_DROP_EACH,
+        p_tech_drop: float | None = None,
         structure_dir: Path | str | None = None,
         p_struct_drop: float = 0.15,
         p_sec_song_drop: float = 0.35,
@@ -1675,6 +1679,12 @@ class V4SFTDataset(Dataset[dict[str, Any]]):
         self.p_diff_drop = float(p_diff_drop) if self.is_train else 0.0
         self.p_style_drop_all = float(p_style_drop_all) if self.is_train else 0.0
         self.p_style_drop_each = float(p_style_drop_each) if self.is_train else 0.0
+        eff_p_tech_drop = (
+            float(p_tech_drop)
+            if p_tech_drop is not None
+            else (DEFAULT_V44_P_TECH_DROP if self._is_v44 else DEFAULT_V43_P_TECH_DROP)
+        )
+        self.p_tech_drop = eff_p_tech_drop if self.is_train else 0.0
         self.p_struct_drop = float(p_struct_drop) if self.is_train else 0.0
         self.p_sec_song_drop = float(p_sec_song_drop) if self.is_train else 1.0
         self.p_sec_item_drop = float(p_sec_item_drop) if self.is_train else 1.0
@@ -1980,6 +1990,7 @@ class V4SFTDataset(Dataset[dict[str, Any]]):
                     style_tech=meta.style_tech,
                     rng=rng,
                     p_diff_drop=self.p_diff_drop,
+                    p_tech_drop=self.p_tech_drop,
                 )
             else:
                 prefix_toks = self.prefix_vocab.build_hierarchical_prefix_tokens(
@@ -2049,7 +2060,7 @@ class V4SFTDataset(Dataset[dict[str, Any]]):
                         else:
                             if s_sub is not None and float(rng.random()) < 0.30:
                                 s_sub = None
-                            if s_tech and float(rng.random()) < 0.30:
+                            if s_tech and float(rng.random()) < self.p_tech_drop:
                                 s_tech = False
                     kept_secs.append(
                         {

@@ -1,6 +1,6 @@
 # Spec Delta: Liquid-Mania v4.4 — Stem Transient Precision, Beat-Gated Coherence & Low-Variance Decoding (`v4.4-stem-precision-and-coherence`)
 
-> **Status**: `gate-g0.5-locked (rev 4 — Q1=A1 htdemucs_ft shifts=1, Q2=B2 full v4.4, Q3=M2 ~23.2M locked; Gate G0.5 Round 7 PASSED 40/40 Synthetic Double-Green, All-4-Suite Isolation Green, JUNE 11/11, cfg_hash=4b63bc9be9a53d2b)`  
+> **Status**: `gate-g0.5-locked + orthogonal-tech-precision (rev 5 — Q1=A1 htdemucs_ft shifts=1, Q2=B2 full v4.4, Q3=M2 ~23.2M locked; Gate G0.5 Round 7 PASSED 40/40 Synthetic Double-Green, All-4-Suite Isolation Green, JUNE 11/11, cfg_hash=4b63bc9be9a53d2b; Rev 5 Orthogonal Tech Precision 6-point upgrade locked)`  
 > **Parent Specs**: [SPEC-canonical-dataset.md](file:///C:/Users/DDyc/.gemini/antigravity/scratch/liquid-mania/spec/SPEC-canonical-dataset.md), [SPEC-eval-and-grpo.md](file:///C:/Users/DDyc/.gemini/antigravity/scratch/liquid-mania/spec/SPEC-eval-and-grpo.md), [SPEC-liquid-v4-model.md](file:///C:/Users/DDyc/.gemini/antigravity/scratch/liquid-mania/spec/SPEC-liquid-v4-model.md), [SPEC-studio-inference.md](file:///C:/Users/DDyc/.gemini/antigravity/scratch/liquid-mania/spec/SPEC-studio-inference.md), [SPEC-v4_3-songformer-and-style.md](file:///C:/Users/DDyc/.gemini/antigravity/scratch/liquid-mania/spec/SPEC-v4_3-songformer-and-style.md)  
 > **Capability Map IDs Touched**: `canonical-dataset`, `liquid-v4-model`, `eval-and-grpo`, `studio-inference`
 
@@ -228,6 +228,32 @@ Eliminates stem transient blindness, Mix-stat suppression, and inter-frame peak 
    - **Repeat Coherence**:
      - `Natural (SSM)` *(default — relies purely on v4.4 Beat-Gated Acoustic SSM Recall)*
      - `Consistent Mirror (Beat-Gated)` *(optional post-pass: strictly on beat pairs with `sim_beat_drums >= 0.985` AND onset alignment `<= 12 ms`, mirrors `0123 ↔ 3210` or copies the reference beat's chord contour while leaving every variation beat `< 0.985` completely untouched!)*.
+
+### 3.6 Rev 5 — Orthogonal Tech Precision (`style_tech=True` Upgrade, Zero Non-Tech Drift)
+
+Upgrades 4K Tech fidelity across all 6 stages while guaranteeing **100% zero regression or behavioral drift when `style_tech=False`**:
+
+1. **Purified `style_tech` Labeling (`build_sidecar.py`, `section_labeling.py`, `sidecar_v4_4.parquet`)**:
+   - Leaves `style_major` and `style_subtype` 100% identical to v4.3.
+   - Purifies MMA `rc_mixed` / `cat_has_tech` → `tech` by requiring high-confidence confirmation: (a) `source_tier in ("tech_pack", "tournament")`, OR (b) explicit post-FP tech keyword, OR (c) Etterna `z_tech >= 0.35` AND (`sunny_sr is None or sunny_sr >= 4.5 or source_tier != "ranked"`), rejecting loose `3.0–5.0★` Ranked non-tech maps while retaining Supplements 1 & 2 (`tech_pack + z_tech >= 0.45`, explicit tech keyword `+ z_tech >= 0.45`).
+   - Fast `< 5 s` standalone sidecar rebuilder (`python -m liquid_mania.v4.dataset.build_sidecar --canonical-dir <dir> --rebuild-v44-tech`) generates `sidecar_v4_4.parquet` from existing canonical tables without re-running Node/MMA; `train_v4_4_sft.yaml` and `train_v4_4_grpo.yaml` target `sidecar_v4_4.parquet` with automatic fallback to `sidecar_v4_3.parquet`.
+   - `section_labeling.py` applies consistent v4.4 purified tech derivation plus a section-level density gate (`>= 24` notes & `>= 5.0` NPS) so flat low-density sections are never falsely stamped `sec_tech=True`.
+2. **Sharper SFT Tech Contrast Boundary (`prefix_cond.py`, `dataset.py`)**:
+   - Preserves `DEFAULT_V43_P_TECH_DROP = 0.30` for v4.3 compatibility and introduces `DEFAULT_V44_P_TECH_DROP = 0.08` for `frontend_version == "v4.4"` (applied to both global prefix dropout and section-level `sec_tech` dropout), preventing non-tech prompts from being diluted by dropped tech charts.
+3. **Factorized Dual-Axis Tech CFG (`prefix_cond.py`, `liquid_v4_net.py`)**:
+   - Adds `DualAxisCFGPrefixes` + `build_dual_axis_tech_cfg_prefixes(...)` (`pos = [..., major:M, (sub:S), style:tech]`, `mid = [..., major:M, (sub:S)]`, `uncond = [..., style:unk]`) and `tech_cfg_scale: float = 1.6` on `V4GenerationRequest` / `decode_from_encoded()`.
+   - When `style_tech=True and style_major is not None and tech_cfg_scale > 0.0 and cfg_scale > 1.0`, runs 3-branch batched decoding (`B=3`: `[pos, mid, uncond]`) with dedicated `B=3` CUDA Graph keys (bit-exact `use_cuda_graphs=True` vs `False` parity) combining chord, pointer, sustain-gate, and hitsound/volume logits via:
+     $$\ell = \ell_{\text{uncond}} + w_{\text{cfg}}(\ell_{\text{mid}} - \ell_{\text{uncond}}) + w_{\text{tech}}(\ell_{\text{pos}} - \ell_{\text{mid}})$$
+   - When `style_tech=False` (or `style_major is None` or `tech_cfg_scale <= 0` or `cfg_scale <= 1.0`), degenerates to the exact existing `B=2 / B=1` code path with zero overhead.
+4. **High-Confidence `tech_mismatch` Negatives in `CraftCriticV4` v4.4 (`eval/critic.py`, `validate_real_charts.py`)**:
+   - For `style_vocab_version == "v4.4"` (keeping `"v4.3"` 100% untouched), allocates `~25%` of eligible `condition_mismatch` negatives to unambiguous `style_tech` flips ONLY on extreme `z_tech` charts: `style_tech=True` with `z_tech >= 0.75` (or `tech_pack` with `z_tech >= 0.50`) → `False`; `style_tech=False` with `z_tech <= -0.50` → `True` (keeping `major`/`subtype` identical; never flipping borderline `-0.50 < z_tech < 0.75`).
+5. **Upgraded 4K Tech Score, `r_ergo_soft` Tech Exemption & GRPO 35% Tech Quota (`diagnostics.py`, `grpo_reward.py`, `trainer_grpo.py`, `train_v4_4_grpo.yaml`)**:
+   - Upgrades `tech_complexity_score ∈ [0, 1]` to fuse **(a) `0.38` audio-corroborated rhythm complexity** (non-1/4th subdivisions count only when landing within `±20 ms` of an active acoustic onset peak in `salience` / `drums_3band_100hz`, defeating offbeat spam), **(b) `0.38` asymmetric hand-flow & pattern-shift complexity** (transition entropy + short-window L/R hand-load alternation + controlled grace/shield/minijack-shift transitions), and **(c) `0.24` dynamic chord-size modulation**.
+   - Under `reward_profile == "v4.4"` ONLY: when `style_tech=True`, relaxes `r_ergo_soft` (`oht_excess_ratio: 0.04 → 0.12`, `ohjump_ratio: 0.58 → 0.72`), raises `r_tech` weight in `r_style_base` (`0.30 → 0.45`, i.e., `0.55 * r_pattern + 0.45 * r_tech`), and calibrates `r_tech = clip((tech_score - 0.48) / 0.32, 0, 1)`. Zero change when `style_tech=False` or under `v4.3 / v4.3.1`.
+   - Adds `target_tech_prompt_frac: 0.35` in GRPO v4.4 prompt sampling balanced across `stream+tech`, `chordstream+tech`, `jacks+tech`, and standalone `tech`.
+6. **Studio Best-of-3 Tech Reranker & `tech_cfg_scale` Control (`schemas.py`, `service.py`, `index_v4.html`, `studio.js`)**:
+   - Exposes `tech_cfg_scale` (`default=1.6`, range `0.0–3.0`) in `CreateGenerationJobInput` and Advanced Sampling UI, forwarding to `decode_from_encoded`.
+   - In Best-of-N reranker when `req.style_tech == True`, adds `+ 0.25 * r_tech` (using `diag.tech_complexity_score`) to candidate `soft_score` and uses `T = min(req.temperature, 0.55)` for Candidate 0 stability anchor (`0.45` unchanged when `style_tech=False`).
 
 ---
 

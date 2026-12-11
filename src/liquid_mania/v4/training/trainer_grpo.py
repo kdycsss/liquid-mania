@@ -1045,11 +1045,79 @@ class OnlineLayerAKillSwitch:
 # ---------------------------------------------------------------------------
 
 
+def _balance_major_groups_subset(
+    prompt_rows: Sequence[Any],
+    base_weights: np.ndarray,
+    indices: Sequence[int],
+    *,
+    equalize_other_bucket: bool = False,
+) -> np.ndarray:
+    """Return normalized probabilities over ``indices`` balancing major styles equally."""
+    sub_n = len(indices)
+    if sub_n == 0:
+        return np.zeros((0,), dtype=np.float64)
+    w_sub = np.asarray([float(base_weights[i]) for i in indices], dtype=np.float64)
+    tot = float(np.sum(w_sub))
+    if (not math.isfinite(tot)) or tot <= 0.0:
+        return np.full((sub_n,), 1.0 / float(sub_n), dtype=np.float64)
+
+    groups: dict[str, list[int]] = {}
+    other_local: list[int] = []
+    for loc_i, orig_i in enumerate(indices):
+        raw_m = getattr(prompt_rows[orig_i], "style_major", None)
+        m = str(raw_m).strip().lower() if raw_m is not None else ""
+        if m in ("stream", "chordstream", "jacks"):
+            groups.setdefault(m, []).append(loc_i)
+        else:
+            other_local.append(loc_i)
+
+    if equalize_other_bucket:
+        buckets: list[list[int]] = [
+            idxs for idxs in groups.values() if float(np.sum(w_sub[idxs])) > 0.0
+        ]
+        if other_local and float(np.sum(w_sub[other_local])) > 0.0:
+            buckets.append(other_local)
+        if len(buckets) < 2:
+            return w_sub / tot
+        probs = np.zeros((sub_n,), dtype=np.float64)
+        per_b = 1.0 / float(len(buckets))
+        for idxs in buckets:
+            gw = float(np.sum(w_sub[idxs]))
+            probs[idxs] = per_b * (w_sub[idxs] / gw)
+        s = float(np.sum(probs))
+        return (probs / s) if s > 0.0 else (w_sub / tot)
+
+    if len(groups) < 2:
+        return w_sub / tot
+
+    probs = np.zeros((sub_n,), dtype=np.float64)
+    other_mass = 0.0
+    if other_local:
+        other_w = float(np.sum(w_sub[other_local]))
+        other_mass = min(0.15, other_w / tot)
+        if other_w > 0.0:
+            probs[other_local] = other_mass * (w_sub[other_local] / other_w)
+
+    rem_mass = 1.0 - other_mass
+    active_groups = [idxs for idxs in groups.values() if float(np.sum(w_sub[idxs])) > 0.0]
+    if not active_groups:
+        return w_sub / tot
+    per_group_mass = rem_mass / float(len(active_groups))
+    for idxs in active_groups:
+        gw = float(np.sum(w_sub[idxs]))
+        probs[idxs] = per_group_mass * (w_sub[idxs] / gw)
+
+    s = float(np.sum(probs))
+    return (probs / s) if s > 0.0 else (w_sub / tot)
+
+
 def compute_style_balanced_probs(
     prompt_rows: Sequence[Any],
     base_weights: np.ndarray,
+    *,
+    target_tech_prompt_frac: float | None = None,
 ) -> np.ndarray:
-    """Reweight GRPO prompt probabilities so major styles (stream/chordstream/jacks) receive equal mass."""
+    """Reweight GRPO prompt probabilities for 1:1:1 major balance + optional v4.4 Tech quota."""
     w = np.asarray(base_weights, dtype=np.float64)
     n = len(prompt_rows)
     if n == 0 or w.ndim != 1 or w.size != n:
@@ -1059,38 +1127,27 @@ def compute_style_balanced_probs(
     if (not math.isfinite(total_w)) or total_w <= 0.0:
         return np.full((n,), 1.0 / float(n), dtype=np.float64)
 
-    groups: dict[str, list[int]] = {}
-    other_idxs: list[int] = []
-    for i, row in enumerate(prompt_rows):
-        raw_m = getattr(row, "style_major", None)
-        m = str(raw_m).strip().lower() if raw_m is not None else ""
-        if m in ("stream", "chordstream", "jacks"):
-            groups.setdefault(m, []).append(i)
-        else:
-            other_idxs.append(i)
+    tech_frac = float(target_tech_prompt_frac) if target_tech_prompt_frac is not None else 0.0
+    if 0.0 < tech_frac < 1.0:
+        tech_idxs = [i for i, r in enumerate(prompt_rows) if bool(getattr(r, "style_tech", False)) and w[i] > 0.0]
+        nontech_idxs = [i for i, r in enumerate(prompt_rows) if (not bool(getattr(r, "style_tech", False))) and w[i] > 0.0]
+        if tech_idxs and nontech_idxs:
+            probs = np.zeros((n,), dtype=np.float64)
+            # Balance tech subset across stream+tech, chordstream+tech, jacks+tech, and standalone tech
+            p_tech = _balance_major_groups_subset(
+                prompt_rows, w, tech_idxs, equalize_other_bucket=True
+            )
+            p_nontech = _balance_major_groups_subset(
+                prompt_rows, w, nontech_idxs, equalize_other_bucket=False
+            )
+            probs[tech_idxs] = tech_frac * p_tech
+            probs[nontech_idxs] = (1.0 - tech_frac) * p_nontech
+            s = float(np.sum(probs))
+            return (probs / s) if s > 0.0 else (w / total_w)
 
-    if len(groups) < 2:
-        return w / total_w
-
-    probs = np.zeros((n,), dtype=np.float64)
-    other_mass = 0.0
-    if other_idxs:
-        other_w = float(np.sum(w[other_idxs]))
-        other_mass = min(0.15, other_w / total_w)
-        if other_w > 0.0:
-            probs[other_idxs] = other_mass * (w[other_idxs] / other_w)
-
-    rem_mass = 1.0 - other_mass
-    active_groups = [idxs for idxs in groups.values() if float(np.sum(w[idxs])) > 0.0]
-    if not active_groups:
-        return w / total_w
-    per_group_mass = rem_mass / float(len(active_groups))
-    for idxs in active_groups:
-        gw = float(np.sum(w[idxs]))
-        probs[idxs] = per_group_mass * (w[idxs] / gw)
-
-    s = float(np.sum(probs))
-    return (probs / s) if s > 0.0 else (w / total_w)
+    return _balance_major_groups_subset(
+        prompt_rows, w, list(range(n)), equalize_other_bucket=False
+    )
 
 
 def score_grpo_rollout_bridged(
@@ -1578,8 +1635,11 @@ def run_grpo_trainer(args: argparse.Namespace) -> dict[str, Any]:
                 f"got {getattr(engine._critic, 'style_vocab_version', None)!r}"
             )
     eff_sidecar = getattr(args, "sidecar_name", None) or dcfg.get("sidecar_name")
-    if eff_sidecar is None and is_v43_or_v44 and (canonical_dir / "sidecar_v4_3.parquet").is_file():
-        eff_sidecar = "sidecar_v4_3.parquet"
+    if eff_sidecar is None:
+        if is_v44 and (canonical_dir / "sidecar_v4_4.parquet").is_file():
+            eff_sidecar = "sidecar_v4_4.parquet"
+        elif is_v43_or_v44 and (canonical_dir / "sidecar_v4_3.parquet").is_file():
+            eff_sidecar = "sidecar_v4_3.parquet"
     structure_dir_val = getattr(args, "structure_dir", None) or dcfg.get("structure_dir")
     structure_dir_path = Path(str(structure_dir_val)) if structure_dir_val else None
     musicality_scores_path = getattr(args, "musicality_scores_path", None) or dcfg.get("musicality_scores_path")
@@ -1671,6 +1731,9 @@ def run_grpo_trainer(args: argparse.Namespace) -> dict[str, Any]:
         musicality_low_weight=float(dcfg.get("musicality_low_weight", 0.40)),
     )
     balance_style_major = bool(gcfg.get("balance_style_major", False))
+    target_tech_prompt_frac = float(
+        gcfg.get("target_tech_prompt_frac", 0.35 if (is_v44 and balance_style_major) else 0.0)
+    )
     reward_profile_str = str(gcfg.get("reward_profile", "v4.4" if is_v44 else "v4.3"))
     if reward_profile_str not in ("v4.3", "v4.3.1", "v4.4"):
         raise ValueError(
@@ -1679,13 +1742,18 @@ def run_grpo_trainer(args: argparse.Namespace) -> dict[str, Any]:
     reward_profile: Literal["v4.3", "v4.3.1", "v4.4"] = reward_profile_str  # type: ignore[assignment]
     high_sr_varispeed_prob = float(gcfg.get("high_sr_varispeed_prob", 0.35 if is_v44 else 0.0))
     probs = (
-        compute_style_balanced_probs(prompt_rows, weights)
-        if balance_style_major
+        compute_style_balanced_probs(
+            prompt_rows,
+            weights,
+            target_tech_prompt_frac=(target_tech_prompt_frac if target_tech_prompt_frac > 0.0 else None),
+        )
+        if (balance_style_major or target_tech_prompt_frac > 0.0)
         else (weights / float(np.sum(weights)))
     )
     print(
         f"[grpo] prompt_pool={len(prompt_rows)} | reward_profile={reward_profile} | "
-        f"balance_style_major={balance_style_major} | max_sunny_sr={max_sunny_sr:.1f}",
+        f"balance_style_major={balance_style_major} | target_tech_prompt_frac={target_tech_prompt_frac:.2f} | "
+        f"max_sunny_sr={max_sunny_sr:.1f}",
         flush=True,
     )
 
@@ -1952,7 +2020,9 @@ def run_grpo_trainer(args: argparse.Namespace) -> dict[str, Any]:
             p_sec_overrides: list[dict[str, Any]] = []
             if is_v43_or_v44:
                 # Reinforce all user selection modes in GRPO (full combo, major-only, standalone Tech, explicit <SEC_REST>)
-                if p_tech and p_major is not None and float(rng.random()) < 0.15:
+                # v4.4 balances standalone tech (~25% of tech prompts) alongside stream/chordstream/jacks+tech
+                standalone_tech_p = 0.25 if is_v44 else 0.15
+                if p_tech and p_major is not None and float(rng.random()) < standalone_tech_p:
                     p_major, p_sub = None, None
                 elif p_sub is not None and float(rng.random()) < 0.15:
                     p_sub = None

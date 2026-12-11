@@ -2635,6 +2635,35 @@ def _strongly_absent_v43_style_candidates(
     return out_geom
 
 
+_ETT_TECH_REL_MU: float = -4.216
+_ETT_TECH_REL_SD: float = 3.997
+
+
+def _compute_z_tech_from_raw_mma(raw_mma: Mapping[str, Any] | None) -> float | None:
+    """Compute shift-invariant Etterna Technical relative Z-score from raw_mma dict (or None)."""
+    if not isinstance(raw_mma, Mapping):
+        return None
+    ett = raw_mma.get("etterna_8d")
+    if isinstance(ett, Mapping):
+        try:
+            ov = float(ett.get("Overall", 0.0) or 0.0)
+            tech = float(ett.get("Technical", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            ov = 0.0
+            tech = 0.0
+        if math.isfinite(ov) and math.isfinite(tech) and ov > 0.0:
+            return float(((tech - ov) - _ETT_TECH_REL_MU) / _ETT_TECH_REL_SD)
+    z_direct = raw_mma.get("z_tech")
+    if z_direct is not None:
+        try:
+            zf = float(z_direct)
+            if math.isfinite(zf):
+                return zf
+        except (TypeError, ValueError):
+            pass
+    return None
+
+
 def _corrupt_condition_mismatch(
     chart: EvalChart,
     salience: AudioSalience,
@@ -2647,8 +2676,53 @@ def _corrupt_condition_mismatch(
     tag_frequencies: Mapping[str, float] | None = None,
     style_vocab_version: str = "v4.2",
 ) -> CorruptedSample:
-    is_v43_style = str(style_vocab_version) == "v4.3" or chart.style_major is not None
+    is_v44_style = str(style_vocab_version) == "v4.4"
+    is_v43_style = str(style_vocab_version) in ("v4.3", "v4.4") or chart.style_major is not None
     if is_v43_style:
+        # v4.4 Orthogonal Tech Precision: allocate ~25% of eligible condition_mismatch negatives to
+        # high-confidence style_tech flips strictly on unambiguous z_tech extremes (never borderline!).
+        if is_v44_style and chart.style_major is not None:
+            z_tech_val = _compute_z_tech_from_raw_mma(raw_mma)
+            can_tech_flip = False
+            if z_tech_val is not None and math.isfinite(z_tech_val):
+                tier_l = str(source_tier or "").strip().lower()
+                if bool(chart.style_tech):
+                    if z_tech_val >= 0.75 or (tier_l == "tech_pack" and z_tech_val >= 0.50):
+                        can_tech_flip = True
+                else:
+                    if z_tech_val <= -0.50:
+                        can_tech_flip = True
+            if can_tech_flip and float(rng.random()) < 0.25:
+                new_tech = not bool(chart.style_tech)
+                new_toks = [f"major:{chart.style_major}"]
+                if chart.style_subtype is not None:
+                    new_toks.append(f"sub:{chart.style_subtype}")
+                if new_tech:
+                    new_toks.append("style:tech")
+                neg = replace(
+                    chart,
+                    style_major=chart.style_major,
+                    style_subtype=chart.style_subtype,
+                    style_tech=new_tech,
+                    style_tags=tuple(new_toks),
+                )
+                return CorruptedSample(
+                    chart=neg,
+                    salience=salience,
+                    audio_ssm=audio_ssm,
+                    ssm_beat_grid=chart.beat_grid,
+                    disable_dropout_slot="style",
+                    meta={
+                        "corrupted_slot": "style",
+                        "tech_mismatch": True,
+                        "old_tech": bool(chart.style_tech),
+                        "new_tech": new_tech,
+                        "z_tech": float(z_tech_val),
+                        "new_major": chart.style_major,
+                        "new_subtype": chart.style_subtype,
+                    },
+                )
+
         v43_cands = _strongly_absent_v43_style_candidates(chart, raw_mma=raw_mma)
         can_style = len(v43_cands) > 0
         # Balance overall diff/style ratio near 50/50 (~29% hybrid charts have can_style=False -> diff=100%,
@@ -4407,7 +4481,7 @@ def train_craft_critic(
             else (_GLOBAL_ALIGN_DIM_V43 if is_v43 else (_GLOBAL_ALIGN_DIM_V42 if is_v42 else _GLOBAL_ALIGN_DIM)),
         )
     )
-    style_vocab_ver = "v4.3" if is_v43 else "v4.2"
+    style_vocab_ver = "v4.4" if is_v44 else ("v4.3" if is_v43 else "v4.2")
     target_num_styles = NUM_STYLE_TOKENS_V43 if is_v43 else NUM_STYLE_TOKENS
 
     seed = int(cfg.get("seed", 42))
@@ -4416,9 +4490,12 @@ def train_craft_critic(
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
 
-    eff_sidecar = sidecar_filename
-    if eff_sidecar is None and is_v43 and (cdir / "sidecar_v4_3.parquet").is_file():
-        eff_sidecar = "sidecar_v4_3.parquet"
+    eff_sidecar = sidecar_filename or cfg.get("sidecar_name")
+    if eff_sidecar is None:
+        if is_v44 and (cdir / "sidecar_v4_4.parquet").is_file():
+            eff_sidecar = "sidecar_v4_4.parquet"
+        elif is_v43 and (cdir / "sidecar_v4_3.parquet").is_file():
+            eff_sidecar = "sidecar_v4_3.parquet"
 
     # Strict: fail fast if audio_sidecar_v4.parquet is missing; read ONLY split=="train"!
     train_meta = load_corpus_metadata(

@@ -22,8 +22,32 @@ from liquid_mania.v4.dataset.audit_v43_tags import (
 from liquid_mania.v4.dataset.build_sidecar import (
     _DEFAULT_MMA_BRIDGE,
     derive_v43_hierarchical_style_with_reason,
+    derive_v44_hierarchical_style_with_reason,
 )
 from liquid_mania.v4.structure import RefinedSection
+
+DEFAULT_MIN_TECH_SECTION_NPS: float = 5.0
+DEFAULT_MIN_TECH_SECTION_NOTES: int = 24
+
+
+def gate_v44_section_tech(
+    *,
+    cond_tech: bool,
+    section_note_count: int,
+    section_duration_sec: float,
+    min_tech_section_nps: float = DEFAULT_MIN_TECH_SECTION_NPS,
+    min_tech_section_notes: int = DEFAULT_MIN_TECH_SECTION_NOTES,
+) -> bool:
+    """High-precision section-level Tech gate preventing flat low-density sections from being stamped sec_tech=True."""
+    if not bool(cond_tech):
+        return False
+    dur = max(float(section_duration_sec), 1e-6)
+    n_notes = int(section_note_count)
+    if n_notes < int(min_tech_section_notes):
+        return False
+    if (float(n_notes) / dur) < float(min_tech_section_nps):
+        return False
+    return True
 
 
 def _slice_timing_points_for_section(
@@ -74,6 +98,12 @@ def label_refined_sections_with_mma(
     min_section_notes: int = 16,
     mma_workers: int = 4,
     scratch_dir: Path | None = None,
+    purified_tech: bool = True,
+    sunny_sr: float | None = None,
+    title: str = "",
+    version: str = "",
+    min_tech_section_nps: float = DEFAULT_MIN_TECH_SECTION_NPS,
+    min_tech_section_notes: int = DEFAULT_MIN_TECH_SECTION_NOTES,
 ) -> list[RefinedSection]:
     """Run batched inline rice-equiv MMA classification on all active RefinedSections of a chart."""
     if not sections:
@@ -82,6 +112,7 @@ def label_refined_sections_with_mma(
     sorted_notes = sorted(notes, key=lambda n: (n[0], n[2]))
     items: list[dict[str, Any]] = []
     idx_by_key: dict[str, int] = {}
+    note_count_by_idx: dict[int, int] = {}
 
     for sec in sections:
         if sec.is_rest or sec.sec_mode == "rest":
@@ -91,6 +122,7 @@ def label_refined_sections_with_mma(
         s_ms = sec.start_sec * 1000.0
         e_ms = sec.end_sec * 1000.0
         sec_notes = [n for n in sorted_notes if s_ms <= n[0] < e_ms]
+        note_count_by_idx[sec.index] = len(sec_notes)
         if len(sec_notes) < min_section_notes:
             continue
         sec_tps = _slice_timing_points_for_section(timing_points, s_ms, e_ms)
@@ -125,6 +157,8 @@ def label_refined_sections_with_mma(
 
         shutil.rmtree(work_dir, ignore_errors=True)
 
+    eff_title = title if title else str(meta.get("title") or "")
+    eff_version = version if version else str(meta.get("version") or "")
     out: list[RefinedSection] = []
     for sec in sections:
         key = f"sec_{sec.index}"
@@ -133,15 +167,39 @@ def label_refined_sections_with_mma(
             out.append(sec)
             continue
 
-        cond, _ = derive_v43_hierarchical_style_with_reason(
-            rc_major=rec.get("rc_major"),
-            rc_subtype=rec.get("rc_subtype"),
-            rc_mixed=bool(rec.get("rc_mixed")),
-            rc_important_clusters=rec.get("rc_important_clusters"),
-            rc_category=rec.get("rc_category"),
-            source_tier=source_tier,
-            etterna_8d=etterna_8d,
-        )
+        if purified_tech:
+            cond, _ = derive_v44_hierarchical_style_with_reason(
+                rc_major=rec.get("rc_major"),
+                rc_subtype=rec.get("rc_subtype"),
+                rc_mixed=bool(rec.get("rc_mixed")),
+                rc_important_clusters=rec.get("rc_important_clusters"),
+                rc_category=rec.get("rc_category"),
+                source_tier=source_tier,
+                etterna_8d=etterna_8d,
+                subtype_20d=rec.get("rc_subtype_20d"),
+                title=eff_title,
+                version=eff_version,
+                sunny_sr=sunny_sr,
+            )
+            eff_tech = gate_v44_section_tech(
+                cond_tech=cond.tech,
+                section_note_count=note_count_by_idx.get(sec.index, 0),
+                section_duration_sec=sec.duration_sec,
+                min_tech_section_nps=min_tech_section_nps,
+                min_tech_section_notes=min_tech_section_notes,
+            )
+        else:
+            cond, _ = derive_v43_hierarchical_style_with_reason(
+                rc_major=rec.get("rc_major"),
+                rc_subtype=rec.get("rc_subtype"),
+                rc_mixed=bool(rec.get("rc_mixed")),
+                rc_important_clusters=rec.get("rc_important_clusters"),
+                rc_category=rec.get("rc_category"),
+                source_tier=source_tier,
+                etterna_8d=etterna_8d,
+            )
+            eff_tech = cond.tech
+
         if cond.is_auto:
             out.append(replace(sec, sec_mode="auto", mma_rc_category=str(rec.get("rc_category") or "Uncategorised")))
         else:
@@ -151,7 +209,7 @@ def label_refined_sections_with_mma(
                     sec_mode="style",
                     sec_major=cond.major,
                     sec_subtype=cond.subtype,
-                    sec_tech=cond.tech,
+                    sec_tech=eff_tech,
                     mma_rc_category=str(rec.get("rc_category") or ""),
                 )
             )

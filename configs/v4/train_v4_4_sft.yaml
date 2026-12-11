@@ -83,7 +83,8 @@ data:
   webdataset_dir: "/content/data/webdataset"
   demucs_dir: "/content/data/demucs_ft_v4_4"
   structure_dir: "/content/data/structure_v4_3"
-  sidecar_name: "sidecar_v4_3.parquet"
+  sidecar_name: "sidecar_v4_4.parquet"
+  p_tech_drop: 0.08
   min_sunny_sr: 3.0
   max_sunny_sr: 11.5
   high_sr_base_mult: 1.5

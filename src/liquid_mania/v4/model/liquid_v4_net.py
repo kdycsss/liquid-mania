@@ -77,9 +77,11 @@ from liquid_mania.v4.model.liquid_decoder import (
 from liquid_mania.v4.model.liquid_encoder import LiquidEncoder
 from liquid_mania.v4.model.prefix_cond import (
     PR_POL_POS,
+    DualAxisCFGPrefixes,
     PrefixVocab,
     apply_legality_mask,
     blend_cfg_logits,
+    blend_dual_axis_cfg_logits,
 )
 from liquid_mania.v4.structure import (
     STRUCTURE_LABEL_TO_IDX,
@@ -273,6 +275,8 @@ class EncodedSongContext:
     cached_prefix_kv: tuple[tuple[Tensor, Tensor], ...] | None = None
     h_init: Tensor | None = None
     q_init_1d: Tensor | None = None
+    q_init_all: Tensor | None = None
+    use_dual_tech_cfg: bool = False
     sec_table: tuple[tuple[float, float, tuple[int, int, int], bool], ...] = ()
     _cuda_graph_cache: dict[tuple[Any, ...], Any] = field(default_factory=dict, repr=False, compare=False)
 
@@ -295,6 +299,7 @@ class V4GenerationRequest:
     structure: StructureFeatures | None = None
     section_overrides: tuple[dict[str, Any], ...] = ()
     cfg_scale: float = 1.5
+    tech_cfg_scale: float = 1.6
     temperature: float = 0.85
     top_p: float = 0.92
     seed: int | None = None
@@ -635,10 +640,15 @@ class _CudaDecodeStepGraphs:
         use_cfg: bool,
         device: torch.device,
         act_dtype: torch.dtype,
+        *,
+        use_dual_tech_cfg: bool = False,
+        tech_cfg_scale: float = 0.0,
     ) -> None:
         self.device = device
         self.bsz_dec = bsz_dec
         self.use_cfg = use_cfg
+        self.use_dual_tech_cfg = bool(use_dual_tech_cfg)
+        self.tech_cfg_scale = float(tech_cfg_scale)
         self.n_layers = dec.n_layers
         self._has_section_channel = dec.section_style_emb is not None
         self._sec_emb_nonzero = False
@@ -681,7 +691,11 @@ class _CudaDecodeStepGraphs:
         self.g_emit_cur = torch.zeros((bsz_dec, 144), dtype=act_dtype, device=device)
         self.g_emit_single = torch.zeros(144, dtype=act_dtype, device=device)
         self.g_h_next = torch.zeros((bsz_dec, dec.d_model), dtype=act_dtype, device=device)
-        self.g_q_next = torch.zeros(dec.d_ptr, dtype=act_dtype, device=device)
+        self.g_q_next = (
+            torch.zeros((bsz_dec, dec.d_ptr), dtype=act_dtype, device=device)
+            if self.use_dual_tech_cfg
+            else torch.zeros(dec.d_ptr, dtype=act_dtype, device=device)
+        )
 
         def _run_blocks() -> None:
             dt_s = self.g_scalars[0]
@@ -724,20 +738,43 @@ class _CudaDecodeStepGraphs:
             cond = torch.cat([self.g_x_post_ssm, e_exp, c_emb.to(dtype=act_dtype)], dim=-1)
             s_out = dec.sustain_head(_match_linear_dtype(cond, sustain_first))
             hs_out = dec.hitsound_head(_match_linear_dtype(cond, hitsound_first))
-            gate_cfg = blend_cfg_logits(
-                s_out[0, :N_LANES], s_out[1, :N_LANES] if use_cfg else None, cfg_scale
-            ).float()
+            if self.use_dual_tech_cfg:
+                gate_cfg = blend_dual_axis_cfg_logits(
+                    s_out[0, :N_LANES],
+                    s_out[1, :N_LANES],
+                    s_out[2, :N_LANES],
+                    cfg_scale,
+                    self.tech_cfg_scale,
+                ).float()
+                hs_cfg = blend_dual_axis_cfg_logits(
+                    hs_out[0, :8],
+                    hs_out[1, :8],
+                    hs_out[2, :8],
+                    cfg_scale,
+                    self.tech_cfg_scale,
+                ).float()
+                vol_cfg = blend_dual_axis_cfg_logits(
+                    hs_out[0, 8:],
+                    hs_out[1, 8:],
+                    hs_out[2, 8:],
+                    cfg_scale,
+                    self.tech_cfg_scale,
+                ).float()
+            else:
+                gate_cfg = blend_cfg_logits(
+                    s_out[0, :N_LANES], s_out[1, :N_LANES] if use_cfg else None, cfg_scale
+                ).float()
+                hs_cfg = blend_cfg_logits(
+                    hs_out[0, :8], hs_out[1, :8] if use_cfg else None, cfg_scale
+                ).float()
+                vol_cfg = blend_cfg_logits(
+                    hs_out[0, 8:], hs_out[1, 8:] if use_cfg else None, cfg_scale
+                ).float()
             dur_pos = torch.clamp(
                 LN_DUR_MIN_BEATS + F.softplus(s_out[0, N_LANES:].float()),
                 min=LN_DUR_MIN_BEATS,
                 max=LN_DUR_MAX_BEATS,
             )
-            hs_cfg = blend_cfg_logits(
-                hs_out[0, :8], hs_out[1, :8] if use_cfg else None, cfg_scale
-            ).float()
-            vol_cfg = blend_cfg_logits(
-                hs_out[0, 8:], hs_out[1, 8:] if use_cfg else None, cfg_scale
-            ).float()
             self.g_head_out.copy_(torch.cat([gate_cfg, dur_pos, hs_cfg, vol_cfg], dim=0))
 
         def _run_fold() -> None:
@@ -751,7 +788,10 @@ class _CudaDecodeStepGraphs:
             self.g_emit_cur.copy_(em_b)
             h_nxt = dec.fold_readout(self.g_x_post_ssm, em_b)
             self.g_h_next.copy_(h_nxt)
-            self.g_q_next.copy_(dec.project_pointer_query(h_nxt[0:1])[0])
+            if self.use_dual_tech_cfg:
+                self.g_q_next.copy_(dec.project_pointer_query(h_nxt))
+            else:
+                self.g_q_next.copy_(dec.project_pointer_query(h_nxt[0:1])[0])
 
         # Warmup & capture on a dedicated side stream
         cap_stream = torch.cuda.Stream(device=device)
@@ -1165,6 +1205,35 @@ class LiquidManiaV4Net(nn.Module):
             raise ValueError(
                 "Hierarchical style fields (style_major/style_subtype/style_tech) require a v4.3/v4.4 checkpoint"
             )
+        use_dual_tech_cfg = (
+            self.prefix_vocab.is_hierarchical
+            and bool(req.style_tech)
+            and (req.style_major is not None)
+            and float(req.tech_cfg_scale) > 0.0
+            and float(req.cfg_scale) > 1.0
+        )
+        if use_dual_tech_cfg:
+            dual_cfg = self.prefix_vocab.build_dual_axis_tech_cfg_prefixes(
+                req.diff_token,
+                req.rc_ln_mode,
+                style_major=req.style_major,
+                style_subtype=req.style_subtype,
+                style_tech=req.style_tech,
+                negative_style_major=req.negative_style_major,
+                negative_style_tech=req.negative_style_tech,
+                pr_polarity=PR_POL_POS,
+            )
+            use_cfg = True
+            prefix_key = (
+                tuple(dual_cfg.pos_ids),
+                tuple(dual_cfg.mid_ids),
+                tuple(dual_cfg.uncond_ids),
+                True,
+                True,
+                sec_table,
+            )
+            return sec_table, use_cfg, dual_cfg, prefix_key
+
         if self.prefix_vocab.is_hierarchical and (
             has_hier_fields or (not req.style_tags and not req.negative_style_tags)
         ):
@@ -1204,14 +1273,22 @@ class LiquidManiaV4Net(nn.Module):
         cfg_pair: Any,
         use_cfg: bool,
         device: torch.device,
-    ) -> tuple[Tensor, Tensor, tuple[tuple[Tensor, Tensor], ...], Tensor, Tensor]:
+    ) -> tuple[Tensor, Tensor, tuple[tuple[Tensor, Tensor], ...], Tensor, Tensor, Tensor | None, bool]:
+        if isinstance(cfg_pair, DualAxisCFGPrefixes) and cfg_pair.is_dual_axis and use_cfg:
+            p_seqs = [cfg_pair.pos_ids, cfg_pair.mid_ids, cfg_pair.uncond_ids]
+            prefix_ids, prefix_mask = self.prefix_vocab.pad_prefix_batch(p_seqs, device=device)
+            prefix_emb = self.decoder.embed_prefix(prefix_ids)
+            cached_prefix_kv = tuple(self.decoder.precompute_prefix_kv(prefix_emb))
+            h_init = self.decoder.init_hidden(prefix_ids, prefix_mask, prefix_emb=prefix_emb)
+            q_init_all = self.decoder.project_pointer_query(h_init)
+            return prefix_ids, prefix_mask, cached_prefix_kv, h_init, q_init_all[0], q_init_all, True
         p_seqs = [cfg_pair.pos_ids, cfg_pair.neg_ids] if use_cfg else [cfg_pair.pos_ids]
         prefix_ids, prefix_mask = self.prefix_vocab.pad_prefix_batch(p_seqs, device=device)
         prefix_emb = self.decoder.embed_prefix(prefix_ids)
         cached_prefix_kv = tuple(self.decoder.precompute_prefix_kv(prefix_emb))
         h_init = self.decoder.init_hidden(prefix_ids, prefix_mask, prefix_emb=prefix_emb)
         q_init_1d = self.decoder.project_pointer_query(h_init[0:1])[0]
-        return prefix_ids, prefix_mask, cached_prefix_kv, h_init, q_init_1d
+        return prefix_ids, prefix_mask, cached_prefix_kv, h_init, q_init_1d, None, False
 
     @torch.inference_mode()
     def encode_song(
@@ -1225,6 +1302,8 @@ class LiquidManiaV4Net(nn.Module):
         """
         if float(req.cfg_scale) < 0.0:
             raise ValueError(f"cfg_scale must be >= 0, got {req.cfg_scale}")
+        if (not math.isfinite(float(req.tech_cfg_scale))) or float(req.tech_cfg_scale) < 0.0:
+            raise ValueError(f"tech_cfg_scale must be finite and >= 0, got {req.tech_cfg_scale}")
 
         mix = self._validate_and_extract_mix(req.waveform)
 
@@ -1298,9 +1377,15 @@ class LiquidManiaV4Net(nn.Module):
         enc_k_2d = self.decoder.project_encoder_keys(enc_out)[0].contiguous()  # (L - 1, d_ptr)
 
         # Stage 3: Cached Prefix K/V across all Decoder layers (computed ONCE per song!)
-        prefix_ids, prefix_mask, cached_prefix_kv, h_init, q_init_1d = self._compute_prefix_kv_bundle(
-            cfg_pair, use_cfg, device
-        )
+        (
+            prefix_ids,
+            prefix_mask,
+            cached_prefix_kv,
+            h_init,
+            q_init_1d,
+            q_init_all,
+            use_dual_tech_cfg,
+        ) = self._compute_prefix_kv_bundle(cfg_pair, use_cfg, device)
 
         return EncodedSongContext(
             enc_out=enc_out,
@@ -1322,6 +1407,8 @@ class LiquidManiaV4Net(nn.Module):
             cached_prefix_kv=cached_prefix_kv,
             h_init=h_init,
             q_init_1d=q_init_1d,
+            q_init_all=q_init_all,
+            use_dual_tech_cfg=use_dual_tech_cfg,
             sec_table=sec_table,
         )
 
@@ -1335,6 +1422,7 @@ class LiquidManiaV4Net(nn.Module):
         temperature: float | None = None,
         top_p: float | None = None,
         cfg_scale: float | None = None,
+        tech_cfg_scale: float | None = None,
         diff_token: str | None = None,
         max_steps: int = 8000,
         use_cuda_graphs: bool = True,
@@ -1353,6 +1441,8 @@ class LiquidManiaV4Net(nn.Module):
             overrides["top_p"] = float(top_p)
         if cfg_scale is not None:
             overrides["cfg_scale"] = float(cfg_scale)
+        if tech_cfg_scale is not None:
+            overrides["tech_cfg_scale"] = float(tech_cfg_scale)
         if diff_token is not None:
             overrides["diff_token"] = str(diff_token)
         if overrides:
@@ -1362,6 +1452,8 @@ class LiquidManiaV4Net(nn.Module):
             raise ValueError(f"max_steps must be positive, got {max_steps}")
         if float(eff_req.cfg_scale) < 0.0:
             raise ValueError(f"cfg_scale must be >= 0, got {eff_req.cfg_scale}")
+        if (not math.isfinite(float(eff_req.tech_cfg_scale))) or float(eff_req.tech_cfg_scale) < 0.0:
+            raise ValueError(f"tech_cfg_scale must be finite and >= 0, got {eff_req.tech_cfg_scale}")
         if float(eff_req.temperature) < 0.0:
             raise ValueError(f"temperature must be >= 0, got {eff_req.temperature}")
         if not (0.0 < float(eff_req.top_p) <= 1.0):
@@ -1397,24 +1489,30 @@ class LiquidManiaV4Net(nn.Module):
         # Reuse cached Stage-3 Prefix K/V when conditioning matches; recompute only Prefix K/V if e.g. diff_token changed
         sec_table_tuple, use_cfg, cfg_pair, eff_prefix_key = self._build_prefix_spec(eff_req)
         sec_table = list(sec_table_tuple)
+        use_dual_tech_cfg = bool(
+            isinstance(cfg_pair, DualAxisCFGPrefixes) and cfg_pair.is_dual_axis and use_cfg
+        )
         if (
             eff_prefix_key == ctx.prefix_key
             and ctx.cached_prefix_kv is not None
             and ctx.prefix_mask is not None
             and ctx.h_init is not None
-            and ctx.q_init_1d is not None
+            and (ctx.q_init_all is not None if use_dual_tech_cfg else ctx.q_init_1d is not None)
         ):
             prefix_mask = ctx.prefix_mask
             cached_prefix_kv = list(ctx.cached_prefix_kv)
             h_prev = ctx.h_init
-            q_pos_1d = ctx.q_init_1d
+            q_cur = ctx.q_init_all if use_dual_tech_cfg else ctx.q_init_1d
+            assert q_cur is not None
         else:
-            _, prefix_mask, cached_kv_t, h_prev, q_pos_1d = self._compute_prefix_kv_bundle(
+            _, prefix_mask, cached_kv_t, h_prev, q_1d_new, q_all_new, _ = self._compute_prefix_kv_bundle(
                 cfg_pair, use_cfg, device
             )
             cached_prefix_kv = list(cached_kv_t)
+            q_cur = q_all_new if use_dual_tech_cfg else q_1d_new
+            assert q_cur is not None
 
-        bsz_dec = 2 if use_cfg else 1
+        bsz_dec = 3 if use_dual_tech_cfg else (2 if use_cfg else 1)
 
         # Stage 4: Incremental Autoregressive Loop (O(1) per-step liquid scan + fast local pointer)
         rng = np.random.default_rng(eff_req.seed)
@@ -1430,7 +1528,17 @@ class LiquidManiaV4Net(nn.Module):
             if cached is None:
                 t_ids = torch.tensor(trip, dtype=torch.long, device=device)
                 pos_e = dec.embed_section_style(t_ids).to(dtype=act_dtype).unsqueeze(0)
-                if bsz_dec == 2:
+                if bsz_dec == 3:
+                    mid_trip = (trip[0], trip[1], SEC_AUTO_ID)
+                    if mid_trip == (SEC_AUTO_ID, SEC_AUTO_ID, SEC_AUTO_ID):
+                        mid_e = torch.zeros_like(pos_e)
+                    elif mid_trip == trip:
+                        mid_e = pos_e
+                    else:
+                        mid_ids = torch.tensor(mid_trip, dtype=torch.long, device=device)
+                        mid_e = dec.embed_section_style(mid_ids).to(dtype=act_dtype).unsqueeze(0)
+                    cached = torch.cat([pos_e, mid_e, torch.zeros_like(pos_e)], dim=0)
+                elif bsz_dec == 2:
                     cached = torch.cat([pos_e, torch.zeros_like(pos_e)], dim=0)
                 else:
                     cached = pos_e
@@ -1500,7 +1608,15 @@ class LiquidManiaV4Net(nn.Module):
         # Optional static CUDA Graphs for step_idx >= 1 (reused cleanly across Best-of-N decodes!)
         cuda_graphs: _CudaDecodeStepGraphs | None = None
         if use_cuda_graphs and device.type == "cuda" and int(max_steps) >= 32:
-            cg_key = (eff_prefix_key, float(eff_req.cfg_scale), bool(use_cfg))
+            eff_tech_cfg = float(eff_req.tech_cfg_scale) if use_dual_tech_cfg else 0.0
+            cg_key = (
+                eff_prefix_key,
+                int(bsz_dec),
+                float(eff_req.cfg_scale),
+                bool(use_cfg),
+                bool(use_dual_tech_cfg),
+                eff_tech_cfg,
+            )
             cuda_graphs = ctx._cuda_graph_cache.get(cg_key)
             if cuda_graphs is None:
                 cuda_graphs = _CudaDecodeStepGraphs(
@@ -1512,6 +1628,8 @@ class LiquidManiaV4Net(nn.Module):
                     use_cfg=use_cfg,
                     device=device,
                     act_dtype=act_dtype,
+                    use_dual_tech_cfg=use_dual_tech_cfg,
+                    tech_cfg_scale=eff_tech_cfg,
                 )
                 ctx._cuda_graph_cache[cg_key] = cuda_graphs
             else:
@@ -1529,12 +1647,27 @@ class LiquidManiaV4Net(nn.Module):
                 eos_reason = "empty_window"
                 break
 
-            # 1 GPU matvec for local window keys + 2 special keys, then exact float64 bias & mask on CPU
+            # 1 GPU matvec (or B=3 matmul for Dual-Axis Tech CFG) for local window + 2 special keys
             s_win = k_hi - k_lo
-            q_d = q_pos_1d.to(dtype=enc_k_2d.dtype)
-            dot_win = torch.mv(enc_k_2d[k_lo:k_hi], q_d)
-            dot_spec = torch.mv(k_special, q_d)
-            dots_np = (torch.cat([dot_win, dot_spec], dim=0).float() * ptr_scale).cpu().numpy()
+            if use_dual_tech_cfg:
+                q_mat = q_cur.to(dtype=enc_k_2d.dtype)  # (3, d_ptr)
+                dot_win_3 = torch.matmul(enc_k_2d[k_lo:k_hi], q_mat.T)  # (s_win, 3)
+                dot_spec_3 = torch.matmul(k_special, q_mat.T)  # (2, 3)
+                dots_3_np = (
+                    torch.cat([dot_win_3, dot_spec_3], dim=0).float() * ptr_scale
+                ).cpu().numpy()
+                w_cfg = float(eff_req.cfg_scale)
+                w_tech = float(eff_req.tech_cfg_scale)
+                dots_np = (
+                    dots_3_np[:, 2]
+                    + w_cfg * (dots_3_np[:, 1] - dots_3_np[:, 2])
+                    + w_tech * (dots_3_np[:, 0] - dots_3_np[:, 1])
+                )
+            else:
+                q_d = q_cur.to(dtype=enc_k_2d.dtype)
+                dot_win = torch.mv(enc_k_2d[k_lo:k_hi], q_d)
+                dot_spec = torch.mv(k_special, q_d)
+                dots_np = (torch.cat([dot_win, dot_spec], dim=0).float() * ptr_scale).cpu().numpy()
 
             t_l_win = t_enc_left[k_lo:k_hi]
             t_r_win = t_enc_right[k_lo:k_hi]
@@ -1741,7 +1874,13 @@ class LiquidManiaV4Net(nn.Module):
                     else dec.chord_head(dec.head_norm(x_t))
                 )
                 chord_raw_np = chord_raw.float().cpu().numpy()
-                if use_cfg:
+                if use_dual_tech_cfg:
+                    chord_cfg_np = (
+                        chord_raw_np[2]
+                        + float(eff_req.cfg_scale) * (chord_raw_np[1] - chord_raw_np[2])
+                        + float(eff_req.tech_cfg_scale) * (chord_raw_np[0] - chord_raw_np[1])
+                    )
+                elif use_cfg:
                     chord_cfg_np = chord_raw_np[1] + float(eff_req.cfg_scale) * (
                         chord_raw_np[0] - chord_raw_np[1]
                     )
@@ -1764,20 +1903,43 @@ class LiquidManiaV4Net(nn.Module):
                     s_out = dec.sustain_head(_match_linear_dtype(cond, sustain_first))
                     hs_out = dec.hitsound_head(_match_linear_dtype(cond, hitsound_first))
 
-                    gate_cfg = blend_cfg_logits(
-                        s_out[0, :N_LANES], s_out[1, :N_LANES] if use_cfg else None, eff_req.cfg_scale
-                    ).float()
+                    if use_dual_tech_cfg:
+                        gate_cfg = blend_dual_axis_cfg_logits(
+                            s_out[0, :N_LANES],
+                            s_out[1, :N_LANES],
+                            s_out[2, :N_LANES],
+                            eff_req.cfg_scale,
+                            eff_req.tech_cfg_scale,
+                        ).float()
+                        hs_cfg = blend_dual_axis_cfg_logits(
+                            hs_out[0, :8],
+                            hs_out[1, :8],
+                            hs_out[2, :8],
+                            eff_req.cfg_scale,
+                            eff_req.tech_cfg_scale,
+                        ).float()
+                        vol_cfg = blend_dual_axis_cfg_logits(
+                            hs_out[0, 8:],
+                            hs_out[1, 8:],
+                            hs_out[2, 8:],
+                            eff_req.cfg_scale,
+                            eff_req.tech_cfg_scale,
+                        ).float()
+                    else:
+                        gate_cfg = blend_cfg_logits(
+                            s_out[0, :N_LANES], s_out[1, :N_LANES] if use_cfg else None, eff_req.cfg_scale
+                        ).float()
+                        hs_cfg = blend_cfg_logits(
+                            hs_out[0, :8], hs_out[1, :8] if use_cfg else None, eff_req.cfg_scale
+                        ).float()
+                        vol_cfg = blend_cfg_logits(
+                            hs_out[0, 8:], hs_out[1, 8:] if use_cfg else None, eff_req.cfg_scale
+                        ).float()
                     dur_pos = torch.clamp(
                         LN_DUR_MIN_BEATS + F.softplus(s_out[0, N_LANES:].float()),
                         min=LN_DUR_MIN_BEATS,
                         max=LN_DUR_MAX_BEATS,
                     )
-                    hs_cfg = blend_cfg_logits(
-                        hs_out[0, :8], hs_out[1, :8] if use_cfg else None, eff_req.cfg_scale
-                    ).float()
-                    vol_cfg = blend_cfg_logits(
-                        hs_out[0, 8:], hs_out[1, 8:] if use_cfg else None, eff_req.cfg_scale
-                    ).float()
                     head_vec = torch.cat([gate_cfg, dur_pos, hs_cfg, vol_cfg], dim=0).cpu().numpy()
 
                 gate_logits_np = head_vec[0:4]
@@ -1847,7 +2009,7 @@ class LiquidManiaV4Net(nn.Module):
                 # Build post-cap, post-clamp emit_emb_cur (144) & Readout Fold
                 if use_graph_step:
                     assert cuda_graphs is not None
-                    h_prev, emit_emb_cur, emit_single_0, q_pos_1d = cuda_graphs.run_fold(
+                    h_prev, emit_emb_cur, emit_single_0, q_cur = cuda_graphs.run_fold(
                         x_t, chord_cls, final_sustain_np, final_dur_np
                     )
                 else:
@@ -1858,7 +2020,11 @@ class LiquidManiaV4Net(nn.Module):
                     emit_single_0 = emit_single[0]
                     emit_emb_cur = emit_single.expand(bsz_dec, -1)
                     h_prev = dec.fold_readout(x_t, emit_emb_cur)
-                    q_pos_1d = dec.project_pointer_query(h_prev[0:1])[0]
+                    q_cur = (
+                        dec.project_pointer_query(h_prev)
+                        if use_dual_tech_cfg
+                        else dec.project_pointer_query(h_prev[0:1])[0]
+                    )
 
                 # Cache <= 64 note kv_src vectors per bar for future K=1 SSM recall
                 bar_list = bar_note_kv_src.setdefault(cur_bar, [])
@@ -1898,7 +2064,11 @@ class LiquidManiaV4Net(nn.Module):
             else:
                 emit_emb_cur = skip_emit_emb
                 h_prev = dec.fold_readout(x_t, emit_emb_cur)
-                q_pos_1d = dec.project_pointer_query(h_prev[0:1])[0]
+                q_cur = (
+                    dec.project_pointer_query(h_prev)
+                    if use_dual_tech_cfg
+                    else dec.project_pointer_query(h_prev[0:1])[0]
+                )
 
             emit_emb_prev = emit_emb_cur
             prev_bar = cur_bar
@@ -1916,7 +2086,9 @@ class LiquidManiaV4Net(nn.Module):
                 "active_skip_guard_triggers": active_skip_guard_triggers,
                 "eos_reason": eos_reason,
                 "cfg_two_pass": use_cfg,
+                "dual_axis_tech_cfg": use_dual_tech_cfg,
                 "cfg_scale": float(eff_req.cfg_scale),
+                "tech_cfg_scale": float(eff_req.tech_cfg_scale),
                 "temperature": float(eff_req.temperature),
                 "top_p": float(eff_req.top_p),
                 "duration_ms": t_song_ms,
@@ -1950,6 +2122,8 @@ class LiquidManiaV4Net(nn.Module):
             raise ValueError(f"max_steps must be positive, got {max_steps}")
         if float(req.cfg_scale) < 0.0:
             raise ValueError(f"cfg_scale must be >= 0, got {req.cfg_scale}")
+        if (not math.isfinite(float(req.tech_cfg_scale))) or float(req.tech_cfg_scale) < 0.0:
+            raise ValueError(f"tech_cfg_scale must be finite and >= 0, got {req.tech_cfg_scale}")
         if float(req.temperature) < 0.0:
             raise ValueError(f"temperature must be >= 0, got {req.temperature}")
         if not (0.0 < float(req.top_p) <= 1.0):

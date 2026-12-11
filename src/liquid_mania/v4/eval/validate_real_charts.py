@@ -273,8 +273,11 @@ def run_real_chart_validation_gate(
     )
     need_stems = is_v42 and demucs_dir is not None
     eff_sidecar = sidecar_filename
-    if eff_sidecar is None and is_v43 and (cdir / "sidecar_v4_3.parquet").is_file():
-        eff_sidecar = "sidecar_v4_3.parquet"
+    if eff_sidecar is None:
+        if is_v44 and (cdir / "sidecar_v4_4.parquet").is_file():
+            eff_sidecar = "sidecar_v4_4.parquet"
+        elif is_v43 and (cdir / "sidecar_v4_3.parquet").is_file():
+            eff_sidecar = "sidecar_v4_3.parquet"
 
     cache = FeatureCache(salience_cache_dir)
     loader = AudioLoader(
@@ -565,6 +568,11 @@ def run_real_chart_validation_gate(
     cor_neg_scores: list[float] = []
     fam_wins: dict[str, list[int]] = {f: [] for f in active_families}
 
+    eff_style_vocab_ver = (
+        "v4.4"
+        if (is_v44 or str(critic.style_vocab_version) == "v4.4")
+        else str(critic.style_vocab_version)
+    )
     for idx_m, meta in enumerate(sampled_val):
         chart = val_charts[meta.chart_id]
         sal, ssm, sf_v = val_feats[meta.chart_id]
@@ -586,7 +594,7 @@ def run_real_chart_validation_gate(
                 tag_frequencies=tag_frequencies,
                 wrong_song_pool=wrong_pool_val,
                 structure=sf_v,
-                style_vocab_version=critic.style_vocab_version,
+                style_vocab_version=eff_style_vocab_ver,
             )
             r_neg = _score_critic_with_dan_mapping(
                 critic,

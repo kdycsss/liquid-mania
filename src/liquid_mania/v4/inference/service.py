@@ -379,6 +379,7 @@ def build_generation_request(
             structure=structure,
             section_overrides=_serialize_section_overrides(req.section_overrides),
             cfg_scale=float(req.cfg_scale),
+            tech_cfg_scale=float(req.tech_cfg_scale),
             temperature=float(req.temperature),
             top_p=0.92,
             seed=req.seed,
@@ -3029,11 +3030,18 @@ class V4InferenceEngine:
                     matched_prior_beat_sim=matched_prior_beat_sim,
                     target_sunny_sr=target_sr_final,
                 )
+                single_tech_bonus = 0.0
+                if bool(req.style_tech):
+                    raw_single_tech = float(getattr(diag, "tech_complexity_score", 0.0))
+                    if math.isfinite(raw_single_tech):
+                        r_tech_single = float(np.clip((raw_single_tech - 0.48) / 0.32, 0.0, 1.0))
+                        single_tech_bonus = 0.25 * r_tech_single
                 single_score = (
                     -sr_err_final
                     + (0.40 * r_craft_final if r_craft_final is not None else 0.0)
                     + 0.35 * subbeat_accent_val
                     + 0.25 * beat_motif_val
+                    + single_tech_bonus
                 )
                 best_of_n_scores = [round(float(single_score), 4)]
                 best_of_n_selected_idx = 0
@@ -3409,6 +3417,7 @@ class V4InferenceEngine:
                 structure=sub_struct,
                 section_overrides=tuple(sub_ov),
                 cfg_scale=gen_req.cfg_scale,
+                tech_cfg_scale=gen_req.tech_cfg_scale,
                 temperature=gen_req.temperature,
                 top_p=gen_req.top_p,
                 seed=sub_seed,
@@ -3716,6 +3725,7 @@ class V4InferenceEngine:
                 structure=gen_req.structure,
                 section_overrides=gen_req.section_overrides,
                 cfg_scale=cand_cfg,
+                tech_cfg_scale=gen_req.tech_cfg_scale,
                 temperature=cand_temp,
                 top_p=gen_req.top_p,
                 seed=None,
@@ -3811,9 +3821,10 @@ class V4InferenceEngine:
             if req.seed is not None:
                 used_seeds.add(int(req.seed))
         else:
-            # Candidate 0: Low-Temp Stability Anchor (T = min(req.temperature, 0.45), deterministic song-hash seed)
+            # Candidate 0: Low-Temp Stability Anchor (T = min(req.temperature, 0.55 if Tech else 0.45))
             used_seeds.add(song_hash_seed)
-            decode_specs.append((song_hash_seed, min(req_temp, 0.45)))
+            anchor_temp_cap = 0.55 if bool(req.style_tech) else 0.45
+            decode_specs.append((song_hash_seed, min(req_temp, anchor_temp_cap)))
             # Candidates 1..N-1: Standard Sampling (T = req.temperature, distinct seeds; never clamped up!)
             for _ in range(1, effective_n):
                 decode_specs.append((_next_distinct_seed(), req_temp))
@@ -3840,6 +3851,7 @@ class V4InferenceEngine:
                     structure=gen_req.structure,
                     section_overrides=gen_req.section_overrides,
                     cfg_scale=gen_req.cfg_scale,
+                    tech_cfg_scale=gen_req.tech_cfg_scale,
                     temperature=cand_temp,
                     top_p=gen_req.top_p,
                     seed=cand_seed,
@@ -3852,6 +3864,7 @@ class V4InferenceEngine:
                 kwargs: dict[str, Any] = {
                     "seed": cand_seed,
                     "temperature": cand_temp,
+                    "tech_cfg_scale": float(gen_req.tech_cfg_scale),
                     "max_steps": self.max_steps,
                 }
                 if diff_token_override is not None:
@@ -4018,11 +4031,18 @@ class V4InferenceEngine:
                 + 10.0 * float(gap_sec)
                 + 5.0 * float(max(0, mech_loops - 3))
             )
+            tech_bonus = 0.0
+            if bool(req.style_tech):
+                raw_tech = float(getattr(cand_diag, "tech_complexity_score", 0.0))
+                if math.isfinite(raw_tech):
+                    r_tech_cand = float(np.clip((raw_tech - 0.48) / 0.32, 0.0, 1.0))
+                    tech_bonus = 0.25 * r_tech_cand
             soft_score = (
                 -sr_err
                 + (0.40 * r_craft if r_craft is not None else 0.0)
                 + 0.35 * subbeat_accent
                 + 0.25 * beat_motif
+                + tech_bonus
             )
             return _CandEval(
                 is_hard_valid=is_hard_valid,

@@ -577,6 +577,24 @@ class CorpusChartMetaRow:
         return tuple(out)
 
 
+def resolve_sidecar_path(
+    canonical_dir: Path | str,
+    sidecar_filename: str | None = None,
+) -> Path:
+    """Resolve canonical sidecar parquet path with automatic v4.4 -> v4.3 fallback when sidecar_v4_4 is absent."""
+    cdir = Path(canonical_dir)
+    if sidecar_filename is not None:
+        cand = cdir / sidecar_filename
+        if cand.is_file():
+            return cand
+        if sidecar_filename == "sidecar_v4_4.parquet":
+            fallback = cdir / "sidecar_v4_3.parquet"
+            if fallback.is_file():
+                return fallback
+        return cand
+    return cdir / "sidecar_v4.parquet"
+
+
 def load_corpus_metadata(
     canonical_dir: Path,
     *,
@@ -585,13 +603,10 @@ def load_corpus_metadata(
     rc_only: bool = True,
     sidecar_filename: str | None = None,
 ) -> list[CorpusChartMetaRow]:
-    """Load merged charts.parquet + sidecar_v4[_3].parquet (+ optional audio_sidecar_v4.parquet)."""
+    """Load merged charts.parquet + sidecar_v4[_3|_4].parquet (+ optional audio_sidecar_v4.parquet)."""
     cdir = Path(canonical_dir)
     charts_path = cdir / "charts.parquet"
-    if sidecar_filename is not None:
-        sidecar_path = cdir / sidecar_filename
-    else:
-        sidecar_path = cdir / "sidecar_v4.parquet"
+    sidecar_path = resolve_sidecar_path(cdir, sidecar_filename)
     audio_sidecar_path = cdir / "audio_sidecar_v4.parquet"
 
     if not charts_path.is_file():

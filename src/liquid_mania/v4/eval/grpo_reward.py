@@ -287,14 +287,19 @@ def compute_grpo_reward(
             no_light = float(np.clip(1.0 - max(0.0, a_c1 - 0.45) / 0.35, 0.0, 1.0))
             r_pattern = float(0.60 * jk_ok + 0.40 * no_light)
 
-    if use_v431:
+    if use_v44:
+        r_tech = float(np.clip((float(diag.tech_complexity_score) - 0.48) / 0.32, 0.0, 1.0))
+    elif use_v431:
         r_tech = float(np.clip((float(diag.tech_complexity_score) - 0.55) / 0.30, 0.0, 1.0))
     else:
         r_tech = float(
             np.clip(float(diag.tech_complexity_score) / max(float(calibration.train_tech_p25), 0.30), 0.0, 1.0)
         )
     if s_major is not None and s_tech:
-        r_style_base = float(0.70 * r_pattern + 0.30 * r_tech)
+        if use_v44:
+            r_style_base = float(0.55 * r_pattern + 0.45 * r_tech)
+        else:
+            r_style_base = float(0.70 * r_pattern + 0.30 * r_tech)
     elif s_major is None and s_tech:
         r_style_base = r_tech
     else:
@@ -316,9 +321,12 @@ def compute_grpo_reward(
     )
     r_ergo_soft = 1.0
     if use_v431:
-        p_oht = float(np.clip((float(diag.oht_excess_ratio) - 0.04) / 0.16, 0.0, 1.0))
+        # v4.4 Orthogonal Tech exemption: relax OHT/OHJ soft thresholds ONLY when reward_profile=='v4.4' & s_tech==True!
+        oht_thr = 0.12 if (use_v44 and s_tech) else 0.04
+        ohj_thr = 0.72 if (use_v44 and s_tech) else 0.58
+        p_oht = float(np.clip((float(diag.oht_excess_ratio) - oht_thr) / 0.16, 0.0, 1.0))
         p_ohj = (
-            float(np.clip((float(diag.ohjump_ratio) - 0.58) / 0.28, 0.0, 1.0))
+            float(np.clip((float(diag.ohjump_ratio) - ohj_thr) / 0.28, 0.0, 1.0))
             if (s_major != "jacks" and int(diag.jump_row_count) >= 20)
             else 0.0
         )

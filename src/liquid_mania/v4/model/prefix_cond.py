@@ -65,6 +65,8 @@ DEFAULT_P_STYLE_DROP_EACH: float = 0.25
 DEFAULT_V43_P_STYLE_DROP_ALL: float = 0.15
 DEFAULT_V43_P_SUB_DROP: float = 0.35
 DEFAULT_V43_P_TECH_DROP: float = 0.30
+# v4.4 sharper SFT Tech contrast boundary (SPEC-v4_4 Rev 5)
+DEFAULT_V44_P_TECH_DROP: float = 0.08
 STYLE_TECH_TOKEN: str = "style:tech"
 
 _VALID_DAN_SET: frozenset[str] = frozenset(DAN_TIERS)
@@ -126,6 +128,28 @@ class CFGPrefixPair:
     is_identical: bool
 
 
+@dataclass(frozen=True)
+class DualAxisCFGPrefixes:
+    """Factorized 3-branch Dual-Axis Tech CFG prefixes (SPEC-v4_4 Rev 5).
+
+    - ``pos``:    ``[diff, rc, pr, major:M, (sub:S), style:tech]``
+    - ``mid``:    ``[diff, rc, pr, major:M, (sub:S)]`` (same Major+Subtype WITHOUT ``style:tech``)
+    - ``uncond``: ``[diff, rc, pr, style:unk]`` (or optional explicit negative major/tech)
+
+    When ``is_dual_axis`` is False (``style_tech=False`` or ``style_major is None``),
+    ``mid_* == pos_*`` so callers collapse cleanly to standard 2-branch CFG.
+    """
+
+    pos_tokens: list[str]
+    mid_tokens: list[str]
+    uncond_tokens: list[str]
+    pos_ids: list[int]
+    mid_ids: list[int]
+    uncond_ids: list[int]
+    is_dual_axis: bool
+    is_identical: bool
+
+
 class PrefixVocab:
     """Canonical Decoder-only prefix conditioning vocabulary (v4.0/v4.2 77-tok or v4.3 78-tok hierarchical)."""
 
@@ -137,7 +161,7 @@ class PrefixVocab:
     ) -> None:
         if tokens is not None:
             tok_tuple = tuple(str(t) for t in tokens)
-        elif str(vocab_version) == "v4.3":
+        elif str(vocab_version) in ("v4.3", "v4.4"):
             tok_tuple = _canonical_prefix_tokens_v43()
         else:
             tok_tuple = _canonical_prefix_tokens()
@@ -155,7 +179,7 @@ class PrefixVocab:
 
     @classmethod
     def for_version(cls, frontend_version: str) -> PrefixVocab:
-        return cls(vocab_version="v4.3" if str(frontend_version) == "v4.3" else "v4.2")
+        return cls(vocab_version="v4.3" if str(frontend_version) in ("v4.3", "v4.4") else "v4.2")
 
     @property
     def tokens(self) -> tuple[str, ...]:
@@ -482,6 +506,55 @@ class PrefixVocab:
             is_identical=(pos_ids == neg_ids),
         )
 
+    def build_dual_axis_tech_cfg_prefixes(
+        self,
+        diff_token: str | None,
+        rc_ln_mode: str,
+        *,
+        style_major: str | None = None,
+        style_subtype: str | None = None,
+        style_tech: bool = False,
+        negative_style_major: str | None = None,
+        negative_style_tech: bool = False,
+        pr_polarity: str = PR_POL_POS,
+    ) -> DualAxisCFGPrefixes:
+        """Build 3-branch Dual-Axis Tech CFG prefixes (degenerates to 2-branch when non-tech or no major)."""
+        pair = self.build_hierarchical_cfg_prefix_pair(
+            diff_token,
+            rc_ln_mode,
+            style_major=style_major,
+            style_subtype=style_subtype,
+            style_tech=style_tech,
+            negative_style_major=negative_style_major,
+            negative_style_tech=negative_style_tech,
+            pr_polarity=pr_polarity,
+        )
+        pos_cond = validate_style_condition(style_major, style_subtype, style_tech)
+        is_dual = bool(pos_cond.tech and pos_cond.major is not None)
+        if is_dual:
+            mid_tokens = self.build_hierarchical_prefix_tokens(
+                diff_token,
+                rc_ln_mode,
+                style_major=pos_cond.major,
+                style_subtype=pos_cond.subtype,
+                style_tech=False,
+                pr_polarity=pr_polarity,
+            )
+            mid_ids = self.encode_tokens(mid_tokens)
+        else:
+            mid_tokens = list(pair.pos_tokens)
+            mid_ids = list(pair.pos_ids)
+        return DualAxisCFGPrefixes(
+            pos_tokens=pair.pos_tokens,
+            mid_tokens=mid_tokens,
+            uncond_tokens=pair.neg_tokens,
+            pos_ids=pair.pos_ids,
+            mid_ids=mid_ids,
+            uncond_ids=pair.neg_ids,
+            is_dual_axis=is_dual,
+            is_identical=(pair.is_identical and not is_dual),
+        )
+
     def apply_training_dropout(
         self,
         diff_token: str | None,
@@ -609,6 +682,31 @@ def dtype_mask_value(dtype: torch.dtype) -> float:
     return -1e9
 
 
+def build_dual_axis_tech_cfg_prefixes(
+    vocab: PrefixVocab,
+    diff_token: str | None,
+    rc_ln_mode: str,
+    *,
+    style_major: str | None = None,
+    style_subtype: str | None = None,
+    style_tech: bool = False,
+    negative_style_major: str | None = None,
+    negative_style_tech: bool = False,
+    pr_polarity: str = PR_POL_POS,
+) -> DualAxisCFGPrefixes:
+    """Module-level convenience wrapper around ``PrefixVocab.build_dual_axis_tech_cfg_prefixes``."""
+    return vocab.build_dual_axis_tech_cfg_prefixes(
+        diff_token,
+        rc_ln_mode,
+        style_major=style_major,
+        style_subtype=style_subtype,
+        style_tech=style_tech,
+        negative_style_major=negative_style_major,
+        negative_style_tech=negative_style_tech,
+        pr_polarity=pr_polarity,
+    )
+
+
 def blend_cfg_logits(
     pos_logits: Tensor,
     neg_logits: Tensor | None,
@@ -623,6 +721,24 @@ def blend_cfg_logits(
     if neg_logits is None or w == 1.0:
         return pos_logits
     return neg_logits + w * (pos_logits - neg_logits)
+
+
+def blend_dual_axis_cfg_logits(
+    pos_logits: Tensor,
+    mid_logits: Tensor,
+    uncond_logits: Tensor,
+    cfg_scale: float,
+    tech_cfg_scale: float,
+) -> Tensor:
+    """Factorized Dual-Axis Tech CFG blending strictly BEFORE legality masking.
+
+    ``logits = uncond + cfg_scale * (mid - uncond) + tech_cfg_scale * (pos - mid)``.
+    """
+    return (
+        uncond_logits
+        + float(cfg_scale) * (mid_logits - uncond_logits)
+        + float(tech_cfg_scale) * (pos_logits - mid_logits)
+    )
 
 
 def apply_legality_mask(logits: Tensor, legal_mask: Tensor) -> Tensor:
@@ -642,6 +758,7 @@ __all__ = [
     "DEFAULT_V43_P_STYLE_DROP_ALL",
     "DEFAULT_V43_P_SUB_DROP",
     "DEFAULT_V43_P_TECH_DROP",
+    "DEFAULT_V44_P_TECH_DROP",
     "DIFF_UNK_TOKEN",
     "PAD_TOKEN",
     "PR_POL_NEG",
@@ -655,8 +772,11 @@ __all__ = [
     "SUNNY_MIN_SR",
     "SUNNY_STEP_SR",
     "CFGPrefixPair",
+    "DualAxisCFGPrefixes",
     "PrefixVocab",
     "apply_legality_mask",
     "blend_cfg_logits",
+    "blend_dual_axis_cfg_logits",
+    "build_dual_axis_tech_cfg_prefixes",
     "dtype_mask_value",
 ]

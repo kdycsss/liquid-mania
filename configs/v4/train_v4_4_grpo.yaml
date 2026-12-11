@@ -37,6 +37,7 @@ grpo:
   eval_top_p: 0.92
   reward_profile: "v4.4"
   balance_style_major: true
+  target_tech_prompt_frac: 0.35
   high_sr_varispeed_prob: 0.35
   kill_switch_window: 96
   kill_switch_patience: 3
@@ -47,7 +48,7 @@ data:
   webdataset_dir: "/content/data/webdataset"
   demucs_dir: "/content/data/demucs_ft_v4_4"
   structure_dir: "/content/data/structure_v4_3"
-  sidecar_name: "sidecar_v4_3.parquet"
+  sidecar_name: "sidecar_v4_4.parquet"
   min_sunny_sr: 3.0
   max_sunny_sr: 11.5
   high_sr_base_mult: 1.5

@@ -628,6 +628,324 @@ def derive_v43_hierarchical_style(
     return cond
 
 
+def _resolve_v44_tech_flag(
+    *,
+    major: str,
+    has_mma_mixed: bool,
+    source_tier: str = "",
+    etterna_8d: Mapping[str, Any] | None = None,
+    title: str = "",
+    version: str = "",
+    sunny_sr: float | None = None,
+) -> tuple[bool, str]:
+    """Purified v4.4 Tech derivation (SPEC-v4_4 Rev 5): rejects loose 3.0-5.0* Ranked non-tech maps.
+
+    Returns ``(tech_bool, tech_source)`` while leaving ``major`` and ``subtype`` 100% untouched.
+    """
+    tier_l = str(source_tier or "").strip().lower()
+    z_tech = compute_etterna_z_tech(etterna_8d)
+    tv = f"{title or ''} {version or ''}"
+    has_kw_tech = bool(tv.strip() and _V43_TECH_KW_RE.search(_V43_TECH_FP_RE.sub(" ", tv)))
+    sr_val: float | None = None
+    if sunny_sr is not None:
+        try:
+            f_sr = float(sunny_sr)
+            if math.isfinite(f_sr):
+                sr_val = f_sr
+        except (TypeError, ValueError):
+            sr_val = None
+
+    tech = False
+    tech_source = "none"
+
+    if has_mma_mixed:
+        sr_ok = (sr_val is None) or (sr_val >= 4.5) or (tier_l != "ranked")
+        if tier_l in ("tech_pack", "tournament"):
+            tech = True
+            tech_source = "mma_mixed_tier"
+        elif has_kw_tech:
+            tech = True
+            tech_source = "mma_mixed_kw"
+        elif z_tech is not None and z_tech >= 0.35 and sr_ok:
+            tech = True
+            tech_source = "mma_mixed_zett"
+
+    # Supplement 1: curated tech_pack + z_tech >= 0.45
+    if not tech and tier_l == "tech_pack" and z_tech is not None and z_tech >= 0.45:
+        tech = True
+        tech_source = "jack_tech_pack_zett" if major == "jacks" else "tech_pack_zett"
+
+    # Supplement 2: explicit mapper/contest Tech keyword (post FP-filter) + z_tech >= 0.45
+    if not tech and has_kw_tech and z_tech is not None and z_tech >= 0.45:
+        tech = True
+        tech_source = "kw_tech_zett"
+
+    return tech, tech_source
+
+
+def derive_v44_hierarchical_style_with_reason(
+    *,
+    rc_major: str | None = None,
+    rc_subtype: str | None = None,
+    rc_mixed: bool = False,
+    rc_important_clusters: Sequence[Mapping[str, Any]] | None = None,
+    rc_category: str | None = None,
+    source_tier: str = "",
+    etterna_8d: Mapping[str, Any] | None = None,
+    subtype_20d: Mapping[str, Any] | None = None,
+    title: str = "",
+    version: str = "",
+    sunny_sr: float | None = None,
+) -> tuple[StyleCondition, str]:
+    """Derive v4.4 purified-Tech hierarchical StyleCondition (100% identical major/subtype to v4.3)."""
+    cond_v43, _ = derive_v43_hierarchical_style_with_reason(
+        rc_major=rc_major,
+        rc_subtype=rc_subtype,
+        rc_mixed=rc_mixed,
+        rc_important_clusters=rc_important_clusters,
+        rc_category=rc_category,
+        source_tier=source_tier,
+        etterna_8d=etterna_8d,
+        subtype_20d=subtype_20d,
+        title=title,
+        version=version,
+    )
+    if cond_v43.major is None:
+        return StyleCondition(), "none"
+
+    cat_clean = str(rc_category or "").strip()
+    cat_has_tech = bool(
+        cat_clean and cat_clean.lower() != "uncategorised" and cat_clean.lower().endswith(" tech")
+    )
+    tech, tech_source = _resolve_v44_tech_flag(
+        major=cond_v43.major,
+        has_mma_mixed=(bool(rc_mixed) or cat_has_tech),
+        source_tier=source_tier,
+        etterna_8d=etterna_8d,
+        title=title,
+        version=version,
+        sunny_sr=sunny_sr,
+    )
+    return (
+        StyleCondition(
+            major=cond_v43.major,
+            subtype=cond_v43.subtype,
+            tech=tech,
+        ),
+        tech_source,
+    )
+
+
+def derive_v44_hierarchical_style(
+    *,
+    rc_major: str | None = None,
+    rc_subtype: str | None = None,
+    rc_mixed: bool = False,
+    rc_important_clusters: Sequence[Mapping[str, Any]] | None = None,
+    rc_category: str | None = None,
+    source_tier: str = "",
+    etterna_8d: Mapping[str, Any] | None = None,
+    subtype_20d: Mapping[str, Any] | None = None,
+    title: str = "",
+    version: str = "",
+    sunny_sr: float | None = None,
+) -> StyleCondition:
+    """Derive v4.4 purified-Tech hierarchical StyleCondition (SPEC-v4_4 Rev 5)."""
+    cond, _ = derive_v44_hierarchical_style_with_reason(
+        rc_major=rc_major,
+        rc_subtype=rc_subtype,
+        rc_mixed=rc_mixed,
+        rc_important_clusters=rc_important_clusters,
+        rc_category=rc_category,
+        source_tier=source_tier,
+        etterna_8d=etterna_8d,
+        subtype_20d=subtype_20d,
+        title=title,
+        version=version,
+        sunny_sr=sunny_sr,
+    )
+    return cond
+
+
+def _sidecar_v44_pa_schema() -> pa.Schema:
+    """PyArrow schema for sidecar_v4_4.parquet (identical columns to sidecar_v4_3.parquet)."""
+    return pa.schema(
+        [
+            pa.field("chart_id", pa.string(), nullable=False),
+            pa.field("sunny_sr", pa.float32(), nullable=False),
+            pa.field("sunny_sr_rates", pa.list_(pa.float32()), nullable=False),
+            pa.field("dan_tier", pa.string(), nullable=True),
+            pa.field("is_vibro_spam", pa.bool_(), nullable=False),
+            pa.field("ln_median_beats", pa.float32(), nullable=False),
+            pa.field("ln_stub_frac_095", pa.float32(), nullable=False),
+            pa.field("chart_mode_v4", pa.string(), nullable=False),
+            pa.field("style_major", pa.string(), nullable=True),
+            pa.field("style_subtype", pa.string(), nullable=True),
+            pa.field("style_tech", pa.bool_(), nullable=False),
+            pa.field("tech_source", pa.string(), nullable=False),
+            pa.field("tags", pa.list_(pa.string()), nullable=False),
+        ]
+    )
+
+
+def rebuild_v44_tech_sidecar(
+    canonical_dir: Path | str,
+    *,
+    source_sidecar: str = "sidecar_v4_3.parquet",
+    out_sidecar: str = "sidecar_v4_4.parquet",
+) -> dict[str, Any]:
+    """Fast (< 5s, zero Node/MMA) regeneration of purified sidecar_v4_4.parquet from existing canonical tables.
+
+    Preserves ``style_major``, ``style_subtype``, SR, Dan, LN, and mode columns 100% identically
+    while purifying ``style_tech`` using ``mma_raw_v4.parquet`` + ``charts.parquet`` (+ optional
+    ``mma_patterns_v4_3.parquet`` when present).
+    """
+    cdir = Path(canonical_dir)
+    src_path = cdir / source_sidecar
+    charts_path = cdir / "charts.parquet"
+    mma_raw_path = cdir / "mma_raw_v4.parquet"
+    pat_path = cdir / "mma_patterns_v4_3.parquet"
+
+    if not src_path.is_file():
+        raise FileNotFoundError(f"Missing source sidecar parquet: {src_path}")
+    if not charts_path.is_file():
+        raise FileNotFoundError(f"Missing charts.parquet: {charts_path}")
+
+    sc_tbl = pq.read_table(src_path)
+    ch_names = set(pq.read_schema(charts_path).names)
+    ch_cols = ["chart_id", *[c for c in ("source_tier", "title", "version") if c in ch_names]]
+    ch_tbl = pq.read_table(charts_path, columns=ch_cols)
+    charts_by_id: dict[str, dict[str, Any]] = {str(r["chart_id"]): r for r in ch_tbl.to_pylist()}
+
+    ett_by_id: dict[str, dict[str, Any]] = {}
+    if mma_raw_path.is_file():
+        mr_names = set(pq.read_schema(mma_raw_path).names)
+        if "chart_id" in mr_names and "etterna_8d_json" in mr_names:
+            mr_tbl = pq.read_table(mma_raw_path, columns=["chart_id", "etterna_8d_json"])
+            for row in mr_tbl.to_pylist():
+                raw_j = row.get("etterna_8d_json")
+                if isinstance(raw_j, str) and raw_j.strip():
+                    try:
+                        parsed = json.loads(raw_j)
+                        if isinstance(parsed, dict):
+                            ett_by_id[str(row["chart_id"])] = parsed
+                    except json.JSONDecodeError:
+                        pass
+
+    pat_by_id: dict[str, dict[str, Any]] = {}
+    if pat_path.is_file():
+        pt_tbl = pq.read_table(pat_path)
+        for row in pt_tbl.to_pylist():
+            if row.get("ok"):
+                pat_by_id[str(row["chart_id"])] = row
+
+    out_rows: list[dict[str, Any]] = []
+    v43_tech_count = 0
+    v44_tech_count = 0
+    removed_count = 0
+    added_count = 0
+    by_major: Counter[str] = Counter()
+    by_tier: Counter[str] = Counter()
+
+    for sc in sc_tbl.to_pylist():
+        cid = str(sc["chart_id"])
+        ch = charts_by_id.get(cid) or {}
+        maj = sc.get("style_major")
+        sub = sc.get("style_subtype")
+        old_tech = bool(sc.get("style_tech", False))
+        old_tsrc = str(sc.get("tech_source") or "none")
+        raw_sr = sc.get("sunny_sr")
+        sr_opt: float | None = None
+        if raw_sr is not None:
+            try:
+                f_sr = float(raw_sr)
+                if math.isfinite(f_sr):
+                    sr_opt = f_sr
+            except (TypeError, ValueError):
+                sr_opt = None
+        sr_val = sr_opt if sr_opt is not None else 0.0
+
+        if old_tech:
+            v43_tech_count += 1
+
+        if maj is None:
+            new_tech = False
+            new_tsrc = "none"
+        else:
+            pt = pat_by_id.get(cid)
+            if pt is not None:
+                cat_c = str(pt.get("rc_category") or "").strip()
+                cat_has_tech = bool(
+                    cat_c and cat_c.lower() != "uncategorised" and cat_c.lower().endswith(" tech")
+                )
+                has_mma_mixed = bool(pt.get("rc_mixed")) or cat_has_tech
+            else:
+                has_mma_mixed = old_tsrc.startswith("mma_mixed")
+
+            new_tech, new_tsrc = _resolve_v44_tech_flag(
+                major=str(maj),
+                has_mma_mixed=has_mma_mixed,
+                source_tier=str(ch.get("source_tier") or ""),
+                etterna_8d=ett_by_id.get(cid),
+                title=str(ch.get("title") or ""),
+                version=str(ch.get("version") or ""),
+                sunny_sr=sr_opt,
+            )
+
+        if new_tech:
+            v44_tech_count += 1
+            by_major[str(maj or "auto")] += 1
+            by_tier[str(ch.get("source_tier") or "unknown")] += 1
+        if old_tech and not new_tech:
+            removed_count += 1
+        elif (not old_tech) and new_tech:
+            added_count += 1
+
+        toks: list[str] = []
+        if maj is not None:
+            toks.append(f"major:{maj}")
+        if sub is not None:
+            toks.append(f"sub:{sub}")
+        if new_tech:
+            toks.append("style:tech")
+
+        ln_med_raw = sc.get("ln_median_beats")
+        ln_stub_raw = sc.get("ln_stub_frac_095")
+        out_rows.append(
+            {
+                "chart_id": cid,
+                "sunny_sr": sr_val,
+                "sunny_sr_rates": [float(v) for v in (sc.get("sunny_sr_rates") or [])],
+                "dan_tier": sc.get("dan_tier"),
+                "is_vibro_spam": bool(sc.get("is_vibro_spam", False)),
+                "ln_median_beats": float(ln_med_raw) if ln_med_raw is not None else 0.0,
+                "ln_stub_frac_095": float(ln_stub_raw) if ln_stub_raw is not None else 0.0,
+                "chart_mode_v4": str(sc["chart_mode_v4"]),
+                "style_major": str(maj) if maj is not None else None,
+                "style_subtype": str(sub) if sub is not None else None,
+                "style_tech": bool(new_tech),
+                "tech_source": new_tsrc,
+                "tags": toks,
+            }
+        )
+
+    out_path = cdir / out_sidecar
+    _write_table_atomic(
+        pa.Table.from_pylist(out_rows, schema=_sidecar_v44_pa_schema()),
+        out_path,
+    )
+    return {
+        "total_rows": len(out_rows),
+        "v43_tech_count": v43_tech_count,
+        "v44_tech_count": v44_tech_count,
+        "purified_removed_count": removed_count,
+        "purified_added_count": added_count,
+        "v44_tech_by_major": dict(sorted(by_major.items())),
+        "v44_tech_by_source_tier": dict(sorted(by_tier.items())),
+        "out_path": str(out_path),
+    }
+
+
 def _run_mma_batch_recursive(
     items: list[dict[str, Any]],
     *,
@@ -1323,8 +1641,15 @@ def build_sidecar_v4(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Build audio-free Sidecar v4 and ablation_subset_2k.parquet.")
+    parser = argparse.ArgumentParser(description="Build audio-free Sidecar v4 or fast v4.4 purified Tech sidecar.")
     parser.add_argument("--canonical-dir", type=Path, required=True)
+    parser.add_argument(
+        "--rebuild-v44-tech",
+        action="store_true",
+        help="Fast (<5s, zero MMA) rebuild of purified sidecar_v4_4.parquet from sidecar_v4_3 + mma_raw_v4 + charts.",
+    )
+    parser.add_argument("--source-sidecar", type=str, default="sidecar_v4_3.parquet")
+    parser.add_argument("--out-sidecar", type=str, default="sidecar_v4_4.parquet")
     parser.add_argument(
         "--mma-dir",
         type=Path,
@@ -1339,6 +1664,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--scratch-dir", type=Path, default=None)
     args = parser.parse_args(argv)
+
+    if args.rebuild_v44_tech:
+        rep = rebuild_v44_tech_sidecar(
+            canonical_dir=args.canonical_dir,
+            source_sidecar=args.source_sidecar,
+            out_sidecar=args.out_sidecar,
+        )
+        print(json.dumps(rep, indent=2, ensure_ascii=False))
+        return 0
 
     rep = build_sidecar_v4(
         canonical_dir=args.canonical_dir,
