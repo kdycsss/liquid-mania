@@ -37,6 +37,7 @@ import threading
 import time
 from typing import Any, Literal
 import warnings
+import weakref
 
 import numpy as np
 import torch
@@ -61,14 +62,16 @@ from liquid_mania.v4.eval.critic import CraftCriticV4
 from liquid_mania.v4.eval.diagnostics import compute_offline_diagnostics
 from liquid_mania.v4.eval.grpo_reward import compute_grpo_reward, resolve_target_sunny_sr
 from liquid_mania.v4.eval.schema import AudioSalience, CalibrationConfig, EvalChart
+from liquid_mania.v4.model.cochlear_async import extract_cochlear_events, frontend_cfg_hash
 from liquid_mania.v4.model.liquid_v4_net import (
     LiquidManiaV4Net,
     V4GeneratedChart,
     V4GenerationRequest,
     V4ModelConfig,
+    _compute_mix_rms_10hz_db,
     expand_v40_state_dict_to_v42,
 )
-from liquid_mania.v4.structure import StructureFeatures
+from liquid_mania.v4.structure import StructureFeatures, evaluate_structure_at_events
 from liquid_mania.v4.timing.interface import BeatGrid
 from liquid_mania.v4.training.dataset import (
     TARGET_ZERO_LAG_MS,
@@ -82,6 +85,7 @@ from liquid_mania.v4.training.dataset import (
     collate_v4_sft_batch,
     compute_audio_ssm_v44,
     compute_v4_sampling_weights,
+    load_drums_3band_v44_npz,
     load_musicality_scores_map,
     load_v44_ssm_npz,
     load_v4_rc_corpus_metadata,
@@ -112,6 +116,122 @@ def _cuda_sync(device: torch.device) -> None:
         torch.cuda.synchronize(device)
 
 
+def _configure_cuda_throughput(device: torch.device) -> None:
+    """Enable Blackwell/Ampere+ TF32 matmul & cuDNN throughput acceleration on CUDA."""
+    if device.type != "cuda":
+        return
+    torch.set_float32_matmul_precision("high")
+    if hasattr(torch.backends, "cuda") and hasattr(torch.backends.cuda, "matmul"):
+        torch.backends.cuda.matmul.allow_tf32 = True
+    if hasattr(torch.backends, "cudnn"):
+        torch.backends.cudnn.allow_tf32 = True
+
+
+def _sft_dataloader_worker_init(worker_id: int) -> None:
+    """Pin intra-op BLAS/OpenMP/PyTorch threads to 1 inside DataLoader workers to avoid CPU thrashing."""
+    del worker_id
+    for env_key in (
+        "OMP_NUM_THREADS",
+        "MKL_NUM_THREADS",
+        "OPENBLAS_NUM_THREADS",
+        "NUMEXPR_NUM_THREADS",
+        "VECLIB_MAXIMUM_THREADS",
+    ):
+        os.environ[env_key] = "1"
+    try:
+        torch.set_num_threads(1)
+    except Exception:
+        pass
+
+
+class SftMetricAccumulator:
+    """Zero-sync 0-D GPU tensor accumulator for SFT microbatch & logging-window scalar metrics."""
+
+    def __init__(self, device: torch.device) -> None:
+        self.device = device
+        self.step_loss = torch.zeros((), dtype=torch.float32, device=device)
+        self.step_time = torch.zeros((), dtype=torch.float32, device=device)
+        self.step_note = torch.zeros((), dtype=torch.float32, device=device)
+        self.step_hs = torch.zeros((), dtype=torch.float32, device=device)
+        self.step_la = torch.zeros((), dtype=torch.float32, device=device)
+        self.step_cw = torch.zeros((), dtype=torch.float32, device=device)
+        self.step_mae = torch.zeros((), dtype=torch.float32, device=device)
+        self._step_tensors: list[Tensor] = [
+            self.step_loss,
+            self.step_time,
+            self.step_note,
+            self.step_hs,
+            self.step_la,
+            self.step_cw,
+            self.step_mae,
+        ]
+        self._win_tensors: list[Tensor] = [
+            torch.zeros((), dtype=torch.float32, device=device) for _ in self._step_tensors
+        ]
+        self.win_steps: int = 0
+        self.win_gnorm: float = 0.0
+
+    @torch.no_grad()
+    def add_microbatch(self, bd: Any, scale: float) -> None:
+        """Accumulate 7 loss breakdown scalars directly on GPU with zero host synchronization."""
+        s = float(scale)
+        vals = [
+            bd.total.detach().to(device=self.device, dtype=torch.float32),
+            bd.l_time.detach().to(device=self.device, dtype=torch.float32),
+            bd.l_note.detach().to(device=self.device, dtype=torch.float32),
+            bd.l_hitsound.detach().to(device=self.device, dtype=torch.float32),
+            bd.l_lookahead.detach().to(device=self.device, dtype=torch.float32),
+            bd.chord_weight_mean.detach().to(device=self.device, dtype=torch.float32),
+            bd.offset_mae_ms.detach().to(device=self.device, dtype=torch.float32),
+        ]
+        torch._foreach_add_(self._step_tensors, vals, alpha=s)
+
+    @torch.no_grad()
+    def scale_microbatch(self, corr: float) -> None:
+        """Rescale current step microbatch accumulators on GPU when ``acc_charts != eff_batch_size``."""
+        torch._foreach_mul_(self._step_tensors, float(corr))
+
+    @torch.no_grad()
+    def reset_microbatch(self) -> None:
+        """Zero microbatch accumulators in place on GPU with zero host synchronization."""
+        torch._foreach_zero_(self._step_tensors)
+
+    @torch.no_grad()
+    def commit_step(self, grad_norm: float) -> None:
+        """Fold finished step accumulators into the logging window on GPU and reset step sums."""
+        torch._foreach_add_(self._win_tensors, self._step_tensors)
+        torch._foreach_zero_(self._step_tensors)
+        self.win_steps += 1
+        self.win_gnorm += float(grad_norm)
+
+    @torch.no_grad()
+    def read_step_sums(self) -> list[float]:
+        """Single GPU->CPU sync returning the 7 accumulated step scalars without mutating state."""
+        return [float(x) for x in torch.stack(self._step_tensors).detach().cpu().tolist()]
+
+    @torch.no_grad()
+    def flush_window(self) -> dict[str, float | int]:
+        """Single GPU->CPU sync returning mean window scalars and resetting window accumulators."""
+        n_steps = int(self.win_steps)
+        inv_w = 1.0 / float(max(1, n_steps))
+        sums = torch.stack(self._win_tensors).detach().cpu().tolist()
+        torch._foreach_zero_(self._win_tensors)
+        gnorm_sum = self.win_gnorm
+        self.win_steps = 0
+        self.win_gnorm = 0.0
+        return {
+            "window_steps": n_steps,
+            "mean_loss": float(sums[0]) * inv_w,
+            "mean_time": float(sums[1]) * inv_w,
+            "mean_note": float(sums[2]) * inv_w,
+            "mean_hs": float(sums[3]) * inv_w,
+            "mean_la": float(sums[4]) * inv_w,
+            "mean_cw": float(sums[5]) * inv_w,
+            "mean_mae": float(sums[6]) * inv_w,
+            "mean_gnorm": float(gnorm_sum) * inv_w,
+        }
+
+
 def step_optimizer_and_ema(
     *,
     raw_model: nn.Module,
@@ -128,7 +248,8 @@ def step_optimizer_and_ema(
     step skips (detected via ``scaler.get_scale() < scale_before``), clears gradients and skips
     ``optimizer.step()`` / ``ema.update()`` so weights and EMA shadow remain strictly finite.
     """
-    scaler.unscale_(optimizer)
+    if use_scaler:
+        scaler.unscale_(optimizer)
     grad_norm_t = torch.nn.utils.clip_grad_norm_(raw_model.parameters(), float(grad_clip))
     grad_norm = float(grad_norm_t.item()) if isinstance(grad_norm_t, Tensor) else float(grad_norm_t)
 
@@ -142,12 +263,11 @@ def step_optimizer_and_ema(
         )
         return False, grad_norm
 
-    scale_before = float(scaler.get_scale()) if use_scaler else 0.0
-    scaler.step(optimizer)
-    scaler.update()
-    optimizer.zero_grad(set_to_none=True)
-
     if use_scaler:
+        scale_before = float(scaler.get_scale())
+        scaler.step(optimizer)
+        scaler.update()
+        optimizer.zero_grad(set_to_none=True)
         scale_after = float(scaler.get_scale())
         if scale_after < scale_before:
             print(
@@ -156,6 +276,9 @@ def step_optimizer_and_ema(
                 flush=True,
             )
             return False, grad_norm
+    else:
+        optimizer.step()
+        optimizer.zero_grad(set_to_none=True)
 
     ema.update(raw_model)
     return True, grad_norm
@@ -182,6 +305,129 @@ class ModelEMA:
                 self.shadow[k] = v.detach().clone().to(dtype=torch.float32)
             else:
                 self.shadow[k] = v.detach().clone()
+        self._cache_finalizer: Any = None
+        self._invalidate_cache()
+
+    @staticmethod
+    def _finalize_ema_cache(ema_ref: Any) -> None:
+        ema_obj = ema_ref()
+        if ema_obj is not None:
+            ema_obj._invalidate_cache()
+
+    def _invalidate_cache(self) -> None:
+        prev_fin = getattr(self, "_cache_finalizer", None)
+        if prev_fin is not None:
+            prev_fin.detach()
+        self._cache_finalizer = None
+        self._cache_raw_ref: Any = None
+        self._cache_params: tuple[nn.Parameter, ...] = ()
+        self._cache_buffers: tuple[Tensor, ...] = ()
+        self._cache_param_req_grad: tuple[bool, ...] = ()
+        self._cache_shadow_len: int = -1
+        self._cache_shadow_keys: tuple[str, ...] = ()
+        self._cache_shadow_tensors: tuple[Tensor, ...] = ()
+        self._cache_fp_groups: list[tuple[list[Tensor], list[Tensor], torch.device, torch.dtype]] = []
+        self._cache_fp_cast: list[tuple[Tensor, Tensor]] = []
+        self._cache_non_fp: list[tuple[Tensor, Tensor]] = []
+
+    def _is_cache_valid(self, raw_model: nn.Module) -> bool:
+        if self._cache_raw_ref is None or self._cache_raw_ref() is not raw_model:
+            return False
+        if len(self.shadow) != self._cache_shadow_len:
+            return False
+        cur_params = tuple(raw_model.parameters())
+        if len(cur_params) != len(self._cache_params):
+            return False
+        for p, cp, rg in zip(cur_params, self._cache_params, self._cache_param_req_grad):
+            if (p is not cp) or (p.requires_grad != rg):
+                return False
+        cur_buffers = tuple(raw_model.buffers())
+        if len(cur_buffers) != len(self._cache_buffers):
+            return False
+        for b, cb in zip(cur_buffers, self._cache_buffers):
+            if b is not cb:
+                return False
+        for k, sh in zip(self._cache_shadow_keys, self._cache_shadow_tensors):
+            if self.shadow.get(k) is not sh:
+                return False
+        for sh_list, src_list, dev, dt in self._cache_fp_groups:
+            for sh, src in zip(sh_list, src_list):
+                if sh.device != dev or sh.dtype != dt or src.device != dev or src.dtype != dt:
+                    return False
+        return True
+
+    def _rebuild_cache(
+        self,
+        model: nn.Module,
+        raw_model: nn.Module,
+    ) -> tuple[
+        list[tuple[list[Tensor], list[Tensor], torch.device, torch.dtype]],
+        list[tuple[Tensor, Tensor]],
+        list[tuple[Tensor, Tensor]],
+    ]:
+        src_map = _strip_orig_mod_prefix(model.state_dict(keep_vars=True))
+        frozen_names = {
+            k.replace("._orig_mod.", ".").removeprefix("_orig_mod.")
+            for k, p in raw_model.named_parameters()
+            if not p.requires_grad
+        }
+        fp_buckets: dict[tuple[torch.device, torch.dtype], tuple[list[Tensor], list[Tensor]]] = {}
+        fp_cast: list[tuple[Tensor, Tensor]] = []
+        non_fp: list[tuple[Tensor, Tensor]] = []
+        had_new_keys = False
+
+        for k, v in src_map.items():
+            if k in frozen_names and k in self.shadow:
+                continue
+            if k not in self.shadow:
+                self.shadow[k] = (
+                    v.detach().clone().to(dtype=torch.float32)
+                    if v.is_floating_point()
+                    else v.detach().clone()
+                )
+                had_new_keys = True
+                continue
+            sh = self.shadow[k]
+            if sh.is_floating_point():
+                if v.is_floating_point() and sh.device == v.device and sh.dtype == v.dtype:
+                    key_dd = (sh.device, sh.dtype)
+                    bucket = fp_buckets.get(key_dd)
+                    if bucket is None:
+                        bucket = ([], [])
+                        fp_buckets[key_dd] = bucket
+                    bucket[0].append(sh)
+                    bucket[1].append(v)
+                else:
+                    fp_cast.append((sh, v))
+            else:
+                non_fp.append((sh, v))
+
+        fp_groups = [
+            (sh_l, src_l, dev, dt) for (dev, dt), (sh_l, src_l) in fp_buckets.items() if sh_l
+        ]
+        if had_new_keys:
+            # Leave cache invalidated so next step caches newly inserted keys too
+            self._invalidate_cache()
+        else:
+            prev_fin = getattr(self, "_cache_finalizer", None)
+            if prev_fin is not None:
+                prev_fin.detach()
+            cur_params = tuple(raw_model.parameters())
+            cur_buffers = tuple(raw_model.buffers())
+            self._cache_raw_ref = weakref.ref(raw_model)
+            self._cache_finalizer = weakref.finalize(
+                raw_model, ModelEMA._finalize_ema_cache, weakref.ref(self)
+            )
+            self._cache_params = cur_params
+            self._cache_buffers = cur_buffers
+            self._cache_param_req_grad = tuple(bool(p.requires_grad) for p in cur_params)
+            self._cache_shadow_len = len(self.shadow)
+            self._cache_shadow_keys = tuple(self.shadow.keys())
+            self._cache_shadow_tensors = tuple(self.shadow.values())
+            self._cache_fp_groups = fp_groups
+            self._cache_fp_cast = fp_cast
+            self._cache_non_fp = non_fp
+        return fp_groups, fp_cast, non_fp
 
     def effective_decay(self, num_updates: int | None = None) -> float:
         """Compute warmup-adjusted EMA decay for ``num_updates``."""
@@ -193,30 +439,25 @@ class ModelEMA:
 
     @torch.no_grad()
     def update(self, model: nn.Module) -> float:
-        """Update shadow weights from ``model`` (stripping ``_orig_mod.``) and return effective decay."""
+        """Update shadow weights from ``model`` via fused ``torch._foreach_lerp_`` and return decay."""
         self.num_updates += 1
         d = self.effective_decay(self.num_updates)
-        src = _strip_orig_mod_prefix(model.state_dict())
-        frozen_names = {
-            k.removeprefix("_orig_mod.")
-            for k, p in getattr(model, "_orig_mod", model).named_parameters()
-            if not p.requires_grad
-        }
-        for k, v in src.items():
-            if k in frozen_names and k in self.shadow:
-                continue
-            if k not in self.shadow:
-                self.shadow[k] = (
-                    v.detach().clone().to(dtype=torch.float32)
-                    if v.is_floating_point()
-                    else v.detach().clone()
-                )
-                continue
-            sh = self.shadow[k]
-            if sh.is_floating_point():
-                sh.mul_(d).add_(v.detach().to(device=sh.device, dtype=sh.dtype), alpha=1.0 - d)
-            else:
-                sh.copy_(v.detach().to(device=sh.device))
+        raw_model = getattr(model, "_orig_mod", model)
+        if not self._is_cache_valid(raw_model):
+            fp_groups, fp_cast, non_fp = self._rebuild_cache(model, raw_model)
+        else:
+            fp_groups = self._cache_fp_groups
+            fp_cast = self._cache_fp_cast
+            non_fp = self._cache_non_fp
+
+        w = 1.0 - d
+        for sh_list, src_list, _, _ in fp_groups:
+            if sh_list:
+                torch._foreach_lerp_(sh_list, src_list, w)
+        for sh, src in fp_cast:
+            sh.mul_(d).add_(src.detach().to(device=sh.device, dtype=sh.dtype), alpha=w)
+        for sh, src in non_fp:
+            sh.copy_(src.detach().to(device=sh.device))
         return d
 
     def state_dict(self) -> dict[str, Any]:
@@ -248,6 +489,7 @@ class ModelEMA:
             else:
                 new_shadow[k] = v.detach().clone().to(device=target_dev)
         self.shadow = new_shadow
+        self._invalidate_cache()
 
     @contextlib.contextmanager
     def apply_to(self, model: nn.Module) -> Iterator[None]:
@@ -845,13 +1087,7 @@ def evaluate_val_teacher_forced(
         else contextlib.nullcontext()
     )
 
-    acc_loss = 0.0
-    acc_time = 0.0
-    acc_note = 0.0
-    acc_hs = 0.0
-    acc_la = 0.0
-    acc_cw = 0.0
-    acc_mae = 0.0
+    val_accum = SftMetricAccumulator(device)
     acc_count = 0
 
     try:
@@ -883,27 +1119,22 @@ def evaluate_val_teacher_forced(
                             transient_chord_max_weight=transient_chord_max_weight,
                         )
                     b_sz = len(sub_items)
-                    acc_loss += float(bd.total.item()) * b_sz
-                    acc_time += float(bd.l_time.item()) * b_sz
-                    acc_note += float(bd.l_note.item()) * b_sz
-                    acc_hs += float(bd.l_hitsound.item()) * b_sz
-                    acc_la += float(bd.l_lookahead.item()) * b_sz
-                    acc_cw += float(bd.chord_weight_mean.item()) * b_sz
-                    acc_mae += float(bd.offset_mae_ms.item()) * b_sz
+                    val_accum.add_microbatch(bd, float(b_sz))
                     acc_count += b_sz
     finally:
         if was_training:
             raw_model.train()
 
     denom = float(max(1, acc_count))
+    sums = val_accum.read_step_sums()
     return {
-        "val_loss": acc_loss / denom,
-        "val_l_time": acc_time / denom,
-        "val_l_note": acc_note / denom,
-        "val_l_hitsound": acc_hs / denom,
-        "val_l_lookahead": acc_la / denom,
-        "val_chord_weight_mean": acc_cw / denom,
-        "val_offset_mae_ms": acc_mae / denom,
+        "val_loss": float(sums[0]) / denom,
+        "val_l_time": float(sums[1]) / denom,
+        "val_l_note": float(sums[2]) / denom,
+        "val_l_hitsound": float(sums[3]) / denom,
+        "val_l_lookahead": float(sums[4]) / denom,
+        "val_chord_weight_mean": float(sums[5]) / denom,
+        "val_offset_mae_ms": float(sums[6]) / denom,
         "val_charts": float(acc_count),
     }
 
@@ -972,6 +1203,7 @@ def evaluate_val_rollouts(
     aligned_ssm_cache_dir: Path | None = None,
     val_eval_chart_ids: Sequence[str] | None = None,
     reward_profile: Literal["v4.3", "v4.3.1", "v4.4"] = "v4.3",
+    val_precomputed_cache: dict[Any, Any] | None = None,
 ) -> dict[str, Any]:
     """Run unified autoregressive ``--eval-val-metrics`` on explicit or deterministic ``val`` subset."""
     if val_eval_chart_ids is not None:
@@ -1018,73 +1250,140 @@ def evaluate_val_rollouts(
         else ((val_ds.stage1_cache.cache_dir / "aligned_ssm") if val_ds.stage1_cache.cache_dir is not None else None)
     )
     aligned_ssm_cache = FeatureCache(eff_aligned_dir) if eff_aligned_dir is not None else None
+    frontend_cfg = model.config.to_frontend_config()
+    model_cfg_hash = frontend_cfg_hash(frontend_cfg)
+    drums_3band_dir = (eff_aligned_dir / "drums_3band_v44") if eff_aligned_dir is not None else None
 
     per_chart: list[dict[str, Any]] = []
     try:
         for idx, meta in enumerate(selected):
             sync_entry = val_ds.sync_index[meta.chart_id]
             raw_grid = val_ds.get_raw_grid(meta.chart_id)
-            aligned_grid = raw_grid.shift_offset(sync_entry.shift_ms)
             sha = meta.audio_sha256.lower()
-
-            if model.config.demucs_variant == "D1":
-                wav = val_ds.audio_loader.load_5ch_48k(sha)
-                mix = np.ascontiguousarray(wav[0], dtype=np.float32)
-            else:
-                wav = val_ds.audio_loader.load_mono_48k(sha)
-                mix = wav
-
-            # Strictly read-only on Wave-2 --salience-cache-dir! Never write shifted aligned_grid .npz into it.
             is_v44_mod = str(model.config.frontend_version) == "v4.4"
             uses_struct = str(model.config.frontend_version) in ("v4.3", "v4.4")
-            sf_v = (
-                load_structure_for_audio(val_ds.structure_dir, sha)
-                if uses_struct
-                else None
+
+            cache_key = (
+                meta.chart_id,
+                sha,
+                raw_grid.base_beat_grid_hash(),
+                float(sync_entry.shift_ms),
+                model_cfg_hash,
+                str(model.config.frontend_version),
+                str(model.config.demucs_variant),
+                str(model.config.resolved_ssm_version),
+                str(reward_profile),
+                str(val_ds.structure_dir) if val_ds.structure_dir is not None else None,
+                str(val_ds.feature_cache.cache_dir) if val_ds.feature_cache.cache_dir is not None else None,
             )
-            aligned_hash = aligned_grid.base_beat_grid_hash()
-            aligned_ssm_key = f"{aligned_hash}_sf" if sf_v is not None else aligned_hash
-            sal = val_ds.feature_cache.load_salience(sha)
-            need_v44_ssm = is_v44_mod or (str(reward_profile) == "v4.4")
-            v44_ssm_path = (
-                (eff_aligned_dir / "ssm_v4_4" / f"{sha}_{aligned_ssm_key}_v44.npz")
-                if (eff_aligned_dir is not None and need_v44_ssm)
-                else None
-            )
-            eval_ssm: AudioSSMResult | None = None
-            if v44_ssm_path is not None:
-                eval_ssm = load_v44_ssm_npz(v44_ssm_path)
-            if eval_ssm is None and not need_v44_ssm:
-                eval_ssm = val_ds.feature_cache.load_ssm(sha, aligned_ssm_key)
-                if eval_ssm is None and aligned_ssm_cache is not None:
-                    eval_ssm = aligned_ssm_cache.load_ssm(sha, aligned_ssm_key)
-            if sal is None or eval_ssm is None:
-                spec = extract_shared_100hz_features(mix, sample_rate=model.config.sample_rate)
-                if sal is None:
-                    sal = compute_audio_salience(None, sample_rate=model.config.sample_rate, spectral=spec)
-                if eval_ssm is None:
-                    drums_wav = np.ascontiguousarray(wav[1], dtype=np.float32) if (wav.ndim == 2 and wav.shape[0] >= 5) else None
-                    if need_v44_ssm:
-                        eval_ssm = compute_audio_ssm_v44(
-                            mix,
-                            aligned_grid,
-                            sample_rate=model.config.sample_rate,
-                            spectral=spec,
-                            structure=sf_v,
-                            drums_waveform=drums_wav,
-                        )
-                        if v44_ssm_path is not None:
-                            save_v44_ssm_npz(v44_ssm_path, eval_ssm)
+            cached_entry = val_precomputed_cache.get(cache_key) if val_precomputed_cache is not None else None
+
+            if cached_entry is not None:
+                aligned_grid = cached_entry["aligned_grid"]
+                sf_v = cached_entry["structure"]
+                sal = cached_entry["salience"]
+                eval_ssm = cached_entry["eval_ssm"]
+                precomputed_stage1: dict[str, Any] | None = cached_entry["precomputed_stage1"]
+                wav_for_req = np.empty((0,), dtype=np.float32)
+            else:
+                aligned_grid = raw_grid.shift_offset(sync_entry.shift_ms)
+
+                if model.config.demucs_variant == "D1":
+                    wav = val_ds.audio_loader.load_5ch_48k(sha)
+                    mix = np.ascontiguousarray(wav[0], dtype=np.float32)
+                else:
+                    wav = val_ds.audio_loader.load_mono_48k(sha)
+                    mix = wav
+
+                # Strictly read-only on Wave-2 --salience-cache-dir! Never write shifted aligned_grid .npz into it.
+                sf_v = (
+                    load_structure_for_audio(val_ds.structure_dir, sha)
+                    if uses_struct
+                    else None
+                )
+                aligned_hash = aligned_grid.base_beat_grid_hash()
+                aligned_ssm_key = f"{aligned_hash}_sf" if sf_v is not None else aligned_hash
+                sal = val_ds.feature_cache.load_salience(sha)
+                need_v44_ssm = is_v44_mod or (str(reward_profile) == "v4.4")
+                v44_ssm_path = (
+                    (eff_aligned_dir / "ssm_v4_4" / f"{sha}_{aligned_ssm_key}_v44.npz")
+                    if (eff_aligned_dir is not None and need_v44_ssm)
+                    else None
+                )
+                eval_ssm: AudioSSMResult | None = None
+                if v44_ssm_path is not None:
+                    eval_ssm = load_v44_ssm_npz(v44_ssm_path)
+                if eval_ssm is None and not need_v44_ssm:
+                    eval_ssm = val_ds.feature_cache.load_ssm(sha, aligned_ssm_key)
+                    if eval_ssm is None and aligned_ssm_cache is not None:
+                        eval_ssm = aligned_ssm_cache.load_ssm(sha, aligned_ssm_key)
+                if sal is None or eval_ssm is None:
+                    spec = extract_shared_100hz_features(mix, sample_rate=model.config.sample_rate)
+                    if sal is None:
+                        sal = compute_audio_salience(None, sample_rate=model.config.sample_rate, spectral=spec)
+                    if eval_ssm is None:
+                        drums_wav = np.ascontiguousarray(wav[1], dtype=np.float32) if (wav.ndim == 2 and wav.shape[0] >= 5) else None
+                        if need_v44_ssm:
+                            eval_ssm = compute_audio_ssm_v44(
+                                mix,
+                                aligned_grid,
+                                sample_rate=model.config.sample_rate,
+                                spectral=spec,
+                                structure=sf_v,
+                                drums_waveform=drums_wav,
+                            )
+                            if v44_ssm_path is not None:
+                                save_v44_ssm_npz(v44_ssm_path, eval_ssm)
+                        else:
+                            eval_ssm = compute_audio_ssm(
+                                mix, aligned_grid, sample_rate=model.config.sample_rate, spectral=spec, structure=sf_v
+                            )
+                            if aligned_ssm_cache is not None:
+                                aligned_ssm_cache.save_ssm(sha, aligned_ssm_key, eval_ssm)
+                if wav.ndim == 2 and wav.shape[0] >= 5:
+                    if sal.drums_rms_db_10hz is None:
+                        sal = attach_stem_envelopes_to_salience(sal, wav[1], wav[2], sample_rate=model.config.sample_rate)
+                    cached_d3: np.ndarray | None = None
+                    if drums_3band_dir is not None:
+                        d3_cand = load_drums_3band_v44_npz(drums_3band_dir / f"{sha}.npz")
+                        if d3_cand is not None and d3_cand.shape[0] == int(sal.times_ms.size):
+                            cached_d3 = d3_cand
+                    if cached_d3 is not None:
+                        sal = _attach_drums_3band_compat(sal, drums_3band_100hz=cached_d3)
                     else:
-                        eval_ssm = compute_audio_ssm(
-                            mix, aligned_grid, sample_rate=model.config.sample_rate, spectral=spec, structure=sf_v
+                        sal = _attach_drums_3band_compat(sal, drums_waveform=wav[1], sample_rate=model.config.sample_rate)
+
+                if val_precomputed_cache is not None:
+                    rms_10hz_db, active_skip_thresh_db = _compute_mix_rms_10hz_db(
+                        mix, model.config.sample_rate
+                    )
+                    cochlear = extract_cochlear_events(wav, frontend_cfg)
+                    if uses_struct:
+                        struct_12 = evaluate_structure_at_events(
+                            sf_v, cochlear.times_ms, beat_grid=aligned_grid
                         )
-                        if aligned_ssm_cache is not None:
-                            aligned_ssm_cache.save_ssm(sha, aligned_ssm_key, eval_ssm)
-            if wav.ndim == 2 and wav.shape[0] >= 5:
-                if sal.drums_rms_db_10hz is None:
-                    sal = attach_stem_envelopes_to_salience(sal, wav[1], wav[2], sample_rate=model.config.sample_rate)
-                sal = _attach_drums_3band_compat(sal, drums_waveform=wav[1], sample_rate=model.config.sample_rate)
+                        acoustic_u_np = np.concatenate([cochlear.acoustic_u, struct_12], axis=1)
+                    else:
+                        acoustic_u_np = cochlear.acoustic_u
+                    precomputed_stage1 = {
+                        "times_ms_np": cochlear.times_ms,
+                        "acoustic_u_np": acoustic_u_np,
+                        "duration_ms": float(cochlear.duration_ms),
+                        "rms_10hz_db": rms_10hz_db,
+                        "active_skip_thresh_db": float(active_skip_thresh_db),
+                    }
+                    val_precomputed_cache[cache_key] = {
+                        "aligned_grid": aligned_grid,
+                        "structure": sf_v,
+                        "salience": sal,
+                        "eval_ssm": eval_ssm,
+                        "precomputed_stage1": precomputed_stage1,
+                    }
+                    wav_for_req = np.empty((0,), dtype=np.float32)
+                    del wav, mix
+                else:
+                    precomputed_stage1 = None
+                    wav_for_req = wav
 
             diff_tok = (
                 model.prefix_vocab.format_dan_token(meta.dan_tier)
@@ -1093,7 +1392,7 @@ def evaluate_val_rollouts(
             )
             is_v43_mod = model.prefix_vocab.is_hierarchical
             req = V4GenerationRequest(
-                waveform=wav,
+                waveform=wav_for_req,
                 beat_grid=aligned_grid,
                 diff_token=diff_tok,
                 rc_ln_mode=meta.rc_ln_mode,
@@ -1108,6 +1407,7 @@ def evaluate_val_rollouts(
                 top_p=float(top_p),
                 seed=int(seed) + idx,
                 audio_ssm=eval_ssm,
+                precomputed_stage1=precomputed_stage1,
             )
 
             _cuda_sync(dev)
@@ -1362,6 +1662,7 @@ def run_sft_trainer(args: argparse.Namespace) -> dict[str, Any]:
     device, amp_dtype, use_scaler = _resolve_device_and_amp(
         str(args.device), str(train_cfg.get("amp_dtype", "bf16"))
     )
+    _configure_cuda_throughput(device)
 
     audio_loader = AudioLoader(
         mode=args.audio_mode,
@@ -1735,6 +2036,12 @@ def run_sft_trainer(args: argparse.Namespace) -> dict[str, Any]:
         q_chunk_size=model_cfg.q_chunk_size,
         w_look_ms=model_cfg.w_look_sec * 1000.0,
     )
+    prefetch_factor_raw = train_cfg.get("prefetch_factor", None)
+    prefetch_factor: int | None = (
+        max(1, int(prefetch_factor_raw))
+        if (num_workers > 0 and prefetch_factor_raw is not None)
+        else (2 if num_workers > 0 else None)
+    )
     train_loader: DataLoader[Any] = DataLoader(
         train_ds,
         batch_sampler=sampler,
@@ -1742,6 +2049,8 @@ def run_sft_trainer(args: argparse.Namespace) -> dict[str, Any]:
         collate_fn=collator,
         pin_memory=(device.type == "cuda"),
         persistent_workers=(num_workers > 0),
+        prefetch_factor=prefetch_factor,
+        worker_init_fn=(_sft_dataloader_worker_init if num_workers > 0 else None),
     )
 
     log_path = out_dir / "train_log.jsonl"
@@ -1752,38 +2061,16 @@ def run_sft_trainer(args: argparse.Namespace) -> dict[str, Any]:
     cur_lr = _set_lr(step)
 
     acc_charts = 0
-    step_loss_sum = 0.0
-    step_time_sum = 0.0
-    step_note_sum = 0.0
-    step_hs_sum = 0.0
-    step_la_sum = 0.0
-    step_cw_sum = 0.0
-    step_mae_sum = 0.0
-
-    # Running-window accumulators for M1 real-time logging
-    win_steps = 0
-    win_loss = 0.0
-    win_time = 0.0
-    win_note = 0.0
-    win_hs = 0.0
-    win_la = 0.0
-    win_cw = 0.0
-    win_mae = 0.0
-    win_gnorm = 0.0
+    metric_accum = SftMetricAccumulator(device)
+    val_precomputed_cache: dict[Any, Any] = {}
 
     early_stopped = False
     consecutive_skips = 0
 
     def _reset_micro_accum() -> None:
-        nonlocal acc_charts, step_loss_sum, step_time_sum, step_note_sum, step_hs_sum, step_la_sum, step_cw_sum, step_mae_sum
+        nonlocal acc_charts
         acc_charts = 0
-        step_loss_sum = 0.0
-        step_time_sum = 0.0
-        step_note_sum = 0.0
-        step_hs_sum = 0.0
-        step_la_sum = 0.0
-        step_cw_sum = 0.0
-        step_mae_sum = 0.0
+        metric_accum.reset_microbatch()
 
     loader_iter: Iterator[Any] | None = iter(train_loader)
     try:
@@ -1820,27 +2107,15 @@ def run_sft_trainer(args: argparse.Namespace) -> dict[str, Any]:
                     scaled_loss = bd.total * scale
                 scaler.scale(scaled_loss).backward()
                 acc_charts += b_sz
-                step_loss_sum += float(bd.total.detach().item()) * scale
-                step_time_sum += float(bd.l_time.detach().item()) * scale
-                step_note_sum += float(bd.l_note.detach().item()) * scale
-                step_hs_sum += float(bd.l_hitsound.detach().item()) * scale
-                step_la_sum += float(bd.l_lookahead.detach().item()) * scale
-                step_cw_sum += float(bd.chord_weight_mean.detach().item()) * scale
-                step_mae_sum += float(bd.offset_mae_ms.detach().item()) * scale
+                metric_accum.add_microbatch(bd, scale)
 
             if acc_charts >= eff_batch_size:
                 if acc_charts != eff_batch_size:
                     corr = float(eff_batch_size) / float(acc_charts)
-                    for p in raw_model.parameters():
-                        if p.grad is not None:
-                            p.grad.mul_(corr)
-                    step_loss_sum *= corr
-                    step_time_sum *= corr
-                    step_note_sum *= corr
-                    step_hs_sum *= corr
-                    step_la_sum *= corr
-                    step_cw_sum *= corr
-                    step_mae_sum *= corr
+                    grads = [p.grad for p in raw_model.parameters() if p.grad is not None]
+                    if grads:
+                        torch._foreach_mul_(grads, corr)
+                    metric_accum.scale_microbatch(corr)
 
                 step_applied, grad_norm_val = step_optimizer_and_ema(
                     raw_model=raw_model,
@@ -1851,10 +2126,9 @@ def run_sft_trainer(args: argparse.Namespace) -> dict[str, Any]:
                     grad_clip=grad_clip,
                     step=step,
                 )
-                _cuda_sync(device)
-                elapsed_train_sec += time.perf_counter() - t_step_start
 
                 if not step_applied:
+                    elapsed_train_sec += time.perf_counter() - t_step_start
                     _reset_micro_accum()
                     consecutive_skips += 1
                     if consecutive_skips >= 50:
@@ -1865,32 +2139,29 @@ def run_sft_trainer(args: argparse.Namespace) -> dict[str, Any]:
 
                 consecutive_skips = 0
                 step += 1
-                win_steps += 1
-                win_loss += step_loss_sum
-                win_time += step_time_sum
-                win_note += step_note_sum
-                win_hs += step_hs_sum
-                win_la += step_la_sum
-                win_cw += step_cw_sum
-                win_mae += step_mae_sum
-                win_gnorm += grad_norm_val
+                acc_charts = 0
+                metric_accum.commit_step(grad_norm_val)
 
                 step_lr = cur_lr
-                _reset_micro_accum()
                 cur_lr = _set_lr(step)
 
                 is_val_step = (step % val_every == 0) or (step == total_steps)
                 is_log_step = (step % log_every == 0) or is_val_step
                 if is_log_step:
-                    inv_w = 1.0 / float(max(1, win_steps))
-                    mean_loss = win_loss * inv_w
-                    mean_time = win_time * inv_w
-                    mean_note = win_note * inv_w
-                    mean_hs = win_hs * inv_w
-                    mean_la = win_la * inv_w
-                    mean_cw = win_cw * inv_w
-                    mean_mae = win_mae * inv_w
-                    mean_gnorm = win_gnorm * inv_w
+                    _cuda_sync(device)
+                elapsed_train_sec += time.perf_counter() - t_step_start
+
+                if is_log_step:
+                    flushed = metric_accum.flush_window()
+                    win_steps = int(flushed["window_steps"])
+                    mean_loss = float(flushed["mean_loss"])
+                    mean_time = float(flushed["mean_time"])
+                    mean_note = float(flushed["mean_note"])
+                    mean_hs = float(flushed["mean_hs"])
+                    mean_la = float(flushed["mean_la"])
+                    mean_cw = float(flushed["mean_cw"])
+                    mean_mae = float(flushed["mean_mae"])
+                    mean_gnorm = float(flushed["mean_gnorm"])
 
                     rec: dict[str, Any] = {
                         "step": step,
@@ -1979,15 +2250,6 @@ def run_sft_trainer(args: argparse.Namespace) -> dict[str, Any]:
                         )
 
                     _append_jsonl(log_path, rec)
-                    win_steps = 0
-                    win_loss = 0.0
-                    win_time = 0.0
-                    win_note = 0.0
-                    win_hs = 0.0
-                    win_la = 0.0
-                    win_cw = 0.0
-                    win_mae = 0.0
-                    win_gnorm = 0.0
             else:
                 elapsed_train_sec += time.perf_counter() - t_step_start
     finally:
@@ -2047,6 +2309,7 @@ def run_sft_trainer(args: argparse.Namespace) -> dict[str, Any]:
                 aligned_ssm_cache_dir=cache_dir / "aligned_ssm",
                 val_eval_chart_ids=val_eval_chart_ids,
                 reward_profile=eval_reward_profile_t,
+                val_precomputed_cache=val_precomputed_cache,
             )
             eval_report["checkpoint"] = str(best_ckpt_path)
             eval_report["checkpoint_kind"] = "best_val_loss"
@@ -2069,6 +2332,7 @@ def run_sft_trainer(args: argparse.Namespace) -> dict[str, Any]:
                     aligned_ssm_cache_dir=cache_dir / "aligned_ssm",
                     val_eval_chart_ids=val_eval_chart_ids,
                     reward_profile=eval_reward_profile_t,
+                    val_precomputed_cache=val_precomputed_cache,
                 )
             has_best = best_ckpt_path.is_file()
             eval_report["checkpoint"] = str(best_ckpt_path if has_best else (out_dir / "final.pt"))
@@ -2151,6 +2415,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 __all__ = [
     "ModelEMA",
+    "SftMetricAccumulator",
+    "_configure_cuda_throughput",
+    "_sft_dataloader_worker_init",
     "build_arg_parser",
     "compute_advisory_craft_scalars",
     "compute_cosine_lr",

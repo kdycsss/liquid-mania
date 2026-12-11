@@ -49,10 +49,10 @@ training:
   betas: [0.9, 0.95]
   grad_clip: 1.0
   eff_batch_size: 32
-  bucket_batch_size: 4
-  bucket_window_size: 64
-  max_n_budget: 18000
-  max_l_budget: 96000
+  bucket_batch_size: 16
+  bucket_window_size: 256
+  max_n_budget: 72000
+  max_l_budget: 384000
   w_time: 1.0
   w_note: 1.0
   w_hs: 0.3
@@ -68,7 +68,8 @@ training:
   amp_dtype: "bf16"
   grad_checkpoint_encoder: false
   torch_compile: true
-  num_workers: 12
+  num_workers: 20
+  prefetch_factor: 4
   val_max_charts: 0
   val_eval_ids: "configs/v4/val_eval_48.yaml"
   eval_val_limit: 48

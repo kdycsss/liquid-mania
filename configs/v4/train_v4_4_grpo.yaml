@@ -18,7 +18,7 @@ grpo:
   prompts_per_step: 4
   group_size: 4
   ppo_epochs: 2
-  micro_batch_rollouts: 4
+  micro_batch_rollouts: 16
   temperature: 0.85
   clip_eps: 0.2
   beta_kl: 0.06

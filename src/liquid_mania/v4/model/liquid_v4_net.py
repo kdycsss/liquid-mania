@@ -14,7 +14,7 @@ Zero ``ncps``, ``beat_this``, ``torchaudio``, ``v4.eval``, ``flex_attention``, o
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
 import math
 import os
@@ -307,6 +307,26 @@ class V4GenerationRequest:
     max_fast_jack_streak: int | None = None
     fast_jack_dt_ms: float = 95.0
     max_active_skip_steps: int | None = 1
+    precomputed_stage1: Mapping[str, Any] | None = None
+
+
+def _compute_mix_rms_10hz_db(mix: np.ndarray, sample_rate: int) -> tuple[np.ndarray, float]:
+    """Compute 10 Hz loudness envelope (dBFS) and active-music skip threshold for ``encode_song``."""
+    hop_10hz = max(1, int(sample_rate) // 10)
+    n_10hz = max(1, int(mix.size) // hop_10hz)
+    if int(mix.size) >= hop_10hz:
+        mix_blk = mix[: n_10hz * hop_10hz].reshape(n_10hz, hop_10hz)
+        rms_10hz_db = (10.0 * np.log10(np.mean(mix_blk.astype(np.float64) ** 2, axis=1) + 1e-12)).astype(
+            np.float32
+        )
+    else:
+        rms_10hz_db = np.array(
+            [10.0 * math.log10(float(np.mean(mix.astype(np.float64) ** 2)) + 1e-12)],
+            dtype=np.float32,
+        )
+    song_p90_db = float(np.percentile(rms_10hz_db, 90))
+    active_skip_thresh_db = float(min(-16.0, max(-26.0, song_p90_db - 14.0)))
+    return rms_10hz_db, active_skip_thresh_db
 
 
 @dataclass(frozen=True)
@@ -1305,61 +1325,147 @@ class LiquidManiaV4Net(nn.Module):
         if (not math.isfinite(float(req.tech_cfg_scale))) or float(req.tech_cfg_scale) < 0.0:
             raise ValueError(f"tech_cfg_scale must be finite and >= 0, got {req.tech_cfg_scale}")
 
-        mix = self._validate_and_extract_mix(req.waveform)
-
-        # Lightweight 10 Hz loudness envelope of mix for active-music <SKIP_BREAK> runaway protection
-        hop_10hz = max(1, int(self.config.sample_rate) // 10)
-        n_10hz = max(1, int(mix.size) // hop_10hz)
-        if int(mix.size) >= hop_10hz:
-            mix_blk = mix[: n_10hz * hop_10hz].reshape(n_10hz, hop_10hz)
-            rms_10hz_db = (10.0 * np.log10(np.mean(mix_blk.astype(np.float64) ** 2, axis=1) + 1e-12)).astype(
-                np.float32
-            )
-        else:
-            rms_10hz_db = np.array(
-                [10.0 * math.log10(float(np.mean(mix.astype(np.float64) ** 2)) + 1e-12)],
-                dtype=np.float32,
-            )
-        song_p90_db = float(np.percentile(rms_10hz_db, 90))
-        active_skip_thresh_db = float(min(-16.0, max(-26.0, song_p90_db - 14.0)))
-
         # Validate prefix tokens, per-section overrides & CFG disjointness upfront (always pr_pol:pos)
         sec_table, use_cfg, cfg_pair, prefix_key = self._build_prefix_spec(req)
 
-        # Stage 1: Frozen deterministic CPU DSP (+ dynamic 12-dim v4.3/v4.4 StructureFeatures) + Audio-SSM
-        cochlear = extract_cochlear_events(req.waveform, self.config.to_frontend_config())
-        if self.config.frontend_version in ("v4.3", "v4.4"):
-            struct_12 = evaluate_structure_at_events(
-                req.structure, cochlear.times_ms, beat_grid=req.beat_grid
-            )
-            acoustic_u_np = np.concatenate([cochlear.acoustic_u, struct_12], axis=1)
-        else:
-            acoustic_u_np = cochlear.acoustic_u
+        pre_s1 = req.precomputed_stage1
+        if pre_s1 is not None:
+            raw_times = pre_s1.get("times_ms_np")
+            if raw_times is None:
+                raw_times = pre_s1.get("times_ms")
+            raw_u_in = pre_s1.get("acoustic_u_np")
+            if raw_u_in is None:
+                raw_u_in = pre_s1.get("acoustic_u")
+            dur_raw = pre_s1.get("duration_ms")
+            if raw_times is None or raw_u_in is None or dur_raw is None:
+                raise ValueError(
+                    "precomputed_stage1 must provide 'times_ms_np' (or 'times_ms'), "
+                    "'acoustic_u_np' (or 'acoustic_u'), and 'duration_ms'"
+                )
+            times_ms_np = np.ascontiguousarray(raw_times, dtype=np.float64)
+            raw_u = np.ascontiguousarray(raw_u_in, dtype=np.float32)
+            t_song_ms = float(dur_raw)
 
-        drums_wav: np.ndarray | None = None
-        if self.config.demucs_variant == "D1" and self.config.resolved_ssm_version == "v4.4":
-            drums_wav = np.ascontiguousarray(np.asarray(req.waveform, dtype=np.float32)[1], dtype=np.float32)
-        if req.audio_ssm is not None:
-            audio_ssm = req.audio_ssm
-        elif drums_wav is not None:
-            audio_ssm = compute_audio_ssm(
-                mix,
-                req.beat_grid,
-                sample_rate=self.config.sample_rate,
-                structure=req.structure,
-                drums_waveform=drums_wav,
-            )
+            if times_ms_np.ndim != 1 or times_ms_np.size == 0:
+                raise ValueError(
+                    f"precomputed_stage1 times_ms must be non-empty 1D, got shape={times_ms_np.shape}"
+                )
+            if raw_u.ndim != 2:
+                raise ValueError(f"precomputed_stage1 acoustic_u must be 2D, got shape={raw_u.shape}")
+            if raw_u.shape[0] != times_ms_np.shape[0]:
+                raise ValueError(
+                    f"precomputed_stage1 length mismatch: acoustic_u.shape[0]={raw_u.shape[0]} "
+                    f"!= times_ms.shape[0]={times_ms_np.shape[0]}"
+                )
+            if not math.isfinite(t_song_ms):
+                raise ValueError(f"precomputed_stage1 duration_ms must be finite, got {t_song_ms!r}")
+
+            expected_dim = int(self.config.acoustic_dim)
+            if raw_u.shape[1] == expected_dim:
+                acoustic_u_np = raw_u
+            elif self.config.frontend_version in ("v4.3", "v4.4") and raw_u.shape[1] == expected_dim - 12:
+                struct_12 = evaluate_structure_at_events(
+                    req.structure, times_ms_np, beat_grid=req.beat_grid
+                )
+                acoustic_u_np = np.ascontiguousarray(
+                    np.concatenate([raw_u, struct_12], axis=1), dtype=np.float32
+                )
+            else:
+                raise ValueError(
+                    f"precomputed_stage1 acoustic_u dim={raw_u.shape[1]} does not match "
+                    f"expected model acoustic_dim={expected_dim}"
+                )
+
+            cached_rms = pre_s1.get("rms_10hz_db")
+            cached_thresh = pre_s1.get("active_skip_thresh_db")
+            mix_opt: np.ndarray | None = None
+            if cached_rms is not None:
+                rms_10hz_db = np.ascontiguousarray(cached_rms, dtype=np.float32)
+                if rms_10hz_db.ndim != 1 or rms_10hz_db.size == 0:
+                    raise ValueError(
+                        f"precomputed_stage1 rms_10hz_db must be non-empty 1D, got shape={rms_10hz_db.shape}"
+                    )
+                if cached_thresh is not None:
+                    active_skip_thresh_db = float(cached_thresh)
+                else:
+                    song_p90_db = float(np.percentile(rms_10hz_db, 90))
+                    active_skip_thresh_db = float(min(-16.0, max(-26.0, song_p90_db - 14.0)))
+                if not math.isfinite(active_skip_thresh_db):
+                    raise ValueError(
+                        f"precomputed_stage1 active_skip_thresh_db must be finite, got {active_skip_thresh_db!r}"
+                    )
+            else:
+                mix_opt = self._validate_and_extract_mix(req.waveform)
+                rms_10hz_db, active_skip_thresh_db = _compute_mix_rms_10hz_db(
+                    mix_opt, self.config.sample_rate
+                )
+
+            if req.audio_ssm is not None:
+                audio_ssm = req.audio_ssm
+            else:
+                if mix_opt is None:
+                    mix_opt = self._validate_and_extract_mix(req.waveform)
+                drums_wav_p: np.ndarray | None = None
+                if self.config.demucs_variant == "D1" and self.config.resolved_ssm_version == "v4.4":
+                    drums_wav_p = np.ascontiguousarray(
+                        np.asarray(req.waveform, dtype=np.float32)[1], dtype=np.float32
+                    )
+                if drums_wav_p is not None:
+                    audio_ssm = compute_audio_ssm(
+                        mix_opt,
+                        req.beat_grid,
+                        sample_rate=self.config.sample_rate,
+                        structure=req.structure,
+                        drums_waveform=drums_wav_p,
+                    )
+                else:
+                    audio_ssm = compute_audio_ssm(
+                        mix_opt,
+                        req.beat_grid,
+                        sample_rate=self.config.sample_rate,
+                        structure=req.structure,
+                    )
         else:
-            audio_ssm = compute_audio_ssm(
-                mix,
-                req.beat_grid,
-                sample_rate=self.config.sample_rate,
-                structure=req.structure,
+            mix = self._validate_and_extract_mix(req.waveform)
+            rms_10hz_db, active_skip_thresh_db = _compute_mix_rms_10hz_db(
+                mix, self.config.sample_rate
             )
 
-        times_ms_np = cochlear.times_ms  # (L,) float64
+            # Stage 1: Frozen deterministic CPU DSP (+ dynamic 12-dim v4.3/v4.4 StructureFeatures) + Audio-SSM
+            cochlear = extract_cochlear_events(req.waveform, self.config.to_frontend_config())
+            if self.config.frontend_version in ("v4.3", "v4.4"):
+                struct_12 = evaluate_structure_at_events(
+                    req.structure, cochlear.times_ms, beat_grid=req.beat_grid
+                )
+                acoustic_u_np = np.concatenate([cochlear.acoustic_u, struct_12], axis=1)
+            else:
+                acoustic_u_np = cochlear.acoustic_u
+
+            drums_wav: np.ndarray | None = None
+            if self.config.demucs_variant == "D1" and self.config.resolved_ssm_version == "v4.4":
+                drums_wav = np.ascontiguousarray(np.asarray(req.waveform, dtype=np.float32)[1], dtype=np.float32)
+            if req.audio_ssm is not None:
+                audio_ssm = req.audio_ssm
+            elif drums_wav is not None:
+                audio_ssm = compute_audio_ssm(
+                    mix,
+                    req.beat_grid,
+                    sample_rate=self.config.sample_rate,
+                    structure=req.structure,
+                    drums_waveform=drums_wav,
+                )
+            else:
+                audio_ssm = compute_audio_ssm(
+                    mix,
+                    req.beat_grid,
+                    sample_rate=self.config.sample_rate,
+                    structure=req.structure,
+                )
+
+            times_ms_np = cochlear.times_ms  # (L,) float64
+            t_song_ms = float(cochlear.duration_ms)
+
         n_enc = int(times_ms_np.size)
-        t_song_ms = float(cochlear.duration_ms)
         beats_np = req.beat_grid.ms_to_beat(times_ms_np).astype(np.float64)
 
         first_param = next(self.parameters())

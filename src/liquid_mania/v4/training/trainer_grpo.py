@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 from collections import deque
 from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 from dataclasses import dataclass
 import inspect
@@ -84,6 +85,7 @@ from liquid_mania.v4.structure import StructureFeatures, evaluate_structure_at_e
 from liquid_mania.v4.timing.interface import BeatGrid
 from liquid_mania.v4.dataset.build_sidecar import SUNNY_RATE_ANCHORS
 from liquid_mania.v4.training.dataset import (
+    DRUMS_3BAND_CACHE_VERSION,
     TARGET_ZERO_LAG_MS,
     TARGET_ZERO_LAG_MS_V44,
     UPSPEED_ANCHOR_INDICES,
@@ -92,17 +94,20 @@ from liquid_mania.v4.training.dataset import (
     build_or_load_sync_index,
     compute_audio_ssm_v44,
     compute_v4_sampling_weights,
+    load_drums_3band_v44_npz,
     load_musicality_scores_map,
     load_section_labels_map,
     load_v44_ssm_npz,
     load_v4_rc_corpus_metadata,
     resample_varispeed_anchor,
+    save_drums_3band_v44_npz,
     save_v44_ssm_npz,
 )
 from liquid_mania.v4.training.trainer_sft import (
     _append_jsonl,
     _attach_drums_3band_compat,
     _compute_offline_diagnostics_compat,
+    _configure_cuda_throughput,
     _cuda_sync,
     _load_yaml_config,
     _resolve_device_and_amp,
@@ -113,49 +118,6 @@ from liquid_mania.v4.training.trainer_sft import (
     load_val_eval_chart_ids,
     score_rollout_with_critic_bridge,
 )
-
-
-DRUMS_3BAND_CACHE_VERSION: str = "v4.4"
-
-
-def save_drums_3band_v44_npz(path: Path, drums_3band_100hz: np.ndarray) -> None:
-    """Atomically cache pure-DSP ``compute_drums_3band_100hz`` ``(T, 3)`` curves for GRPO Critic parity."""
-    dest = Path(path)
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dest.parent / f".{dest.stem}.{os.getpid()}.{threading.get_ident()}.tmp"
-    arr = np.ascontiguousarray(drums_3band_100hz, dtype=np.float32)
-    try:
-        with open(tmp, "wb") as fh:
-            np.savez_compressed(
-                fh,
-                cache_version=np.asarray(DRUMS_3BAND_CACHE_VERSION),
-                drums_3band_100hz=arr,
-            )
-        try:
-            os.replace(tmp, dest)
-        except OSError:
-            if not dest.is_file():
-                raise
-    finally:
-        if tmp.exists():
-            tmp.unlink(missing_ok=True)
-
-
-def load_drums_3band_v44_npz(path: Path) -> np.ndarray | None:
-    """Load cached pure-DSP ``drums_3band_100hz`` ``(T, 3)`` float32 array or return ``None``."""
-    p = Path(path)
-    if not p.is_file():
-        return None
-    try:
-        with np.load(p, allow_pickle=False) as data:
-            if "cache_version" not in data or str(data["cache_version"].item()) != DRUMS_3BAND_CACHE_VERSION:
-                return None
-            arr = np.asarray(data["drums_3band_100hz"], dtype=np.float32)
-            if arr.ndim != 2 or arr.shape[1] != 3:
-                return None
-            return np.ascontiguousarray(arr, dtype=np.float32)
-    except Exception:
-        return None
 
 
 def _normalize_cochlear_drums_3band_fallback(raw_3band: np.ndarray) -> np.ndarray:
@@ -542,6 +504,233 @@ def _slice_grpo_batch(batch: Mapping[str, Any], indices: Sequence[int]) -> dict[
     out["ptr_chunk_k_min"] = batch["ptr_chunk_k_min"][:, idx_t]
     out["ptr_chunk_s_max"] = batch["ptr_chunk_s_max"]
     return out
+
+
+def _merge_grpo_group_batches(
+    groups: Sequence[Mapping[str, Any]],
+    *,
+    q_chunk_size: int,
+    w_look_ms: float,
+) -> tuple[dict[str, Any], Tensor, np.ndarray, list[tuple[int, int, int]]]:
+    """Fuse multiple song groups into a single padded GRPO batch for 1-pass GPU PPO updates.
+
+    Preserves exact per-song ``enc_lengths``, ``prefix_mask``, ``step_type``, ``ssm_n_bars``,
+    and tail-replication invariants so per-group PPO loss & gradients are mathematically identical
+    to sequential per-group evaluation.
+    """
+    n_groups = len(groups)
+    assert n_groups >= 2
+    sizes = [len(g["valid_adv"]) for g in groups]
+    bsz = sum(sizes)
+
+    max_l = max(int(g["full_batch"]["times_ms"].shape[1]) for g in groups)
+    max_n = max(int(g["full_batch"]["step_type"].shape[1]) for g in groups)
+    max_p = max(int(g["full_batch"]["prefix_ids"].shape[1]) for g in groups)
+    max_bars = max(int(g["full_batch"]["ssm_novelty"].shape[1]) for g in groups)
+
+    has_sec_ids = any("step_section_ids" in g["full_batch"] for g in groups)
+    beat_sim_flags = ["ssm_matched_prior_beat_sim" in g["full_batch"] for g in groups]
+    if any(beat_sim_flags) and not all(beat_sim_flags):
+        raise ValueError("Cannot merge GRPO groups with mixed ssm_matched_prior_beat_sim presence")
+    has_beat_sim = all(beat_sim_flags)
+    max_meter = 4
+    if has_beat_sim:
+        max_meter = max(
+            int(g["full_batch"]["ssm_matched_prior_beat_sim"].shape[2])
+            for g in groups
+        )
+
+    enc_ref = groups[0]["enc_out"]
+    d_model = int(enc_ref.shape[-1])
+    merged_enc = torch.zeros((bsz, max_l, d_model), dtype=enc_ref.dtype, device=enc_ref.device)
+
+    times_ms = torch.zeros((bsz, max_l), dtype=torch.float64)
+    beats = torch.zeros((bsz, max_l), dtype=torch.float64)
+    enc_lengths = torch.zeros((bsz,), dtype=torch.long)
+
+    prefix_ids = torch.zeros((bsz, max_p), dtype=torch.long)
+    prefix_mask = torch.zeros((bsz, max_p), dtype=torch.bool)
+
+    step_type = torch.full((bsz, max_n), STEP_PAD, dtype=torch.long)
+    dec_lengths = torch.zeros((bsz,), dtype=torch.long)
+    target_k = torch.zeros((bsz, max_n), dtype=torch.long)
+    k_anchor = torch.zeros((bsz, max_n), dtype=torch.long)
+    t_before_ms = torch.zeros((bsz, max_n), dtype=torch.float64)
+    b_before = torch.zeros((bsz, max_n), dtype=torch.float64)
+    t_after_ms = torch.zeros((bsz, max_n), dtype=torch.float64)
+    b_after = torch.zeros((bsz, max_n), dtype=torch.float64)
+    chord_class = torch.zeros((bsz, max_n), dtype=torch.long)
+    sustain_gate = torch.zeros((bsz, max_n, N_LANES), dtype=torch.bool)
+    sampled_sustain_gate = torch.zeros((bsz, max_n, N_LANES), dtype=torch.bool)
+    dur_beats = torch.zeros((bsz, max_n, N_LANES), dtype=torch.float32)
+    ln_end_beats = torch.zeros((bsz, max_n, N_LANES), dtype=torch.float64)
+    target_hitsound = torch.zeros((bsz, max_n), dtype=torch.long)
+    target_volume = torch.zeros((bsz, max_n), dtype=torch.long)
+    is_deco_ln = torch.zeros((bsz,), dtype=torch.bool)
+
+    step_bars = torch.zeros((bsz, max_n), dtype=torch.long)
+    step_beat_in_bar = torch.zeros((bsz, max_n), dtype=torch.float32)
+    step_meter = torch.full((bsz, max_n), 4.0, dtype=torch.float32)
+
+    ssm_novelty = torch.zeros((bsz, max_bars), dtype=torch.float32)
+    ssm_matched_prior_bar = torch.full((bsz, max_bars), -1, dtype=torch.long)
+    ssm_matched_prior_sim = torch.zeros((bsz, max_bars), dtype=torch.float32)
+    ssm_n_bars = torch.zeros((bsz,), dtype=torch.long)
+    ssm_matched_prior_beat_sim = (
+        torch.zeros((bsz, max_bars, max_meter), dtype=torch.float32) if has_beat_sim else None
+    )
+
+    bar_boundary = torch.zeros((bsz, max_n), dtype=torch.float32)
+    v_nov_crossed = torch.zeros((bsz, max_n), dtype=torch.float32)
+
+    old_logp_ptr = torch.zeros((bsz, max_n), dtype=torch.float32)
+    old_logp_chord = torch.zeros((bsz, max_n), dtype=torch.float32)
+    old_logp_sg = torch.zeros((bsz, max_n, N_LANES), dtype=torch.float32)
+    old_logp_hs = torch.zeros((bsz, max_n), dtype=torch.float32)
+    old_logp_vol = torch.zeros((bsz, max_n), dtype=torch.float32)
+    step_section_ids = torch.zeros((bsz, max_n, 3), dtype=torch.long) if has_sec_ids else None
+
+    adv_parts: list[np.ndarray] = []
+    spans: list[tuple[int, int, int]] = []  # (start_idx, end_idx, orig_n_v)
+    row = 0
+
+    for g in groups:
+        fb = g["full_batch"]
+        adv_g = np.asarray(g["valid_adv"], dtype=np.float32)
+        n_v = int(adv_g.size)
+        r0, r1 = row, row + n_v
+        spans.append((r0, r1, n_v))
+        adv_parts.append(adv_g)
+
+        l_g = int(fb["times_ms"].shape[1])
+        n_g = int(fb["step_type"].shape[1])
+        p_g = int(fb["prefix_ids"].shape[1])
+        b_g = int(fb["ssm_novelty"].shape[1])
+
+        merged_enc[r0:r1, :l_g] = g["enc_out"].expand(n_v, -1, -1)
+        times_ms[r0:r1, :l_g] = fb["times_ms"]
+        beats[r0:r1, :l_g] = fb["beats"]
+        if l_g < max_l and l_g > 0:
+            times_ms[r0:r1, l_g:] = fb["times_ms"][:, -1:]
+            beats[r0:r1, l_g:] = fb["beats"][:, -1:]
+        enc_lengths[r0:r1] = fb["enc_lengths"]
+
+        prefix_ids[r0:r1, :p_g] = fb["prefix_ids"]
+        prefix_mask[r0:r1, :p_g] = fb["prefix_mask"]
+
+        step_type[r0:r1, :n_g] = fb["step_type"]
+        dec_lengths[r0:r1] = fb["dec_lengths"]
+        target_k[r0:r1, :n_g] = fb["target_k"]
+        k_anchor[r0:r1, :n_g] = fb["k_anchor"]
+        t_before_ms[r0:r1, :n_g] = fb["t_before_ms"]
+        b_before[r0:r1, :n_g] = fb["b_before"]
+        t_after_ms[r0:r1, :n_g] = fb["t_after_ms"]
+        b_after[r0:r1, :n_g] = fb["b_after"]
+        chord_class[r0:r1, :n_g] = fb["chord_class"]
+        sustain_gate[r0:r1, :n_g] = fb["sustain_gate"]
+        sampled_sustain_gate[r0:r1, :n_g] = fb["sampled_sustain_gate"]
+        dur_beats[r0:r1, :n_g] = fb["dur_beats"]
+        ln_end_beats[r0:r1, :n_g] = fb["ln_end_beats"]
+        target_hitsound[r0:r1, :n_g] = fb["target_hitsound"]
+        target_volume[r0:r1, :n_g] = fb["target_volume"]
+        is_deco_ln[r0:r1] = fb["is_deco_ln"]
+
+        step_bars[r0:r1, :n_g] = fb["step_bars"]
+        step_beat_in_bar[r0:r1, :n_g] = fb["step_beat_in_bar"]
+        step_meter[r0:r1, :n_g] = fb["step_meter"]
+        bar_boundary[r0:r1, :n_g] = fb["bar_boundary"]
+        v_nov_crossed[r0:r1, :n_g] = fb["v_nov_crossed"]
+
+        old_logp_ptr[r0:r1, :n_g] = fb["old_logp_ptr"]
+        old_logp_chord[r0:r1, :n_g] = fb["old_logp_chord"]
+        old_logp_sg[r0:r1, :n_g] = fb["old_logp_sg"]
+        old_logp_hs[r0:r1, :n_g] = fb["old_logp_hs"]
+        old_logp_vol[r0:r1, :n_g] = fb["old_logp_vol"]
+
+        if step_section_ids is not None and "step_section_ids" in fb and n_g > 0:
+            step_section_ids[r0:r1, :n_g] = fb["step_section_ids"]
+
+        if n_g < max_n and n_g > 0:
+            k_anchor[r0:r1, n_g:] = fb["k_anchor"][:, -1:]
+            t_after_ms[r0:r1, n_g:] = fb["t_after_ms"][:, -1:]
+            b_after[r0:r1, n_g:] = fb["b_after"][:, -1:]
+            t_before_ms[r0:r1, n_g:] = fb["t_after_ms"][:, -1:]
+            b_before[r0:r1, n_g:] = fb["b_after"][:, -1:]
+            step_bars[r0:r1, n_g:] = fb["step_bars"][:, -1:]
+
+        ssm_novelty[r0:r1, :b_g] = fb["ssm_novelty"]
+        ssm_matched_prior_bar[r0:r1, :b_g] = fb["ssm_matched_prior_bar"]
+        ssm_matched_prior_sim[r0:r1, :b_g] = fb["ssm_matched_prior_sim"]
+        ssm_n_bars[r0:r1] = fb["ssm_n_bars"]
+        if ssm_matched_prior_beat_sim is not None and b_g > 0:
+            bs_g = fb["ssm_matched_prior_beat_sim"]
+            m_g = int(bs_g.shape[2])
+            ssm_matched_prior_beat_sim[r0:r1, :b_g, :m_g] = bs_g
+
+        row = r1
+
+    is_valid_step = step_type != STEP_PAD
+    is_note_step = step_type == STEP_NOTE
+    ssm_plan = precompute_ssm_recall_plan(
+        is_note_step, step_bars, ssm_matched_prior_bar, ssm_matched_prior_sim, ssm_n_bars
+    )
+    ptr_chunk_k_min, ptr_chunk_s_max = precompute_pointer_chunk_spans(
+        times_ms,
+        enc_lengths,
+        t_before_ms,
+        is_valid_step,
+        q_chunk_size=q_chunk_size,
+        w_look_ms=w_look_ms,
+    )
+
+    merged: dict[str, Any] = {
+        "times_ms": times_ms,
+        "beats": beats,
+        "enc_lengths": enc_lengths,
+        "prefix_ids": prefix_ids,
+        "prefix_mask": prefix_mask,
+        "step_type": step_type,
+        "dec_lengths": dec_lengths,
+        "target_k": target_k,
+        "k_anchor": k_anchor,
+        "t_before_ms": t_before_ms,
+        "b_before": b_before,
+        "t_after_ms": t_after_ms,
+        "b_after": b_after,
+        "chord_class": chord_class,
+        "sustain_gate": sustain_gate,
+        "sampled_sustain_gate": sampled_sustain_gate,
+        "dur_beats": dur_beats,
+        "ln_end_beats": ln_end_beats,
+        "target_hitsound": target_hitsound,
+        "target_volume": target_volume,
+        "is_deco_ln": is_deco_ln,
+        "step_bars": step_bars,
+        "step_beat_in_bar": step_beat_in_bar,
+        "step_meter": step_meter,
+        "ssm_novelty": ssm_novelty,
+        "ssm_matched_prior_bar": ssm_matched_prior_bar,
+        "ssm_matched_prior_sim": ssm_matched_prior_sim,
+        "ssm_n_bars": ssm_n_bars,
+        "bar_boundary": bar_boundary,
+        "v_nov_crossed": v_nov_crossed,
+        **ssm_plan,
+        "ptr_chunk_k_min": ptr_chunk_k_min,
+        "ptr_chunk_s_max": ptr_chunk_s_max,
+        "old_logp_ptr": old_logp_ptr,
+        "old_logp_chord": old_logp_chord,
+        "old_logp_sg": old_logp_sg,
+        "old_logp_hs": old_logp_hs,
+        "old_logp_vol": old_logp_vol,
+    }
+    if ssm_matched_prior_beat_sim is not None:
+        merged["ssm_matched_prior_beat_sim"] = ssm_matched_prior_beat_sim
+        merged["matched_prior_beat_sim"] = ssm_matched_prior_beat_sim
+    if step_section_ids is not None:
+        merged["step_section_ids"] = step_section_ids
+
+    merged_adv = np.concatenate(adv_parts, axis=0)
+    return merged, merged_enc, merged_adv, spans
 
 
 def _move_grpo_batch(batch: Mapping[str, Any], device: torch.device) -> dict[str, Any]:
@@ -1162,6 +1351,7 @@ def score_grpo_rollout_bridged(
     reward_profile: Literal["v4.3", "v4.3.1", "v4.4"] = "v4.3",
     drums_3band_100hz: np.ndarray | None = None,
     matched_prior_beat_sim: np.ndarray | None = None,
+    precomputed_diag: OfflineDiagnostics | None = None,
 ) -> GrpoRewardOutput:
     """Score a 0 ms-aligned GRPO rollout with Wave-2/v4.4 diagnostics + bridged CraftCriticV4."""
     eff_d3 = drums_3band_100hz if drums_3band_100hz is not None else getattr(salience, "drums_3band_100hz", None)
@@ -1170,14 +1360,18 @@ def score_grpo_rollout_bridged(
         if matched_prior_beat_sim is not None
         else getattr(audio_ssm, "matched_prior_beat_sim", None)
     )
-    diag = _compute_offline_diagnostics_compat(
-        eval_chart,
-        sample_rate=sample_rate,
-        audio_ssm=audio_ssm,
-        salience=salience,
-        structure=structure,
-        drums_3band_100hz=eff_d3,
-        matched_prior_beat_sim=eff_bsim,
+    diag = (
+        precomputed_diag
+        if precomputed_diag is not None
+        else _compute_offline_diagnostics_compat(
+            eval_chart,
+            sample_rate=sample_rate,
+            audio_ssm=audio_ssm,
+            salience=salience,
+            structure=structure,
+            drums_3band_100hz=eff_d3,
+            matched_prior_beat_sim=eff_bsim,
+        )
     )
     r_craft = score_rollout_with_critic_bridge(
         engine._critic,  # gate-verified CraftCriticV4 loaded via from_verified_gate
@@ -1231,8 +1425,9 @@ def collect_song_grpo_group(
     reward_profile: Literal["v4.3", "v4.3.1", "v4.4"] = "v4.3",
     matched_prior_beat_sim: np.ndarray | None = None,
     drums_3band_100hz: np.ndarray | None = None,
+    diag_workers: int | None = None,
 ) -> dict[str, Any]:
-    """Run 1x frozen encode + ``G`` on-policy rollouts + bridged Critic scoring + collation for one song."""
+    """Run 1x frozen encode + ``G`` on-policy rollouts + parallel CPU diagnostics + Critic scoring."""
     first_p = next(policy.parameters())
     device = first_p.device
     model_dtype = first_p.dtype
@@ -1247,6 +1442,7 @@ def collect_song_grpo_group(
         if matched_prior_beat_sim is not None
         else getattr(audio_ssm, "matched_prior_beat_sim", None)
     )
+    eff_d3 = drums_3band_100hz if drums_3band_100hz is not None else getattr(salience, "drums_3band_100hz", None)
     beats_np = beat_grid.ms_to_beat(times_ms_np).astype(np.float64)
     u_t = torch.from_numpy(acoustic_u_np).unsqueeze(0).to(device=device, dtype=model_dtype)
     t_t = torch.from_numpy(times_ms_np).unsqueeze(0).to(device=device, dtype=torch.float64)
@@ -1282,8 +1478,10 @@ def collect_song_grpo_group(
             **rollout_extra,
         )
 
-    outputs: list[GrpoRewardOutput] = []
-    for tr in trajs:
+    sec_ovr_tuple = tuple(section_overrides or ())
+    sample_rate = policy.config.sample_rate
+
+    def _compute_chart_and_diag(tr: V4RolloutTrajectory) -> tuple[Any, OfflineDiagnostics]:
         ev_chart = generated_chart_to_eval_chart(
             tr.chart,
             beat_grid,
@@ -1294,20 +1492,41 @@ def collect_song_grpo_group(
             style_major=style_major,
             style_subtype=style_subtype,
             style_tech=style_tech,
-            section_overrides=tuple(section_overrides or ()),
+            section_overrides=sec_ovr_tuple,
         )
+        diag = _compute_offline_diagnostics_compat(
+            ev_chart,
+            sample_rate=sample_rate,
+            audio_ssm=audio_ssm,
+            salience=salience,
+            structure=structure,
+            drums_3band_100hz=eff_d3,
+            matched_prior_beat_sim=eff_beat_sim,
+        )
+        return ev_chart, diag
+
+    n_workers = min(4, len(trajs)) if diag_workers is None else max(1, min(int(diag_workers), max(1, len(trajs))))
+    if n_workers > 1 and len(trajs) >= 2:
+        with ThreadPoolExecutor(max_workers=n_workers) as pool:
+            charts_and_diags = list(pool.map(_compute_chart_and_diag, trajs))
+    else:
+        charts_and_diags = [_compute_chart_and_diag(tr) for tr in trajs]
+
+    outputs: list[GrpoRewardOutput] = []
+    for ev_chart, diag in charts_and_diags:
         outputs.append(
             score_grpo_rollout_bridged(
                 engine,
                 ev_chart,
                 salience,
                 audio_ssm,
-                sample_rate=policy.config.sample_rate,
+                sample_rate=sample_rate,
                 target_zero_lag_ms=target_zero_lag_ms,
                 structure=structure,
                 reward_profile=reward_profile,
-                drums_3band_100hz=drums_3band_100hz,
+                drums_3band_100hz=eff_d3,
                 matched_prior_beat_sim=eff_beat_sim,
+                precomputed_diag=diag,
             )
         )
 
@@ -1369,28 +1588,92 @@ def apply_grpo_ppo_updates(
     active_groups = [g for g in song_groups if g["full_batch"] is not None and len(g["valid_adv"]) > 0]
     all_outputs: list[GrpoRewardOutput] = [o for g in song_groups for o in g["outputs"]]
 
-    loss_acc = pg_acc = kl_acc = clip_acc = 0.0
+    loss_acc = torch.zeros((), dtype=torch.float32, device=device)
+    pg_acc = torch.zeros((), dtype=torch.float32, device=device)
+    kl_acc = torch.zeros((), dtype=torch.float32, device=device)
+    clip_acc = torch.zeros((), dtype=torch.float32, device=device)
     n_updates = 0
     mb = max(1, int(micro_batch_rollouts))
 
     if active_groups:
         n_groups = len(active_groups)
-        for _ in range(max(1, int(ppo_epochs))):
-            if optimizer is not None:
-                optimizer.zero_grad(set_to_none=True)
-            ep_loss = ep_pg = ep_kl = ep_clip = 0.0
-            for grp in active_groups:
+        # Pre-pack song groups into fused micro-batches ONCE across all ppo_epochs!
+        # When micro_batch_rollouts >= sum(group_sizes) (e.g. 16 for 4x4 on G4), all 16
+        # trajectories execute in ONE single fused forward+backward pass with exact per-group loss math.
+        # Groups with differing ssm_matched_prior_beat_sim presence are never merged together.
+        packed_chunks: list[
+            tuple[
+                dict[str, Any],
+                Tensor,
+                Tensor,
+                list[tuple[int, int, float]],
+                list[tuple[Mapping[str, Any], float]],
+            ]
+        ] = []
+        pending_groups: list[Mapping[str, Any]] = []
+        pending_n = 0
+
+        def _flush_pending() -> None:
+            nonlocal pending_groups, pending_n
+            if not pending_groups:
+                return
+            w_grp = 1.0 / float(n_groups)
+            if len(pending_groups) == 1:
+                grp = pending_groups[0]
+                nv = len(grp["valid_adv"])
+                sub_dev = _move_grpo_batch(grp["full_batch"], device)
+                enc_sub = grp["enc_out"].expand(nv, -1, -1)
+                adv_sub = torch.from_numpy(np.asarray(grp["valid_adv"], dtype=np.float32)).to(
+                    device=device, dtype=torch.float32
+                )
+                packed_chunks.append((sub_dev, enc_sub, adv_sub, [(0, nv, w_grp)], [(grp, w_grp)]))
+            else:
+                merged_b, merged_enc, merged_adv_np, spans = _merge_grpo_group_batches(
+                    pending_groups,
+                    q_chunk_size=policy.config.q_chunk_size,
+                    w_look_ms=policy.config.w_look_sec * 1000.0,
+                )
+                sub_dev = _move_grpo_batch(merged_b, device)
+                adv_sub = torch.from_numpy(merged_adv_np).to(device=device, dtype=torch.float32)
+                w_spans = [(s0, s1, w_grp) for s0, s1, _ in spans]
+                raw_refs = [(g, w_grp) for g in pending_groups]
+                packed_chunks.append((sub_dev, merged_enc, adv_sub, w_spans, raw_refs))
+            pending_groups = []
+            pending_n = 0
+
+        for grp in active_groups:
+            n_v = len(grp["valid_adv"])
+            if n_v > mb:
+                _flush_pending()
                 full_batch = grp["full_batch"]
                 valid_adv = grp["valid_adv"]
                 enc_out = grp["enc_out"]
-                n_v = len(valid_adv)
-                slices = [list(range(s, min(n_v, s + mb))) for s in range(0, n_v, mb)]
-                for sl in slices:
-                    sub_b = full_batch if len(sl) == n_v else _slice_grpo_batch(full_batch, sl)
+                for s in range(0, n_v, mb):
+                    sl = list(range(s, min(n_v, s + mb)))
+                    sub_b = _slice_grpo_batch(full_batch, sl)
                     sub_dev = _move_grpo_batch(sub_b, device)
                     enc_sub = enc_out.expand(len(sl), -1, -1)
                     adv_sub = torch.from_numpy(valid_adv[sl]).to(device=device, dtype=torch.float32)
                     w_sl = (float(len(sl)) / float(n_v)) / float(n_groups)
+                    packed_chunks.append((sub_dev, enc_sub, adv_sub, [(0, len(sl), w_sl)], []))
+            else:
+                grp_has_bsim = "ssm_matched_prior_beat_sim" in grp["full_batch"]
+                if pending_groups and (
+                    (pending_n + n_v > mb)
+                    or (("ssm_matched_prior_beat_sim" in pending_groups[0]["full_batch"]) != grp_has_bsim)
+                ):
+                    _flush_pending()
+                pending_groups.append(grp)
+                pending_n += n_v
+        _flush_pending()
+
+        for _ in range(max(1, int(ppo_epochs))):
+            if optimizer is not None:
+                optimizer.zero_grad(set_to_none=True)
+            any_backward = False
+            for sub_dev, enc_sub, adv_sub, w_spans, raw_refs in packed_chunks:
+                if len(w_spans) == 1:
+                    _, _, w_sl = w_spans[0]
                     with amp_ctx:
                         ev = evaluate_grpo_policy_and_kl(
                             policy.decoder,
@@ -1410,29 +1693,130 @@ def apply_grpo_ppo_updates(
                         )
                     if torch.isfinite(bd.total):
                         (bd.total * w_sl).backward()
-                        ep_loss += float(bd.total.detach().item()) * w_sl
-                        ep_pg += float(bd.policy_loss.detach().item()) * w_sl
-                        ep_kl += float(bd.mean_kl.detach().item()) * w_sl
-                        ep_clip += float(bd.clip_frac.detach().item()) * w_sl
-            if optimizer is not None:
+                        any_backward = True
+                        loss_acc.add_(bd.total.detach(), alpha=w_sl)
+                        pg_acc.add_(bd.policy_loss.detach(), alpha=w_sl)
+                        kl_acc.add_(bd.mean_kl.detach(), alpha=w_sl)
+                        clip_acc.add_(bd.clip_frac.detach(), alpha=w_sl)
+                else:
+                    # Fused multi-group forward: verify ALL groups are finite BEFORE calling .backward()
+                    # so SliceBackward can never propagate 0.0 * NaN = NaN across sibling groups!
+                    with amp_ctx:
+                        ev = evaluate_grpo_policy_and_kl(
+                            policy.decoder,
+                            ref_decoder,
+                            enc_sub,
+                            sub_dev,
+                            temperature=float(temperature),
+                            sustain_pos_weight=policy.config.sustain_pos_weight,
+                            release_buf_b=INFERENCE_RELEASE_BUF_BEATS,
+                        )
+                        finite_items: list[tuple[int, GrpoLossBreakdown, float]] = []
+                        any_nonfinite = False
+                        for g_idx, (s0, s1, w_g) in enumerate(w_spans):
+                            ev_g = {k: v[s0:s1] for k, v in ev.items()}
+                            b_g = {
+                                "old_logp_ptr": sub_dev["old_logp_ptr"][s0:s1],
+                                "old_logp_chord": sub_dev["old_logp_chord"][s0:s1],
+                                "old_logp_sg": sub_dev["old_logp_sg"][s0:s1],
+                                "old_logp_hs": sub_dev["old_logp_hs"][s0:s1],
+                                "old_logp_vol": sub_dev["old_logp_vol"][s0:s1],
+                            }
+                            bd_g = compute_v4_grpo_loss(
+                                ev_g,
+                                b_g,
+                                advantages=adv_sub[s0:s1],
+                                clip_eps=float(clip_eps),
+                                beta_kl=float(beta_kl),
+                            )
+                            if torch.isfinite(bd_g.total):
+                                finite_items.append((g_idx, bd_g, w_g))
+                            else:
+                                any_nonfinite = True
+
+                    if not any_nonfinite:
+                        chunk_loss: Tensor | None = None
+                        for _, bd_g, w_g in finite_items:
+                            term = bd_g.total * w_g
+                            chunk_loss = term if chunk_loss is None else (chunk_loss + term)
+                            loss_acc.add_(bd_g.total.detach(), alpha=w_g)
+                            pg_acc.add_(bd_g.policy_loss.detach(), alpha=w_g)
+                            kl_acc.add_(bd_g.mean_kl.detach(), alpha=w_g)
+                            clip_acc.add_(bd_g.clip_frac.detach(), alpha=w_g)
+                        if chunk_loss is not None:
+                            chunk_loss.backward()
+                            any_backward = True
+                    else:
+                        # Discard fused autograd graph without backward; replay ONLY finite groups in isolation!
+                        finite_indices = [g_idx for g_idx, _, _ in finite_items]
+                        del ev, finite_items
+                        for g_idx in finite_indices:
+                            grp_iso, w_g = raw_refs[g_idx]
+                            nv_iso = len(grp_iso["valid_adv"])
+                            sub_iso = _move_grpo_batch(grp_iso["full_batch"], device)
+                            enc_iso = grp_iso["enc_out"].expand(nv_iso, -1, -1)
+                            adv_iso = torch.from_numpy(
+                                np.asarray(grp_iso["valid_adv"], dtype=np.float32)
+                            ).to(device=device, dtype=torch.float32)
+                            with amp_ctx:
+                                ev_iso = evaluate_grpo_policy_and_kl(
+                                    policy.decoder,
+                                    ref_decoder,
+                                    enc_iso,
+                                    sub_iso,
+                                    temperature=float(temperature),
+                                    sustain_pos_weight=policy.config.sustain_pos_weight,
+                                    release_buf_b=INFERENCE_RELEASE_BUF_BEATS,
+                                )
+                                bd_iso = compute_v4_grpo_loss(
+                                    ev_iso,
+                                    sub_iso,
+                                    advantages=adv_iso,
+                                    clip_eps=float(clip_eps),
+                                    beta_kl=float(beta_kl),
+                                )
+                            if torch.isfinite(bd_iso.total):
+                                (bd_iso.total * w_g).backward()
+                                any_backward = True
+                                loss_acc.add_(bd_iso.total.detach(), alpha=w_g)
+                                pg_acc.add_(bd_iso.policy_loss.detach(), alpha=w_g)
+                                kl_acc.add_(bd_iso.mean_kl.detach(), alpha=w_g)
+                                clip_acc.add_(bd_iso.clip_frac.detach(), alpha=w_g)
+
+            if optimizer is not None and any_backward:
+                train_params = [p for p in policy.parameters() if p.requires_grad]
                 if float(grad_clip) > 0.0:
-                    torch.nn.utils.clip_grad_norm_(
-                        [p for p in policy.parameters() if p.requires_grad], float(grad_clip)
+                    grad_norm_t = torch.nn.utils.clip_grad_norm_(train_params, float(grad_clip))
+                    grad_norm_val = (
+                        float(grad_norm_t.item()) if isinstance(grad_norm_t, Tensor) else float(grad_norm_t)
                     )
-                optimizer.step()
-                restore_frozen_dur_beats_slices(policy, ref_decoder)
-            loss_acc += ep_loss
-            pg_acc += ep_pg
-            kl_acc += ep_kl
-            clip_acc += ep_clip
+                else:
+                    grads = [p.grad for p in train_params if p.grad is not None]
+                    if grads:
+                        grad_norm_t = torch.linalg.vector_norm(
+                            torch.stack([torch.linalg.vector_norm(g.detach().float()) for g in grads])
+                        )
+                        grad_norm_val = float(grad_norm_t.item())
+                    else:
+                        grad_norm_val = 0.0
+                if math.isfinite(grad_norm_val):
+                    optimizer.step()
+                    restore_frozen_dur_beats_slices(policy, ref_decoder)
+                else:
+                    optimizer.zero_grad(set_to_none=True)
+                    print(
+                        f"[warn] GRPO PPO epoch non-finite grad_norm={grad_norm_val} — skipping optimizer.step()",
+                        flush=True,
+                    )
             n_updates += 1
 
     inv_u = 1.0 / float(max(1, n_updates))
+    loss_v, pg_v, kl_v, clip_v = torch.stack([loss_acc, pg_acc, kl_acc, clip_acc]).detach().cpu().tolist()
     return {
-        "loss_total": loss_acc * inv_u,
-        "policy_loss": pg_acc * inv_u,
-        "mean_kl": kl_acc * inv_u,
-        "clip_frac": clip_acc * inv_u,
+        "loss_total": float(loss_v) * inv_u,
+        "policy_loss": float(pg_v) * inv_u,
+        "mean_kl": float(kl_v) * inv_u,
+        "clip_frac": float(clip_v) * inv_u,
         "mean_r_env": float(np.mean([o.r_env for o in all_outputs])),
         "std_r_env": float(np.std([o.r_env for o in all_outputs])),
         "mean_r_craft": float(np.mean([o.r_craft for o in all_outputs])),
@@ -1571,6 +1955,7 @@ def run_grpo_trainer(args: argparse.Namespace) -> dict[str, Any]:
     seed = int(gcfg.get("seed", 42))
     _set_global_seed(seed)
     device, amp_dtype, _ = _resolve_device_and_amp(str(args.device), str(gcfg.get("amp_dtype", "bf16")))
+    _configure_cuda_throughput(device)
 
     # 1) Mandatory Startup Real-Chart Gate Verification (NO bypass flag!)
     engine = GrpoRewardEngine.from_verified_gate(
@@ -1809,6 +2194,9 @@ def run_grpo_trainer(args: argparse.Namespace) -> dict[str, Any]:
     rng = np.random.default_rng(seed)
     log_path = out_dir / "grpo_log.jsonl"
 
+    # Reusable in-RAM cache for the 48 val charts across step-0 and all periodic eval_every checkpoints
+    val_precomputed_cache: dict[Any, Any] = {}
+
     # Baseline val_eval_48.yaml evaluation at step 0 (exact SFT champion anchor!)
     print("[grpo] Running step-0 baseline eval on val_eval_48.yaml...", flush=True)
     eval0 = evaluate_val_rollouts(
@@ -1826,6 +2214,7 @@ def run_grpo_trainer(args: argparse.Namespace) -> dict[str, Any]:
         amp_dtype=amp_dtype,
         val_eval_chart_ids=val_eval_chart_ids,
         reward_profile=reward_profile,
+        val_precomputed_cache=val_precomputed_cache,
     )
     best_s_val = float(eval0.get("S_val", -1.0))
     best_r_env = float(eval0.get("r_env", -99.0))
@@ -2153,6 +2542,7 @@ def run_grpo_trainer(args: argparse.Namespace) -> dict[str, Any]:
                 amp_dtype=amp_dtype,
                 val_eval_chart_ids=val_eval_chart_ids,
                 reward_profile=reward_profile,
+                val_precomputed_cache=val_precomputed_cache,
             )
             atomic_write_text(out_dir / f"eval_step_{step:04d}.json", json.dumps(ev_rep, indent=2, sort_keys=True) + "\n")
             s_val = float(ev_rep.get("S_val", -1.0))

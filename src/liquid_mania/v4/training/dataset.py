@@ -105,6 +105,7 @@ STAGE1_CACHE_VERSION: str = "v4.0"
 STAGE1_CACHE_VERSION_U8: str = "v4.0-u8"
 STAGE1_CACHE_VERSION_U8Z: str = "v4.0-u8z"
 SSM_V44_CACHE_VERSION: str = "v4.4"
+DRUMS_3BAND_CACHE_VERSION: str = "v4.4"
 _VALID_STAGE1_STORAGE_MODES: frozenset[str] = frozenset({"fp16", "u8", "u8z"})
 _ZSTD_TLS = threading.local()
 
@@ -198,6 +199,46 @@ def load_v44_ssm_npz(path: Path) -> AudioSSMResult | None:
                 if "matched_prior_beat_sim" in sig.parameters:
                     kwargs["matched_prior_beat_sim"] = beat_sim
             return AudioSSMResult(**kwargs)
+    except Exception:
+        return None
+
+
+def save_drums_3band_v44_npz(path: Path, drums_3band_100hz: np.ndarray) -> None:
+    """Atomically cache pure-DSP ``compute_drums_3band_100hz`` ``(T, 3)`` curves for GRPO/val Critic parity."""
+    dest = Path(path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.parent / f".{dest.stem}.{os.getpid()}.{threading.get_ident()}.tmp"
+    arr = np.ascontiguousarray(drums_3band_100hz, dtype=np.float32)
+    try:
+        with open(tmp, "wb") as fh:
+            np.savez_compressed(
+                fh,
+                cache_version=np.asarray(DRUMS_3BAND_CACHE_VERSION),
+                drums_3band_100hz=arr,
+            )
+        try:
+            os.replace(tmp, dest)
+        except OSError:
+            if not dest.is_file():
+                raise
+    finally:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+
+
+def load_drums_3band_v44_npz(path: Path) -> np.ndarray | None:
+    """Load cached pure-DSP ``drums_3band_100hz`` ``(T, 3)`` float32 array or return ``None``."""
+    p = Path(path)
+    if not p.is_file():
+        return None
+    try:
+        with np.load(p, allow_pickle=False) as data:
+            if "cache_version" not in data or str(data["cache_version"].item()) != DRUMS_3BAND_CACHE_VERSION:
+                return None
+            arr = np.asarray(data["drums_3band_100hz"], dtype=np.float32)
+            if arr.ndim != 2 or arr.shape[1] != 3:
+                return None
+            return np.ascontiguousarray(arr, dtype=np.float32)
     except Exception:
         return None
 
@@ -1773,18 +1814,26 @@ class V4SFTDataset(Dataset[dict[str, Any]]):
         s = (self.seed + w_seed + self._call_counter * 1_000_003 + idx * 97) & 0xFFFFFFFFFFFFFFFF
         return np.random.default_rng(s)
 
-    def _get_or_compute_stage1(self, audio_sha256: str, rate: float) -> tuple[np.ndarray, np.ndarray, float]:
+    def _get_or_compute_stage1_with_wav(
+        self,
+        audio_sha256: str,
+        rate: float,
+    ) -> tuple[np.ndarray, np.ndarray, float, np.ndarray | None]:
+        """Load/extract Stage-1 features and return the base ``rate=1.0`` waveform if decoded on miss.
+
+        Sharing the already-decoded base waveform with ``_get_or_compute_ssm`` eliminates redundant
+        double 5-channel Opus tar decodes when both Stage-1 and ``ssm_v4_4`` miss cache on a song.
+        """
         rate_pct = int(round(float(rate) * 100.0))
         cached = self.stage1_cache.load(audio_sha256, rate_pct, self.cfg_hash)
         if cached is not None:
-            return cached
+            return cached[0], cached[1], cached[2], None
 
         if self.model_config.demucs_variant == "D1":
-            wav = self.audio_loader.load_5ch_48k(audio_sha256)
+            base_wav = self.audio_loader.load_5ch_48k(audio_sha256)
         else:
-            wav = self.audio_loader.load_mono_48k(audio_sha256)
-        if rate_pct != 100:
-            wav = resample_varispeed_anchor(wav, rate)
+            base_wav = self.audio_loader.load_mono_48k(audio_sha256)
+        wav = resample_varispeed_anchor(base_wav, rate) if rate_pct != 100 else base_wav
 
         eff_workers = (
             self.stage1_max_workers
@@ -1800,7 +1849,11 @@ class V4SFTDataset(Dataset[dict[str, Any]]):
             out.acoustic_u,
             out.duration_ms,
         )
-        return out.times_ms, out.acoustic_u, out.duration_ms
+        return out.times_ms, out.acoustic_u, out.duration_ms, base_wav
+
+    def _get_or_compute_stage1(self, audio_sha256: str, rate: float) -> tuple[np.ndarray, np.ndarray, float]:
+        times_ms, acoustic_u, duration_ms, _ = self._get_or_compute_stage1_with_wav(audio_sha256, rate)
+        return times_ms, acoustic_u, duration_ms
 
     def _get_or_compute_ssm(
         self,
@@ -1808,6 +1861,7 @@ class V4SFTDataset(Dataset[dict[str, Any]]):
         raw_grid: BeatGrid,
         *,
         structure: StructureFeatures | None = None,
+        preloaded_wav: np.ndarray | None = None,
     ) -> AudioSSMResult:
         g_hash = raw_grid.base_beat_grid_hash()
         use_v44_ssm = self._is_v44 or (getattr(self.model_config, "ssm_version", None) == "v4.4")
@@ -1823,10 +1877,22 @@ class V4SFTDataset(Dataset[dict[str, Any]]):
                 if cached is not None:
                     return cached
             drums_wav: np.ndarray | None = None
-            if self.model_config.demucs_variant == "D1" and self.audio_loader.has_demucs(audio_sha256):
-                wav5 = self.audio_loader.load_5ch_48k(audio_sha256)
+            want_d1 = self.model_config.demucs_variant == "D1" and self.audio_loader.has_demucs(audio_sha256)
+            if want_d1:
+                if (
+                    preloaded_wav is not None
+                    and preloaded_wav.ndim == 2
+                    and preloaded_wav.shape[0] >= 5
+                ):
+                    wav5 = preloaded_wav
+                else:
+                    wav5 = self.audio_loader.load_5ch_48k(audio_sha256)
                 mix = np.ascontiguousarray(wav5[0], dtype=np.float32)
                 drums_wav = np.ascontiguousarray(wav5[1], dtype=np.float32)
+            elif preloaded_wav is not None and preloaded_wav.ndim == 1:
+                mix = np.ascontiguousarray(preloaded_wav, dtype=np.float32)
+            elif preloaded_wav is not None and preloaded_wav.ndim == 2 and preloaded_wav.shape[0] >= 1:
+                mix = np.ascontiguousarray(preloaded_wav[0], dtype=np.float32)
             else:
                 mix = self.audio_loader.load_mono_48k(audio_sha256)
             ssm = compute_audio_ssm_v44(
@@ -1907,7 +1973,9 @@ class V4SFTDataset(Dataset[dict[str, Any]]):
                 diff_tok = self.prefix_vocab.format_sunny_token(meta.sunny_sr)
 
         # Load / extract cached Stage-1 features at exact (audio_sha256, rate_pct, cfg_hash)
-        times_ms_cached, acoustic_u, duration_ms = self._get_or_compute_stage1(meta.audio_sha256, rate)
+        times_ms_cached, acoustic_u, duration_ms, preloaded_base_wav = self._get_or_compute_stage1_with_wav(
+            meta.audio_sha256, rate
+        )
         times_ms = np.array(times_ms_cached, dtype=np.float64, copy=True)
 
         # Step 3: Defensive filter (start >= 0), <= 1.0 ms row grouping & pre-jitter DECO_LN sanitization
@@ -1977,7 +2045,9 @@ class V4SFTDataset(Dataset[dict[str, Any]]):
             meta.audio_sha256,
             raw_grid,
             structure=(sf_raw if self._uses_structure else None),
+            preloaded_wav=preloaded_base_wav,
         )
+        del preloaded_base_wav
 
         if self.prefix_vocab.is_hierarchical:
             if self.is_train:
@@ -2505,6 +2575,7 @@ class V4WindowedLengthBucketBatchSampler(Sampler[list[int]]):
 
 
 __all__ = [
+    "DRUMS_3BAND_CACHE_VERSION",
     "LAME_MODE_WINDOWS",
     "NON_UNIT_ANCHOR_INDICES",
     "RC_V44_SR_BINS",
@@ -2528,11 +2599,13 @@ __all__ = [
     "estimate_discrete_lame_lag_ms",
     "group_notes_to_rows_1ms",
     "is_v4_rc_eligible",
+    "load_drums_3band_v44_npz",
     "load_musicality_scores_map",
     "load_v44_ssm_npz",
     "load_v4_rc_corpus_metadata",
     "resample_varispeed_anchor",
     "resolve_prefix_vocab",
+    "save_drums_3band_v44_npz",
     "save_v44_ssm_npz",
     "split_batch_to_token_budget",
 ]
