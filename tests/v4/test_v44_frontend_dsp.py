@@ -836,3 +836,97 @@ def test_v44_round3_simultaneous_acoustic_kick_snare_immunity_and_quiet_other() 
     assert float(np.median(mel_lags)) <= 1.5, f"Quiet 'other' lag too large: {mel_lags}"
 
 
+def test_v44_chunked_power_inplace_superflux_and_topk_exact_parity() -> None:
+    """Vectorized chunked power, in-place SuperFlux, and contiguous top-k match naive reference formulas."""
+    from liquid_mania.v4.model.cochlear_async import (
+        _centered_power_rms_db_2khz,
+        _local_energy_100hz,
+        _raw_power_100hz,
+        _raw_power_100hz_from_p2k,
+        _stem_activity_gate_2khz,
+        _superflux_multiscale_slope_1d,
+        _topk_mean_2khz,
+        _wav_power_2khz,
+    )
+
+    rng = np.random.default_rng(777)
+    # Test multiple edge lengths: <24, exact 480, non-multiple-of-480 & non-multiple-of-24
+    for n_s in (13, 480, 500, 9600 + 17):
+        wav = (0.3 * rng.standard_normal(n_s)).astype(np.float32)
+        g = 1.73
+        t_2k = max(1, (n_s + 23) // 24)
+        n_100 = 1 + n_s // 480
+
+        p_2k = _wav_power_2khz(wav, t_2k, scale_sq=g * g)
+        e_from_p2k = _raw_power_100hz_from_p2k(wav, p_2k, n_100, scale_sq=g * g)
+        e_direct = _raw_power_100hz(wav * np.float32(g), n_100)
+        assert float(np.max(np.abs(e_from_p2k - e_direct))) <= 1e-6, f"n_s={n_s}"
+
+        rms_db, e_sm = _local_energy_100hz(wav * np.float32(g), n_100, win_frames=10)
+        assert np.all(np.isfinite(rms_db)) and np.all(np.isfinite(e_sm))
+
+        # Reusable scratch buffers in _centered_power_rms_db_2khz & _stem_activity_gate_2khz
+        cs_buf = np.empty(t_2k + 81, dtype=np.float64)
+        mean_buf = np.empty(t_2k, dtype=np.float64)
+        for win_ms in (10.0, 20.0, 40.0):
+            r_ref = _centered_power_rms_db_2khz(p_2k, win_ms=win_ms)
+            r_buf = _centered_power_rms_db_2khz(p_2k, win_ms=win_ms, cs_buf=cs_buf, mean_buf=mean_buf)
+            assert np.array_equal(r_ref, r_buf)
+            g_ref = (1.0 / (1.0 + np.exp(-np.clip((r_ref.astype(np.float64) - (-33.0)) / 1.5, -20.0, 20.0)))).astype(np.float32)
+            g_out = np.empty_like(r_ref)
+            _stem_activity_gate_2khz(r_ref, -36.0, out=g_out)
+            assert float(np.max(np.abs(g_ref - g_out))) <= 1e-6
+
+    # Top-k exact parity across k=1, 2, 4, B with and without weights
+    for n_b, kk in ((16, 1), (16, 2), (16, 4), (16, 16), (64, 4)):
+        grid = rng.uniform(0.0, 5.0, size=(n_b, 10000)).astype(np.float32)
+        w = rng.uniform(0.2, 1.0, size=(n_b,)).astype(np.float32)
+        for weights in (None, w):
+            got = _topk_mean_2khz(grid, kk, weights=weights)
+            src = grid * weights[:, None] if weights is not None else grid
+            ref = np.sort(src, axis=0)[-kk:].mean(axis=0).astype(np.float32)
+            assert float(np.max(np.abs(got - ref))) <= 2e-6, f"n_b={n_b}, kk={kk}"
+
+    # Top-k must never mutate caller grid_bm in-place (including t_2k == 1 and F-contiguous views)
+    g_1col = np.array([[1.0], [2.0], [3.0], [4.0]], dtype=np.float32)
+    g_1col_orig = g_1col.copy()
+    w4 = np.full(4, 0.5, dtype=np.float32)
+    out_1col = _topk_mean_2khz(g_1col, 3, weights=w4)
+    assert np.array_equal(g_1col, g_1col_orig), "_topk_mean_2khz mutated t_2k==1 input in-place"
+    assert float(np.max(np.abs(out_1col - np.array([1.5], dtype=np.float32)))) <= 1e-6
+
+    g_f = np.asfortranarray(rng.uniform(0.0, 5.0, size=(4, 16)).astype(np.float32))
+    g_f_orig = g_f.copy()
+    out_f = _topk_mean_2khz(g_f, 3, weights=w4)
+    assert np.array_equal(g_f, g_f_orig), "_topk_mean_2khz mutated F-contiguous input in-place"
+    ref_f = np.sort(g_f_orig * w4[:, None], axis=0)[-3:].mean(axis=0).astype(np.float32)
+    assert float(np.max(np.abs(out_f - ref_f))) <= 2e-6
+
+    # SuperFlux with reusable scratch vs fresh allocation across sf_weight > 0 and sf_weight == 0 (neg + pos ahead_f)
+    z = rng.standard_normal(5000).astype(np.float32)
+    scratch = tuple(np.empty_like(z) for _ in range(4))
+    for af, bf, ab, bb, bw, sfw in (
+        (-3, 7, -3, 13, 0.85, 0.70),
+        (-3, 7, -3, 13, 0.85, 0.0),
+        (1, 3, 2, 8, 0.70, 0.0),
+    ):
+        out_a, fast_a = np.empty_like(z), np.empty_like(z)
+        out_b, fast_b = np.empty_like(z), np.empty_like(z)
+        _superflux_multiscale_slope_1d(z, af, bf, ab, bb, bw, sfw, out_a, out_fast=fast_a)
+        _superflux_multiscale_slope_1d(z, af, bf, ab, bb, bw, sfw, out_b, out_fast=fast_b, scratch=scratch)
+        assert np.array_equal(out_a, out_b) and np.array_equal(fast_a, fast_b)
+
+    # True multi-thread vs single-thread invariance (n_chunks=5 >= 4 and t_2k=16001 >= 16000)
+    # Also exercises multi-chunk loops in _raw_power_100hz (>512 rows) and _wav_power_2khz (>8192 rows)
+    wav5 = (0.2 * rng.standard_normal((5, 4 * 96000 + 17))).astype(np.float32)
+    cfg_d1 = CochlearFrontendConfig(trigger_variant="A3", demucs_variant="D1", frontend_version="v4.4", theta_trig=0.25)
+    cfg_d0 = CochlearFrontendConfig(trigger_variant="A2", demucs_variant="D0", frontend_version="v4.4", theta_trig=0.25)
+    assert frontend_cfg_hash(cfg_d1) == "4b63bc9be9a53d2b"
+    assert frontend_cfg_hash(cfg_d0) == "a80e1b94eec112ff"
+    o1 = extract_cochlear_events(wav5, cfg_d1, max_workers=1)
+    o4 = extract_cochlear_events(wav5, cfg_d1, max_workers=4)
+    assert np.array_equal(o1.times_ms, o4.times_ms)
+    assert float(np.max(np.abs(o1.acoustic_u - o4.acoustic_u))) <= 1e-6
+
+
+

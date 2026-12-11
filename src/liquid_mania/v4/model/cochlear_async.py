@@ -474,6 +474,96 @@ def compute_perceptual_loudness_gain(
     return float(min(target_lin / max(aw_rms, float(eps)), max_gain_lin, bb_cap_lin))
 
 
+def _raw_power_100hz(
+    sig: np.ndarray,
+    n_frames_100: int,
+    *,
+    hop: int = _CHROMA_HOP,
+    scale_sq: float = 1.0,
+) -> np.ndarray:
+    """Compute unsmoothed 100 Hz mean-square power in L2-cache-resident float64 chunks."""
+    arr = np.asarray(sig, dtype=np.float32)
+    n_s = int(arr.size)
+    n_full = n_s // hop
+    e_raw = np.zeros(n_frames_100, dtype=np.float64)
+    sc = float(scale_sq)
+    if n_full > 0:
+        n_use = min(n_full, n_frames_100)
+        blk = arr[: n_use * hop].reshape(n_use, hop)
+        inv_hop = sc / float(hop)
+        chunk_rows = 512
+        for s0 in range(0, n_use, chunk_rows):
+            s1 = min(n_use, s0 + chunk_rows)
+            sub = blk[s0:s1].astype(np.float64, copy=False)
+            e_raw[s0:s1] = np.einsum("ij,ij->i", sub, sub) * inv_hop
+        if n_use < n_frames_100 and n_use * hop < n_s:
+            rem = arr[n_use * hop :].astype(np.float64, copy=False)
+            e_raw[n_use] = float(np.mean(rem * rem)) * sc
+            if n_use + 1 < n_frames_100:
+                e_raw[n_use + 1 :] = e_raw[n_use]
+        elif n_use < n_frames_100:
+            e_raw[n_use:] = e_raw[n_use - 1]
+    elif n_s > 0:
+        rem_all = arr.astype(np.float64, copy=False)
+        e_raw[:] = float(np.mean(rem_all * rem_all)) * sc
+    return e_raw
+
+
+def _raw_power_100hz_from_p2k(
+    wav: np.ndarray,
+    p_2k: np.ndarray,
+    n_frames_100: int,
+    *,
+    scale_sq: float = 1.0,
+) -> np.ndarray:
+    """Derive exact 100 Hz raw mean-square power from precomputed 2 kHz ``p_2k`` (20x block mean).
+
+    ``p_2k`` must already be scaled by ``scale_sq``; ``scale_sq`` is applied only to the
+    trailing partial remainder slice (or the fallback path when ``p_2k`` is shorter than expected).
+    """
+    ratio = _CHROMA_HOP // _STRIDE_2KHZ  # exact 20 (480 / 24)
+    arr = np.asarray(wav, dtype=np.float32)
+    n_s = int(arr.size)
+    n_full = n_s // _CHROMA_HOP
+    e_raw = np.zeros(n_frames_100, dtype=np.float64)
+    sc = float(scale_sq)
+    if n_full > 0:
+        n_use = min(n_full, n_frames_100)
+        if p_2k.size >= n_use * ratio:
+            e_raw[:n_use] = p_2k[: n_use * ratio].reshape(n_use, ratio).mean(axis=1)
+        else:
+            return _raw_power_100hz(arr, n_frames_100, hop=_CHROMA_HOP, scale_sq=sc)
+        if n_use < n_frames_100 and n_use * _CHROMA_HOP < n_s:
+            rem = arr[n_use * _CHROMA_HOP :].astype(np.float64, copy=False)
+            e_raw[n_use] = float(np.mean(rem * rem)) * sc
+            if n_use + 1 < n_frames_100:
+                e_raw[n_use + 1 :] = e_raw[n_use]
+        elif n_use < n_frames_100:
+            e_raw[n_use:] = e_raw[n_use - 1]
+    elif n_s > 0:
+        rem_all = arr.astype(np.float64, copy=False)
+        e_raw[:] = float(np.mean(rem_all * rem_all)) * sc
+    return e_raw
+
+
+def _smooth_power_100hz(
+    e_raw: np.ndarray,
+    *,
+    win_frames: int = 10,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Smooth precomputed 100 Hz raw mean-square power over ``win_frames * 10 ms``."""
+    n_frames_100 = int(e_raw.size)
+    k = min(max(1, int(win_frames)), max(1, n_frames_100))
+    if k > 1 and n_frames_100 >= k:
+        kernel = np.ones(k, dtype=np.float64) / float(k)
+        e_sm = np.convolve(e_raw, kernel, mode="same")
+    else:
+        e_sm = e_raw.copy()
+    np.maximum(e_sm, 0.0, out=e_sm)
+    rms_db = 10.0 * np.log10(np.maximum(e_sm, 1e-12))
+    return rms_db.astype(np.float32), e_sm.astype(np.float64)
+
+
 def _local_energy_100hz(
     sig: np.ndarray,
     n_frames_100: int,
@@ -482,32 +572,8 @@ def _local_energy_100hz(
     win_frames: int = 10,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Return ``(rms_db_100hz, mean_square_100hz)`` smoothed over ``win_frames * 10 ms``."""
-    arr = np.asarray(sig, dtype=np.float32)
-    n_s = int(arr.size)
-    n_full = n_s // hop
-    e_raw = np.zeros(n_frames_100, dtype=np.float64)
-    if n_full > 0:
-        n_use = min(n_full, n_frames_100)
-        blk = arr[: n_use * hop].reshape(n_use, hop).astype(np.float64, copy=False)
-        e_raw[:n_use] = np.mean(blk * blk, axis=1)
-        if n_use < n_frames_100 and n_use * hop < n_s:
-            rem = arr[n_use * hop :].astype(np.float64, copy=False)
-            e_raw[n_use] = float(np.mean(rem * rem))
-            if n_use + 1 < n_frames_100:
-                e_raw[n_use + 1 :] = e_raw[n_use]
-        elif n_use < n_frames_100:
-            e_raw[n_use:] = e_raw[n_use - 1]
-    elif n_s > 0:
-        e_raw[:] = float(np.mean(arr.astype(np.float64) ** 2))
-    k = min(max(1, int(win_frames)), max(1, n_frames_100))
-    if k > 1 and n_frames_100 >= k:
-        kernel = np.ones(k, dtype=np.float64) / float(k)
-        e_sm = np.convolve(e_raw, kernel, mode="same")
-    else:
-        e_sm = e_raw
-    np.maximum(e_sm, 0.0, out=e_sm)
-    rms_db = 10.0 * np.log10(np.maximum(e_sm, 1e-12))
-    return rms_db.astype(np.float32), e_sm.astype(np.float64)
+    e_raw = _raw_power_100hz(sig, n_frames_100, hop=hop, scale_sq=1.0)
+    return _smooth_power_100hz(e_raw, win_frames=win_frames)
 
 
 def _extract_v42_macro_features_100hz(
@@ -517,26 +583,36 @@ def _extract_v42_macro_features_100hz(
     n_frames_100: int,
     *,
     sample_rate: int = CANONICAL_SAMPLE_RATE,
+    precomputed_mix_e_raw: np.ndarray | None = None,
+    precomputed_stem_e_raw: tuple[np.ndarray | None, ...] | None = None,
 ) -> np.ndarray:
     """Compute v4.2 macro-energy (4 mix dims) + optional D1 stem-dominance (6 stem dims) @ 100 Hz."""
     need_d1 = len(stems) == 4
     n_cols = 10 if need_d1 else 4
     out = np.zeros((n_frames_100, n_cols), dtype=np.float32)
-    g = np.float32(norm_gain)
+    g = float(norm_gain)
+    g_sq = g * g
 
-    mix_s = mix * g
-    mix_a = apply_a_weighting_48k(mix_s, sample_rate=sample_rate)
-    mix_sub = sosfilt(_sub_lp_180hz_sos(sample_rate), mix_s.astype(np.float64)).astype(np.float32)
+    mix_a = apply_a_weighting_48k(mix, sample_rate=sample_rate)
+    mix_sub = sosfilt(_sub_lp_180hz_sos(sample_rate), mix.astype(np.float64)).astype(np.float32)
 
-    mix_a_db, _ = _local_energy_100hz(mix_a, n_frames_100, win_frames=10)
-    _, e_mix_raw = _local_energy_100hz(mix_s, n_frames_100, win_frames=10)
-    _, e_sub = _local_energy_100hz(mix_sub, n_frames_100, win_frames=10)
+    e_mix_a_raw = _raw_power_100hz(mix_a, n_frames_100, scale_sq=g_sq)
+    e_mix_raw_unsm = (
+        precomputed_mix_e_raw
+        if precomputed_mix_e_raw is not None
+        else _raw_power_100hz(mix, n_frames_100, scale_sq=g_sq)
+    )
+    e_sub_raw = _raw_power_100hz(mix_sub, n_frames_100, scale_sq=g_sq)
+
+    mix_a_db, _ = _smooth_power_100hz(e_mix_a_raw, win_frames=10)
+    _, e_mix_raw = _smooth_power_100hz(e_mix_raw_unsm, win_frames=10)
+    _, e_sub = _smooth_power_100hz(e_sub_raw, win_frames=10)
 
     e_midhi = np.maximum(e_mix_raw - e_sub, 1e-12)
     midhi_db = (10.0 * np.log10(e_midhi)).astype(np.float32)
 
-    # 1.0 s rolling punchiness CV of 50 ms RMS envelope
-    _, e_50ms = _local_energy_100hz(mix_s, n_frames_100, win_frames=5)
+    # 1.0 s rolling punchiness CV of 50 ms RMS envelope (reuses e_mix_raw_unsm)
+    _, e_50ms = _smooth_power_100hz(e_mix_raw_unsm, win_frames=5)
     env_50 = np.sqrt(np.maximum(e_50ms, 1e-12))
     k_cv = min(100, max(1, n_frames_100))
     if k_cv > 1 and n_frames_100 >= k_cv:
@@ -555,25 +631,36 @@ def _extract_v42_macro_features_100hz(
 
     if need_d1:
         # stems order: ("drums", "bass", "vocals", "other")
-        dr_s = stems[0] * g
-        ba_s = stems[1] * g
-        vo_s = stems[2] * g
-        ot_s = stems[3] * g
+        dr_a = apply_a_weighting_48k(stems[0], sample_rate=sample_rate)
+        ba_a = apply_a_weighting_48k(stems[1], sample_rate=sample_rate)
+        vo_a = apply_a_weighting_48k(stems[2], sample_rate=sample_rate)
+        ot_a = apply_a_weighting_48k(stems[3], sample_rate=sample_rate)
 
-        dr_a = apply_a_weighting_48k(dr_s, sample_rate=sample_rate)
-        ba_a = apply_a_weighting_48k(ba_s, sample_rate=sample_rate)
-        vo_a = apply_a_weighting_48k(vo_s, sample_rate=sample_rate)
-        ot_a = apply_a_weighting_48k(ot_s, sample_rate=sample_rate)
+        e_dr_a_raw = _raw_power_100hz(dr_a, n_frames_100, scale_sq=g_sq)
+        e_ba_a_raw = _raw_power_100hz(ba_a, n_frames_100, scale_sq=g_sq)
+        e_vo_a_raw = _raw_power_100hz(vo_a, n_frames_100, scale_sq=g_sq)
+        e_ot_a_raw = _raw_power_100hz(ot_a, n_frames_100, scale_sq=g_sq)
 
-        dr_a_db, _ = _local_energy_100hz(dr_a, n_frames_100, win_frames=10)
-        _, e_dr_a_500 = _local_energy_100hz(dr_a, n_frames_100, win_frames=50)
-        dr_1s_db, _ = _local_energy_100hz(dr_s, n_frames_100, win_frames=100)
-        ba_raw_db, _ = _local_energy_100hz(ba_s, n_frames_100, win_frames=10)
-        _, e_ba_a_500 = _local_energy_100hz(ba_a, n_frames_100, win_frames=50)
-        vo_a_db, _ = _local_energy_100hz(vo_a, n_frames_100, win_frames=10)
-        _, e_vo_a_500 = _local_energy_100hz(vo_a, n_frames_100, win_frames=50)
-        ot_a_db, _ = _local_energy_100hz(ot_a, n_frames_100, win_frames=10)
-        _, e_ot_a_500 = _local_energy_100hz(ot_a, n_frames_100, win_frames=50)
+        e_dr_raw = (
+            precomputed_stem_e_raw[0]
+            if (precomputed_stem_e_raw is not None and len(precomputed_stem_e_raw) > 0 and precomputed_stem_e_raw[0] is not None)
+            else _raw_power_100hz(stems[0], n_frames_100, scale_sq=g_sq)
+        )
+        e_ba_raw = (
+            precomputed_stem_e_raw[1]
+            if (precomputed_stem_e_raw is not None and len(precomputed_stem_e_raw) > 1 and precomputed_stem_e_raw[1] is not None)
+            else _raw_power_100hz(stems[1], n_frames_100, scale_sq=g_sq)
+        )
+
+        dr_a_db, _ = _smooth_power_100hz(e_dr_a_raw, win_frames=10)
+        _, e_dr_a_500 = _smooth_power_100hz(e_dr_a_raw, win_frames=50)
+        dr_1s_db, _ = _smooth_power_100hz(e_dr_raw, win_frames=100)
+        ba_raw_db, _ = _smooth_power_100hz(e_ba_raw, win_frames=10)
+        _, e_ba_a_500 = _smooth_power_100hz(e_ba_a_raw, win_frames=50)
+        vo_a_db, _ = _smooth_power_100hz(e_vo_a_raw, win_frames=10)
+        _, e_vo_a_500 = _smooth_power_100hz(e_vo_a_raw, win_frames=50)
+        ot_a_db, _ = _smooth_power_100hz(e_ot_a_raw, win_frames=10)
+        _, e_ot_a_500 = _smooth_power_100hz(e_ot_a_raw, win_frames=50)
 
         tot_stem_e_a = e_dr_a_500 + e_ba_a_500 + e_vo_a_500 + e_ot_a_500 + 1e-10
         out[:, 4] = np.clip((dr_a_db + 14.0) / 18.0, -2.5, 1.5)
@@ -1309,12 +1396,14 @@ def _centered_diff_1d(z: np.ndarray, ahead: int, back: int, out: np.ndarray) -> 
     np.maximum(out, np.float32(0.0), out=out)
 
 
-def _shift_1d_clamp(arr: np.ndarray, shift: int) -> np.ndarray:
-    """Return ``out[i] = arr[clip(i + shift, 0, N - 1)]`` (positive shift looks forward, negative looks back)."""
+def _shift_1d_clamp_into(arr: np.ndarray, shift: int, out: np.ndarray) -> None:
+    """Write ``out[i] = arr[clip(i + shift, 0, N - 1)]`` in-place without allocating."""
     t_len = arr.size
-    if t_len == 0 or shift == 0:
-        return arr
-    out = np.empty_like(arr)
+    if t_len == 0:
+        return
+    if shift == 0:
+        np.copyto(out, arr)
+        return
     if shift > 0:
         k = min(int(shift), t_len)
         if k < t_len:
@@ -1325,6 +1414,15 @@ def _shift_1d_clamp(arr: np.ndarray, shift: int) -> np.ndarray:
         out[:k] = arr[0]
         if k < t_len:
             out[k:] = arr[:-k]
+
+
+def _shift_1d_clamp(arr: np.ndarray, shift: int) -> np.ndarray:
+    """Return ``out[i] = arr[clip(i + shift, 0, N - 1)]`` (positive shift looks forward, negative looks back)."""
+    t_len = arr.size
+    if t_len == 0 or shift == 0:
+        return arr
+    out = np.empty_like(arr)
+    _shift_1d_clamp_into(arr, shift, out)
     return out
 
 
@@ -1338,6 +1436,8 @@ def _superflux_multiscale_slope_1d(
     sf_weight: float,
     out_total: np.ndarray,
     out_fast: np.ndarray | None = None,
+    *,
+    scratch: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None,
 ) -> None:
     """Compute multi-scale positive onset slope with optional SuperFlux preceding-8 ms max-baseline.
 
@@ -1356,22 +1456,41 @@ def _superflux_multiscale_slope_1d(
         return
 
     w_sf = float(sf_weight)
-    z_max_17 = maximum_filter1d(z, size=min(17, t_len), mode="nearest") if w_sf > 0.0 else None
+    if scratch is not None:
+        buf_max, buf_a, buf_b, buf_body = scratch
+    else:
+        buf_max = np.empty(t_len, dtype=np.float32) if w_sf > 0.0 else None
+        buf_a = np.empty(t_len, dtype=np.float32)
+        buf_b = np.empty(t_len, dtype=np.float32) if w_sf > 0.0 else None
+        buf_body = np.empty(t_len, dtype=np.float32) if ((ahead_b + back_b) > 0 and body_weight > 0.0) else None
+
+    if w_sf > 0.0:
+        assert buf_max is not None and buf_b is not None
+        maximum_filter1d(z, size=min(17, t_len), mode="nearest", output=buf_max)
+        z_max_17: np.ndarray | None = buf_max
+    else:
+        z_max_17 = None
+
+    w_sf_f32 = np.float32(w_sf)
+    w_lag_f32 = np.float32(1.0 - w_sf)
 
     if (ahead_f + back_f) > 0:
         if z_max_17 is None and ahead_f >= 0 and back_f >= 0:
             _centered_diff_1d(z, ahead_f, back_f, out_total)
         elif z_max_17 is None:
-            z_fwd = _shift_1d_clamp(z, ahead_f)
-            z_lag = _shift_1d_clamp(z, -back_f)
-            np.subtract(z_fwd, z_lag, out=out_total)
+            _shift_1d_clamp_into(z, ahead_f, out_total)
+            _shift_1d_clamp_into(z, -back_f, buf_a)
+            np.subtract(out_total, buf_a, out=out_total)
             np.maximum(out_total, np.float32(0.0), out=out_total)
         else:
-            z_fwd = _shift_1d_clamp(z, ahead_f)
-            z_lag = _shift_1d_clamp(z, -back_f)
-            ref_prev = _shift_1d_clamp(z_max_17, -(back_f + 8))  # 8 ms preceding max ending at t - back_f
-            base = np.float32(w_sf) * ref_prev + np.float32(1.0 - w_sf) * z_lag
-            np.subtract(z_fwd, base, out=out_total)
+            assert buf_b is not None
+            _shift_1d_clamp_into(z_max_17, -(back_f + 8), buf_a)
+            buf_a *= w_sf_f32
+            _shift_1d_clamp_into(z, -back_f, buf_b)
+            buf_b *= w_lag_f32
+            buf_a += buf_b
+            _shift_1d_clamp_into(z, ahead_f, out_total)
+            np.subtract(out_total, buf_a, out=out_total)
             np.maximum(out_total, np.float32(0.0), out=out_total)
     else:
         out_total.fill(0.0)
@@ -1380,24 +1499,27 @@ def _superflux_multiscale_slope_1d(
         np.copyto(out_fast, out_total)
 
     if (ahead_b + back_b) > 0 and body_weight > 0.0:
-        body_buf = np.empty(t_len, dtype=np.float32)
+        assert buf_body is not None
         if z_max_17 is None and ahead_b >= 0 and back_b >= 0:
-            _centered_diff_1d(z, ahead_b, back_b, body_buf)
+            _centered_diff_1d(z, ahead_b, back_b, buf_body)
         elif z_max_17 is None:
-            z_fwd_b = _shift_1d_clamp(z, ahead_b)
-            z_lag_b = _shift_1d_clamp(z, -back_b)
-            np.subtract(z_fwd_b, z_lag_b, out=body_buf)
-            np.maximum(body_buf, np.float32(0.0), out=body_buf)
+            _shift_1d_clamp_into(z, ahead_b, buf_body)
+            _shift_1d_clamp_into(z, -back_b, buf_a)
+            np.subtract(buf_body, buf_a, out=buf_body)
+            np.maximum(buf_body, np.float32(0.0), out=buf_body)
         else:
-            z_fwd_b = _shift_1d_clamp(z, ahead_b)
-            z_lag_b = _shift_1d_clamp(z, -back_b)
-            ref_prev_b = _shift_1d_clamp(z_max_17, -(back_b + 8))  # 8 ms preceding max ending at t - back_b
-            base_b = np.float32(w_sf) * ref_prev_b + np.float32(1.0 - w_sf) * z_lag_b
-            np.subtract(z_fwd_b, base_b, out=body_buf)
-            np.maximum(body_buf, np.float32(0.0), out=body_buf)
+            assert buf_b is not None
+            _shift_1d_clamp_into(z_max_17, -(back_b + 8), buf_a)
+            buf_a *= w_sf_f32
+            _shift_1d_clamp_into(z, -back_b, buf_b)
+            buf_b *= w_lag_f32
+            buf_a += buf_b
+            _shift_1d_clamp_into(z, ahead_b, buf_body)
+            np.subtract(buf_body, buf_a, out=buf_body)
+            np.maximum(buf_body, np.float32(0.0), out=buf_body)
         if body_weight != 1.0:
-            body_buf *= np.float32(body_weight)
-        np.maximum(out_total, body_buf, out=out_total)
+            buf_body *= np.float32(body_weight)
+        np.maximum(out_total, buf_body, out=out_total)
 
 
 def _centered_multiscale_slope_1d(
@@ -1409,6 +1531,7 @@ def _centered_multiscale_slope_1d(
     out_fast: np.ndarray | None = None,
     *,
     symmetric: bool = False,
+    scratch: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None,
 ) -> None:
     """Compute zero-lag centered multi-scale positive onset slope (and optional fast-only slope)."""
     lf = max(0, int(lag_fast))
@@ -1417,10 +1540,18 @@ def _centered_multiscale_slope_1d(
     bf = lf - af
     ab = ((lb // 2) if symmetric else max(1, lb // 4)) if lb > 0 else 0
     bb = lb - ab
-    _superflux_multiscale_slope_1d(z, af, bf, ab, bb, body_weight, 0.0, out_total, out_fast=out_fast)
+    _superflux_multiscale_slope_1d(
+        z, af, bf, ab, bb, body_weight, 0.0, out_total, out_fast=out_fast, scratch=scratch
+    )
 
 
-def _centered_power_rms_db_2khz(power_2k: np.ndarray, *, win_ms: float = 20.0) -> np.ndarray:
+def _centered_power_rms_db_2khz(
+    power_2k: np.ndarray,
+    *,
+    win_ms: float = 20.0,
+    cs_buf: np.ndarray | None = None,
+    mean_buf: np.ndarray | None = None,
+) -> np.ndarray:
     """Zero-phase centered ``win_ms`` RMS in dBFS from 2 kHz instantaneous mean-square power."""
     p = np.asarray(power_2k, dtype=np.float64)
     t_len = p.size
@@ -1428,41 +1559,86 @@ def _centered_power_rms_db_2khz(power_2k: np.ndarray, *, win_ms: float = 20.0) -
         return np.zeros(0, dtype=np.float32)
     half = max(1, int(round(float(win_ms) * 1.0)))  # win_ms * 2 samples / 2 -> exact symmetric 2*half + 1
     win = 2 * half + 1
-    p_pad = np.pad(p, (half, half), mode="edge")
-    cs = np.empty(p_pad.size + 1, dtype=np.float64)
+    need_cs = t_len + 2 * half + 1
+    cs = (
+        cs_buf[:need_cs]
+        if (cs_buf is not None and cs_buf.dtype == np.float64 and cs_buf.size >= need_cs)
+        else np.empty(need_cs, dtype=np.float64)
+    )
     cs[0] = 0.0
-    np.cumsum(p_pad, out=cs[1:])
-    mean_p = (cs[win:] - cs[:-win]) * (1.0 / float(win))
+    cs[1 : half + 1] = p[0]
+    cs[half + 1 : half + 1 + t_len] = p
+    cs[half + 1 + t_len :] = p[-1]
+    np.cumsum(cs[1:], out=cs[1:])
+    mean_p = (
+        mean_buf[:t_len]
+        if (mean_buf is not None and mean_buf.dtype == np.float64 and mean_buf.size >= t_len)
+        else np.empty(t_len, dtype=np.float64)
+    )
+    np.subtract(cs[win:], cs[:-win], out=mean_p)
+    mean_p *= 1.0 / float(win)
     np.maximum(mean_p, 1e-12, out=mean_p)
-    return (10.0 * np.log10(mean_p)).astype(np.float32)
+    np.log10(mean_p, out=mean_p)
+    mean_p *= 10.0
+    return mean_p.astype(np.float32)
 
 
-def _wav_centered_rms_db_2khz(wav_scaled: np.ndarray, t_2k: int, *, win_ms: float = 20.0) -> np.ndarray:
-    """Zero-phase centered ``win_ms`` RMS in dBFS at 2 kHz from a 48 kHz waveform."""
-    arr = np.asarray(wav_scaled, dtype=np.float32)
-    n_s = arr.size
+def _wav_power_2khz(
+    wav: np.ndarray,
+    t_2k: int,
+    *,
+    scale_sq: float = 1.0,
+) -> np.ndarray:
+    """Compute exact 2 kHz instantaneous mean-square power (float64) in L2-cache-resident chunks."""
+    arr = np.asarray(wav, dtype=np.float32)
+    n_s = int(arr.size)
     p_2k = np.zeros(t_2k, dtype=np.float64)
+    sc = float(scale_sq)
     n_full = min(n_s // _STRIDE_2KHZ, t_2k)
     if n_full > 0:
-        blk = arr[: n_full * _STRIDE_2KHZ].reshape(n_full, _STRIDE_2KHZ).astype(np.float64, copy=False)
-        p_2k[:n_full] = np.mean(blk * blk, axis=1)
+        blk = arr[: n_full * _STRIDE_2KHZ].reshape(n_full, _STRIDE_2KHZ)
+        inv_stride = sc / float(_STRIDE_2KHZ)
+        chunk_rows = 8192
+        for s0 in range(0, n_full, chunk_rows):
+            s1 = min(n_full, s0 + chunk_rows)
+            sub = blk[s0:s1].astype(np.float64, copy=False)
+            p_2k[s0:s1] = np.einsum("ij,ij->i", sub, sub) * inv_stride
         if n_full < t_2k and n_full * _STRIDE_2KHZ < n_s:
             rem = arr[n_full * _STRIDE_2KHZ :].astype(np.float64, copy=False)
-            p_2k[n_full] = float(np.mean(rem * rem))
+            p_2k[n_full] = float(np.mean(rem * rem)) * sc
             if n_full + 1 < t_2k:
                 p_2k[n_full + 1 :] = p_2k[n_full]
         elif n_full < t_2k:
             p_2k[n_full:] = p_2k[n_full - 1]
     elif n_s > 0:
-        p_2k[:] = float(np.mean(arr.astype(np.float64) ** 2))
+        rem_all = arr.astype(np.float64, copy=False)
+        p_2k[:] = float(np.mean(rem_all * rem_all)) * sc
+    return p_2k
+
+
+def _wav_centered_rms_db_2khz(wav_scaled: np.ndarray, t_2k: int, *, win_ms: float = 20.0) -> np.ndarray:
+    """Zero-phase centered ``win_ms`` RMS in dBFS at 2 kHz from a 48 kHz waveform."""
+    p_2k = _wav_power_2khz(wav_scaled, t_2k, scale_sq=1.0)
     return _centered_power_rms_db_2khz(p_2k, win_ms=win_ms)
 
 
-def _stem_activity_gate_2khz(rms_db_2k: np.ndarray, active_dbfs: float) -> np.ndarray:
+def _stem_activity_gate_2khz(
+    rms_db_2k: np.ndarray,
+    active_dbfs: float,
+    *,
+    out: np.ndarray | None = None,
+) -> np.ndarray:
     """Smooth zero-phase activity gate in [0, 1]: ~1.0 above -36 dBFS, <=0.12 below ``active_dbfs``."""
-    center = float(active_dbfs) + 3.0
-    z = np.clip((rms_db_2k.astype(np.float64) - center) / 1.5, -20.0, 20.0)
-    return (1.0 / (1.0 + np.exp(-z))).astype(np.float32)
+    center = np.float32(float(active_dbfs) + 3.0)
+    z = out if (out is not None and out.shape == rms_db_2k.shape and out.dtype == np.float32) else np.empty(rms_db_2k.shape, dtype=np.float32)
+    np.subtract(rms_db_2k, center, out=z)
+    z *= np.float32(1.0 / 1.5)
+    np.clip(z, np.float32(-20.0), np.float32(20.0), out=z)
+    np.negative(z, out=z)
+    np.exp(z, out=z)
+    z += np.float32(1.0)
+    np.reciprocal(z, out=z)
+    return z
 
 
 def _bin_max_pool_2khz(
@@ -1538,20 +1714,42 @@ def _topk_mean_2khz(grid_bm: np.ndarray, k: int, weights: np.ndarray | None = No
     if t_2k == 0:
         return np.zeros(0, dtype=np.float32)
     out = np.empty(t_2k, dtype=np.float32)
-    w = weights.astype(np.float32, copy=False)[:, None] if weights is not None else None
-    step = 16384
+    w = weights.astype(np.float32, copy=False) if weights is not None else None
+    step = 8192
     for t0 in range(0, t_2k, step):
         t1 = min(t_2k, t0 + step)
         sl = grid_bm[:, t0:t1]
-        if w is not None:
-            sl = sl * w
         if kk == 1:
-            out[t0:t1] = sl.max(axis=0)
+            if w is not None:
+                out[t0:t1] = (sl * w[:, None]).max(axis=0)
+            else:
+                out[t0:t1] = sl.max(axis=0)
         elif kk == n_bands:
-            out[t0:t1] = sl.mean(axis=0)
+            if w is not None:
+                out[t0:t1] = (sl * w[:, None]).mean(axis=0)
+            else:
+                out[t0:t1] = sl.mean(axis=0)
+        elif kk == 2:
+            # Contiguous row-major 2-max scan avoids strided axis=0 np.partition cache thrashing
+            v0 = sl[0] * w[0] if w is not None else sl[0]
+            v1 = sl[1] * w[1] if w is not None else sl[1]
+            m1 = np.maximum(v0, v1)
+            m2 = np.minimum(v0, v1)
+            for b in range(2, n_bands):
+                vb = sl[b] * w[b] if w is not None else sl[b]
+                gt1 = vb > m1
+                m2 = np.where(gt1, m1, np.maximum(m2, vb))
+                m1 = np.where(gt1, vb, m1)
+            np.add(m1, m2, out=m1)
+            m1 *= np.float32(0.5)
+            out[t0:t1] = m1
         else:
-            part = np.partition(sl, n_bands - kk, axis=0)
-            out[t0:t1] = part[n_bands - kk :].mean(axis=0)
+            # Copy small tile to C-contiguous (tile, B) so neither in-place weighting nor partition mutates grid_bm
+            sl_t = np.array(sl.T, order="C", copy=True)
+            if w is not None:
+                sl_t *= w[None, :]
+            sl_t.partition(n_bands - kk, axis=1)
+            out[t0:t1] = sl_t[:, n_bands - kk :].mean(axis=1)
     return out
 
 
@@ -1804,6 +2002,17 @@ def _extract_drums_3band_v44(
     e_floor_3b = np.float32(10.0 ** ((float(mix_scaled_rms_db) - 46.0) / 20.0))
     band_thresh_db = max(-54.0, float(mix_scaled_rms_db) - 40.0)
 
+    band_power_2k = np.empty(t_2k, dtype=np.float64)
+    cs_3b = np.empty(t_2k + 41, dtype=np.float64)
+    mean_3b = np.empty(t_2k, dtype=np.float64)
+    gate_3b = np.empty(t_2k, dtype=np.float32)
+    sf_scratch_3b = (
+        np.empty(t_2k, dtype=np.float32),
+        np.empty(t_2k, dtype=np.float32),
+        np.empty(t_2k, dtype=np.float32),
+        np.empty(t_2k, dtype=np.float32),
+    )
+
     def _band_z_and_slope(
         eb: np.ndarray,
         gamma_val: float,
@@ -1817,9 +2026,11 @@ def _extract_drums_3band_v44(
         *,
         min_std_override: float = 0.0,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
-        band_power_2k = 0.5 * (eb.astype(np.float64) ** 2)
-        band_rms_db_2k = _centered_power_rms_db_2khz(band_power_2k, win_ms=20.0)
-        eff_gate_2k = drums_gate_10ms * _stem_activity_gate_2khz(band_rms_db_2k, band_thresh_db)
+        np.square(eb, dtype=np.float64, out=band_power_2k)
+        np.multiply(band_power_2k, 0.5, out=band_power_2k)
+        band_rms_db_2k = _centered_power_rms_db_2khz(band_power_2k, win_ms=20.0, cs_buf=cs_3b, mean_buf=mean_3b)
+        _stem_activity_gate_2khz(band_rms_db_2k, band_thresh_db, out=gate_3b)
+        eff_gate_2k = drums_gate_10ms * gate_3b
         band_has_active = drums_has_active and bool(np.any(band_rms_db_2k > band_thresh_db))
 
         eb_floored = np.maximum(eb - e_floor_3b, np.float32(0.0))
@@ -1850,6 +2061,7 @@ def _extract_drums_3band_v44(
             sf_w,
             sl_tot,
             out_fast=sl_fast,
+            scratch=sf_scratch_3b,
         )
         sl_tot *= eff_gate_2k
         sl_fast *= eff_gate_2k
@@ -1949,13 +2161,13 @@ def _extract_stem_16group_features_v44(
     ex: ThreadPoolExecutor | None,
     n_erb_w: int,
     return_peak_offset: bool = True,
-) -> tuple[np.ndarray, np.ndarray, bool, np.ndarray, np.ndarray | None]:
+) -> tuple[np.ndarray, np.ndarray, bool, np.ndarray, np.ndarray | None, np.ndarray]:
     """Compute v4.4 ``(L, 48)`` = ``[fast_self(16), harm_self(16), slope_peak_self(16)]`` for one stem.
 
     Implements DSP-R3.3 (relaxed quiet-stem mid/low gating + 40 ms sustained gate on vocals/other +
     strict >6 kHz 43.07 Hz STFT suppression + absent-stem global damping) and DSP-R3.4 (light 0.5/1.0 ms
     pre-smooth + causal-leaning 2 ms / 6 ms SuperFlux slopes eliminating -2.35 ms Gammatone early bias).
-    Returns ``(stem_48d, active_2k, stem_has_active, stem_gate_10ms, peak_offset_or_none)``.
+    Returns ``(stem_48d, active_2k, stem_has_active, stem_gate_10ms, peak_offset_or_none, e_raw_100_stem)``.
     """
     n_bands = N_ERB_BANDS
     t_2k = max(1, (stem_wav.size + _STRIDE_2KHZ - 1) // _STRIDE_2KHZ)
@@ -1973,12 +2185,17 @@ def _extract_stem_16group_features_v44(
             fut.result()
 
     # DSP-R3.3: Mix-relative (-30 dB broadband) + stem-P95-relative (-26 dB) active floor & sustained 40 ms blip guard
-    stem_scaled = stem_wav * np.float32(norm_gain)
+    # Compute 2 kHz mean-square power ONCE per stem (reused for 10/20/40 ms RMS gates + 100 Hz macro energy)
+    g_sq = float(norm_gain) * float(norm_gain)
+    p_2k_stem = _wav_power_2khz(stem_wav, t_2k, scale_sq=g_sq)
+    e_raw_100_stem = _raw_power_100hz_from_p2k(stem_wav, p_2k_stem, n_frames_100, scale_sq=g_sq)
     base_active_db = max(float(cfg.stem_active_dbfs), float(mix_scaled_rms_db) - 30.0)
-    rms_db_100, _ = _local_energy_100hz(stem_scaled, n_frames_100, win_frames=10)
+    rms_db_100, _ = _smooth_power_100hz(e_raw_100_stem, win_frames=10)
     idx_100_for_2k = np.minimum(np.arange(t_2k, dtype=np.int64) // 20, max(0, n_frames_100 - 1))
-    rms_db_20ms_2k = _wav_centered_rms_db_2khz(stem_scaled, t_2k, win_ms=20.0)
-    rms_db_10ms_2k = _wav_centered_rms_db_2khz(stem_scaled, t_2k, win_ms=10.0)
+    cs_stem = np.empty(t_2k + 81, dtype=np.float64)
+    mean_stem = np.empty(t_2k, dtype=np.float64)
+    rms_db_20ms_2k = _centered_power_rms_db_2khz(p_2k_stem, win_ms=20.0, cs_buf=cs_stem, mean_buf=mean_stem)
+    rms_db_10ms_2k = _centered_power_rms_db_2khz(p_2k_stem, win_ms=10.0, cs_buf=cs_stem, mean_buf=mean_stem)
     pre_active_2k = rms_db_100[idx_100_for_2k] > base_active_db
     # DSP-R6.2 / DSP-R7.1: Tighter vocal broadband P95 floor (-22.0 dB vs -26.0 dB for other stems) keeps
     # heroic_remix [9760-11280] silent leak <= 0.10 while 10 dB narrower ERB offset prevents early formant clipping.
@@ -1994,14 +2211,14 @@ def _extract_stem_16group_features_v44(
     stem_gate_20ms = _stem_activity_gate_2khz(rms_db_20ms_2k, stem_active_db_eff)
 
     if stem_name == "other":
-        rms_db_40ms_2k = _wav_centered_rms_db_2khz(stem_scaled, t_2k, win_ms=40.0)
+        rms_db_40ms_2k = _centered_power_rms_db_2khz(p_2k_stem, win_ms=40.0, cs_buf=cs_stem, mean_buf=mean_stem)
         stem_gate_40ms = _stem_activity_gate_2khz(rms_db_40ms_2k, stem_active_db_eff)
         eff_stem_gate_slope = np.minimum(stem_gate_10ms, stem_gate_40ms)
         eff_stem_gate_env = np.minimum(stem_gate_20ms, stem_gate_40ms)
     elif stem_name == "vocals":
         # 20 ms gate on vocal slopes avoids delaying soft consonant-to-vowel attacks by +10..15 ms;
         # keep 40 ms sustained gate on vocal envelopes so silent vocal sections stay <= 0.10.
-        rms_db_40ms_2k = _wav_centered_rms_db_2khz(stem_scaled, t_2k, win_ms=40.0)
+        rms_db_40ms_2k = _centered_power_rms_db_2khz(p_2k_stem, win_ms=40.0, cs_buf=cs_stem, mean_buf=mean_stem)
         stem_gate_40ms = _stem_activity_gate_2khz(rms_db_40ms_2k, stem_active_db_eff)
         eff_stem_gate_slope = np.minimum(stem_gate_10ms, stem_gate_20ms)
         eff_stem_gate_env = np.minimum(stem_gate_20ms, stem_gate_40ms)
@@ -2082,6 +2299,18 @@ def _extract_stem_16group_features_v44(
     def _proc_stem_groups_v44(g0: int, g1: int) -> None:
         ef_tmp = np.empty(t_2k, dtype=np.float32)
         eg_acc = np.empty(t_2k, dtype=np.float32)
+        grp_power_2k = np.empty(t_2k, dtype=np.float64)
+        cs_buf = np.empty(t_2k + 41, dtype=np.float64)
+        mean_buf = np.empty(t_2k, dtype=np.float64)
+        grp_gate_2k = np.empty(t_2k, dtype=np.float32)
+        comb_gate_slope_2k = np.empty(t_2k, dtype=np.float32)
+        comb_gate_env_2k = np.empty(t_2k, dtype=np.float32)
+        sf_scratch = (
+            np.empty(t_2k, dtype=np.float32),
+            np.empty(t_2k, dtype=np.float32),
+            np.empty(t_2k, dtype=np.float32),
+            np.empty(t_2k, dtype=np.float32),
+        )
         for g in range(g0, g1):
             b0 = g * 4
             _align_single_band_2khz(e_stem[b0], float(bank.t_peak_sec[b0]), eg_acc)
@@ -2091,19 +2320,20 @@ def _extract_stem_16group_features_v44(
             eg_acc *= np.float32(0.25)
 
             # Per-ERB-group 20 ms activity gate (kills Demucs 43.07 Hz STFT hop blowup in empty >6 kHz bands)
-            grp_power_2k = (eg_acc.astype(np.float64) * 2.8) ** 2
-            grp_rms_db_2k = _centered_power_rms_db_2khz(grp_power_2k, win_ms=20.0)
+            np.multiply(eg_acc, 2.8, dtype=np.float64, out=grp_power_2k)
+            np.square(grp_power_2k, out=grp_power_2k)
+            grp_rms_db_2k = _centered_power_rms_db_2khz(grp_power_2k, win_ms=20.0, cs_buf=cs_buf, mean_buf=mean_buf)
             fc_grp = float(np.mean(bank.fc_hz[b0 : b0 + 4]))
             is_hi_stft = fc_grp > 6000.0
             g_thresh = grp_thresh_hi if is_hi_stft else grp_thresh_lo
             grp_floor_ratio = max(floor_ratio, 0.25) if is_hi_stft else floor_ratio
             grp_floor_min = max(floor_min, 0.15) if is_hi_stft else floor_min
-            grp_gate_2k = _stem_activity_gate_2khz(grp_rms_db_2k, g_thresh)
-            comb_gate_slope_2k = eff_stem_gate_slope * grp_gate_2k
-            comb_gate_env_2k = eff_stem_gate_env * grp_gate_2k
+            _stem_activity_gate_2khz(grp_rms_db_2k, g_thresh, out=grp_gate_2k)
+            np.multiply(eff_stem_gate_slope, grp_gate_2k, out=comb_gate_slope_2k)
+            np.multiply(eff_stem_gate_env, grp_gate_2k, out=comb_gate_env_2k)
             if absent_scale < np.float32(1.0):
-                comb_gate_slope_2k = comb_gate_slope_2k * absent_scale
-                comb_gate_env_2k = comb_gate_env_2k * absent_scale
+                comb_gate_slope_2k *= absent_scale
+                comb_gate_env_2k *= absent_scale
             comb_gate_harm = comb_gate_env_2k[idx_2k_harm] if idx_2k_harm is not None else comb_gate_env_2k
 
             # Perceptual amplitude floor subtraction before log1p
@@ -2161,6 +2391,7 @@ def _extract_stem_16group_features_v44(
                 sf_w,
                 s_g_2k[g],
                 out_fast=fast_dst,
+                scratch=sf_scratch,
             )
             s_g_2k[g] *= comb_gate_slope_2k
             if fast_dst is not None:
@@ -2194,7 +2425,7 @@ def _extract_stem_16group_features_v44(
             gate_lo=cfg.peak_offset_gate_lo,
             gate_hi=cfg.peak_offset_gate_hi,
         )
-    return out, active_2k, stem_has_active_2k, stem_gate_10ms, peak_off
+    return out, active_2k, stem_has_active_2k, stem_gate_10ms, peak_off, e_raw_100_stem
 
 
 # ---------------------------------------------------------------------------
@@ -2527,16 +2758,30 @@ def extract_cochlear_events(
             lag_body = int(round(float(cfg.slope_body_lag_ms) * 2.0))
             body_w = float(cfg.slope_body_weight)
 
-            mix_scaled_rms = compute_global_rms(mix) * float(norm_gain)
+            g_sq = float(norm_gain) * float(norm_gain)
+            p_2k_mix = _wav_power_2khz(mix, t_2k, scale_sq=g_sq)
+            n_full_2k_mix = min(n_samples // _STRIDE_2KHZ, t_2k)
+            mix_ss = float(np.sum(p_2k_mix[:n_full_2k_mix])) * float(_STRIDE_2KHZ)
+            if n_full_2k_mix * _STRIDE_2KHZ < n_samples:
+                rem_m = mix[n_full_2k_mix * _STRIDE_2KHZ :].astype(np.float64, copy=False)
+                mix_ss += float(np.dot(rem_m, rem_m)) * g_sq
+            mix_scaled_rms = math.sqrt(max(0.0, mix_ss / float(n_samples)))
             mix_scaled_rms_db = (
                 20.0 * math.log10(max(mix_scaled_rms, 1e-6)) if mix_scaled_rms > 0.0 else -120.0
             )
+            mix_e_raw_100 = _raw_power_100hz_from_p2k(mix, p_2k_mix, n_frames_100, scale_sq=g_sq)
             # Zero-phase 10 ms (±5 ms) raw-waveform brake gate prevents low-ERB Gammatone -19 ms pre-ringing
-            mix_10ms_db = _wav_centered_rms_db_2khz(mix * np.float32(norm_gain), t_2k, win_ms=10.0)
+            mix_10ms_db = _centered_power_rms_db_2khz(p_2k_mix, win_ms=10.0)
             mix_brake_gate = _stem_activity_gate_2khz(mix_10ms_db, mix_scaled_rms_db - 42.0)
 
             mix_slope_2k = np.empty((cfg.n_erb_bands, t_2k), dtype=np.float32)
             mix_fast_slope_2k = np.empty((cfg.n_erb_bands, t_2k), dtype=np.float32)
+            mix_sf_scratch = (
+                np.empty(t_2k, dtype=np.float32),
+                np.empty(t_2k, dtype=np.float32),
+                np.empty(t_2k, dtype=np.float32),
+                np.empty(t_2k, dtype=np.float32),
+            )
             for b in range(cfg.n_erb_bands):
                 _centered_multiscale_slope_1d(
                     e_buf[b],
@@ -2546,6 +2791,7 @@ def extract_cochlear_events(
                     mix_slope_2k[b],
                     out_fast=mix_fast_slope_2k[b],
                     symmetric=False,
+                    scratch=mix_sf_scratch,
                 )
             mix_slope_2k *= mix_brake_gate[None, :]
             mix_fast_slope_2k *= mix_brake_gate[None, :]
@@ -2561,23 +2807,16 @@ def extract_cochlear_events(
                 gate_hi=cfg.peak_offset_gate_hi,
             )
 
-            macro_100 = _extract_v42_macro_features_100hz(
-                mix,
-                stems,
-                norm_gain,
-                n_frames_100,
-                sample_rate=cfg.sample_rate,
-            )
-
             if need_d1:
                 assert mix_fast_std is not None and mix_harm_std is not None
                 drums_active_2k: np.ndarray | None = None
                 drums_has_active: bool = False
                 drums_gate_10ms: np.ndarray | None = None
                 stem_peak_offsets: list[np.ndarray] = [peak_offset_mix]
+                stem_e_raw_100: list[np.ndarray | None] = [None, None, None, None]
                 for s_idx, stem_wav in enumerate(stems):
                     col0 = ACOUSTIC_DIM_D0 + s_idx * 48
-                    stem_feat, active_2k_s, has_act_s, gate_10ms_s, stem_po = _extract_stem_16group_features_v44(
+                    stem_feat, active_2k_s, has_act_s, gate_10ms_s, stem_po, s_e_raw_100 = _extract_stem_16group_features_v44(
                         stem_wav,
                         norm_gain,
                         mix_scaled_rms_db,
@@ -2597,6 +2836,7 @@ def extract_cochlear_events(
                         return_peak_offset=(s_idx != 0),
                     )
                     acoustic_u[:, col0 : col0 + 48] = stem_feat
+                    stem_e_raw_100[s_idx] = s_e_raw_100
                     if s_idx == 0:
                         drums_active_2k = active_2k_s
                         drums_has_active = has_act_s
@@ -2605,6 +2845,16 @@ def extract_cochlear_events(
                     else:
                         assert stem_po is not None
                         stem_peak_offsets.append(stem_po)
+
+                macro_100 = _extract_v42_macro_features_100hz(
+                    mix,
+                    stems,
+                    norm_gain,
+                    n_frames_100,
+                    sample_rate=cfg.sample_rate,
+                    precomputed_mix_e_raw=mix_e_raw_100,
+                    precomputed_stem_e_raw=tuple(stem_e_raw_100),
+                )
 
                 # 408:418 v4.2 macro (10D)
                 acoustic_u[:, 408:418] = _interp_time_major(macro_100, pos_chroma)
@@ -2646,6 +2896,14 @@ def extract_cochlear_events(
                     acoustic_u[:, 424 + p_idx] = p_arr
             else:
                 # D0 v4.4 (221D): 216 mix + 4 macro_mix + 1 peak_offset_mix
+                macro_100 = _extract_v42_macro_features_100hz(
+                    mix,
+                    stems,
+                    norm_gain,
+                    n_frames_100,
+                    sample_rate=cfg.sample_rate,
+                    precomputed_mix_e_raw=mix_e_raw_100,
+                )
                 acoustic_u[:, 216:220] = _interp_time_major(macro_100, pos_chroma)
                 acoustic_u[:, 220] = peak_offset_mix
         else:
