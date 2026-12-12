@@ -502,12 +502,12 @@
                 min="1"
                 max="4"
                 step="0.1"
-                value="1.2"
+                value="1.0"
                 disabled
                 aria-describedby="cfg-disabled-note"
                 aria-valuetext="Disabled: select a major family or Tech to activate CFG"
               >
-              <p id="cfg-disabled-note" class="micro-hint">Select a Major family or Tech to activate CFG (recommended 1.2).</p>
+              <p id="cfg-disabled-note" class="micro-hint">Select a Major family or Tech to activate CFG (recommended 1.0).</p>
             </div>
 
             <!-- RC LN Mode 2-Way Toggle -->
@@ -538,7 +538,7 @@
                 <div class="field-group span-2">
                   <div class="slider-header">
                     <label class="field-label" for="temperature-slider">Sampling Temperature (0.20&ndash;1.50)</label>
-                    <output id="temperature-output" class="slider-value mono" for="temperature-slider">0.70</output>
+                    <output id="temperature-output" class="slider-value mono" for="temperature-slider">0.85</output>
                   </div>
                   <input
                     id="temperature-slider"
@@ -547,14 +547,14 @@
                     min="0.2"
                     max="1.5"
                     step="0.05"
-                    value="0.70"
-                    aria-valuetext="0.70 temperature"
+                    value="0.85"
+                    aria-valuetext="0.85 temperature"
                   >
                 </div>
                 <div class="field-group span-2">
                   <div class="slider-header">
                     <label class="field-label" for="tech-cfg-scale-slider">Tech CFG Scale (Dual-Axis, 0.0&ndash;3.0)</label>
-                    <output id="tech-cfg-scale-output" class="slider-value mono" for="tech-cfg-scale-slider">1.6x</output>
+                    <output id="tech-cfg-scale-output" class="slider-value mono" for="tech-cfg-scale-slider">1.4x</output>
                   </div>
                   <input
                     id="tech-cfg-scale-slider"
@@ -563,11 +563,11 @@
                     min="0"
                     max="3"
                     step="0.1"
-                    value="1.6"
+                    value="1.4"
                     aria-describedby="tech-cfg-scale-note"
-                    aria-valuetext="1.6x Dual-Axis Tech CFG scale"
+                    aria-valuetext="1.4x Dual-Axis Tech CFG scale"
                   >
-                  <p id="tech-cfg-scale-note" class="micro-hint">Orthogonal Tech axis boost when Major + Tech &amp; CFG &gt; 1.0 (0.0 disables).</p>
+                  <p id="tech-cfg-scale-note" class="micro-hint">Orthogonal Tech axis boost when Major + Tech &amp; CFG &ge; 1.0 (0.0 disables).</p>
                 </div>
                 <div class="field-group span-2">
                   <div class="slider-header">

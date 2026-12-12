@@ -228,7 +228,9 @@ def test_v44_schemas_defaults_validation_and_cli_critic(tmp_path: Path) -> None:
         audio_token=tok,
         difficulty={"type": "sunny", "value": 8.0},
     )
-    assert req_default.temperature == pytest.approx(0.70)
+    assert req_default.cfg_scale == pytest.approx(1.0)
+    assert req_default.tech_cfg_scale == pytest.approx(1.4)
+    assert req_default.temperature == pytest.approx(0.85)
     assert req_default.best_of_n == 3
     assert req_default.stem_quality == "auto"
     assert req_default.repeat_coherence == "natural"
@@ -309,14 +311,14 @@ def test_v44_best_of_n_encodes_exactly_once_and_anchor_temp(tmp_path: Path) -> N
     try:
         timing = eng.analyze_timing(wav_p, "song_14s.wav")
 
-        # Run 1: seed=None, best_of_n=3, default temp=0.70
+        # Run 1: seed=None, best_of_n=3, default temp=0.85
         _, job1 = eng.submit_job(
             CreateGenerationJobInput(
                 audio_token=timing.audio_token,
                 difficulty={"type": "sunny", "value": 6.0},
                 rc_ln_mode="pure_rice",
                 best_of_n=3,
-                temperature=0.70,
+                temperature=0.85,
                 seed=None,
             ),
             idempotency_key=None,
@@ -327,10 +329,10 @@ def test_v44_best_of_n_encodes_exactly_once_and_anchor_temp(tmp_path: Path) -> N
         assert len(spy.decode_calls) == 3, f"decode_from_encoded MUST be called 3x, got {len(spy.decode_calls)}"
         assert len(spy.generate_calls) == 0
 
-        # Candidate 0 = low-temp stability anchor (T <= 0.45), Candidates 1..2 = req.temperature (0.70)
-        assert spy.decode_calls[0]["temperature"] == pytest.approx(0.45)
-        assert spy.decode_calls[1]["temperature"] == pytest.approx(0.70)
-        assert spy.decode_calls[2]["temperature"] == pytest.approx(0.70)
+        # Candidate 0 = low-temp stability anchor (T <= 0.75), Candidates 1..2 = req.temperature (0.85)
+        assert spy.decode_calls[0]["temperature"] == pytest.approx(0.75)
+        assert spy.decode_calls[1]["temperature"] == pytest.approx(0.85)
+        assert spy.decode_calls[2]["temperature"] == pytest.approx(0.85)
         seed_run1_c0 = spy.decode_calls[0]["seed"]
         assert isinstance(seed_run1_c0, int)
         assert len({c["seed"] for c in spy.decode_calls}) == 3
@@ -588,9 +590,9 @@ def test_v44_best_of_n_hard_filter_and_composite_reranker(tmp_path: Path) -> Non
         assert m_soft is not None
         assert m_soft.best_of_n_selected_idx == 1
         assert m_soft.best_of_n_scores is not None and len(m_soft.best_of_n_scores) == 3
-        # Verify exact 0.40 * delta_r_craft separation between Candidate 1 (0.96) and Candidate 0 (0.15)
+        # Verify exact 0.50 * delta_r_craft separation between Candidate 1 (0.96) and Candidate 0 (0.15)
         diff_1_vs_0 = m_soft.best_of_n_scores[1] - m_soft.best_of_n_scores[0]
-        assert diff_1_vs_0 == pytest.approx(0.40 * (0.96 - 0.15), abs=0.02)
+        assert diff_1_vs_0 == pytest.approx(0.50 * (0.96 - 0.15), abs=0.02)
     finally:
         eng_soft.shutdown()
 
@@ -949,8 +951,10 @@ def test_v44_timing_self_audit_log_and_ui_controls(
     assert 'id="sunny-sr-dan"' in html
     assert "resolveDifficultyReadout" in js
 
-    # New v4.4 Studio controls & default temperature 0.70
-    assert 'value="0.70"' in html
+    # New v4.4 Studio controls & calibrated defaults (temp=0.85, cfg=1.0, tech_cfg=1.4)
+    assert 'value="0.85"' in html
+    assert 'value="1.0"' in html
+    assert 'value="1.4"' in html
     assert 'id="best-of-n-group"' in html
     for k in (1, 2, 3, 4):
         assert f'id="best-of-n-{k}"' in html
@@ -1180,9 +1184,10 @@ def test_v44_best_of_n_accent_motif_formula_and_all_fail_fallback(
         assert m is not None
         assert m.best_of_n_selected_idx == 2
         assert m.best_of_n_scores is not None and len(m.best_of_n_scores) == 3
-        assert m.best_of_n_scores[0] == pytest.approx(0.12, abs=1e-3)
-        assert m.best_of_n_scores[1] == pytest.approx(0.215, abs=1e-3)
-        assert m.best_of_n_scores[2] == pytest.approx(0.5575, abs=1e-3)
+        # Includes +0.45 * r_ergo_soft (1.0 on clean candidates) alongside 0.35*accent + 0.25*motif
+        assert m.best_of_n_scores[0] == pytest.approx(0.12 + 0.45, abs=1e-3)
+        assert m.best_of_n_scores[1] == pytest.approx(0.215 + 0.45, abs=1e-3)
+        assert m.best_of_n_scores[2] == pytest.approx(0.5575 + 0.45, abs=1e-3)
     finally:
         eng.shutdown()
 
@@ -1333,4 +1338,318 @@ def test_v44_real_liquid_net_v44_and_v43_checkpoint_compat(
             assert callable(getattr(eng_prod.model, "decode_from_encoded", None))
         finally:
             eng_prod.shutdown()
+
+
+# ---------------------------------------------------------------------------
+# 11. v4.4 Inference Bug-Fix Regressions (Critic Lag Bridge & Ergo Reranker)
+# ---------------------------------------------------------------------------
+
+
+def _make_calibration_json(
+    path: Path,
+    *,
+    train_ref_lag_ms: float,
+    reward_version: str = "v4.4",
+) -> Path:
+    from liquid_mania.v4.eval.schema import CalibrationConfig
+
+    quantiles = {
+        k: {"p10": 0.4, "p50": 0.7, "p90": 0.9}
+        for k in (
+            "prec_no_air",
+            "recall_skeleton",
+            "accent_corr",
+            "layer_consistency",
+            "section_consistency",
+            "pr_corr",
+        )
+    }
+    cal = CalibrationConfig(
+        calibration_split="train",
+        active_hole_p99_beats=8.0,
+        boundary_uncovered_p99_beats=4.0,
+        mechanical_loop_p99_bars=4,
+        dan_median_sunny_sr={"alpha": 6.5, "beta": 6.8, "gamma": 7.2},
+        layer_a_quantiles=quantiles,
+        train_ref_lag_ms=float(train_ref_lag_ms),
+        reward_version=reward_version,  # type: ignore[arg-type]
+    )
+    cal.to_json(path)
+    return path
+
+
+def test_v44_critic_zero_point_lag_bridge(tmp_path: Path) -> None:
+    from liquid_mania.v4.eval.audio_salience import compute_audio_salience
+    from liquid_mania.v4.eval.schema import EvalChart
+
+    bg = BeatGrid.from_red_lines([RedLine(time_ms=100.0, bpm=150.0, meter=4)])
+    wav = np.zeros(48000 * 4, dtype=np.float32)
+    sal = compute_audio_salience(wav, 48000)
+    ssm = AudioSSMResult(
+        matched_prior_bar=np.array([-1, 0, 1], dtype=np.int32),
+        matched_prior_sim=np.array([0.0, 0.8, 0.8], dtype=np.float32),
+        adjacent_bar_sim=np.array([0.0, 0.8, 0.8], dtype=np.float32),
+        novelty=np.array([1.0, 0.2, 0.2], dtype=np.float32),
+    )
+    base_chart = EvalChart(
+        start_ms=np.array([10.0, 200.0, 400.0], dtype=np.float64),
+        end_ms=np.array([10.0, 200.0, 600.0], dtype=np.float64),
+        lane=np.array([0, 1, 2], dtype=np.uint8),
+        is_ln=np.array([False, False, True], dtype=bool),
+        hitsound=np.array([0, 2, 4], dtype=np.uint8),
+        volume=np.array([80, 80, 90], dtype=np.uint8),
+        beat_grid=bg,
+        rc_ln_mode="deco_ln_only",
+        is_generated_v4_rc=True,
+        target_sunny_sr=7.0,
+    )
+
+    recorded: list[dict[str, Any]] = []
+
+    class _LagSpyCritic:
+        def eval(self):
+            return self
+
+        def score(
+            self,
+            chart: EvalChart,
+            _sal: Any,
+            _ssm: Any,
+            *,
+            ssm_beat_grid: BeatGrid | None = None,
+            ssm_crop_offset_ms: float = 0.0,
+            **_kwargs: Any,
+        ) -> float:
+            recorded.append(
+                {
+                    "start_ms": chart.start_ms.copy(),
+                    "end_ms": chart.end_ms.copy(),
+                    "lane": chart.lane.copy(),
+                    "grid_offset": float(chart.beat_grid.red_lines[0].time_ms),
+                    "ssm_grid_offset": (
+                        float(ssm_beat_grid.red_lines[0].time_ms) if ssm_beat_grid is not None else None
+                    ),
+                    "ssm_crop_offset_ms": float(ssm_crop_offset_ms),
+                }
+            )
+            return 0.82
+
+    # Case A: v4.4 calibration with train_ref_lag_ms=26.11 -> delta=-26.11, ssm_crop_offset_ms=+26.11
+    cal_v44_p = _make_calibration_json(tmp_path / "cal_v44.json", train_ref_lag_ms=26.11, reward_version="v4.4")
+    eng_v44 = V4InferenceEngine(
+        checkpoint_path=None,
+        calibration_path=cal_v44_p,
+        work_dir=tmp_path / "w_bridge_v44",
+        torch_home=tmp_path / "th",
+        device="cpu",
+        model=_SplitApiSpyModel(demucs_variant="D0", frontend_version="v4.4"),
+        critic=_LagSpyCritic(),
+        max_rerolls=0,
+    )
+    try:
+        score_a = eng_v44._score_with_critic(base_chart, sal, ssm, beat_grid=bg, target_sunny_sr=7.0)
+        assert score_a == pytest.approx(0.82)
+        assert len(recorded) == 1
+        rec_a = recorded[0]
+        # 10.0 - 26.11 < 0 is dropped; remaining notes shifted by -26.11 ms!
+        np.testing.assert_allclose(rec_a["start_ms"], [200.0 - 26.11, 400.0 - 26.11], atol=1e-6)
+        np.testing.assert_allclose(rec_a["end_ms"], [200.0 - 26.11, 600.0 - 26.11], atol=1e-6)
+        np.testing.assert_array_equal(rec_a["lane"], [1, 2])
+        assert rec_a["grid_offset"] == pytest.approx(100.0 - 26.11, abs=1e-6)
+        assert rec_a["ssm_grid_offset"] == pytest.approx(100.0, abs=1e-6)
+        assert rec_a["ssm_crop_offset_ms"] == pytest.approx(26.11, abs=1e-6)
+
+        # Graceful None when every note shifts below 0 ms
+        recorded.clear()
+        early_only = EvalChart(
+            start_ms=np.array([5.0, 10.0], dtype=np.float64),
+            end_ms=np.array([5.0, 10.0], dtype=np.float64),
+            lane=np.array([0, 1], dtype=np.uint8),
+            is_ln=np.array([False, False], dtype=bool),
+            hitsound=np.array([0, 0], dtype=np.uint8),
+            volume=np.array([80, 80], dtype=np.uint8),
+            beat_grid=bg,
+        )
+        assert eng_v44._score_with_critic(early_only, sal, ssm, beat_grid=bg, target_sunny_sr=7.0) is None
+        assert len(recorded) == 0
+    finally:
+        eng_v44.shutdown()
+
+    # Case B: v4.3 calibration + v4.3 model -> target_zero_lag_ms=3.0 -> delta=-(26.11 - 3.0) = -23.11
+    recorded.clear()
+    cal_v43_p = _make_calibration_json(tmp_path / "cal_v43.json", train_ref_lag_ms=26.11, reward_version="v4.3")
+    eng_v43 = V4InferenceEngine(
+        checkpoint_path=None,
+        calibration_path=cal_v43_p,
+        work_dir=tmp_path / "w_bridge_v43",
+        torch_home=tmp_path / "th",
+        device="cpu",
+        model=_SplitApiSpyModel(demucs_variant="D0", frontend_version="v4.3"),
+        critic=_LagSpyCritic(),
+        max_rerolls=0,
+    )
+    try:
+        score_b = eng_v43._score_with_critic(base_chart, sal, ssm, beat_grid=bg, target_sunny_sr=7.0)
+        assert score_b == pytest.approx(0.82)
+        assert len(recorded) == 1
+        rec_b = recorded[0]
+        np.testing.assert_allclose(rec_b["start_ms"], [200.0 - 23.11, 400.0 - 23.11], atol=1e-6)
+        assert rec_b["grid_offset"] == pytest.approx(100.0 - 23.11, abs=1e-6)
+        assert rec_b["ssm_grid_offset"] == pytest.approx(100.0, abs=1e-6)
+        assert rec_b["ssm_crop_offset_ms"] == pytest.approx(23.11, abs=1e-6)
+    finally:
+        eng_v43.shutdown()
+
+    # Case C: train_ref_lag_ms=0.0 -> unshifted chart & ssm_crop_offset_ms=0.0
+    recorded.clear()
+    cal_zero_p = _make_calibration_json(tmp_path / "cal_zero.json", train_ref_lag_ms=0.0, reward_version="v4.4")
+    eng_zero = V4InferenceEngine(
+        checkpoint_path=None,
+        calibration_path=cal_zero_p,
+        work_dir=tmp_path / "w_bridge_zero",
+        torch_home=tmp_path / "th",
+        device="cpu",
+        model=_SplitApiSpyModel(demucs_variant="D0", frontend_version="v4.4"),
+        critic=_LagSpyCritic(),
+        max_rerolls=0,
+    )
+    try:
+        score_c = eng_zero._score_with_critic(base_chart, sal, ssm, beat_grid=bg, target_sunny_sr=7.0)
+        assert score_c == pytest.approx(0.82)
+        assert len(recorded) == 1
+        rec_c = recorded[0]
+        np.testing.assert_allclose(rec_c["start_ms"], [10.0, 200.0, 400.0], atol=1e-6)
+        assert rec_c["grid_offset"] == pytest.approx(100.0, abs=1e-6)
+        assert rec_c["ssm_crop_offset_ms"] == pytest.approx(0.0, abs=1e-6)
+    finally:
+        eng_zero.shutdown()
+
+
+def test_v44_best_of_n_reranker_prefers_clean_ergonomics_over_wrist_quad_oht(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dataclasses import replace
+    import liquid_mania.v4.inference.service as svc
+
+    wav_p = _write_click_wav(tmp_path / "ergo_rerank_14s.wav", duration_sec=14.0, bpm=150.0)
+
+    def _ergo_candidates(call_idx: int, info: dict[str, Any]) -> V4GeneratedChart:
+        dur_ms = (float(info["req"].waveform.shape[-1]) / 48000.0) * 1000.0
+        if call_idx == 1:
+            # Candidate 1: 40% 4K quad rows (excessive quad wall -> p_quad == 1.0!)
+            rows_t = np.arange(200.0, dur_ms - 300.0, 160.0, dtype=np.float64)
+            s_l: list[float] = []
+            l_l: list[int] = []
+            for r_i, t_v in enumerate(rows_t):
+                lanes_here = (0, 1, 2, 3) if (r_i % 5 < 2) else (1, 2)
+                for ln in lanes_here:
+                    s_l.append(float(t_v))
+                    l_l.append(ln)
+            arr = np.asarray(s_l, dtype=np.float64)
+            return V4GeneratedChart(
+                note_start_ms=arr,
+                note_end_ms=arr.copy(),
+                lanes=np.asarray(l_l, dtype=np.uint8),
+                hitsound=np.zeros(arr.size, dtype=np.uint8),
+                volume=np.full(arr.size, 80, dtype=np.uint8),
+                metadata={"cand": 1},
+            )
+        # Candidate 0 (lane_offset=0) and Candidate 2 (lane_offset=2): zero 4K quads
+        return _make_clean_chart(dur_ms, dt_ms=160.0, chord_k=2, lane_offset=call_idx)
+
+    orig_diag = svc.compute_offline_diagnostics
+    diag_call = {"n": 0}
+
+    def _controlled_ergo_diag(chart, *args, **kwargs):
+        base = orig_diag(chart, *args, **kwargs)
+        idx = diag_call["n"]
+        diag_call["n"] += 1
+        # Equal SR=6.0, subbeat=0.70, motif=0.70 across all 3 candidates!
+        # Cand 0: severe wrist_degen_ratio=0.18 (p_wrist=1.0 -> -0.40)
+        # Cand 1: excessive quad_4k (40% -> -0.30) + high oht_excess_ratio=0.20 (p_oht=1.0 -> r_ergo_soft=0.60)
+        # Cand 2: clean ergonomics (wrist=0.0, oht=0.0, ohj=0.40, anchor=4, quad_4k=0.0 -> r_ergo_soft=1.0)
+        if idx == 0:
+            return replace(
+                base,
+                sunny_sr=6.0,
+                mechanical_loop_bars=0,
+                subbeat_accent_fidelity=0.70,
+                beat_gated_motif_consistency=0.70,
+                wrist_degen_ratio=0.18,
+                oht_excess_ratio=0.0,
+                ohjump_ratio=0.40,
+                jump_row_count=40,
+                fast_gap1_anchor_max_run=4,
+            )
+        if idx == 1:
+            return replace(
+                base,
+                sunny_sr=6.0,
+                mechanical_loop_bars=0,
+                subbeat_accent_fidelity=0.70,
+                beat_gated_motif_consistency=0.70,
+                wrist_degen_ratio=0.0,
+                oht_excess_ratio=0.20,
+                ohjump_ratio=0.40,
+                jump_row_count=40,
+                fast_gap1_anchor_max_run=4,
+            )
+        return replace(
+            base,
+            sunny_sr=6.0,
+            mechanical_loop_bars=0,
+            subbeat_accent_fidelity=0.70,
+            beat_gated_motif_consistency=0.70,
+            wrist_degen_ratio=0.0,
+            oht_excess_ratio=0.0,
+            ohjump_ratio=0.40,
+            jump_row_count=40,
+            fast_gap1_anchor_max_run=4,
+        )
+
+    monkeypatch.setattr(svc, "compute_offline_diagnostics", _controlled_ergo_diag)
+    spy = _SplitApiSpyModel(demucs_variant="D0", frontend_version="v4.4", decode_fn=_ergo_candidates)
+    eng = V4InferenceEngine(
+        checkpoint_path=None,
+        work_dir=tmp_path / "w_ergo_rerank",
+        torch_home=tmp_path / "th",
+        device="cpu",
+        model=spy,
+        max_rerolls=0,
+    )
+    try:
+        t_res = eng.analyze_timing(wav_p, "ergo_rerank_14s.wav")
+        _, job = eng.submit_job(
+            CreateGenerationJobInput(
+                audio_token=t_res.audio_token,
+                difficulty={"type": "sunny", "value": 6.0},
+                rc_ln_mode="pure_rice",
+                style_major="chordstream",
+                style_tech=False,
+                best_of_n=3,
+                seed=None,
+            ),
+            idempotency_key=None,
+        )
+        done = _wait_for_job(eng, job.job_id)
+        assert done.status == "COMPLETED", f"Ergo rerank job failed: {done.error}"
+        m = done.measured_metrics
+        assert m is not None
+        assert m.best_of_n_selected_idx == 2
+        assert m.best_of_n_scores is not None and len(m.best_of_n_scores) == 3
+        # Clean Cand 2 beats wrist_degen Cand 0 by exact 0.40 (p_wrist=1.0)
+        assert m.best_of_n_scores[2] - m.best_of_n_scores[0] == pytest.approx(0.40, abs=1e-3)
+        # Clean Cand 2 beats quad+oht Cand 1 by 0.30 (p_quad=1.0) + 0.45*0.40 (p_oht=1.0) = 0.48!
+        assert m.best_of_n_scores[2] - m.best_of_n_scores[1] == pytest.approx(0.48, abs=1e-3)
+    finally:
+        eng.shutdown()
+
+    # Direct unit verification of _compute_quad_4k_ratio helper (1 ms row grouping, deduped lanes)
+    assert svc._compute_quad_4k_ratio(np.array([], dtype=np.float64), np.array([], dtype=np.uint8)) == 0.0
+    # Row 0 (t=100,100.5): all 4 lanes -> quad; Row 1 (t=200): 4 duplicate notes on lanes {0,1,2} -> NOT quad; Row 2 (t=300): 2K
+    s_q = np.array([100.0, 100.0, 100.5, 100.5, 200.0, 200.0, 200.0, 200.0, 300.0, 300.0], dtype=np.float64)
+    l_q = np.array([0, 1, 2, 3, 0, 0, 1, 2, 1, 3], dtype=np.uint8)
+    assert svc._compute_quad_4k_ratio(s_q, l_q) == pytest.approx(1.0 / 3.0, abs=1e-6)
+
 

@@ -1189,7 +1189,9 @@ def test_point6_studio_best_of_3_tech_reranker_anchor_temp_and_ui(
         audio_token=sample_tok,
         difficulty={"type": "sunny", "value": 7.0},
     )
-    assert inp_def.tech_cfg_scale == pytest.approx(1.6)
+    assert inp_def.cfg_scale == pytest.approx(1.0)
+    assert inp_def.tech_cfg_scale == pytest.approx(1.4)
+    assert inp_def.temperature == pytest.approx(0.85)
     with pytest.raises(Exception):
         CreateGenerationJobInput(
             audio_token=sample_tok, difficulty={"type": "sunny", "value": 7.0}, tech_cfg_scale=-0.1
@@ -1311,7 +1313,7 @@ def test_point6_studio_best_of_3_tech_reranker_anchor_temp_and_ui(
     try:
         t_res = eng.analyze_timing(wav_p, "studio_tech.wav")
 
-        # Run A: style_tech=True -> Candidate 0 anchor T == 0.55, tech_cfg_scale=2.2 forwarded, Candidate 1 wins!
+        # Run A: style_tech=True -> Candidate 0 anchor T == 0.75, tech_cfg_scale=2.2 forwarded, Candidate 1 wins!
         call_ctr["n"] = 0
         _, job_t = eng.submit_job(
             CreateGenerationJobInput(
@@ -1319,9 +1321,9 @@ def test_point6_studio_best_of_3_tech_reranker_anchor_temp_and_ui(
                 difficulty={"type": "sunny", "value": 7.0},
                 style_major="jacks",
                 style_tech=True,
-                cfg_scale=1.3,
+                cfg_scale=1.0,
                 tech_cfg_scale=2.2,
-                temperature=0.70,
+                temperature=0.85,
                 best_of_n=3,
                 seed=None,
             ),
@@ -1331,8 +1333,8 @@ def test_point6_studio_best_of_3_tech_reranker_anchor_temp_and_ui(
         assert done_t.status == "COMPLETED"
         assert spy.encode_calls == 1
         assert len(spy.decode_calls) == 3
-        assert spy.decode_calls[0]["temperature"] == pytest.approx(0.55)
-        assert spy.decode_calls[1]["temperature"] == pytest.approx(0.70)
+        assert spy.decode_calls[0]["temperature"] == pytest.approx(0.75)
+        assert spy.decode_calls[1]["temperature"] == pytest.approx(0.85)
         assert all(c["tech_cfg_scale"] == pytest.approx(2.2) for c in spy.decode_calls)
         assert done_t.measured_metrics is not None
         assert done_t.measured_metrics.best_of_n_selected_idx == 1
@@ -1341,7 +1343,7 @@ def test_point6_studio_best_of_3_tech_reranker_anchor_temp_and_ui(
         # Candidate 1 (tech=0.80 -> r_tech=1.0 -> +0.25) beats Candidate 0 (tech=0.40 -> r_tech=0.0 -> +0.0) by 0.25!
         assert scores_t[1] - scores_t[0] == pytest.approx(0.25, abs=1e-3)
 
-        # Run B: style_tech=False -> Candidate 0 anchor T == 0.45, ZERO tech bonus (all 3 scores tied!)
+        # Run B: style_tech=False -> Candidate 0 anchor T == 0.75, ZERO tech bonus (all 3 scores tied!)
         spy.decode_calls.clear()
         call_ctr["n"] = 0
         _, job_nt = eng.submit_job(
@@ -1350,9 +1352,9 @@ def test_point6_studio_best_of_3_tech_reranker_anchor_temp_and_ui(
                 difficulty={"type": "sunny", "value": 7.0},
                 style_major="jacks",
                 style_tech=False,
-                cfg_scale=1.3,
+                cfg_scale=1.0,
                 tech_cfg_scale=2.2,
-                temperature=0.70,
+                temperature=0.85,
                 best_of_n=3,
                 seed=None,
             ),
@@ -1361,7 +1363,7 @@ def test_point6_studio_best_of_3_tech_reranker_anchor_temp_and_ui(
         done_nt = _wait_job(eng, job_nt.job_id)
         assert done_nt.status == "COMPLETED"
         assert len(spy.decode_calls) == 3
-        assert spy.decode_calls[0]["temperature"] == pytest.approx(0.45)
+        assert spy.decode_calls[0]["temperature"] == pytest.approx(0.75)
         assert done_nt.measured_metrics is not None
         scores_nt = done_nt.measured_metrics.best_of_n_scores
         assert scores_nt is not None and len(scores_nt) == 3
@@ -1379,7 +1381,9 @@ def test_point6_studio_best_of_3_tech_reranker_anchor_temp_and_ui(
     assert 'id="tech-cfg-scale-slider"' in html
     assert 'id="tech-cfg-scale-output"' in html
     assert 'for="tech-cfg-scale-slider"' in html
-    assert 'value="1.6"' in html
+    assert 'value="1.4"' in html
+    assert 'value="1.0"' in html
+    assert 'value="0.85"' in html
     assert "techCfgSlider" in js
     assert "syncTechCfgSlider" in js
     assert "tech_cfg_scale:" in js
@@ -1435,3 +1439,153 @@ def test_point8_strict_ast_isolation_all_25_restricted_files() -> None:
                     violations.append(f"{fpath.relative_to(v4_root)}:{node.lineno} eval imports model ({mod})")
 
     assert not violations, f"Strict AST isolation violations across 25 restricted files: {violations}"
+
+
+# ---------------------------------------------------------------------------
+# 9. v4.4 Inference Bug-Fix Regressions (Zero-Note EOS Guard & CFG=1.0 Tech)
+# ---------------------------------------------------------------------------
+
+
+def test_v44_zero_note_premature_eos_guard_in_decode_from_encoded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model = _make_small_v44_model("cpu")
+    bg = BeatGrid.from_red_lines([RedLine(time_ms=0.0, bpm=160.0, meter=4)])
+    wav = (0.3 * np.sin(2.0 * np.pi * 440.0 * np.arange(int(6.0 * SR), dtype=np.float32) / SR)).astype(np.float32)
+
+    req = V4GenerationRequest(
+        waveform=wav,
+        beat_grid=bg,
+        diff_token="sunny:7.00",
+        rc_ln_mode="pure_rice",
+        style_major="stream",
+        style_tech=False,
+        cfg_scale=1.0,
+        temperature=0.0,
+        seed=123,
+    )
+    # Force constant pointer query e_0 = [1, 0, ...] so ptr_k_eos dominates on EVERY step!
+    d_ptr = model.config.d_ptr
+    monkeypatch.setattr(
+        model.decoder,
+        "project_pointer_query",
+        lambda h_prev: torch.cat(
+            [
+                torch.ones((h_prev.shape[0], 1), device=h_prev.device, dtype=h_prev.dtype),
+                torch.zeros((h_prev.shape[0], d_ptr - 1), device=h_prev.device, dtype=h_prev.dtype),
+            ],
+            dim=-1,
+        ),
+    )
+    with torch.no_grad():
+        model.decoder.ptr_k_eos.zero_()
+        model.decoder.ptr_k_eos[0] = 200.0
+        model.decoder.ptr_k_skip.zero_()
+        model.decoder.ptr_k_skip[0] = -200.0
+
+    ctx = model.encode_song(req)
+    # Step 0 has len(note_starts) == 0 and t_cur < 0.75 * t_song_ms -> <EOS> MUST be masked so notes are emitted!
+    # Step 1 has len(note_starts) >= 1 -> <EOS> is allowed and terminates cleanly!
+    chart = model.decode_from_encoded(ctx, req, max_steps=16, use_cuda_graphs=False)
+    assert chart.note_start_ms.size >= 1, "Zero-note premature <EOS> guard failed: emitted 0 notes!"
+    assert chart.metadata["eos_reason"] == "eos_sampled"
+    assert chart.metadata["steps_executed"] == 1
+
+    # Verify once t_cur >= 0.75 * t_song_ms, <EOS> IS allowed even when len(note_starts) == 0:
+    # Make <SKIP_BREAK> dominate intervals (50.0) while <EOS> is 200.0, with max_active_skip_steps=None.
+    # For t_cur < 0.75 * t_song_ms: <EOS> masked -> skips forward; once t_cur >= 0.75 * t_song_ms: <EOS> unmasked!
+    with torch.no_grad():
+        model.decoder.ptr_k_skip[0] = 50.0
+    req_skip = replace(req, max_active_skip_steps=None)
+    ctx_skip = model.encode_song(req_skip)
+    chart_late = model.decode_from_encoded(ctx_skip, req_skip, max_steps=64, use_cuda_graphs=False)
+    assert chart_late.note_start_ms.size == 0
+    assert chart_late.metadata["eos_reason"] == "eos_sampled"
+    assert chart_late.metadata["skip_steps"] >= 1
+
+
+def test_v44_dual_axis_tech_cfg_enabled_at_cfg_scale_1_0() -> None:
+    model = _make_small_v44_model("cpu")
+    bg = BeatGrid.from_red_lines([RedLine(time_ms=0.0, bpm=160.0, meter=4)])
+    wav = (0.3 * np.sin(2.0 * np.pi * 440.0 * np.arange(int(3.0 * SR), dtype=np.float32) / SR)).astype(np.float32)
+
+    # 1. Exact algebraic identity at cfg_scale=1.0: u + 1.0*(m - u) + w_tech*(p - m) == m + w_tech*(p - m)
+    p = torch.tensor([1.0, 2.0, -0.5, 3.0])
+    m = torch.tensor([0.2, 1.5, 0.1, 1.0])
+    u1 = torch.tensor([-0.3, 0.5, 0.4, 0.2])
+    u2 = torch.tensor([9.9, -8.8, 7.7, -6.6])
+    out1 = blend_dual_axis_cfg_logits(p, m, u1, cfg_scale=1.0, tech_cfg_scale=1.4)
+    out2 = blend_dual_axis_cfg_logits(p, m, u2, cfg_scale=1.0, tech_cfg_scale=1.4)
+    expected = m + 1.4 * (p - m)
+    assert torch.allclose(out1, expected, atol=1e-6)
+    assert torch.allclose(out2, expected, atol=1e-6)
+
+    # 2. cfg_scale=1.0 + style_major="jacks" + style_tech=True + tech_cfg_scale=1.4 -> dual_axis_tech_cfg=True!
+    req_tech_10 = V4GenerationRequest(
+        waveform=wav,
+        beat_grid=bg,
+        diff_token="sunny:7.00",
+        rc_ln_mode="deco_ln_only",
+        style_major="jacks",
+        style_subtype="minijacks",
+        style_tech=True,
+        cfg_scale=1.0,
+        tech_cfg_scale=1.4,
+        temperature=0.0,
+        seed=17,
+    )
+    ctx_t = model.encode_song(req_tech_10)
+    assert ctx_t.use_dual_tech_cfg is True
+    assert ctx_t.use_cfg is True
+    assert ctx_t.q_init_all is not None and ctx_t.q_init_all.shape == (3, model.config.d_ptr)
+
+    chart_t = model.decode_from_encoded(ctx_t, req_tech_10, max_steps=32, use_cuda_graphs=False)
+    assert chart_t.metadata["dual_axis_tech_cfg"] is True
+    assert chart_t.metadata["cfg_scale"] == pytest.approx(1.0)
+    assert chart_t.metadata["tech_cfg_scale"] == pytest.approx(1.4)
+
+    # Step-0 pointer query blend matches exact orthogonal formula mid + 1.4*(pos - mid)!
+    with torch.inference_mode():
+        assert ctx_t.h_init is not None
+        q_pos = model.decoder.project_pointer_query(ctx_t.h_init[0:1])[0]
+        q_mid = model.decoder.project_pointer_query(ctx_t.h_init[1:2])[0]
+        enc_k_sub = ctx_t.enc_k_2d[:16]
+        dots_b3 = torch.matmul(enc_k_sub, ctx_t.q_init_all.T)
+        blended_b3 = (
+            dots_b3[:, 2]
+            + 1.0 * (dots_b3[:, 1] - dots_b3[:, 2])
+            + 1.4 * (dots_b3[:, 0] - dots_b3[:, 1])
+        )
+        blended_ortho = torch.mv(enc_k_sub, q_mid) + 1.4 * (
+            torch.mv(enc_k_sub, q_pos) - torch.mv(enc_k_sub, q_mid)
+        )
+        assert torch.allclose(blended_b3, blended_ortho, atol=1e-5)
+
+    # 3. style_tech=False + cfg_scale=1.0 STILL short-circuits cleanly to B=1 (zero overhead!)
+    req_nt_10 = replace(req_tech_10, style_tech=False)
+    ctx_nt = model.encode_song(req_nt_10)
+    assert ctx_nt.use_dual_tech_cfg is False
+    assert ctx_nt.use_cfg is False
+    assert ctx_nt.q_init_all is None
+    chart_nt = model.decode_from_encoded(ctx_nt, req_nt_10, max_steps=32, use_cuda_graphs=False)
+    assert chart_nt.metadata["dual_axis_tech_cfg"] is False
+    assert chart_nt.metadata["cfg_two_pass"] is False
+
+    # 4. style_tech=True + cfg_scale=1.0 + tech_cfg_scale=0.0 ALSO short-circuits cleanly to B=1!
+    req_t_zero = replace(req_tech_10, tech_cfg_scale=0.0)
+    ctx_tz = model.encode_song(req_t_zero)
+    assert ctx_tz.use_dual_tech_cfg is False
+    assert ctx_tz.use_cfg is False
+
+    # 5. If CUDA available, verify B=3 CUDA Graph bit-exact parity at cfg_scale=1.0!
+    if torch.cuda.is_available():
+        model_cuda = _make_small_v44_model("cuda")
+        ctx_c = model_cuda.encode_song(req_tech_10)
+        assert ctx_c.use_dual_tech_cfg is True
+        c_eager = model_cuda.decode_from_encoded(ctx_c, req_tech_10, max_steps=48, use_cuda_graphs=False)
+        c_graph = model_cuda.decode_from_encoded(ctx_c, req_tech_10, max_steps=48, use_cuda_graphs=True)
+        assert c_eager.metadata["dual_axis_tech_cfg"] is True
+        assert c_graph.metadata["dual_axis_tech_cfg"] is True
+        np.testing.assert_array_equal(c_eager.note_start_ms, c_graph.note_start_ms)
+        np.testing.assert_array_equal(c_eager.lanes, c_graph.lanes)
+

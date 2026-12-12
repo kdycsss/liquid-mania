@@ -51,7 +51,7 @@ def test_group1_dynamic_vocab_parity_and_valid_requests() -> None:
     )
 
     tok = str(uuid.uuid4())
-    # Default cfg_scale=1.2, temperature=0.70 (v4.4 spec §3.5), rc_ln_mode="deco_ln_only", Auto style
+    # Default cfg_scale=1.0, tech_cfg_scale=1.4, temperature=0.85 (v4.4 calibrated defaults), rc_ln_mode="deco_ln_only", Auto style
     req_dan = CreateGenerationJobInput(
         audio_token=tok,
         difficulty={"type": "dan", "tier": DAN_TIERS[-1]},
@@ -59,8 +59,9 @@ def test_group1_dynamic_vocab_parity_and_valid_requests() -> None:
     assert str(req_dan.audio_token) == tok
     assert isinstance(req_dan.difficulty, DanTarget)
     assert req_dan.difficulty.tier == DAN_TIERS[-1]
-    assert req_dan.cfg_scale == pytest.approx(1.2)
-    assert req_dan.temperature == pytest.approx(0.70)
+    assert req_dan.cfg_scale == pytest.approx(1.0)
+    assert req_dan.tech_cfg_scale == pytest.approx(1.4)
+    assert req_dan.temperature == pytest.approx(0.85)
     assert req_dan.rc_ln_mode == "deco_ln_only"
     assert req_dan.style_major is None
     assert req_dan.style_subtype is None
@@ -579,7 +580,9 @@ def test_phase2_build_generation_request_mapping() -> None:
     assert gen_req.style_subtype is None
     assert gen_req.style_tech is False
     assert gen_req.top_p == pytest.approx(0.92)
-    assert gen_req.cfg_scale == pytest.approx(1.2)
+    assert gen_req.cfg_scale == pytest.approx(1.0)
+    assert gen_req.tech_cfg_scale == pytest.approx(1.4)
+    assert gen_req.temperature == pytest.approx(0.85)
 
     req_dan = CreateGenerationJobInput(
         audio_token=str(uuid.uuid4()),

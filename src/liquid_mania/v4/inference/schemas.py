@@ -153,9 +153,9 @@ class CreateGenerationJobInput(BaseModel):
     style_subtype: StyleSubtype | None = None  # type: ignore[valid-type]
     style_tech: bool = False
     section_overrides: list[SectionStyleOverride] = Field(default_factory=list, max_length=64)
-    cfg_scale: float = Field(default=1.2, ge=1.0, le=4.0, allow_inf_nan=False)
-    tech_cfg_scale: float = Field(default=1.6, ge=0.0, le=3.0, allow_inf_nan=False)
-    temperature: float = Field(default=0.70, ge=0.2, le=1.5, allow_inf_nan=False)
+    cfg_scale: float = Field(default=1.0, ge=1.0, le=4.0, allow_inf_nan=False)
+    tech_cfg_scale: float = Field(default=1.4, ge=0.0, le=3.0, allow_inf_nan=False)
+    temperature: float = Field(default=0.85, ge=0.2, le=1.5, allow_inf_nan=False)
     best_of_n: int = Field(default=3, ge=1, le=4)
     stem_quality: StemQuality = "auto"
     repeat_coherence: RepeatCoherence = "natural"

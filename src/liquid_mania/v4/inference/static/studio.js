@@ -2173,7 +2173,7 @@ class LiquidStudioApp {
     if (!hasStyle) {
       this.dom.cfgOutput.textContent = 'Locked (Auto)';
       this.dom.cfgDisabledNote.textContent =
-          'Select a Major family or Tech to activate CFG (recommended 1.2).';
+          'Select a Major family or Tech to activate CFG (recommended 1.0).';
     } else {
       const val = Number.parseFloat(this.dom.cfgSlider.value).toFixed(1);
       this.dom.cfgOutput.textContent = `${val}x`;
@@ -2254,7 +2254,7 @@ class LiquidStudioApp {
         this.dom.repeatCoherenceSelect.value : 'natural';
 
     const techCfgScale = this.dom.techCfgSlider ?
-        Number.parseFloat(this.dom.techCfgSlider.value) : 1.6;
+        Number.parseFloat(this.dom.techCfgSlider.value) : 1.4;
 
     const payload = {
       audio_token: this.state.timing.audio_token,
@@ -2265,7 +2265,7 @@ class LiquidStudioApp {
       style_tech: Boolean(this.state.styleTech),
       section_overrides: sectionOverrides,
       cfg_scale: Number.parseFloat(this.dom.cfgSlider.value),
-      tech_cfg_scale: Number.isFinite(techCfgScale) ? techCfgScale : 1.6,
+      tech_cfg_scale: Number.isFinite(techCfgScale) ? techCfgScale : 1.4,
       temperature: Number.parseFloat(this.dom.temperatureSlider.value),
       best_of_n: Number.isFinite(bestOfN) ? bestOfN : 3,
       stem_quality: stemQuality,

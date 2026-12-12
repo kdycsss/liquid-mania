@@ -113,6 +113,8 @@ from liquid_mania.v4.timing.interface import BeatGrid, RedLine, TimingResult
 logger = logging.getLogger(__name__)
 
 CANONICAL_SR: int = 48000
+_V43_TARGET_ZERO_LAG_MS: float = 3.0
+_V44_TARGET_ZERO_LAG_MS: float = 0.0
 MAX_UPLOAD_MB: int = 50
 MAX_UPLOAD_BYTES: int = MAX_UPLOAD_MB * 1024 * 1024
 MAX_OSU_IMPORT_BYTES: int = 2 * 1024 * 1024
@@ -933,6 +935,110 @@ def _mirror_4k_mask(mask: int) -> int:
     return ((m & 1) << 3) | ((m & 2) << 1) | ((m & 4) >> 1) | ((m & 8) >> 3)
 
 
+def _compute_quad_4k_ratio(start_ms: np.ndarray, lanes: np.ndarray) -> float:
+    """Return fraction of 1 ms grouped rows in ``(start_ms, lanes)`` with all 4 lanes active."""
+    s = np.asarray(start_ms, dtype=np.float64)
+    l = np.asarray(lanes, dtype=np.int64)
+    n = int(s.size)
+    if n == 0 or l.size != n:
+        return 0.0
+    valid = np.isfinite(s) & (l >= 0) & (l <= 3)
+    if not bool(np.any(valid)):
+        return 0.0
+    s_v = s[valid]
+    l_v = l[valid]
+    if s_v.size > 1 and bool(np.any(np.diff(s_v) < 0.0)):
+        order = np.argsort(s_v, kind="mergesort")
+        s_v = s_v[order]
+        l_v = l_v[order]
+    n_rows = 0
+    quad_rows = 0
+    anchor = float(s_v[0])
+    mask = 1 << int(l_v[0])
+    for i in range(1, int(s_v.size)):
+        t_i = float(s_v[i])
+        if (t_i - anchor) <= 1.0:
+            mask |= 1 << int(l_v[i])
+        else:
+            n_rows += 1
+            if mask == 0xF:
+                quad_rows += 1
+            anchor = t_i
+            mask = 1 << int(l_v[i])
+    n_rows += 1
+    if mask == 0xF:
+        quad_rows += 1
+    return float(quad_rows) / float(max(1, n_rows))
+
+
+def _compute_best_of_n_soft_score(
+    *,
+    sr_err: float,
+    r_craft: float | None,
+    cand_diag: Any,
+    req: CreateGenerationJobInput,
+    start_ms: np.ndarray,
+    lanes: np.ndarray,
+) -> float:
+    """Single source of truth for v4.4 ergonomics-aware Best-of-N & N=1 composite soft score."""
+    subbeat_accent = float(getattr(cand_diag, "subbeat_accent_fidelity", 0.5))
+    beat_motif = float(getattr(cand_diag, "beat_gated_motif_consistency", 0.5))
+    if not math.isfinite(subbeat_accent):
+        subbeat_accent = 0.5
+    if not math.isfinite(beat_motif):
+        beat_motif = 0.5
+
+    is_tech = bool(req.style_tech)
+    oht_thr = 0.12 if is_tech else 0.04
+    ohj_thr = 0.72 if is_tech else 0.58
+    raw_oht = float(getattr(cand_diag, "oht_excess_ratio", 0.0))
+    raw_ohj = float(getattr(cand_diag, "ohjump_ratio", 0.0))
+    raw_anc = float(getattr(cand_diag, "fast_gap1_anchor_max_run", 0))
+    jump_rows = int(getattr(cand_diag, "jump_row_count", 0))
+    oht_val = raw_oht if math.isfinite(raw_oht) else 0.0
+    ohj_val = raw_ohj if math.isfinite(raw_ohj) else 0.0
+    anc_val = raw_anc if math.isfinite(raw_anc) else 0.0
+    p_oht = float(np.clip((oht_val - oht_thr) / 0.16, 0.0, 1.0))
+    p_ohj = (
+        float(np.clip((ohj_val - ohj_thr) / 0.28, 0.0, 1.0))
+        if (req.style_major != "jacks" and jump_rows >= 20)
+        else 0.0
+    )
+    p_anc = float(np.clip((anc_val - 10.0) / 8.0, 0.0, 1.0))
+    r_ergo_soft = float(np.clip(1.0 - (0.40 * p_oht + 0.30 * p_ohj + 0.30 * p_anc), 0.0, 1.0))
+
+    raw_wrist = float(getattr(cand_diag, "wrist_degen_ratio", 0.0))
+    wrist_degen = float(np.clip(raw_wrist, 0.0, 1.0)) if math.isfinite(raw_wrist) else 0.0
+    p_wrist = float(np.clip(wrist_degen / 0.15, 0.0, 1.0))
+
+    quad_4k_ratio = _compute_quad_4k_ratio(start_ms, lanes)
+    quad_thr = 0.18 if req.style_major == "jacks" else 0.08
+    p_quad = float(np.clip((quad_4k_ratio - quad_thr) / 0.20, 0.0, 1.0))
+
+    tech_bonus = 0.0
+    if is_tech:
+        raw_tech = float(getattr(cand_diag, "tech_complexity_score", 0.0))
+        if math.isfinite(raw_tech):
+            r_tech_cand = float(np.clip((raw_tech - 0.48) / 0.32, 0.0, 1.0))
+            tech_bonus = 0.25 * r_tech_cand
+
+    safe_sr_err = float(sr_err) if math.isfinite(float(sr_err)) else 0.0
+    safe_r_craft = (
+        float(r_craft) if (r_craft is not None and math.isfinite(float(r_craft))) else None
+    )
+
+    return float(
+        -safe_sr_err
+        + (0.50 * safe_r_craft if safe_r_craft is not None else 0.0)
+        + 0.35 * subbeat_accent
+        + 0.25 * beat_motif
+        + 0.45 * r_ergo_soft
+        - 0.40 * p_wrist
+        - 0.30 * p_quad
+        + tech_bonus
+    )
+
+
 def _compute_drums_3band_safe(
     drums_waveform: np.ndarray | None,
     sample_rate: int,
@@ -1647,6 +1753,43 @@ class V4InferenceEngine:
             and math.isfinite(float(target_sunny_sr))
             else eval_chart
         )
+        # Critic Zero-Point Lag Bridge: align 0 ms (v4.4) / 3 ms (v4.3) rollouts to corpus-lag Critic
+        train_ref_lag_ms = (
+            float(getattr(self.calibration, "train_ref_lag_ms", 0.0))
+            if self.calibration is not None
+            else 0.0
+        )
+        if not math.isfinite(train_ref_lag_ms) or abs(train_ref_lag_ms) <= 1e-6:
+            delta_ms = 0.0
+        else:
+            is_v44_rollout = (
+                self._model_supports_v44(self.model)
+                if self.model is not None
+                else (str(getattr(self.calibration, "reward_version", "")) == "v4.4")
+            )
+            target_lag_ms = _V44_TARGET_ZERO_LAG_MS if is_v44_rollout else _V43_TARGET_ZERO_LAG_MS
+            delta_ms = -(train_ref_lag_ms - target_lag_ms)
+
+        ssm_crop_offset_ms = 0.0
+        if abs(delta_ms) > 1e-6:
+            shifted_s = np.asarray(chart_for_critic.start_ms, dtype=np.float64) + delta_ms
+            shifted_e = np.asarray(chart_for_critic.end_ms, dtype=np.float64) + delta_ms
+            keep = np.isfinite(shifted_s) & (shifted_s >= 0.0)
+            if not bool(np.any(keep)):
+                return None
+            shifted_grid = beat_grid.shift_offset(delta_ms)
+            chart_for_critic = replace(
+                chart_for_critic,
+                start_ms=shifted_s[keep],
+                end_ms=np.maximum(shifted_e[keep], shifted_s[keep]),
+                lane=np.asarray(chart_for_critic.lane)[keep],
+                is_ln=np.asarray(chart_for_critic.is_ln)[keep],
+                hitsound=np.asarray(chart_for_critic.hitsound)[keep],
+                volume=np.asarray(chart_for_critic.volume)[keep],
+                beat_grid=shifted_grid,
+            )
+            ssm_crop_offset_ms = -delta_ms
+
         moved_to_cuda = False
         try:
             if (
@@ -1673,6 +1816,7 @@ class V4InferenceEngine:
                     eval_salience,
                     audio_ssm,
                     ssm_beat_grid=beat_grid,
+                    ssm_crop_offset_ms=ssm_crop_offset_ms,
                     structure=structure,
                     drums_3band_100hz=drums_3band_100hz,
                     matched_prior_beat_sim=matched_prior_beat_sim,
@@ -3030,18 +3174,13 @@ class V4InferenceEngine:
                     matched_prior_beat_sim=matched_prior_beat_sim,
                     target_sunny_sr=target_sr_final,
                 )
-                single_tech_bonus = 0.0
-                if bool(req.style_tech):
-                    raw_single_tech = float(getattr(diag, "tech_complexity_score", 0.0))
-                    if math.isfinite(raw_single_tech):
-                        r_tech_single = float(np.clip((raw_single_tech - 0.48) / 0.32, 0.0, 1.0))
-                        single_tech_bonus = 0.25 * r_tech_single
-                single_score = (
-                    -sr_err_final
-                    + (0.40 * r_craft_final if r_craft_final is not None else 0.0)
-                    + 0.35 * subbeat_accent_val
-                    + 0.25 * beat_motif_val
-                    + single_tech_bonus
+                single_score = _compute_best_of_n_soft_score(
+                    sr_err=sr_err_final,
+                    r_craft=r_craft_final,
+                    cand_diag=diag,
+                    req=req,
+                    start_ms=eval_chart.start_ms,
+                    lanes=eval_chart.lane,
                 )
                 best_of_n_scores = [round(float(single_score), 4)]
                 best_of_n_selected_idx = 0
@@ -3821,9 +3960,9 @@ class V4InferenceEngine:
             if req.seed is not None:
                 used_seeds.add(int(req.seed))
         else:
-            # Candidate 0: Low-Temp Stability Anchor (T = min(req.temperature, 0.55 if Tech else 0.45))
+            # Candidate 0: Low-Temp Stability Anchor (T = min(req.temperature, 0.75))
             used_seeds.add(song_hash_seed)
-            anchor_temp_cap = 0.55 if bool(req.style_tech) else 0.45
+            anchor_temp_cap = 0.75
             decode_specs.append((song_hash_seed, min(req_temp, anchor_temp_cap)))
             # Candidates 1..N-1: Standard Sampling (T = req.temperature, distinct seeds; never clamped up!)
             for _ in range(1, effective_n):
@@ -3990,13 +4129,6 @@ class V4InferenceEngine:
             total_stub_lns = max(raw_stub_lns, int(cand_diag.stub_ln_count))
             pure_rice_ln_viol = raw_ln_count if req.rc_ln_mode == "pure_rice" else 0
 
-            subbeat_accent = float(getattr(cand_diag, "subbeat_accent_fidelity", 0.5))
-            beat_motif = float(getattr(cand_diag, "beat_gated_motif_consistency", 0.5))
-            if not math.isfinite(subbeat_accent):
-                subbeat_accent = 0.5
-            if not math.isfinite(beat_motif):
-                beat_motif = 0.5
-
             r_craft = self._score_with_critic(
                 cand_eval_chart,
                 eval_salience,
@@ -4031,18 +4163,13 @@ class V4InferenceEngine:
                 + 10.0 * float(gap_sec)
                 + 5.0 * float(max(0, mech_loops - 3))
             )
-            tech_bonus = 0.0
-            if bool(req.style_tech):
-                raw_tech = float(getattr(cand_diag, "tech_complexity_score", 0.0))
-                if math.isfinite(raw_tech):
-                    r_tech_cand = float(np.clip((raw_tech - 0.48) / 0.32, 0.0, 1.0))
-                    tech_bonus = 0.25 * r_tech_cand
-            soft_score = (
-                -sr_err
-                + (0.40 * r_craft if r_craft is not None else 0.0)
-                + 0.35 * subbeat_accent
-                + 0.25 * beat_motif
-                + tech_bonus
+            soft_score = _compute_best_of_n_soft_score(
+                sr_err=sr_err,
+                r_craft=r_craft,
+                cand_diag=cand_diag,
+                req=req,
+                start_ms=s_ord,
+                lanes=l_ord,
             )
             return _CandEval(
                 is_hard_valid=is_hard_valid,

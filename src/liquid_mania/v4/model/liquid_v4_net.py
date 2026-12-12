@@ -1230,7 +1230,7 @@ class LiquidManiaV4Net(nn.Module):
             and bool(req.style_tech)
             and (req.style_major is not None)
             and float(req.tech_cfg_scale) > 0.0
-            and float(req.cfg_scale) > 1.0
+            and float(req.cfg_scale) >= 1.0
         )
         if use_dual_tech_cfg:
             dual_cfg = self.prefix_vocab.build_dual_axis_tech_cfg_prefixes(
@@ -1791,9 +1791,10 @@ class LiquidManiaV4Net(nn.Module):
                 & (t_l_win <= (t_cur + w_look_ms))
             )
             scores_win = np.where(in_win, scores_win, ptr_mask_val)
-            s_skip_val = float(dots_np[s_win]) if bool(np.any(in_win)) else ptr_mask_val
+            has_in_win = bool(np.any(in_win))
+            s_skip_val = float(dots_np[s_win]) if has_in_win else ptr_mask_val
             is_active_skip_win = False
-            if eff_req.max_active_skip_steps is not None and bool(np.any(in_win)):
+            if eff_req.max_active_skip_steps is not None and has_in_win:
                 t_a0 = max(0.0, float(t_cur))
                 t_a1 = min(t_song_ms, t_a0 + w_stride_ms)
                 f0 = max(0, min(n_10hz - 1, int(t_a0 / 100.0)))
@@ -1807,6 +1808,8 @@ class LiquidManiaV4Net(nn.Module):
                     s_skip_val = ptr_mask_val
                     active_skip_guard_triggers += 1
             s_eos_val = float(dots_np[s_win + 1])
+            if has_in_win and len(note_starts) == 0 and t_cur < (0.75 * t_song_ms):
+                s_eos_val = ptr_mask_val
 
             ptr_logits_np = np.empty(s_win + 2, dtype=np.float32)
             ptr_logits_np[:s_win] = scores_win
